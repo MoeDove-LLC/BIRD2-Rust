@@ -4,8 +4,8 @@ use crate::auth::{self, PacketCounter};
 use crate::config::{BabelConfig, IfaceConfig, IfaceType, IP_UDP_HEADERS, MIN_MTU};
 use crate::neighbor::{BabelNeighbor, NeighborId};
 use crate::packet::{Seqno, HEADER_LENGTH};
-use crate::send::{PendingAck, Queue, QUEUE_DELAY};
-use crate::table::EntrySet;
+use crate::send::{Changes, PendingAck, Queue, QUEUE_DELAY};
+use crate::table::{round_up, EntrySet};
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
@@ -250,11 +250,8 @@ impl Babel {
             self.trigger_table(core, id);
         }
         if self.ifaces[id].has_split_horizon() != had_split_horizon {
-            for (_, en) in self.tables.iter_mut() {
-                if en.selected.and_then(|n| self.neighbors.get(n)).is_some_and(|n| n.iface == id) {
-                    (en.updated, en.urgent) = (now, now);
-                }
-            }
+            let on_link = self.tables.iter_mut().filter(|(_, en)| en.link == id);
+            on_link.for_each(|(_, en)| (en.updated, en.urgent) = (now, now));
             self.trigger_iface(core, id, true);
         }
         for n in self.ifaces[id].neighbors.clone() {
@@ -527,6 +524,8 @@ impl Babel {
         let acks = i.pending.iter().map(|p| p.expires);
         let next = acks.chain(triggered).fold(i.next_hello.min(i.next_regular), Btime::min);
         core.timer_set(i.timer, next);
+        // This time was random already.
+        self.hurry(core, id, Btime::ZERO);
     }
     /// Send the whole table or changes.
     fn send_wanted(&mut self, core: &mut Core, id: IfaceId, is_whole: bool) {
@@ -550,7 +549,9 @@ impl Babel {
     }
     /// `babel_iface_kick_timer`
     fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
-        core.timer_set_min(self.ifaces[id].timer, core.now() + KICK / 2 + random_time(KICK / 2));
+        // Usually, there is something to do on several interfaces, which is done together then.
+        let when = round_up(core.now() + KICK / 2 + random_time(KICK / 2), KICK / 10);
+        core.timer_set_min(self.ifaces[id].timer, when);
     }
     /// Let the timer repeat urgent updates.
     pub(crate) fn watch_pending(&self, core: &mut Core, id: IfaceId) {
@@ -563,6 +564,7 @@ impl Babel {
     /// Send entries updated just now, or since the previous call, soon
     /// (`babel_trigger_iface_update`).
     pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId, is_urgent: bool) {
+        self.changes = Changes::default();
         let i = &mut self.ifaces[id];
         if i.is_up {
             // A table which is wanted may have to wait longer.

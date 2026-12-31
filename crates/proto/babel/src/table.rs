@@ -2,7 +2,7 @@
 //! sections 3.5 to 3.8).
 
 use crate::config::Smoothing;
-use crate::iface::BabelIface;
+use crate::iface::{BabelIface, IfaceId};
 use crate::neighbor::NeighborId;
 use crate::packet::{Message, Seqno, INFINITY};
 use crate::{router_id, Babel, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
@@ -291,6 +291,8 @@ pub struct Entry {
     pub routes: CompactVec<Route>,
     /// The best route, which is announced to the core.
     pub selected: Option<NeighborId>,
+    /// Interface of its neighbor.
+    pub link: IfaceId,
     pub sources: CompactVec<Source>,
     pub requests: CompactVec<Request>,
 
@@ -331,6 +333,7 @@ impl Entry {
             addr: addr.clone(),
             routes: CompactVec::new(),
             selected: None,
+            link: IfaceId::NONE,
             sources: CompactVec::new(),
             requests: CompactVec::new(),
             valid: Validity::Dummy,
@@ -480,7 +483,7 @@ impl Entry {
 }
 
 /// The next multiple of the step.
-fn round_up(t: Btime, step: Btime) -> Btime {
+pub fn round_up(t: Btime, step: Btime) -> Btime {
     let step = step.to_us().max(1);
     Btime::micros((t.to_us() / step + 1) * step)
 }
@@ -577,13 +580,15 @@ impl Babel {
                         r.metric
                     );
                 }
-                let old = en.selected.replace(n);
-                self.move_horizon(core, id, old, n);
+                let link = self.neighbors.get(n).map_or(IfaceId::NONE, |n| n.iface);
+                en.selected = Some(n);
+                let links = [std::mem::replace(&mut en.link, link), link];
+                self.move_horizon(core, id, links);
             }
             Choice::Lost => {
                 trace!(core, self.id, D_EVENTS, "Lost feasible route for prefix {}", en.addr);
                 let old = en.selected_route().map(|r| (r.router_id, en.wanted_seqno(r)));
-                en.selected = None;
+                (en.selected, en.link) = (None, IfaceId::NONE);
                 // Ask for a new route if our one was advertised, and always when there are others
                 // which are not feasible (section 3.8.2.1). It may have been changed just now, and the
                 // core does not know that yet.
@@ -600,16 +605,14 @@ impl Babel {
         self.await_candidate(core, id, None);
     }
     /// The split horizon has hidden the entry on one link, and it hides it on another one now.
-    fn move_horizon(&mut self, core: &mut Core, id: EntryId, old: Option<NeighborId>, new: NeighborId) {
-        let iface_of = |n| self.neighbors.get(n).map(|n| n.iface);
-        let links = [old.and_then(iface_of), iface_of(new)];
+    fn move_horizon(&mut self, core: &mut Core, id: EntryId, links: [IfaceId; 2]) {
         // Changes of others are announced to everybody.
         let is_advertised = |en: &&mut Entry| en.valid == Validity::Valid && en.router_id != self.router_id;
         let Some(en) = self.tables.get_mut(id).filter(is_advertised) else { return };
         if links[0] == links[1] {
             return;
         }
-        for link in links.into_iter().flatten() {
+        for link in links {
             let Some(i) = self.ifaces.get(link).filter(|i| i.has_split_horizon()) else { continue };
             en.updated = core.now();
             if i.told.contains(id) {
@@ -618,7 +621,7 @@ impl Babel {
             }
         }
         let is_urgent = en.urgent == core.now();
-        for link in links.into_iter().flatten() {
+        for link in links {
             if self.ifaces.get(link).is_some_and(BabelIface::has_split_horizon) {
                 self.trigger_iface(core, link, is_urgent);
             }
@@ -671,7 +674,7 @@ impl Babel {
         if let Some(en) = self.tables.get_mut(id) {
             en.routes.retain(|r| r.from != from);
             if en.selected == Some(from) {
-                en.selected = None;
+                (en.selected, en.link) = (None, IfaceId::NONE);
             }
         }
         if let Some(n) = self.neighbors.get_mut(from) {
@@ -954,7 +957,6 @@ fn is_much_worse(sent: u16, new: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iface::IfaceId;
     use crate::neighbor::BabelNeighbor;
     use bird_core::arena::Arena;
 

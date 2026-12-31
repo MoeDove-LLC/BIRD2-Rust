@@ -5,9 +5,8 @@ use crate::config::{HOLD_TIME_FACTOR, IHU_INTERVAL_FACTOR};
 use crate::iface::{random_time, BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY, MAX_INTERVAL};
-use crate::table::{Entry, EntryId, Request, Validity, SOURCE_EXPIRY};
+use crate::table::{round_up, Entry, EntryId, Request, Validity, SOURCE_EXPIRY};
 use crate::Babel;
-use bird_core::arena::Arena;
 use bird_core::lib::ip::RouterId64;
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
@@ -35,7 +34,9 @@ const MAX_UNICAST: u32 = 8;
 /// Messages wait for a random time up to this one, so that routers which have received
 /// something at once do not answer at once (RFC 8966, section 3.1).
 const SEND_JITTER: Btime = Btime::millis(10);
-/// There are gaps between packets, as neighbors or the link may be slow.
+/// There are gaps between packets, as neighbors or the link may be slow. Packets of all interfaces
+/// are sent at multiples of this time, because each waking costs more than a packet when there are many of
+/// them.
 const PACKET_GAP: Btime = Btime::millis(1);
 /// So many of them in a long queue, which is sent in larger portions then. Otherwise a large
 /// table would take seconds, and urgent messages would wait behind it.
@@ -190,16 +191,14 @@ impl Horizon {
         Horizon { is_used: i.has_split_horizon(), id, own_id }
     }
     /// The route in the entry is ours, or the selected one.
-    fn offer(&self, i: &BabelIface, id: EntryId, en: &Entry, neighbors: &Arena<BabelNeighbor>) -> Offer {
+    #[inline]
+    fn offer(&self, i: &BabelIface, id: EntryId, en: &Entry) -> Offer {
         // Some routers cannot use an IPv4 route with an IPv6 next hop, but they can use us (RFC 9229,
         // section 5).
         let is_for_everybody =
             || i.next_hop(&en.addr).is_ip6() || en.selected_route().is_some_and(|r| r.next_hop.is_ip4());
-        let is_from_here = || {
-            en.selected.and_then(|n| neighbors.get(n)).is_some_and(|n| n.iface == self.id)
-                && is_for_everybody()
-        };
-        if !self.is_used || en.metric < INFINITY && (en.router_id == self.own_id || !is_from_here()) {
+        let is_from_here = en.link == self.id && en.router_id != self.own_id;
+        if !self.is_used || en.metric < INFINITY && !(is_from_here && is_for_everybody()) {
             Offer::Open
         } else if i.told.contains(id) {
             Offer::Withdrawn
@@ -207,6 +206,14 @@ impl Horizon {
             Offer::Silent
         }
     }
+}
+
+/// Entries which were changed since a time. All interfaces send the same changes at once, so they are
+/// looked for just once. It is forgotten when something else changes.
+#[derive(Default)]
+pub struct Changes {
+    since: Btime,
+    entries: Vec<EntryId>,
 }
 
 /// Urgent updates sent in one packet.
@@ -225,6 +232,7 @@ pub struct PendingAck {
 
 impl BabelIface {
     /// Update about an entry, `None` when the next hop is not known.
+    #[inline]
     fn update(&self, en: &Entry) -> Option<Update> {
         let next_hop = self.next_hop(&en.addr);
         (!next_hop.is_zero()).then(|| Update {
@@ -238,6 +246,7 @@ impl BabelIface {
     }
     /// The update to be sent now. Neighbors which should have acknowledged one have to know
     /// about a lost route too.
+    #[inline]
     fn present_update(&self, en: &Entry, offer: Offer, urgency: Urgency) -> Option<Update> {
         match (en.valid, urgency, offer) {
             (Validity::Dummy, Urgency::Normal, _) => None,
@@ -297,7 +306,7 @@ impl Babel {
 
     // Queue
 
-    /// An acknowledgment is waiting which has to be sent within the time.
+    /// Something is waiting which has to be sent within the time, so it may not wait for others.
     pub(crate) fn hurry(&mut self, core: &mut Core, id: IfaceId, within: Btime) {
         let i = &self.ifaces[id];
         if within < SEND_JITTER * 4 && core.timer_active(i.send_timer) {
@@ -367,7 +376,7 @@ impl Babel {
         let was_large = i.queue.is_large();
         self.send_packets(core, id, count);
         let i = &mut self.ifaces[id];
-        i.queue.next_packet = core.now() + PACKET_GAP;
+        i.queue.next_packet = core.now() + PACKET_GAP / 2;
         if i.queue.is_empty() {
             i.queue.portion = 0;
         }
@@ -419,12 +428,11 @@ impl Babel {
             let fits = match next {
                 Item::Entry(id, urgency) => {
                     let (id, urgency) = (*id, *urgency);
-                    let en = self.tables.get(id);
-                    let u = en.and_then(|en| {
-                        let offer = horizon.offer(i, id, en, &self.neighbors);
-                        i.present_update(en, offer, urgency)
+                    let update = self.tables.get_mut(id).and_then(|en| {
+                        let offer = horizon.offer(i, id, en);
+                        Some((i.present_update(en, offer, urgency)?, en))
                     });
-                    let (Some(u), Some(en)) = (u, self.tables.get_mut(id)) else {
+                    let Some((u, en)) = update else {
                         i.queue.pop(target);
                         continue;
                     };
@@ -700,9 +708,7 @@ impl Babel {
     pub(crate) fn is_advertised(&self, id: IfaceId, entry: EntryId) -> bool {
         let (i, en) = (&self.ifaces[id], self.tables.get(entry));
         let horizon = Horizon::new(i, id, self.router_id);
-        en.is_some_and(|en| {
-            horizon.offer(i, entry, en, &self.neighbors) == Offer::Open && !i.next_hop(&en.addr).is_zero()
-        })
+        en.is_some_and(|en| horizon.offer(i, entry, en) == Offer::Open && !i.next_hop(&en.addr).is_zero())
     }
     /// Answer to a neighbor by an update about an entry.
     pub(crate) fn send_entry(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, entry: EntryId) {
@@ -717,7 +723,10 @@ impl Babel {
     /// (`babel_send_update`).
     pub(crate) fn send_update(&mut self, core: &mut Core, id: IfaceId, since: Btime, urgent: Option<Btime>) {
         if std::mem::take(&mut self.increase_seqno) {
+            // That is not a reason for updates, unless somebody has asked for it (section 3.7.2).
             self.update_seqno = self.update_seqno.next();
+            let own = self.tables.iter_mut().filter(|(_, en)| en.router_id == self.router_id);
+            own.for_each(|(_, en)| en.seqno = self.update_seqno);
         }
         let max = self.max_multicast();
         let i = &mut self.ifaces[id];
@@ -730,19 +739,17 @@ impl Babel {
         if since.is_zero() {
             i.queue.remove_updates(is_long);
         }
+        let mut changes = std::mem::take(&mut self.changes);
+        if changes.since != since || since.is_zero() {
+            let is_changed = |en: &Entry| en.valid != Validity::Dummy && en.updated >= since;
+            let entries = self.tables.iter_mut().filter(|(_, en)| is_changed(en)).map(|(id, _)| id);
+            changes = Changes { since, entries: entries.collect() };
+        }
         let horizon = Horizon::new(i, id, self.router_id);
-        for (entry, en) in self.tables.iter_mut().filter(|(_, en)| en.valid != Validity::Dummy) {
-            // Our own number may have changed. That is not a reason for an update, unless somebody
-            // has asked for it (section 3.7.2).
-            let is_own = en.router_id == self.router_id;
-            if is_own && self.update_seqno.is_newer(en.seqno) {
-                en.seqno = self.update_seqno;
-            }
-            if en.updated < since {
-                continue;
-            }
+        for &entry in &changes.entries {
+            let Some(en) = self.tables.get(entry).filter(|en| en.valid != Validity::Dummy) else { continue };
             let is_urgent = urgent.is_some_and(|t| en.urgent >= t);
-            let metric = match horizon.offer(i, entry, en, &self.neighbors) {
+            let metric = match horizon.offer(i, entry, en) {
                 Offer::Open => en.metric,
                 // It was advertised only because somebody asked for it, unless there was a change now.
                 Offer::Withdrawn if !is_urgent && en.metric < INFINITY => continue,
@@ -761,6 +768,9 @@ impl Babel {
             );
             let urgency = if is_urgent { Urgency::Urgent(0) } else { Urgency::Normal };
             i.queue.multicast.push_back(Item::Entry(entry, urgency));
+        }
+        if !since.is_zero() {
+            self.changes = changes;
         }
         schedule(core, i);
     }
@@ -810,7 +820,7 @@ fn schedule(core: &mut Core, i: &BabelIface) {
         // Messages in the middle of a queue have waited already.
         let max = if i.queue.portion > 0 { Btime::ZERO } else { SEND_JITTER.min(i.cf.hello_interval / 10) };
         let jitter = random_time(max);
-        core.timer_set(i.send_timer, i.queue.next_packet.max(core.now() + jitter));
+        core.timer_set(i.send_timer, round_up(i.queue.next_packet.max(core.now() + jitter), PACKET_GAP));
     }
 }
 

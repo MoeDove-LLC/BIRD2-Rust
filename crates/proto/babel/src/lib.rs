@@ -48,6 +48,7 @@ use config::{channel4, channel6, BabelConfig};
 use iface::{BabelIface, IfaceId};
 use neighbor::BabelNeighbor;
 use packet::{Seqno, INFINITY};
+use send::Changes;
 use std::fmt::{Arguments, Write};
 use table::{RouteKey, Tables};
 
@@ -137,6 +138,7 @@ struct Babel {
     next_check: Btime,
     last_check: Btime,
 
+    changes: Changes,
     log_pkt: RateLimit,
     /// Buffer for packets being created.
     buf: Vec<u8>,
@@ -171,6 +173,7 @@ impl Babel {
             timer: TimerId::NONE,
             next_check: Btime::INFINITY,
             last_check: Btime::ZERO,
+            changes: Changes::default(),
             log_pkt: RateLimit::log_default(),
             buf: vec![],
             updates: vec![],
@@ -204,6 +207,7 @@ impl Babel {
     fn main_timer(&mut self, core: &mut Core) {
         let now = core.now();
         (self.last_check, self.next_check) = (now, Btime::INFINITY);
+        self.changes = Changes::default();
         let next = self.expire_entries(core, now);
         self.check_at(core, next);
         let next = self.expire_neighbors(core, now);
