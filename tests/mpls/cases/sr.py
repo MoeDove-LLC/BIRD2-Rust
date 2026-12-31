@@ -172,6 +172,50 @@ def test_equal_paths(lab):
     return f"{ways[0]} and {ways[1]} packets on two links, {lost} of {sent} lost at a failure"
 
 
+def test_adjacencies(lab):
+    """Labels of links lead over them and nowhere else. Two of the links between r2 and r3 have no addresses of their own, so the
+    neighbor has the same address on both."""
+    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (2, 3), (2, 3), (3, 4)])
+    r1, r2, _, r4 = net.routers.values()
+    for k in (1, 2):
+        for i in (2, 3):
+            net.routers[i].ip("addr", "flush", "dev", net.names[k, i])
+            net.routers[i].ip("addr", "add", f"192.0.2.{i}/32", "dev", net.names[k, i])
+    links = {k: net.names[k, 2] for k in (1, 2, 3)}
+    configs = {i: config(i) for i in net.routers}
+    configs[2] = config(2, options=f'interface "{links[2]}" {{ adjacency sid 15002; }};')
+    net.start(configs)
+    lab.wait(net.has_paths, 40, "paths")
+
+    def adjacencies():
+        """Labels of r2 for its links"""
+        found = re.findall(r"^adjacency to \S+ via \S+ on (\S+): label (\d+)", r2.show("show sr sids"), re.M)
+        return {name: int(label) for name, label in found}
+
+    lab.wait(lambda: len(adjacencies()) == 4, 20, "adjacencies of r2")
+    labels = adjacencies()
+    check(labels[links[2]] == 15002 and len(set(labels.values())) == 4, f"labels are {labels}")
+    r4.ip("addr", "add", "10.9.0.4/32", "dev", "lo")
+    counts = Capture(*net.places)
+    # Behind the link, the packet follows the usual way of r3 to r4.
+    rest = first_label(3) + 4
+    for k, name in links.items():
+        r1.ip("route", "replace", "10.9.0.4/32", "encap", "mpls", f"{labels[name]}/{rest}", "via", "10.0.0.2")
+        counts.read()
+        came = len(send(r1, r4, "192.0.2.1", "10.9.0.4", COUNT))
+        expected = {("r2", net.names[0, 2], (labels[name], rest)): COUNT, ("r3", net.names[k, 3], (rest,)): COUNT, ("r4", net.names[4, 4], ()): COUNT}
+        found = counts.read()
+        check(came == COUNT and found == expected, f"over {name}: {came} packets, on links {found} instead of {expected}")
+    # A label of a lost link leads nowhere, and is the same again when the link comes back.
+    r2.ip("link", "set", links[2], "down")
+    lab.wait(lambda: 15002 not in label_routes(r2), 10, "the end of the label")
+    check(net.has_paths(), "paths are missing")
+    r2.ip("link", "set", links[2], "up")
+    lab.wait(lambda: links[2] in label_routes(r2).get(15002, ""), 20, "the label again")
+    net.stop()
+    return f"{len(links) * COUNT} packets over three links"
+
+
 def test_beside_ldp(lab):
     """r1 does segment routing only, r2 both, r3 LDP only, r4 both: labels of LDP carry packets with SIDs through r3,
     and a VPN between r1 and r4 works."""
