@@ -196,12 +196,21 @@ processing of routes in all channels of a protocol (`table/batch.rs:150`), its l
 IP route is refused, and given labels must be in the range `static`. They take labels directly and
 import MPLS routes by `rte_update_later`.
 
-- The bitmap of the domain stays the only truth, so a label has one meaning (RFC 8660 2.2).
-- New labels go round the range, so a label rests as long as possible (RFC 3478 3.1). `FecMap` keeps
-  taking the lowest one, so present configurations get the same labels.
+- The bitmap of the domain stays the only truth, so a label has one meaning (RFC 8660 2.2). Only label
+  routes written in the configuration of `static` are outside of it, as in the original.
+- New labels go round the range: first those never used, then the one which has been free for the
+  longest time (RFC 3478 3.3, RFC 4781 6). Where nobody leases, `FecMap` always takes the lowest free
+  one, so present configurations get the same labels. Where LDP leases from the range of BGP, labels of
+  both go round. Otherwise LDP would get a label which BGP has withdrawn just now.
+- A returned label waits in every range which has it. Ranges of users are often inside of `dynamic`,
+  without a warning, and LDP uses each label of `dynamic` once in a while.
 - A returned label can have a time of rest: 30 s for RSVP and adjacencies. LDP returns a label when all
-  neighbors have released it (RFC 5036 A.1.14).
-- Leases belong to a channel and end with its cleanup, when its routes are gone.
+  neighbors have released it (RFC 5036 A.1.14). It rests for the largest sum of FT Reconnect Timeout and
+  Recovery Time of neighbors with graceful restart (RFC 3478 3.3).
+- Leases belong to a channel and end with its cleanup, when its routes are gone. The cleanup knows no
+  rest: who needs one returns the labels in the hook `shutdown`.
+- A protocol asks for its ranges again in `reconfigure`. Another `RangeId` than before means that
+  labels in use do not fit into the new bounds; then it restarts.
 
 ### Ranges
 
@@ -215,11 +224,19 @@ The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a rang
 ### Restart
 
 The kernel does not store what a label is for, so old entries cannot be recognized. We use RFC 3478
-3.2: with `-R`, labels of MPLS routes found in the kernel are marked when the domain is created, and
-nobody gets them before the recovery ends, except who asks for this very label, as SR does.
+3.2: with `-R`, protocol `kernel` reports labels of MPLS routes found in the kernel in its hook `init`,
+which runs before any protocol starts, and nobody gets them while `mpls_recovers`, except who
+asks for this very label, as SR does.
 Meanwhile protocol `kernel` installs new MPLS routes at once (no `gr_wait`) and keeps unknown ones.
 This also repairs labelled BGP and l3vpn, which today may announce a label that still leads
-elsewhere (RFC 4781 4). A file with labels was rejected: it could be wrong after a crash.
+elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after a crash.
+
+- `mpls_recovers` ends 60 s after the recovery of routes. BGP has waited for it with its own
+  announcements, so neighbors use the old labels until then (RFC 4781 5: until End-of-RIB was sent).
+- When a range has no other labels, the old ones are used again, with a warning. Refused routes would
+  not be tried again after the recovery.
+- LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
+  a function for that: at least 60 s before the end of the recovery, then what is left of them.
 
 ### The kernel
 
@@ -441,18 +458,25 @@ fn path_describe(&self, core: &Core, a: IpAddr) -> Option<String> { None }
 // crates/core/src/mpls/lease.rs
 impl Core {
     /// Range of the domain of an MPLS channel, that of the channel without a name. It stays
-    /// until the cleanup of the channel.
+    /// until the cleanup of the channel, which has to be started (not `Down`).
     pub fn mpls_range(&mut self, ch: ChannelId, name: Option<&str>) -> Option<RangeId>;
-    /// The free label which was not used for the longest time.
+    /// The free label which was not used for the longest time. When the range of the channel is
+    /// full and gets other bounds later, `reload_routes` is called for the channel.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32>;
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken>;
-    /// Return a label. Nobody gets it before the time of rest has passed.
+    /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
+    /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
-    /// Labels of the previous daemon are still in the kernel.
+    /// Labels of the previous daemon are still in the kernel and neighbors use them.
     pub fn mpls_recovers(&self) -> bool;
+    /// For protocol `kernel`: the previous daemon has left a route for this label.
+    pub fn mpls_label_found(&mut self, label: u32);
 }
+/// Nobody has a label which is reserved or out of the range.
 pub struct LabelTaken { pub by: Option<ProtoId> }
+// The domain is `channels[ch].mpls`, and `mpls_domains[domain].range(id)` has `lo`, `hi` (behind the
+// last label) and `label_count`.
 ```
 
 ```rust
@@ -851,9 +875,9 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: the present ones; a route with 16 labels from a file of configuration to the request for the kernel.
 
 **N1. Leases of labels.** 700 lines. Needs N0.
-- Files: new `core/src/mpls/lease.rs`; `mpls/domain.rs`, `mpls/show.rs`, `mpls.rs`, `proto/recovery.rs`.
+- Files: new `core/src/mpls/lease.rs`; `mpls/domain.rs`, `mpls/fec.rs`, `mpls/show.rs`, `mpls.rs`, `proto/recovery.rs`.
 - Content: interface above, `show mpls labels`, marks of labels found in the kernel with `-R`.
-- Fulfils: RFC 3478 3.1 (order of reuse), 3.2; RFC 5036 A.1.14 note 1; RFC 8660 2.2; RFC 4781 4.
+- Fulfils: RFC 3478 3.3 (order of reuse), 3.2; RFC 5036 A.1.14 note 1; RFC 8660 2.2; RFC 4781 5, 6.
 - Tests: rest, round, taking of a resting label; two protocols ask for one label; restart with old labels.
 
 **N2. Resolution through several tables.** 900 lines. Needs N0.
@@ -866,7 +890,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: random chains against a plain lookup; a second table which changes while the first has a route; every row
   of the table of loops with a route of the source `RTS_LDP` made by a test protocol.
 
-**N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` of N1.
+**N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` and `mpls_label_found` of N1.
 - Files: `sys/src/netlink/route.rs` (249, 433, 655), new `sys/src/mpls.rs`; `kernel/src/{kernel,convert}.rs`, new
   `kernel/src/mpls.rs`; new `core/src/mpls/setup.rs`.
 - Content: detection of the module, weights, MTU, `mpls setup`, `show mpls kernel`, behaviour during a recovery.

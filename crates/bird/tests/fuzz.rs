@@ -189,6 +189,7 @@ const COMMANDS: &[&str] = &[
     "show babel entries babel1",
     "show static static1",
     "show mpls ranges md",
+    "show mpls labels 1000",
     "eval 1 + 2 * 3 - (4 / 2)",
     "eval 10.1.0.0/16 ~ [10.0.0.0/8{16,24}]",
     "eval \"abc\" ~ \"a*\"",

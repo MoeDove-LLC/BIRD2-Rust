@@ -254,6 +254,8 @@ fn label_policy_vrf() {
     };
     configure(&mut l, &with("vrf \"vrf1\";"));
     assert_eq!(l.routes("mt"), ["1000 unicast %vrf1 [l]"]);
+    let shown = l.cli("show mpls labels 1000");
+    assert!(shown.contains("1000    l                VRF vrf1, 3 routes\n \tdev vrf1\n"), "{shown}");
     for n in networks(&l, "v4") {
         assert_eq!(best(&l, "v4", &n).attrs.eattrs.get_int(EA_MPLS_LABEL, 0), 1000);
     }

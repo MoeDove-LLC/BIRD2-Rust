@@ -96,7 +96,7 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     "down", "", "Shut the daemon down", |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, false)));
     "graceful restart", "", "Shut the daemon down for graceful restart",
         |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, true)));
-    use crate::mpls::SHOW_MPLS_RANGES
+    use crate::mpls::SHOW_MPLS_RANGES, crate::mpls::SHOW_MPLS_LABELS
 };
 
 /// Tree of keywords of all commands
