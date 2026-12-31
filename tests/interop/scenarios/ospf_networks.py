@@ -233,7 +233,7 @@ def protocols(areas, routes="", options="", export="all"):
         if name == "o2":
             own = own.replace("link lsa suppression yes;", "")
         if routes:
-            text += f"protocol static s{name} {{ {channel} {{ {table}}};\n{family(routes)}\n}}\n"
+            text += f"protocol static s{name} {{ check link off; {channel} {{ {table}}};\n{family(routes)}\n}}\n"
         text += f"protocol ospf {version} {name} {{\n"
         text += f"  {channel} {{ {table}import all; export {family(export) if routes else 'none'}; }};\n"
         text += f"  {options}\n{family(own)}\n}}\n"

@@ -553,6 +553,10 @@ fn next_hop_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool>
             Some(_) => LlnhFormat::Double,
             None => return p.syntax_error(),
         };
+    } else if p.eat_kws(&["allow", "unresolved", "next", "hop"])? {
+        c.allow_unresolved = p.bool()?;
+    } else if p.eat_kws(&["allow", "uninstalled", "routes"])? {
+        c.allow_uninstalled = p.bool()?;
     } else if p.eat_kws(&["extended", "next", "hop"])? {
         c.ext_next_hop = p.bool()?;
     } else if p.eat_kws(&["require", "extended", "next", "hop"])? {

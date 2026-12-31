@@ -12,11 +12,13 @@ mod flowspec;
 mod lengths;
 mod lookup;
 mod maintenance;
+mod refused;
 mod routes;
 mod targets;
 #[cfg(test)]
 mod tests;
 mod update;
+mod watched;
 
 pub use routes::Routes;
 pub use targets::WantedTargets;
@@ -40,6 +42,8 @@ use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
 use targets::{Heard, TargetIndex};
+use refused::Refused;
+use watched::WatchedHops;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -59,6 +63,13 @@ bitflags::bitflags! {
         const MODIFY = 16;
         /// Suppressed by route damping.
         const DAMPED = 32;
+        /// The next hop cannot be reached, so the route waits until it can be.
+        const UNRESOLVED = 64;
+        /// The next hop was chosen by a filter or by a neighbor, so its interface is not watched
+        /// by the protocol but by the table.
+        const WATCHED = 128;
+        /// All reasons why a route is not used.
+        const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits();
     }
 }
 
@@ -105,7 +116,16 @@ impl Rte {
     }
     /// Usable for propagation (`rte_is_valid`).
     pub fn is_valid(&self) -> bool {
+        !self.flags.intersects(RteFlags::INVALID)
+    }
+    /// Accepted from the protocol, so it is counted by the import limit, although its next
+    /// hop may be unresolved.
+    pub fn is_imported(&self) -> bool {
         !self.flags.intersects(RteFlags::FILTERED | RteFlags::DAMPED)
+    }
+    /// Just the next hop is missing.
+    pub fn is_unresolved(&self) -> bool {
+        self.flags.intersection(RteFlags::INVALID) == RteFlags::UNRESOLVED
     }
     pub fn is_filtered(&self) -> bool {
         self.flags.contains(RteFlags::FILTERED)
@@ -221,7 +241,8 @@ impl RaMode {
 /// case each of them is announced separately with `ty` of `Any` and without best
 /// routes, and finally the best routes are announced without `new` and `old`.
 ///
-/// Only valid routes are here; others are the same as none.
+/// Only valid routes are here; others are the same as none. Changes of unresolved routes are
+/// announced separately to channels which want them.
 #[derive(Clone, Debug)]
 pub struct Announce {
     pub table: TableId,
@@ -255,12 +276,16 @@ struct Listener {
     with_copy: Option<WithCopy>,
     /// It hears just about routes with its targets, see [`targets`].
     by_targets: bool,
+    /// See [`ChannelRt::hears_unresolved`].
+    hears_unresolved: bool,
 }
 #[derive(Default)]
 struct ListenerList {
     items: Vec<Listener>,
     /// Some of them get all routes of a changed network.
     needs_routes: bool,
+    /// Some of them hear about routes without a next hop.
+    needs_unresolved: bool,
     index: TargetIndex,
 }
 type Listeners = SmallVec<[ChannelId; 4]>;
@@ -289,6 +314,15 @@ pub struct ChannelRt {
     heard: Heard,
     /// Validate flowspec routes imported by the channel.
     pub flow_validation: Option<FlowValidation>,
+    /// Imported routes are used only when their recursive next hop can be reached, RFC 4271
+    /// 9.1.2. See [`Core::channel_set_needs_next_hop`].
+    pub(crate) needs_next_hop: bool,
+    /// The channel in the mode `Any` hears about imported routes which wait for their next hop,
+    /// too. For monitoring of what was received.
+    pub hears_unresolved: bool,
+    /// The channel gets only routes which the kernel has not refused, RFC 4271 9.1.3. A change needs
+    /// a new feed.
+    pub needs_installed: bool,
 }
 
 /// Validation of flowspec routes against unicast routes, set by BGP when a
@@ -310,6 +344,8 @@ pub(crate) struct RtState {
     /// Pipes passed by routes imported now.
     trail: PipeTrail,
     last_subscription: SubscriptionId,
+    /// Channel whose export filter is running.
+    pub(crate) export_to: Cell<ChannelId>,
     invalid_log: RateLimit,
     pipe_log: RateLimit,
     pub(crate) hostcache_log: RateLimit,
@@ -321,6 +357,7 @@ impl Default for RtState {
             depth: 0,
             trail: PipeTrail::Empty,
             last_subscription: 0,
+            export_to: Cell::new(ChannelId::NONE),
             invalid_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
             hostcache_log: RateLimit::log_default(),
@@ -412,6 +449,9 @@ pub struct Table {
     collided: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
     pub(crate) nhu: Walk,
+    /// Interfaces of routes with the flag `WATCHED`.
+    watched: WatchedHops,
+    refused: Refused,
     subscribers: Vec<(SubscriptionId, Owner, Hook)>,
     /// Flowspec tables validated against this one, with use counts.
     flowspec_links: Vec<(TableId, u32)>,
@@ -482,6 +522,14 @@ impl Table {
             self.trie_refs.shrink_to_fit();
         }
         self.fib.compact()
+    }
+    /// The walk through all routes begins, which finds out again what they depend on.
+    pub(crate) fn begin_next_hop_update(&mut self) {
+        self.watched = WatchedHops::default();
+        if let Some(trie) = &mut self.flowspec_trie {
+            // Repeated validation of all routes fills it again.
+            *trie = Trie::new();
+        }
     }
     /// Number for another change.
     fn next_seq(&mut self) -> u64 {
@@ -582,6 +630,8 @@ impl Core {
             collided: vec![],
             hcu_scheduled: false,
             nhu: Walk::default(),
+            watched: WatchedHops::default(),
+            refused: Refused::default(),
             subscribers: vec![],
             flowspec_links: vec![],
             flowspec_trie: (cf.addr_type.is_flow() && !opts.internal).then(Trie::new),

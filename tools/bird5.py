@@ -57,7 +57,8 @@ def document(entries):
         if e["area"] != area:
             area = e["area"]
             out.append(f"\n## {area}\n")
-        text = f"- **{e['title']}** ({e['rfc']})\n  - Before: {e['before']}\n  - Now: {e['now']}"
+        rfc = f" ({e['rfc']})" if e["rfc"] else ""
+        text = f"- **{e['title']}**{rfc}\n  - Before: {e['before']}\n  - Now: {e['now']}"
         if e.get("option"):
             text += f"\n  - Old behaviour: {e['option']}"
         for key, kind in (("example", "bird"), ("channel_example", "bird channel")):

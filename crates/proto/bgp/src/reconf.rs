@@ -138,10 +138,13 @@ impl BgpProto {
         }
         *export_changed |= new.next_hop_self != old.next_hop_self
             || new.next_hop_keep != old.next_hop_keep
+            || new.allow_uninstalled != old.allow_uninstalled
             || new.llnh_format != old.llnh_format
             || new.aigp != old.aigp
             || new.aigp_originate != old.aigp_originate;
         self.channels[i].conf = new.clone();
+        core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
+        core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
         if new.adv_interval != old.adv_interval {
             // What waits now does not know the new time.
             self.reset_advertising(core, i);

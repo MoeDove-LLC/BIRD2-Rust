@@ -44,8 +44,8 @@ fn rte_same(a: &Rte, b: &Rte) -> bool {
 
 impl Rte {
     fn is_same_validity(&self, o: &Rte) -> bool {
-        let mask = RteFlags::FILTERED | RteFlags::DAMPED;
-        self.flags & mask == o.flags & mask
+        const FLAGS: RteFlags = RteFlags::INVALID.union(RteFlags::WATCHED);
+        self.flags & FLAGS == o.flags & FLAGS
     }
     const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
 }
@@ -175,6 +175,19 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }
         }
+        let is_lacking = if new.flags.contains(RteFlags::WATCHED) {
+            let (attrs, is_usable) = self.watch_next_hops(self.channels[ch].table, &new);
+            new.attrs = attrs.unwrap_or(new.attrs);
+            !is_usable
+        } else {
+            self.lacks_next_hop(ch, &new.attrs)
+        };
+        if is_lacking {
+            new.flags |= RteFlags::UNRESOLVED;
+            if new.is_unresolved() {
+                self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
+            }
+        }
         (accepted || self.channels[ch].in_keep_filtered).then_some(new)
     }
 
@@ -219,12 +232,12 @@ impl Core {
         src: &Rc<RteSrc>,
         reason: Reason,
     ) {
-        // Label a route which is going to be used.
+        // Label a route which is going to be used, at the latest when its next hop is resolved.
         let pid = self.channels[ch].proto;
         let mut label = None;
         let is_labelled = self.uses_mpls_map(ch);
         let new = match new {
-            Some(mut r) if is_labelled && r.is_valid() => {
+            Some(mut r) if is_labelled && r.is_imported() => {
                 match self.mpls_handle_rte(pid, n, &mut r) {
                     Ok(l) => {
                         label = l;
@@ -299,7 +312,7 @@ impl Core {
         let old = stored.and_then(|l| l.iter().enumerate().find(|(_, r)| Rc::ptr_eq(&r.src, src)));
         let (old_place, old) = old.unzip();
         let has_others = stored.is_some_and(|l| old.is_none() || l.sole().is_none());
-        let (old_id, had_valid) = (old.map(|r| r.id), old.is_some_and(Rte::is_valid));
+        let (old_id, had_imported) = (old.map(|r| r.id), old.is_some_and(Rte::is_imported));
         if let Some(old) = old {
             // The same route got here from another protocol: there are two ways
             // from its origin through pipes, which is not allowed. A withdraw may
@@ -320,7 +333,7 @@ impl Core {
             self.damping_refused(ch, n, src);
             return None;
         }
-        if has_in_limit && !had_valid && !self.check_in_limit(ch, n, &mut new) {
+        if has_in_limit && !had_imported && !self.check_in_limit(ch, n, &mut new) {
             self.damping_refused(ch, n, src);
         }
         if old_place.is_none() && new.is_none() {
@@ -375,14 +388,14 @@ impl Core {
         c: &Change<'_>,
         is_labelled: bool,
     ) {
-        self.count_change(ch, c.new, c.old, reason);
+        self.count_change(ch, n, c.new, c.old, reason);
         self.trace_change(ch, n, c);
         self.rte_announce(t, RaMode::Undef, n, c);
         if is_labelled {
-            if let Some(old) = c.old.filter(|r| r.is_valid()) {
+            if let Some(old) = c.old.filter(|r| r.is_imported()) {
                 self.mpls_rte_remove(n, old);
             }
-            if let Some(new) = c.new.filter(|r| r.is_valid()) {
+            if let Some(new) = c.new.filter(|r| r.is_imported()) {
                 self.mpls_rte_insert(n, new);
             }
         }
@@ -604,7 +617,7 @@ impl Core {
     /// route is handled as if it was rejected by the filter; `false` tells that it is
     /// not going to be stored.
     fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) -> bool {
-        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return true };
+        let Some(r) = new.as_mut().filter(|r| r.is_imported()) else { return true };
         if self.is_within_limit(ch, LimitDir::In, self.channels[ch].stats.imp_routes) {
             return true;
         }
@@ -637,10 +650,17 @@ impl Core {
         self.channels[ch].limit_mut(dir).state != LimitState::Blocked
     }
 
-    pub(super) fn count_change(&mut self, ch: ChannelId, new: Option<&Rte>, old: Option<&Rte>, reason: Reason) {
+    pub(super) fn count_change(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+        reason: Reason,
+    ) {
         let now = self.now();
         let c = &mut self.channels[ch];
-        let is_ok = |r: Option<&Rte>| r.is_some_and(Rte::is_valid);
+        let is_ok = |r: Option<&Rte>| r.is_some_and(Rte::is_imported);
         match reason {
             _ if is_ok(new) => c.stats.imp_updates_accepted += 1,
             // A rejected update is not a withdraw, even if it removes the route.
@@ -661,6 +681,7 @@ impl Core {
             t.last_rt_change = now;
         }
         t.rt_count = t.rt_count + new.is_some() as u32 - old.is_some() as u32;
+        self.count_unresolved(n, new, old);
     }
 
     /// Index of the first route in the range which is worse than the given one, or the end of
@@ -769,6 +790,28 @@ impl Core {
         let better = |a: (usize, _), b: (usize, _)| if rte_better(self, n, b.1, Some(a.1)) { b } else { a };
         if let Some((best, _)) = routes.valid().enumerate().reduce(better) {
             routes.move_up(best, 0);
+        }
+    }
+
+    /// Account routes without a next hop, about which nobody else is told.
+    #[inline]
+    pub(crate) fn count_unresolved(&mut self, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
+        let flags = |r: Option<&Rte>| r.map_or(RteFlags::empty(), |r| r.flags);
+        if (flags(new) | flags(old)).contains(RteFlags::UNRESOLVED) {
+            self.count_unresolved_routes(n, new, old);
+        }
+    }
+    #[cold]
+    fn count_unresolved_routes(&mut self, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
+        for (r, is_new) in [(new, true), (old, false)] {
+            let Some(r) = r.filter(|r| r.is_unresolved()) else { continue };
+            let ch = r.sender(self);
+            let Some(c) = self.channels.get_mut(ch) else { continue };
+            let count = &mut c.stats.unresolved_routes;
+            *count = if is_new { *count + 1 } else { count.saturating_sub(1) };
+            let t = c.table;
+            // It is in the way of others in the same table, see `resolve_host`.
+            self.rt_notify_hostcache(t, n, true);
         }
     }
 
@@ -1004,7 +1047,7 @@ impl Core {
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
                 }
-                r.flags = RteFlags::empty();
+                r.flags &= RteFlags::WATCHED;
                 let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
             }

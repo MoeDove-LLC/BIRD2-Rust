@@ -79,6 +79,8 @@ impl Core {
             mpls_map: None,
             debug: cf.debug,
             mrtdump: cf.mrtdump,
+            own_as: OwnAs::default(),
+            checks_link: true,
             active_channels: 0,
             net_type: cf.net_type,
             wants: Wants::all(),

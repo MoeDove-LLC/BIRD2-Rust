@@ -164,6 +164,8 @@ pub struct ChannelStats {
     pub filt_routes: u32,
     /// Routes in the table suppressed by damping.
     pub damp_routes: u32,
+    /// Imported routes which wait for their next hop, a part of `imp_routes`.
+    pub unresolved_routes: u32,
     pub pref_routes: u32,
     pub imp_updates_received: u32,
     pub imp_updates_invalid: u32,

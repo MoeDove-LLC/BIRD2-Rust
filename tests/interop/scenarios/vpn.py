@@ -322,7 +322,7 @@ TYPES_BGP = """
 protocol bgp b{j} {{
   local 192.0.2.{i} as 65000; neighbor 192.0.2.{j} as 65000; multihop; {options}
   connect delay time 1; connect retry time 2;
-  evpn {{ table evpntab; import all; export all; }};
+  evpn {{ /*new allow unresolved next hop;*/ table evpntab; import all; export all; }};
 }}
 """
 

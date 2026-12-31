@@ -673,6 +673,9 @@ impl Channel {
             s.exp_routes,
             s.pref_routes
         );
+        if s.unresolved_routes > 0 {
+            cli_msg!(cli, -1006, "    Not used:       {} without a reachable next hop", s.unresolved_routes);
+        }
         cli_msg!(
             cli,
             -1006,

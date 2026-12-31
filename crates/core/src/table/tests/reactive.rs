@@ -207,11 +207,7 @@ impl Actor {
                 let chans = self.channels(core);
                 let other = if ch == chans[0] { chans[1] } else { chans[0] };
                 let src = new.or(old).unwrap().src.clone();
-                let new = new.map(|r| {
-                    let mut a = (*r.attrs).clone();
-                    a.hostentry = None;
-                    Rte::new(a, &src)
-                });
+                let new = new.map(|r| Rte::new(r.attrs.clone(), &src));
                 if self.script.borrow().is_batched {
                     core.rte_update_later(other, n.clone(), new, src);
                 } else {
@@ -375,6 +371,9 @@ impl Stage {
             };
             let ch = self.core.proto_add_channel(pid, &Rc::new(cf));
             self.core.channels[ch].compares = *mode == RaMode::Merged;
+            let rt = &mut self.core.channels[ch].rt;
+            rt.needs_next_hop = role == Role::Restless && pid.index() % 2 == 0;
+            rt.hears_unresolved = role == Role::Quiet && *mode == RaMode::Any && pid.index() % 2 == 0;
             open(&mut self.core, ch);
         }
     }
@@ -491,7 +490,9 @@ impl Stage {
                         RaMode::Accepted => want
                             .extend(net.valid().find(is_ok).map(|r| ((ch, n.clone(), 0), text(r)))),
                         RaMode::Any => want.extend(
-                            net.valid()
+                            net.routes
+                                .iter()
+                                .filter(|r| r.is_valid() || c.rt.hears_unresolved && r.is_unresolved())
                                 .filter(is_ok)
                                 .map(|r| ((ch, n.clone(), r.src.global_id), text(r))),
                         ),
@@ -574,7 +575,7 @@ impl Stage {
         }
         for net in to.iter() {
             for r in net.routes.iter().filter(|r| r.sender == other) {
-                let orig = from.find(&net.addr).and_then(|n| n.find_src(&r.src));
+                let orig = from.find(&net.addr).and_then(|n| n.find_src(&r.src)).filter(|r| r.is_valid());
                 assert!(orig.is_some_and(|o| text(o) == text(r)), "{} {} should not be there", net.addr, text(r));
             }
         }

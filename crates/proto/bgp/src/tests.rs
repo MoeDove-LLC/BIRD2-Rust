@@ -59,9 +59,14 @@ impl Proto for Offline {
         }
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
+            if p.channels[i].conf.import_table {
+                core.channel_setup_in_table(p.channels[i].id);
+                core.channels[p.channels[i].id].reloadable = true;
+            }
         }
         core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);
+        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         PState::Up
     }
     fn rt_notify(
@@ -79,6 +84,9 @@ impl Proto for Offline {
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.0.reconfigure(core, new)
+    }
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        self.0.reload_routes(core, ch)
     }
     fn channel_reconfigure(
         &mut self,

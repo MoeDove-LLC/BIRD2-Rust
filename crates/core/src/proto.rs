@@ -424,6 +424,16 @@ impl ProtoSlot {
     }
 }
 
+/// Our AS in a BGP session, which is the origin of routes whose path does not leave it. It is the
+/// one which other autonomous systems see.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct OwnAs {
+    /// Zero for other protocols.
+    pub asn: u32,
+    /// The neighbor belongs to it, too. Another one has to add its own AS to the path.
+    pub is_interior: bool,
+}
+
 /// Shared state of a protocol instance (`struct proto`).
 pub struct ProtoSlot {
     pub id: ProtoId,
@@ -448,6 +458,10 @@ pub struct ProtoSlot {
     pub mpls_map: Option<Box<crate::mpls::FecMap>>,
     pub debug: u32,
     pub mrtdump: u32,
+    /// Set by BGP.
+    pub own_as: OwnAs,
+    /// See [`Core::proto_set_check_link`].
+    pub(crate) checks_link: bool,
     pub active_channels: u32,
     pub net_type: Option<NetType>,
     pub wants: Wants,

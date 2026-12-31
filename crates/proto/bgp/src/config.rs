@@ -636,6 +636,10 @@ pub struct BgpChannelConfig {
     pub aigp: bool,
     pub aigp_originate: bool,
     pub cost: u32,
+    /// Use routes whose next hop cannot be reached, as BIRD 2.20 does.
+    pub allow_unresolved: bool,
+    /// Announce routes which the kernel has refused.
+    pub allow_uninstalled: bool,
     /// Minimum time between announcements, zero without a limit. Not in BIRD 2.20.
     pub adv_interval: Btime,
     pub import_table: bool,
@@ -692,6 +696,8 @@ impl BgpChannelConfig {
             aigp: false,
             aigp_originate: false,
             cost: 0,
+            allow_unresolved: false,
+            allow_uninstalled: false,
             import_table: false,
             export_table: false,
             adv_interval: Btime::ZERO,

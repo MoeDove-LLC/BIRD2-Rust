@@ -1456,6 +1456,12 @@ fn symbol_command(p: &mut Parser<'_>) -> CfResult<Expr> {
 
 fn assign(p: &mut Parser<'_>, lval: &Lvalue) -> CfResult<Expr> {
     let e = term(p)?;
+    if let (Lvalue::Static(a), Some(v)) = (lval, e.as_const()) {
+        // The original does not tell before a route comes.
+        if let Err(msg) = a.check_value(v) {
+            p.warn(format!("{msg}, so the filter ends with an error here"));
+        }
+    }
     after_term(p, ";")?;
     at(p, lval.set(e, line(p)))
 }

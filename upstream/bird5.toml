@@ -508,3 +508,104 @@ before = "After Cache Reset, all data were requested from the same backup server
 now = "The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed."
 files = ["crates/proto/rpki/src/session.rs"]
 tests = ["cache_reset_by_a_backup_server", "end_of_the_session_of_a_backup_server"]
+
+[["Core: next hops"]]
+title = "A route which comes through pipes does not resolve its own next hop"
+rfc = "RFC 4271 9.1.2.1"
+before = "A BGP route in a table of its own which got through a pipe into the IGP table lost the trace of its next hop there. A route covering its own next hop supported itself after the IGP route was gone, and was announced forever."
+now = "Copies made by pipes keep the entry of their next hop, and the resolver follows it through any chain of pipes. It leaves out routes which lead to the address it looks for, or which are not resolved themselves, and takes another route to the network or a shorter prefix; when there is none, the next hop is unreachable and a message is logged."
+files = ["crates/core/src/hostcache.rs", "crates/core/src/table/lookup.rs", "crates/core/src/table/announce.rs", "crates/core/src/table/batch.rs", "crates/proto/pipe/src/lib.rs"]
+tests = ["loop_through_pipes", "random_loops_through_pipe", "random_loops_between_tables", "random_loops_in_common_table", "recursive_route_beside_the_best_one", "recursive_routes", "removal_of_the_igp_table", "kernel.unresolved"]
+
+[["Core: next hops"]]
+title = "Next hops set by filters are lost with their interface"
+rfc = "RFC 1812 5.3.12.3"
+before = "A route whose `gw` or `ifname` was set by a filter stayed valid and announced when the interface went down, although the kernel had removed it. The same was true for next hops of BGP with `gateway direct` on another interface than that of the session."
+now = "Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. The link does not matter when the protocol of the route has `check link off`."
+option = "`check link off` of the protocol, for the state of the link only"
+example = '''
+protocol static {
+        ipv4 { import filter { gw = 192.0.2.7; accept; }; };
+        check link off;
+        route 198.51.100.0/24 blackhole;
+}
+'''
+files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs", "crates/core/src/iface.rs", "crates/core/src/proto.rs", "crates/core/src/filter/route.rs", "crates/proto/pipe/src/lib.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs"]
+tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops"]
+
+[["Filters"]]
+title = "Our own AS is the origin of routes whose path does not leave it"
+rfc = "RFC 6811 2, RFC 8481 4"
+before = "`roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error."
+now = "The AS of the session from which the route was received is the origin, or that of the session to which it is exported when it comes from another protocol. In a confederation it is the number of the confederation."
+files = ["crates/core/src/aspath.rs", "crates/core/src/filter/interp.rs", "crates/core/src/filter/mod.rs", "crates/core/src/proto.rs", "crates/core/src/table/announce.rs", "crates/core/src/rtshow.rs", "crates/proto/bgp/src/proto.rs"]
+tests = ["validation_of_own_routes", "origins"]
+
+[["Filters"]]
+title = "Warning about constants which no route can have"
+rfc = ""
+before = "`preference = 65536;` or a wrong constant for `weight`, `gw_mpls` or `dest` ended the filter with an error for each route, and `bird -p` said nothing."
+now = "There is a warning when the configuration is read, such as `Setting preference value out of bounds, so the filter ends with an error here`. The behaviour of the filter is the same."
+files = ["crates/core/src/filter/route.rs", "crates/core/src/filter/parse.rs"]
+tests = ["constants which no route can have"]
+
+[["BGP: messages and routes"]]
+title = "Routes whose next hop is not resolvable are not used"
+rfc = "RFC 4271 9.1.2, 9.1.2.1"
+before = "A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors."
+now = "The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable` and `show protocols all` shows the number of such routes."
+option = "`allow unresolved next hop on` (channel option of BGP, default off)"
+example = '''
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.7 as 65001;
+        ipv4 { import all; export all; allow unresolved next hop; };
+}
+'''
+files = ["crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/table/announce.rs", "crates/core/src/table/batch.rs", "crates/core/src/table/targets.rs", "crates/core/src/hostcache.rs", "crates/core/src/channel.rs", "crates/core/src/channel/state.rs", "crates/core/src/rtshow.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/session.rs", "crates/proto/bgp/src/reconf.rs", "crates/proto/bmp/src/monitor.rs"]
+tests = ["unresolved_routes_are_not_used", "unresolved_and_refused", "unresolved_in_the_same_table", "recursive_route_beside_the_best_one", "random_loops_in_common_table", "unresolved_next_hop", "deterministic_med_and_next_hops", "labels_of_unresolved_routes", "lost_next_hop_of_a_pe", "kernel.unresolved", "next hops which are not resolved", "next hops which are not resolved: wrong value"]
+
+[["BGP: messages and routes"]]
+title = "Routes refused by the kernel are not announced"
+rfc = "RFC 4271 9.1.3"
+before = "A route which the kernel had refused had only the mark `!` in `show route` and was announced, so neighbors sent packets to a router which dropped them."
+now = "The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. The kernel protocol tries again at every scan, when an interface comes up and when an address is added."
+option = "`allow uninstalled routes on` (channel option of BGP, default off)"
+example = '''
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.7 as 65001;
+        ipv4 { import all; export all; allow uninstalled routes; };
+}
+'''
+files = ["crates/core/src/table/refused.rs", "crates/core/src/table/announce.rs", "crates/core/src/table/maintenance.rs", "crates/core/src/table.rs", "crates/core/src/krt.rs", "crates/core/src/rtshow.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/session.rs", "crates/proto/bgp/src/reconf.rs"]
+tests = ["routes_refused_by_the_kernel", "late_refusal", "changes_in_common_table", "changes_in_sorted_table", "kernel.refused", "routes refused by the kernel"]
+
+[["Protocols static and direct"]]
+title = "Static and direct routes need a link by default"
+rfc = "RFC 1812 5.3.12.3"
+before = "The option `check link` was off by default, so routes through an interface without a carrier stayed and were announced."
+now = "It is on by default. A bridge without ports has no carrier but counts as having a link, as nothing has failed; loopbacks, dummy interfaces and tunnels have a carrier in Linux."
+option = "`check link off`"
+example = '''
+protocol static {
+        ipv4;
+        check link off;
+        route 198.51.100.0/24 via 192.0.2.7;
+}
+
+protocol direct {
+        ipv4;
+        check link off;
+}
+'''
+files = ["crates/proto/static/src/config.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs", "crates/core/src/iface.rs"]
+tests = ["check_link", "link_of_a_bridge", "direct.links", "state of links"]
+
+[["BGP: messages and routes"]]
+title = "The right route with deterministic MED after a loss of several next hops"
+rfc = "RFC 4271 9.1.2.2 c"
+before = "With `deterministic med`, when several routes from one neighboring AS changed their next hops at once, marks of suppressed routes were taken from the state before the first change. The remaining good route could stay suppressed and lose against a worse one from another AS."
+now = "Each change works with the present marks, as in the original."
+files = ["crates/core/src/hostcache.rs"]
+tests = ["deterministic_med_and_next_hops"]

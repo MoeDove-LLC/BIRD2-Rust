@@ -46,6 +46,8 @@ pub(super) struct Recorded {
     /// Channels which have to wait do so just because their protocols are running a
     /// hook.
     is_private: bool,
+    /// Channels which hear about routes without a next hop were told.
+    has_unresolved: bool,
 }
 const NO_ROUTE: u32 = u32::MAX;
 
@@ -222,7 +224,11 @@ impl Core {
     /// that nobody uses the identifier of a removed route.
     pub(super) fn record_change(&mut self, ch: ChannelId, t: TableId, net: NetAddr, change: Selection, reason: Reason) {
         let c = change.change();
-        self.count_change(ch, c.new, c.old, reason);
+        self.count_change(ch, &net, c.new, c.old, reason);
+        let has_unresolved = c.is_about_unresolved();
+        if has_unresolved {
+            self.announce_unresolved(t, &net, &c);
+        }
         if let (Some(old), None) = (c.old, c.new) {
             self.tables[t].release_id(old.id);
         }
@@ -231,7 +237,8 @@ impl Core {
         let new_best = if change.new_best.is_some() { list.put(change.new_best) } else { new };
         let old_best = if change.old_best.is_some() { list.put(change.old_best) } else { old };
         let none = Aspects::new(RaMode::Undef, &Change::default());
-        let mut r = Recorded { net, new, old, new_best, old_best, seq: 0, about: none, is_private: true };
+        let mut r =
+            Recorded { net, new, old, new_best, old_best, seq: 0, about: none, is_private: true, has_unresolved };
         let c = r.change(&self.batch.changes.routes);
         let (new_best, old_best) = (c.new_best.map(|r| r.sender), c.old_best.map(|r| r.sender));
         r.about = Aspects::new(RaMode::Undef, &c);
@@ -268,6 +275,7 @@ impl Core {
             seq,
             about: Aspects::OF_SOLE,
             is_private: true,
+            has_unresolved: false,
         });
     }
     /// The same for removal of the only route of a network by the table. Whole tables
@@ -280,10 +288,14 @@ impl Core {
         tab.release_id(old.id);
         let count = route_counter(s, &old);
         *count = count.saturating_sub(1);
+        s.imp_withdraws_accepted += old.is_imported() as u32;
         if !old.is_valid() {
+            if old.is_unresolved() {
+                self.count_unresolved(&net, None, Some(&old));
+                self.announce_unresolved(t, &net, &Change { old: Some(&old), ..Change::default() });
+            }
             return;
         }
-        s.imp_withdraws_accepted += 1;
         s.pref_routes = s.pref_routes.saturating_sub(1);
         tab.last_rt_change = now;
         let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);
@@ -298,6 +310,7 @@ impl Core {
             seq,
             about: Aspects::OF_SOLE,
             is_private: true,
+            has_unresolved: false,
         });
     }
 
@@ -311,7 +324,7 @@ impl Core {
         let mut changes = std::mem::replace(&mut self.batch.changes, unused);
         if self.tables[t].is_watched() {
             for r in changes.list.iter().filter(|r| r.seq > 0) {
-                self.notify_watchers(t, r.about, &r.net, r.change(&changes.routes).new_best);
+                self.notify_watchers(t, r.about, &r.net, &r.change(&changes.routes));
             }
         }
         let listeners = self.rt_listeners(t);
@@ -386,7 +399,7 @@ impl Core {
         for i in places {
             let r = &mut changes.list[i];
             let mode = l.mode.for_net(&r.net);
-            if r.seq == 0 || !r.about.concern(mode) {
+            if r.seq == 0 || !r.about.concern(mode) || r.has_unresolved && l.hears_unresolved {
                 continue;
             }
             let Some(s) = state.or_else(|| self.receiver(l, inst.is_some())) else { break };

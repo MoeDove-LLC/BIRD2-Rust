@@ -156,10 +156,12 @@ impl BgpProto {
             core.channel_setup_out_table(c.id);
         }
     }
-    /// Received flowspec routes are to be compared with unicast ones, also after
-    /// changes of them.
+    /// Received routes are used just when their next hop is resolvable, and flowspec routes are to
+    /// be compared with unicast ones, also after changes of them.
     pub(crate) fn begin_validation(&self, core: &mut Core, i: usize) {
         let c = &self.channels[i];
+        core.channel_set_needs_next_hop(c.id, !c.conf.allow_unresolved);
+        core.channels[c.id].rt.needs_installed = !c.conf.allow_uninstalled;
         if let Some(base_table) = c.base_table.filter(|_| c.conf.validate) {
             let ch = &mut core.channels[c.id];
             ch.rt.flow_validation = Some(FlowValidation { base_table, interior: self.is_interior });

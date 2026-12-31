@@ -65,7 +65,7 @@ impl Table {
             return None;
         }
         match n {
-            NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. } => self.find_covering(n, |p| self.find_valid(&p)),
+            NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. } => self.longest_match(n, |net| net.best().map(|_| net)),
             NetAddr::Vpn4 { .. } | NetAddr::Vpn6(_) => self.find_covering(n, |p| match p {
                 NetAddr::Ip4 { prefix, pxlen } => self.find_valid(&NetAddr::Vpn4 { rd: n.rd(), prefix, pxlen }),
                 NetAddr::Ip6 { prefix, pxlen } => self.find_valid(&NetAddr::vpn6(n.rd(), prefix, pxlen)),
@@ -86,6 +86,18 @@ impl Table {
             }),
             _ => None,
         }
+    }
+
+    /// The first result of `f` for networks which contain the address, from the longest one.
+    pub(crate) fn longest_match<'a, R>(
+        &'a self,
+        n: &NetAddr,
+        mut f: impl FnMut(&'a Net) -> Option<R>,
+    ) -> Option<R> {
+        if n.net_type() != self.addr_type {
+            return None;
+        }
+        self.find_covering(n, |p| f(self.fib.find(&p)?))
     }
 
     /// Route origin validation of RFC 6483 (`net_roa_check`): a network is valid

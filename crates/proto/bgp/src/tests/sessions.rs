@@ -934,7 +934,9 @@ fn flowspec_validation() {
     };
     for import_table in ["", "import table;"] {
         let flow4 = format!("flow4 {{ table f4; import all; export none; validate; {import_table} }};");
-        let config = passive("", "").replace("ipv4 { import all", &format!("{flow4} ipv4 {{ import all"));
+        // There is no way to the next hop of unicast routes.
+        let ipv4 = format!("{flow4} ipv4 {{ allow unresolved next hop; import all");
+        let config = passive("", "").replace("ipv4 { import all", &ipv4);
         let mut net = Net::new(&format!("ipv4 table master4 {{ trie; }}; flow4 table f4; {config}"));
         let flows = |net: &mut Net| -> Vec<bool> {
             net.lab.routes("f4").iter().map(|r| !r.contains("unreachable")).collect()

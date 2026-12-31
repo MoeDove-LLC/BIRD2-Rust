@@ -126,9 +126,12 @@ fn original_sameness() {
     assert_eq!(l.routes("master4"), [""; 0]);
 }
 
-/// Messages without those about the state of the daemon.
+/// Messages without those about the state of the daemon, and without warnings about wrong
+/// constants, which the original does not have (`config/rfc_core.txt`).
 fn messages(lab: &mut Lab) -> Vec<String> {
-    lab.log().into_iter().filter(|m| !m.starts_with("Chosen router ID")).collect()
+    let is_other =
+        |m: &String| m.starts_with("Chosen router ID") || m.ends_with(", so the filter ends with an error here");
+    lab.log().into_iter().filter(|m| !is_other(m)).collect()
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Protocol `pipe` in a running daemon.
 
+use bird_core::prelude::*;
 use bird_proto_pipe::PIPE;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
@@ -239,4 +240,124 @@ fn errors() {
         err("table t1; peer table t2; import keep filtered;"),
         "Pipe protocol prohibits keeping filtered routes"
     );
+}
+
+/// RFC 4271 9.1.2.1: a route which gets to the IGP table is not a way to its own next hop.
+#[test]
+fn recursive_routes() {
+    let text = "ipv4 table first; ipv4 table middle; ipv4 table last;
+        protocol static igp1 { ipv4 { table last; }; route 10.9.0.0/24 via 192.168.0.2; route 0.0.0.0/0 via 192.168.0.3; }
+        protocol static igp2 { ipv4 { table last; }; route 10.8.0.0/24 via 192.168.0.4; }
+        protocol static bgp1 { ipv4 { table first; }; igp table last;
+            route 10.9.0.0/16 recursive 10.9.0.1; route 10.1.0.0/16 recursive 10.8.0.1; }
+        protocol pipe p1 { table first; peer table middle; import none; export all; }
+        protocol pipe p2 { table middle; peer table last; import none; export all; }";
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("eth0", 1, &["192.168.0.1/24"]);
+    l.configure(text);
+    let copies =
+        |l: &Lab| -> Vec<String> { l.routes("last").into_iter().filter(|r| r.contains("bgp1")).collect() };
+    assert_eq!(
+        copies(&l),
+        ["10.1.0.0/16 unicast 192.168.0.4%eth0 [bgp1]", "10.9.0.0/16 unicast 192.168.0.2%eth0 [bgp1]"]
+    );
+    l.configure(&text.replace("route 10.9.0.0/24 via 192.168.0.2;", ""));
+    assert_eq!(copies(&l)[1], "10.9.0.0/16 unicast 192.168.0.3%eth0 [bgp1]");
+    l.configure(&text.replace("route 10.9.0.0/24 via 192.168.0.2; route 0.0.0.0/0 via 192.168.0.3;", ""));
+    assert_eq!(copies(&l)[1], "10.9.0.0/16 unreachable [bgp1]");
+}
+
+/// Copies of recursive routes may stay for longer than the table which resolves the original.
+#[test]
+fn removal_of_the_igp_table() {
+    for names in [["a", "z"], ["z", "a"]] {
+        let [first, last] = names;
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.iface("eth0", 1, &["192.168.0.1/24"]);
+        l.configure(&format!(
+            "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+             protocol static s1 {{ ipv4 {{ table t3; }}; route 10.9.0.0/24 via 192.168.0.2; }}
+             protocol pipe {first} {{ table t1; peer table t2; import none; export all; }}
+             protocol static {last} {{ ipv4 {{ table t1; }}; igp table t3; route 10.1.0.0/16 recursive 10.9.0.1; }}"
+        ));
+        assert_eq!(l.routes("t2"), [format!("10.1.0.0/16 unicast 192.168.0.2%eth0 [{last}]")]);
+        l.configure("protocol static x { ipv4; }");
+        assert_eq!(l.core.tables.iter().count(), 2);
+        assert_eq!(l.log_level(bird_core::log::Level::Err), [""; 0]);
+    }
+}
+
+/// RFC 1812 5.3.12.3: routes through an interface which has failed are not used, also when their
+/// next hop was chosen by a filter, of a protocol, of a route or of a pipe.
+#[test]
+fn next_hops_of_filters() {
+    const UP: IfFlags = IfFlags::ADMIN_UP.union(IfFlags::LINK_UP);
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("eth0", 1, &["192.168.0.1/24"]);
+    l.iface("eth1", 2, &["192.168.1.1/24"]);
+    let config =
+        "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+         protocol static s1 { ipv4 { table t1; import filter {
+                if net.len = 24 then gw = 192.168.1.2;
+                if net.len = 25 then ifname = \"eth1\";
+                accept;
+            }; };
+            route 10.1.0.0/24 unreachable; route 10.2.0.0/25 unreachable; route 10.3.0.0/16 via 192.168.0.2;
+            route 10.4.0.0/16 blackhole { gw = 192.168.1.4; }; }
+         protocol pipe p1 { table t1; peer table t2; import none; export where net.len > 16; }
+         protocol pipe p2 { table t1; peer table t3; import none;
+            export filter { if net = 10.3.0.0/16 then { gw = 192.168.1.3; accept; } reject; }; }";
+    l.configure(config);
+    let used = |l: &mut Lab, t: &str| -> Vec<String> {
+        let text = l.cli(&format!("show route table {t} primary"));
+        let lines = text.lines().filter(|s| s.contains("10.") && !s.contains("via"));
+        let first = |s: &str| s.trim_start_matches("1007-").split_whitespace().next().unwrap().to_string();
+        let mut nets: Vec<_> = lines.map(first).collect();
+        nets.sort();
+        nets
+    };
+    let all = ["10.1.0.0/24", "10.2.0.0/25", "10.3.0.0/16", "10.4.0.0/16"];
+    let check = |l: &mut Lab, is_lost: bool| {
+        assert_eq!(used(l, "t1"), if is_lost { &all[2..3] } else { &all[..] });
+        assert_eq!(used(l, "t2"), if is_lost { &all[..0] } else { &all[..2] });
+        assert_eq!(used(l, "t3"), if is_lost { &all[..0] } else { &all[2..3] });
+    };
+    check(&mut l, false);
+    // The interface disappears, fails, loses its link or its address.
+    l.iface_delete("eth1");
+    check(&mut l, true);
+    let text = l.cli("show route table t1 10.1.0.0/24");
+    assert!(text.contains("via 192.168.1.2 on eth1\n \tnot used: next hop 192.168.1.2 is not reachable"), "{text}");
+    let text = l.cli("show route table t1 10.2.0.0/25");
+    assert!(text.contains("dev eth1\n \tnot used: next hop is not reachable"), "{text}");
+    l.iface("eth1", 2, &["192.168.1.1/24"]);
+    check(&mut l, false);
+    for flags in [IfFlags::empty(), IfFlags::ADMIN_UP, IfFlags::LINK_UP] {
+        l.iface_flags("eth1", 2, flags, &["192.168.1.1/24"]);
+        check(&mut l, true);
+        l.iface_flags("eth1", 2, UP, &["192.168.1.1/24"]);
+        check(&mut l, false);
+    }
+    // The option of the protocol concerns next hops of its filter, too.
+    l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["192.168.1.1/24"]);
+    l.configure(&config.replace("s1 {", "s1 { check link off;"));
+    check(&mut l, false);
+    l.configure(config);
+    check(&mut l, true);
+    l.iface_flags("eth1", 2, UP, &["192.168.7.1/24"]);
+    assert_eq!(used(&mut l, "t1"), all[1..3]);
+
+    // The gateway is found elsewhere.
+    l.iface("eth2", 3, &["192.168.1.1/24"]);
+    check(&mut l, false);
+    let of = |l: &Lab, t: &str, i: usize| l.routes(t)[i].clone();
+    assert_eq!(of(&l, "t1", 0), "10.1.0.0/24 unicast 192.168.1.2%eth2 [s1]");
+    assert_eq!(of(&l, "t2", 0), "10.1.0.0/24 unicast 192.168.1.2%eth2 [s1]");
+    assert_eq!(of(&l, "t3", 0), "10.3.0.0/16 unicast 192.168.1.3%eth2 [s1]");
+    // A route which comes while the link is down waits, too.
+    l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["192.168.7.1/24"]);
+    l.command("reload in s1");
+    assert_eq!(used(&mut l, "t1"), [all[0], all[2], all[3]]);
+    l.iface_flags("eth1", 2, UP, &["192.168.7.1/24"]);
+    check(&mut l, false);
 }

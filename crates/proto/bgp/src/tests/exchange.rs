@@ -128,8 +128,10 @@ fn confederation() {
 #[test]
 fn reflection_and_communities() {
     let from_ibgp = "40010100 40020602010000fdeb 4003040a000003 40050400000032";
+    // There is no IGP route to the next hop.
+    let ch = CH.replace("ipv4 {", "ipv4 { allow unresolved next hop;");
     let run = |src: &str, b1: &str, more: &str| {
-        let (src, b1) = (format!("as 65001; {src} {CH}"), format!("as 65001; {b1} {CH}"));
+        let (src, b1) = (format!("as 65001; {src} {ch}"), format!("as 65001; {b1} {ch}"));
         forwarded(&src, &b1, &format!("{from_ibgp}{more}")).0
     };
     assert_eq!(run("", "", ""), [""; 0], "no reflector");
@@ -159,7 +161,7 @@ fn reflection_and_communities() {
     // To an external neighbor, or to an internal one with a reflector
     let community = |value: &str, to: &str| {
         let more = format!("{from_ibgp} c00804{value}");
-        !forwarded(&format!("as 65001; rr client; {CH}"), &format!("{to}; {CH}"), &more).0.is_empty()
+        !forwarded(&format!("as 65001; rr client; {ch}"), &format!("{to}; {ch}"), &more).0.is_empty()
     };
     let to = ["as 65001", "as 65012; confederation 65000; confederation member yes", "as 65002"];
     let test = |value: &str| to.map(|t| community(value, t));
@@ -441,7 +443,8 @@ fn next_hops_of_vpn_routes() {
              protocol l3vpn l {{ ipv4 {{ table t1; }}; vpn4 {{ table v4; }}; mpls {{ table mt; domain md; }};
                rd 1:1; route target (rt,1,1); }}
              protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as {from};
-               vpn4 mpls {{ table v4; import all; export none; gateway recursive; igp table master4; }};
+               vpn4 mpls {{ table v4; import all; export none; gateway recursive; igp table master4;
+                 allow unresolved next hop; }};
                mpls {{ table mt; domain md; }}; ipv4 {{ import all; export none; }}; }}
              protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as {to};
                vpn4 mpls {{ table v4; import none; export all; {options} }}; mpls {{ table mt; domain md; }}; }}
