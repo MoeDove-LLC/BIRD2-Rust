@@ -12,7 +12,7 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | `crates/lib` (`bird-lib`) | addresses, networks, time, checksums, MACs | `lib/` |
 | `crates/sys` (`bird-sys`) | wrappers of system calls, all `unsafe` code for the OS | `sysdep/` |
 | `crates/core` (`bird-core`) | event loop, configuration, filters, tables, channels, CLI | `nest/`, `conf/`, `filter/`, `sysdep/unix/{io,log}.c` |
-| `crates/proto/*` | one crate for each protocol | `proto/` |
+| `crates/proto/*` | one crate for each protocol, and libraries used by several of them (`vpn`, `te`) | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
 | `crates/client` | `birdc` and `birdcl` | `client/` |
 | `crates/testkit` | for tests only: a daemon in a test with simulated interfaces | |

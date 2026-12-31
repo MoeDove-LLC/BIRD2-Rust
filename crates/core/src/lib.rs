@@ -121,6 +121,8 @@ pub struct Core {
     pub(crate) pstate: proto::ProtoState,
     /// Registered protocol classes.
     pub classes: Vec<&'static ProtoClass>,
+    /// Commands of libraries which are common to several classes.
+    pub libraries: &'static [&'static [cli::CliCommand]],
     pub locks: locks::Locks,
     pub bfd: bfd::BfdRegistry,
     pub bus: bus::Bus,

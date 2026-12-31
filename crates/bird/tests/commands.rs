@@ -5,11 +5,14 @@ use bird_core::cli::CORE_COMMANDS;
 
 #[path = "../src/classes.rs"]
 mod classes;
+#[path = "../src/libraries.rs"]
+mod libraries;
 
 #[test]
 fn clients_know_all_commands() {
     let of_classes = classes::CLASSES.iter().flat_map(|c| c.commands);
-    let daemon: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).collect();
+    let of_libraries = libraries::LIBRARIES.iter().copied().flatten();
+    let daemon: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).chain(of_libraries).collect();
     for c in &daemon {
         let known = COMMANDS.iter().find(|k| k.kind == Kind::Real && k.words == c.path);
         assert_eq!(known.map(|k| (k.args, k.help)), Some((c.args, c.help)), "{}", c.path);

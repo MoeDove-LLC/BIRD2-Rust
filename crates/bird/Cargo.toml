@@ -29,6 +29,7 @@ bird-proto-static = { path = "../proto/static" }
 bird-proto-perf = { path = "../proto/perf" }
 bird-proto-pipe = { path = "../proto/pipe" }
 bird-sys.workspace = true
+bird-te = { path = "../proto/te" }
 libc.workspace = true
 
 [dev-dependencies]

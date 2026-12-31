@@ -330,8 +330,29 @@ for. `traffic engineering;` switches on LSAs about links, also without RSVP.
 
 `crates/proto/te` is a library like `bird-vpn`. It has the graph, trees of shortest paths in both directions,
 paths with constraints (CSPF), lists of segments for a path and repair paths. No sockets and no
-timers. Ties are always broken in the same way, so tests repeat. ARCHITECTURE.md gets one sentence:
-libraries used by several protocols are below `crates/proto` too.
+timers.
+
+- Ties are always broken in the same way, so tests repeat: fewer hops, then at each router from the end
+  the lower router ID and the lower address of the router before. Nothing depends on the order of LSAs.
+- A link is used when both routers are reachable and the other one has any link back (RFC 2328 16.1).
+  Which two directions belong together is found by addresses and matters when a link has to be avoided.
+- A metric of zero counts as one, otherwise equal paths could go round in circles. A link without a metric for
+  traffic engineering has that of the IGP, one without a delay cannot be used for paths by delay.
+- A path must not depend on numbers of nodes for longer than the graph stays the same: RSVP keeps
+  addresses, SR segments.
+
+Commands of a library belong to no class. They are in `LIBRARIES` (`crates/bird/src/libraries.rs`).
+
+Measured by `cargo test --release -p bird-te bench -- --ignored --nocapture` on a Core i7-11800H which did other
+work, too, so times vary by a factor of two or three:
+
+| | 500 routers, 2000 links | 5000 routers, 20000 links |
+|---|---|---|
+| one tree, reverse tree | 0.06 to 0.09 ms, 0.06 to 0.1 ms | 0.7 to 2 ms, 1 to 3 ms |
+| path with constraints, reason why there is none | 0.05 to 0.07 ms, 0.05 to 0.08 ms | 0.5 to 2 ms, 0.7 to 3 ms |
+| another bandwidth of one link, a failed link | below 1 us, 3 to 6 us | below 1 us, 3 to 6 us |
+| new graph from the database | 0.6 to 1.5 ms | 10 to 30 ms |
+| memory: records, graph of each reader | 1.3 MB, 1.5 MB | 8 MB, 8 MB |
 
 ### SR-MPLS
 
@@ -591,22 +612,42 @@ impl Core {
 ```rust
 // crates/proto/te (bird-te)
 impl Graph {
-    pub fn update(&mut self, t: &LsTopology, changes: &LsChanges) -> Effect;      // Nothing, Values, Topology
+    pub fn new(t: &LsTopology) -> Graph;
+    /// `area` is the result of `ls_area`. Returns `Nothing`, `Values` or `Topology`.
+    pub fn update(&mut self, area: Option<&LsTopology>, changes: &LsChanges) -> Effect;
+    /// Numbers of nodes and links are valid until an update returns `Topology`.
+    pub fn find(&self, key: LsKey) -> Option<NodeIx>;
+    pub fn find_router(&self, a: IpAddr) -> Option<NodeIx>;
+    pub fn record(&self, n: NodeIx) -> Option<&Rc<LsNode>>;                       // also key, link, end, twin, links
     pub fn tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree;         // all equal paths
-    pub fn reverse_tree(&self, to: NodeIx, m: Metric, without: &Avoid) -> Tree;
+    pub fn reverse_tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree;
     pub fn path(&self, d: &Demand<'_>) -> Result<Path, NoPath>;
+    /// Routers with incoming addresses, for an explicit route.
+    pub fn hops(&self, p: &Path) -> impl Iterator<Item = Hop>;
     /// Shortest list of SIDs which makes packets follow the path.
     pub fn segments(&self, p: &Path, max: usize) -> Option<Vec<Segment>>;
-    /// Repair paths to all routers for the loss of a link, or of the router behind it.
+    pub fn node_sid(&self, n: NodeIx) -> Option<(IpAddr, u32)>;                   // address and index
+    pub fn adjacency_sid(&self, l: LinkIx, to: NodeIx) -> Option<&AdjSid>;
+    /// Repair paths to all routers for the loss of a link, or of the router behind it (A2).
     pub fn repairs(&self, own: &Tree, broken: Broken) -> Vec<Option<Repair>>;
 }
+pub enum Metric { Igp, Te, Delay }
+/// Links in both directions, nodes, and shared risk link groups.
+pub struct Avoid { pub links: Vec<LinkIx>, pub nodes: Vec<NodeIx>, pub srlg: Vec<u32> }
 pub struct Demand<'a> {
     pub from: NodeIx, pub to: NodeIx, pub metric: Metric, pub bandwidth: f64, pub priority: u8,
-    pub groups: GroupRules, pub avoid: &'a Avoid, pub held: &'a dyn Fn(LinkIx) -> f64, pub max_hops: u8,
+    pub groups: &'a GroupRules, pub avoid: &'a Avoid, pub held: &'a dyn Fn(LinkIx) -> f64, pub max_hops: u8,
 }
-/// The rule which has removed the last way, for messages.
-pub enum NoPath { Unreachable, Bandwidth, Groups, Srlg, Hops, UnknownRouter }
+/// The first rule in this order which leaves no way, for messages.
+pub enum NoPath { UnknownRouter, Unreachable, Metric, Excluded, Srlg, Groups, Bandwidth, Hops }
+pub enum Segment { Node(NodeIx), Adjacency(LinkIx, NodeIx) }
+/// `metric te; include any group 1; exclude group 3; exclude srlg 100; hop limit 20;` in
+/// configurations of `rsvp` and `sr` and in `show te path`.
+pub struct PathOptions { pub metric: Metric, pub groups: GroupRules, pub srlg: Vec<u32>, pub max_hops: u8 }
+pub fn parse_rate(p: &mut Parser<'_>) -> CfResult<f64>;                           // `500 mbit`
+```
 
+```rust
 // crates/core/src/srv6.rs
 pub enum SidBehavior {
     End { psp: bool }, EndX { iface: Rc<Iface>, gw: Ip6 },
@@ -777,7 +818,7 @@ VRF (not supported at first).
 | `show rsvp neighbors`, `interfaces`, `sessions`, `tunnels [<name>]` | reservations by priority; way, state, last error in words, next attempt |
 | `reoptimize rsvp <tunnel>` | |
 | `show sr nodes`, `sids`, `conflicts`, `policy [<name>]`, `repairs` | |
-| `show te topology`, `show te path from <a> to <b> [bandwidth ...] [exclude ...]` | the database; the calculation of a path without signalling |
+| `show te topology [<protocol>]`, `show te path from <a> to <b> [bandwidth ...] [exclude ...]` | the database; the calculation of a path without signalling |
 | `show srv6 locators`, `sids` | |
 | `show indirect` | egress routers, labels, users |
 
@@ -786,6 +827,21 @@ bird> show mpls path 192.0.2.9 table lsp4
 192.0.2.9: no path
   lsp4: no route
   ldp1: 192.0.2.9/32 via 10.0.1.2 on eth1: 192.0.2.5 has not announced a label (session up 0:01:12)
+```
+
+The constraints of `show te path` are written as in configurations: `metric (igp|te|delay)`, `bandwidth 500 mbit`,
+`priority 5`, `include (any|all) group 1, 2`, `exclude group 3`, `exclude srlg 100`, `exclude router 192.0.2.5`,
+`hop limit 20`. Without a path, the first rule which leaves no way is the reason. The database exists while
+some protocol reads it.
+
+```
+bird> show te path from 192.0.2.1 to 192.0.2.4 exclude group 2 bandwidth 100 mbit
+ospf1, area 0.0.0.0: metric 25, hops 2
+        router 192.0.2.3 via 10.0.19.3
+        router 192.0.2.4 via 10.0.69.4
+        segments: node 192.0.2.3 index 3, node 192.0.2.4 index 4
+bird> show te path from 192.0.2.1 to 192.0.2.4 bandwidth 1 gbit
+ospf1, area 0.0.0.0: not enough bandwidth
 ```
 
 All are in the client's table with `.added()`. Sessions going up and down and changed tunnels are
@@ -927,7 +983,8 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
   and no published record without a reader.
 
 **T2. Library bird-te.** 1600 lines. Needs only the types of T1.
-- Files: crate `te`; commands `show te`.
+- Files: crate `te`; commands `show te`. Repair paths belong to A2.
+- Fulfils: RFC 3209 4.7.4 (rules for groups); RFC 7308 2.3.2; RFC 8660 2.3 and 2.4.
 - Tests: exhaustive search in random graphs; the reason of a missing path; 500 routers in a given time.
 
 **S1. SR-MPLS in one area.** 2500 lines. Needs N1, N2, T1.
