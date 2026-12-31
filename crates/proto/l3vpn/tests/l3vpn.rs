@@ -364,3 +364,43 @@ fn best_route() {
     assert_eq!(choose("igp_metric = 1; bgp_path.prepend(1);", "igp_metric = 2;"), 2);
     assert_eq!(choose("igp_metric = 1; bgp_med = 5;", "igp_metric = 2; bgp_med = 4;"), 2);
 }
+
+/// A VPN route of BGP whose next hop is not resolvable does not get to a VRF, so another PE is
+/// used, RFC 4271 9.1.2.
+#[test]
+fn lost_next_hop_of_a_pe() {
+    let mut l = lab();
+    let target = "bgp_ext_community.add((rt,1,1));";
+    let route = |i: u32| format!("route 7:{i} 10.11.0.0/16 recursive 10.9.{i}.1 mpls 100 {{ {target} }};");
+    let config = format!(
+        "ipv4 table ti;
+         protocol static pe1 {{ ipv4 {{ table ti; }}; route 10.9.1.0/24 via 192.0.2.7; }}
+         protocol static pe2 {{ ipv4 {{ table ti; }}; route 10.9.2.0/24 via 192.0.2.8; }}
+         protocol static remote {{ disabled; vpn4 {{ table v4; }}; igp table ti; {} {} }} {}",
+        route(1),
+        route(2),
+        vpn(&format!("{MPLS} rd 5:6; import target (rt,1,1); export target none;"))
+    );
+    configure(&mut l, &config);
+    // Static routes stand for those of BGP.
+    let remote = l.core.protos.iter().find(|(_, p)| &*p.name == "remote").unwrap().1.main_channel.unwrap();
+    l.core.channel_set_needs_next_hop(remote, true);
+    l.command("enable remote");
+    let gateways = |l: &Lab| {
+        let last = |r: &String| r.split_once("192.0.2.").unwrap().1[..1].to_string();
+        let mut found: Vec<_> = l.routes("t4").iter().map(last).collect();
+        found.sort();
+        found.concat()
+    };
+    assert_eq!(gateways(&l), "78");
+    for (command, expected) in [
+        ("disable pe1", "8"),
+        ("disable pe2", ""),
+        ("enable pe1", "7"),
+        ("enable pe2", "78"),
+        ("disable pe2", "7"),
+    ] {
+        l.command(command);
+        assert_eq!(gateways(&l), expected, "{command}");
+    }
+}
