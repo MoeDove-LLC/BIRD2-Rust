@@ -15,22 +15,16 @@ damaged ones of `Message`, `Tlv` and `pdu`.
 
 import contextlib
 import ipaddress
-import os
-import select
 import socket
 import struct
-import threading
 import time
-import traceback
 from collections import namedtuple
 from dataclasses import dataclass, field
 
 from netlab import Failure
-from scenarios._raw import inside
+from scenarios._speaker import IP_MINTTL, IP_PKTINFO, IP_RECVTTL, TCP_MD5SIG, BaseSpeaker
 
 PORT, ALL_ROUTERS = 646, "224.0.0.2"
-# Of Linux; not every version of Python has them.
-IP_PKTINFO, IP_RECVTTL, IP_MINTTL, TCP_MD5SIG = 8, 12, 21, 14
 IPV4, IPV6 = 1, 2
 EXPLICIT_NULL, EXPLICIT_NULL_IP6, IMPLICIT_NULL = 0, 2, 3
 # Before the end of the negotiation, and when 255 or less is proposed
@@ -399,7 +393,7 @@ class Session:
         self.heard = self.said = self.began = time.monotonic()
         # Initialization from a router whose Hello has not come yet
         self.early = None
-        # Everything received since the last `expect`, with the time
+        # Everything received since the last `expect`
         self.inbox = []
         # Labels and addresses of the other side, and labels it knows from us
         self.labels, self.addresses, self.known = {}, set(), {}
@@ -447,14 +441,7 @@ class Session:
 
     def expect(self, kind, what="", where=lambda m: True, timeout=10):
         """Wait for a message, which is returned. It and earlier ones are forgotten."""
-
-        def find():
-            for i, (_, m) in enumerate(self.inbox):
-                if m.kind == kind and where(m):
-                    del self.inbox[: i + 1]
-                    return m
-
-        return self.speaker.wait(find, what or f"message {kind:#x}", timeout)
+        return self.speaker.expect_in(self.inbox, lambda m: m.kind == kind and where(m), what or f"message {kind:#x}", timeout)
 
     def wait_closed(self, reason=None, timeout=10):
         self.speaker.wait(lambda: self.state == CLOSED, "the end of the session", timeout)
@@ -464,6 +451,8 @@ class Session:
     # Receiving
 
     def read(self):
+        if self.state == CLOSED or not self.is_reading:
+            return
         try:
             data = self.sock.recv(1 << 16)
         except OSError:
@@ -493,7 +482,7 @@ class Session:
         for m, wrong in decode_messages(body[6:]):
             if self.state == CLOSED:
                 return
-            self.inbox.append((self.heard, m))
+            self.inbox.append(m)
             try:
                 if wrong:
                     raise wrong
@@ -675,7 +664,7 @@ class Session:
             self.send(keepalive())
 
 
-class Speaker:
+class Speaker(BaseSpeaker):
     """One LSR. All interfaces are of one node, which has the transport address too."""
 
     # What can be changed, also later: values for messages ...
@@ -712,24 +701,16 @@ class Speaker:
     def __init__(self, router, node=None, ifaces=(), transport=None, addresses=(), labels=None, targets=(), **options):
         """`addresses` are those which are told to others, `labels` ours by networks, `targets`
         addresses for targeted Hellos."""
-        for name, value in options.items():
-            if name.startswith("_") or not hasattr(Speaker, name) or callable(getattr(Speaker, name)):
-                raise TypeError(f"unknown option {name}")
-            setattr(self, name, value)
-        self.id, self.node = router, node
+        super().__init__(router, node, options)
         self.transport, self.addresses, self.labels = transport or router, list(addresses), dict(labels or {})
-        self.targets, self.problems = list(targets), []
+        self.targets = list(targets)
         self.adjacencies, self.sessions, self.transports = {}, [], {}
         self.last_id, self.refusals, self.next_connect, self.next_hello = 0, 0, 0, 0
-        self.lock = threading.RLock()
-        self.changed = threading.Condition(self.lock)
-        with inside(node) if node else contextlib.nullcontext():
+        with self.namespace():
             self.ifaces = {socket.if_nametoindex(i): i for i in ifaces}
             self.udp, self.listener = self.open_udp(), self.open_tcp()
         self.listener.bind((self.transport, PORT))
         self.listener.listen()
-        self.is_running = True
-        self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def open_udp(self):
@@ -752,15 +733,12 @@ class Speaker:
     def stop(self):
         """End as the RFC wants it, by a Shutdown."""
         with self.lock:
-            self.is_running = False
+            self.connects = False
             for s in self.sessions:
                 s.close(SHUTDOWN, tells=True)
-        self.thread.join(5)
+        self.stop_thread()
         self.udp.close()
         self.listener.close()
-
-    def complain(self, text):
-        self.problems.append(text)
 
     def new_id(self):
         self.last_id += 1
@@ -782,16 +760,8 @@ class Speaker:
             for s in self.operational():
                 s.send(withdraw(network, number))
 
-    # Waiting
-
-    def wait(self, cond, what, timeout=10):
-        """Wait until a condition holds and return its value."""
-        with self.lock:
-            value = self.changed.wait_for(cond, timeout)
-            if not value:
-                states = [f"{s.peer or s.remote} {s.state} {s.reason}" for s in self.sessions]
-                raise Failure(f"LDP {self.id}: timeout waiting for {what}; sessions: {states}, problems: {self.problems}")
-            return value
+    def state(self):
+        return f"sessions: {[f'{s.peer or s.remote} {s.state} {s.reason}' for s in self.sessions]}"
 
     def session(self, router=None, state=OPERATIONAL, timeout=20):
         """The last session with a router, or with any one, when it gets to the state."""
@@ -923,8 +893,11 @@ class Speaker:
         self.set_security(s, remote)
         self.sessions.append(Session(self, s, remote, False))
 
-    def check_time(self):
-        now = time.monotonic()
+    def readers(self):
+        reading = {s.sock: s.read for s in self.sessions if s.state != CLOSED and s.is_reading}
+        return {self.udp: self.receive_hello, self.listener: self.accept, **reading}
+
+    def check_time(self, now):
         hold = min([self.hold or 15, *(a.hold for a in self.adjacencies.values())])
         if self.sends_hellos and now >= self.next_hello:
             self.next_hello = now + min(hold, 180) / 3
@@ -938,34 +911,6 @@ class Speaker:
                     s.close(HOLD_EXPIRED, tells=True)
                 else:
                     s.check_time(now)
-
-    def run(self):
-        try:
-            self.serve()
-        except Exception:
-            self.complain(f"mistake in the speaker: {traceback.format_exc()}")
-
-    def serve(self):
-        if self.node:
-            # Connections are made here, and the namespace is one of the thread.
-            with open(f"/run/netns/{self.node.ns}") as f:
-                os.setns(f.fileno(), os.CLONE_NEWNET)
-        while self.is_running:
-            with self.lock:
-                readers = {s.sock: s for s in self.sessions if s.state != CLOSED and s.is_reading}
-            ready = select.select([self.udp, self.listener, *readers], [], [], 0.05)[0]
-            with self.lock:
-                if not self.is_running:
-                    return
-                for x in ready:
-                    if x is self.udp:
-                        self.receive_hello()
-                    elif x is self.listener:
-                        self.accept()
-                    elif readers[x].state != CLOSED:
-                        readers[x].read()
-                self.check_time()
-                self.changed.notify_all()
 
 
 # Mistakes in an operational session: what a session sends, the status of the answer, and whether

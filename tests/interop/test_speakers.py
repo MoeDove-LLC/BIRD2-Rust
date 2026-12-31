@@ -2,6 +2,8 @@
 """Tests of the neighbors for LDP and RSVP made by hand: their encoding against the figures of the
 RFCs, and one speaker against another in namespaces, where one of them breaks a rule."""
 
+import itertools
+import math
 import os
 import random
 import socket
@@ -12,6 +14,7 @@ import unittest
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 import netlab  # noqa: E402
 from scenarios import _ldp_speaker as ldp  # noqa: E402
+from scenarios import _rsvp_speaker as rsvp  # noqa: E402
 
 
 def octets(text):
@@ -224,7 +227,7 @@ class Ldp(Pair):
                 starts = [s.began for s in a.sessions[:3]]
                 self.assertGreater(starts[1] - starts[0], 0.35)
                 self.assertGreater(starts[2] - starts[1], 0.75)
-                answers = [m[ldp.STATUS].code for s in a.sessions[:3] for _, m in s.inbox if m.kind == ldp.NOTIFICATION]
+                answers = [m[ldp.STATUS].code for s in a.sessions[:3] for m in s.inbox if m.kind == ldp.NOTIFICATION]
                 self.assertEqual(answers, [code] * 3)
                 a.stop()
                 b.stop()
@@ -334,6 +337,201 @@ class Ldp(Pair):
     def test_options(self):
         with self.assertRaises(TypeError):
             ldp.Speaker("192.0.2.9", no_such_option=True)
+
+
+class RsvpEncoding(unittest.TestCase):
+    """Octets are written from the figures of RFC 2205, 2210 and 3209."""
+
+    def check(self, made, value, octets_of_object):
+        data = octets(octets_of_object)
+        self.assertEqual(made.encode().hex(), data.hex())
+        self.assertEqual(rsvp.Object(tuple(data[2:4]), data[4:]).value, value)
+
+    def test_objects(self):
+        self.check(rsvp.session("192.0.2.9", 7, "192.0.2.1"), ("192.0.2.9", 7, "192.0.2.1"), "0010 01 07 c0000209 0000 0007 c0000201")
+        self.check(rsvp.hop("10.0.1.1", 5), ("10.0.1.1", 5), "000c 03 01 0a000101 00000005")
+        self.check(rsvp.time_values(30), 30, "0008 05 01 00007530")
+        self.check(rsvp.error_spec("10.0.1.1", *rsvp.LOOP, 1), ("10.0.1.1", 1, 24, 7), "000c 06 01 0a000101 01 18 0007")
+        self.check(rsvp.style(rsvp.SE), rsvp.SE, "0008 08 01 00 000012")
+        self.check(rsvp.sender_template("192.0.2.1", 3), ("192.0.2.1", 3), "000c 0b 07 c0000201 0000 0003")
+        self.check(rsvp.filter_spec("192.0.2.1", 3), ("192.0.2.1", 3), "000c 0a 07 c0000201 0000 0003")
+        self.check(rsvp.label(0x12345), 0x12345, "0008 10 01 00012345")
+        self.check(rsvp.label_request(), 0x0800, "0008 13 01 0000 0800")
+        self.check(rsvp.hello(rsvp.HELLO_ACK, 1, 2), (1, 2), "000c 16 02 00000001 00000002")
+
+    def test_traffic(self):
+        # RFC 2210 3.1 and 3.2.2: rate, burst and peak as floating numbers, then the two sizes of packets
+        t = rsvp.Traffic(1000.0, 1000.0, math.inf, 20, 1500)
+        numbers = "447a0000 447a0000 7f800000 00000014 000005dc"
+        self.check(rsvp.traffic(rsvp.SENDER_TSPEC, t), t, "0024 0c 02 0000 0007 01 00 0006 7f 00 0005" + numbers)
+        self.check(rsvp.traffic(rsvp.FLOWSPEC, t), t, "0024 09 02 0000 0007 05 00 0006 7f 00 0005" + numbers)
+
+    def test_session_attribute(self):
+        # RFC 3209 4.7: setup and hold priority, flags, length of the name, which is filled up to four octets
+        self.check(rsvp.session_attribute("pe9-a", 5, 3, 4), (5, 3, 4, "pe9-a"), "0010 cf 07 05 03 04 05 7065392d 61000000")
+        self.check(rsvp.session_attribute(groups=(1, 2, 4)), (7, 7, 0, ""), "0014 cf 01 00000001 00000002 00000004 07 07 00 00")
+
+    def test_routes(self):
+        # RFC 3209 4.3.3 and 4.4.1: type with the bit for loose steps, length, address, length of the prefix
+        steps = [("10.0.1.2/32", False, None), ("192.0.2.0/24", True, None)]
+        self.check(rsvp.explicit_route("10.0.1.2", "loose 192.0.2.0/24"), steps, "0014 14 01 01 08 0a000102 20 00 81 08 c0000200 18 00")
+        records = [("10.0.1.2", None, 0), (None, 100, 1)]
+        self.check(rsvp.record_route("10.0.1.2", 100), records, "0014 15 01 01 08 0a000102 20 00 03 08 01 01 00000064")
+
+    def test_message(self):
+        # RFC 2205 3.1.1: version and flags, type, checksum, TTL, reserved, length
+        data = rsvp.Message(rsvp.HELLO, [rsvp.hello(rsvp.HELLO_REQUEST, 1, 0)], 1).encode()
+        self.assertEqual(data[:2] + data[4:], octets("10 14 01 00 0014  000c 16 01 00000001 00000000"))
+        self.assertEqual(rsvp.checksum(data), 0)
+        self.assertEqual(rsvp.decode(data)[rsvp.HELLO_REQUEST], (1, 0))
+
+    def test_damaged_messages(self):
+        """Any octets give a message, an answer or nothing."""
+        chance = random.Random(1)
+        objects = [rsvp.session("192.0.2.9", 7, "192.0.2.1"), rsvp.hop("10.0.1.1", 5), rsvp.explicit_route("10.0.1.2", "loose 192.0.2.0/24")]
+        objects += [rsvp.record_route("10.0.1.2", 100), rsvp.session_attribute("name"), rsvp.traffic(rsvp.SENDER_TSPEC, (1, 1, 1, 1, 1))]
+        for _ in range(3000):
+            data = bytearray(rsvp.Message(rsvp.PATH, chance.sample(objects, 4)).encode())
+            data[2:4] = b"\0\0"
+            for _ in range(chance.randint(1, 4)):
+                data[chance.randrange(8, len(data))] = chance.randrange(256)
+            try:
+                m = rsvp.decode(bytes(data))
+                rsvp.check_classes(m)
+                _ = [o.value for o in m.objects]
+            except (rsvp.Dropped, rsvp.Refused):
+                pass
+
+
+class Rsvp(Pair):
+    def pair(self, **both):
+        made = []
+        for own, node, link in zip(self.ADDRESSES, self.nodes, self.LINK):
+            made.append(rsvp.Speaker(own, node, {"eth0": link}, **both))
+            self.addCleanup(made[-1].stop)
+        return made
+
+    def path(self, a, **options):
+        return a.path(self.ADDRESSES[1], "eth0", self.LINK[1], **options)
+
+    def test_lsp(self):
+        """From its beginning over many refreshes to its end"""
+        a, b = self.pair(refresh=0.5)
+        b.labels = itertools.count(100)
+        route = [self.LINK[1], f"loose {self.ADDRESSES[1]}"]
+        one = self.path(a, route=route, record=True, flags=rsvp.LABEL_RECORDING | rsvp.SE_STYLE, name="one", rate=1000)
+        two = self.path(a, tunnel=2)
+        a.wait(lambda: one.label and two.label, "labels")
+        self.assertEqual((one.label, one.style, two.label, two.style), (100, rsvp.SE, 101, rsvp.FF))
+        self.assertEqual((one.route, two.route), ([(self.LINK[1], None, 0), (None, 100, 1)], []))
+        [at_b, _] = b.reservations.values()
+        self.assertEqual(at_b.message[rsvp.SESSION_ATTRIBUTE], (7, 7, 6, "one"))
+        self.assertEqual(at_b.message[rsvp.SENDER_TSPEC], (1000, 1000, math.inf, 20, 1500))
+        # The state would end after 2.6 seconds.
+        time.sleep(4)
+        self.assertEqual((one.label, two.label, len(b.reservations)), (100, 101, 2))
+        # A reservation ends, then an LSP, then everything.
+        b.release(at_b)
+        a.wait(lambda: one.label is None, "ResvTear")
+        self.assertEqual(two.label, 101)
+        a.tear(one)
+        b.wait(lambda: len(b.reservations) == 1, "PathTear")
+        a.stop()
+        b.wait(lambda: not b.reservations, "PathTear")
+        self.assertEqual((a.problems, b.problems, a.dropped, b.dropped), ([], [], [], []))
+
+    def test_forgotten_state(self):
+        a, b = self.pair(refresh=0.4)
+        lsp = self.path(a)
+        a.wait(lambda: lsp.label, "a label")
+        b.refreshes = False
+        a.wait(lambda: lsp.label is None, "the end of the reservation")
+        self.assertEqual(len(b.reservations), 1)
+        a.refreshes = False
+        b.wait(lambda: not b.reservations, "the end of the path")
+
+    def test_mistakes(self):
+        a, b = self.pair()
+        for i, mistake in enumerate(rsvp.MISTAKES, 1):
+            with self.subTest(mistake.name):
+                sender, receiver, to = (a, b, self.LINK[1]) if mistake.kind == rsvp.PATH else (b, a, self.LINK[0])
+                sender.edit = lambda kind, objects: mistake.change(objects, to) if kind == mistake.kind else objects
+                receiver.dropped.clear()
+                sender.inbox.clear()
+                lsp = self.path(a, lsp=i)
+                is_used = lambda: lsp.label is not None
+                if mistake.error:
+                    answer = sender.expect(rsvp.PATH_ERR if sender is a else rsvp.RESV_ERR, mistake.name).message[rsvp.ERROR_SPEC]
+                    self.assertEqual(answer, (to, 0, *mistake.error))
+                elif mistake.is_used:
+                    a.wait(is_used, "a label")
+                else:
+                    receiver.wait(lambda: receiver.dropped, "nothing")
+                self.assertEqual(is_used(), mistake.is_used)
+                sender.edit = lambda kind, objects: objects
+                # Both ends know the errors of LSPs which exist.
+                if mistake.error in (rsvp.BAD_LABEL, rsvp.UNKNOWN_STYLE):
+                    self.assertTrue(any(r.errors for r in b.reservations.values() if r.key.lsp == i))
+                elif mistake.error and mistake.kind == rsvp.PATH:
+                    self.assertEqual(len(lsp.errors), 1)
+        self.assertEqual((a.problems, set(b.problems)), ([], {"objects of the message 1 are in another order (RFC 3209 3.1 and 3.2)"}))
+
+    def test_hello(self):
+        a, b = self.pair()
+        a.say_hello("eth0", self.LINK[1])
+        a.wait(lambda: a.neighbors, "an answer")
+        self.assertEqual(a.neighbors[self.LINK[1]], (b.instance, a.instance))
+        a.neighbors.clear()
+        b.acknowledges = False
+        a.say_hello("eth0", self.LINK[1])
+        b.wait(lambda: b.neighbors[self.LINK[0]] == (a.instance, 0), "the request")
+        self.assertEqual(a.neighbors, {})
+
+    def test_noticed_problems(self):
+        """What the RFC forbids without an answer to it"""
+        r = rsvp
+        low_ttl = lambda o: r.Message(r.PATH, o, 9).encode()
+        for kind, change, text in (
+            (r.PATH, low_ttl, "Send_TTL"),
+            (r.PATH, lambda o: o[::-1], "another order"),
+            (r.PATH, lambda o: r.instead(o, r.sender_template("192.0.2.77", 1)), "for the sender"),
+            (r.RESV, lambda o: r.instead(o, r.hop("10.0.0.77", 1)), "with the hop"),
+            (r.RESV, lambda o: r.instead(o, r.hop(self.LINK[1], 77)), "is not ours"),
+            (r.RESV, lambda o: r.without(o, r.LABEL), "no label"),
+            (r.RESV, lambda o: [*o, r.record_route(self.LINK[1])], "nobody wanted"),
+            (None, None, "without router alert"),
+            (None, "late", "between messages"),
+        ):
+            with self.subTest(text):
+                a, b = self.pair(refresh=0.5)
+                a.alerts = kind is not None or change is not None
+                sender, receiver = (b, a) if kind == r.RESV else (a, b)
+                if kind:
+                    sender.edit = lambda k, objects: change(objects) if k == kind else objects
+                lsp = self.path(a)
+                if change == "late":
+                    a.wait(lambda: lsp.label, "a label")
+                    lsp.next_refresh = time.monotonic() + 1.8
+                receiver.wait(lambda: any(text in p for p in receiver.problems), text)
+                self.assertEqual(sender.problems, [])
+                a.stop()
+                b.stop()
+
+    def test_silence(self):
+        """Nothing is sent when it is not wanted."""
+        a, b = self.pair()
+        b.reserves = False
+        lsp = self.path(a)
+        m = b.expect(rsvp.PATH)
+        self.assertEqual((m.source, m.target, m.ttl, m.has_alert), (self.ADDRESSES[0], self.ADDRESSES[1], 255, True))
+        a.edit = lambda kind, objects: None
+        a.send_path(lsp)
+        b.reports = False
+        a.edit = lambda kind, objects: [*objects, rsvp.explicit_route()]
+        a.send_path(lsp)
+        b.expect(rsvp.PATH)
+        time.sleep(0.3)
+        self.assertEqual((lsp.label, lsp.errors, b.inbox), (None, [], []))
 
 
 if __name__ == "__main__":
