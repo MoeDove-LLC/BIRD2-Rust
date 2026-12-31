@@ -63,6 +63,59 @@ protocol bgp clients {
 
 ## MPLS
 
+The option `igp table` of BGP channels and of protocol `static` can be a list. A next hop is looked for in
+the first table, and in the next one only when that has no way to it. With a table of label switched
+paths, traffic uses paths as long as there are some:
+
+```bird
+ipv4 table lsp4;                        # labels which lead to other routers
+
+protocol static {
+        ipv4 { table lsp4; };
+        route 192.0.2.9/32 via 10.0.1.2 mpls 100005;
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export none; };    # with labels, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export none; };          # only with labels
+        mpls { table labels; };
+}
+protocol static services {
+        ipv4;
+        igp table lsp4, master4;
+        route 198.51.100.0/24 recursive 192.0.2.9;
+}
+```
+
+- Tables for IPv4 and IPv6 can be in one list, and each next hop is looked for in those of its family. A second `igp
+  table` replaces only the tables of the families which it names.
+- A route `unreachable` is no way, so the next table is asked. A route `blackhole` or `prohibit` is one.
+- A VPN needs a path: with a plain route its packets would come to the next router with just the label of the VPN, which
+  it does not know (RFC 4364 5). When a protocol makes paths (`ldp`, `rsvp`, `sr`) and the channel of a labelled family does
+  not name its table, there is a warning.
+- Another list restarts the session or the protocol.
+
+`show mpls path <ip> [table <t>[, <t>]]` shows how a next hop is resolved, with the result of each table. It is the first
+thing to look at when a VPN does not work. When the way leads over another next hop, this one follows further
+to the right. Protocols which make paths say what they know about the address. Without `table`, the address is looked for
+in the same way as for routes which have this next hop now. The reply code is 1031.
+
+```
+bird> show mpls path 192.0.2.9
+192.0.2.9 for routes in vpntab, labels: path in table lsp4
+  lsp4: 192.0.2.9/32 [pe5], next hop 192.0.2.5, metric 20
+        via 10.0.1.2 on eth1 mpls 100005/300
+    192.0.2.5: path in table lsp4
+      lsp4: 192.0.2.5/32 [ldp1], metric 20
+        via 10.0.1.2 on eth1 mpls 100005
+bird> show mpls path 192.0.2.7 table lsp4, master4
+192.0.2.7: path without labels in table master4
+  lsp4: no route
+  master4: 192.0.2.7/32 [ospf1], metric 10
+        via 10.0.1.7 on eth1
+```
+
 `show mpls labels [<label>]` shows labels in use: their protocol, what they are for, and the next
 hops of their routes in the MPLS table. `no route` means that packets with the label are dropped,
 `not in the kernel` that a protocol `kernel` could not install the route. Asked for a label which

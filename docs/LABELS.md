@@ -63,8 +63,8 @@ arrives at the router whose address is the network. Therefore:
 - `igp_metric` (`EA_GEN_IGP_METRIC`) is the metric of the IGP route below, so BGP compares as before.
 - `mpls_label` (`EA_MPLS_LABEL`) is our own label for the path, which BGP announces when it exports the route
   as labelled unicast with next hop self.
-- It is never recursive, as `resolve_host` refuses recursion through a recursive route
-  (`hostcache.rs:204`).
+- Its protocol gives it the next hops themselves, never a recursive one. Only copies made by pipes are recursive
+  (option C below), and the way is followed through them.
 
 The table has to be named; there is no default. **Choice:** a table made silently by the first
 protocol was considered. It saves two lines, but an existing VPN would be resolved in another way as
@@ -83,16 +83,16 @@ soon as somebody adds `protocol ldp`, and BIRD does not create tables anywhere e
 | VPN over labelled BGP over LDP (option C) | a pipe from the table of labelled unicast to `lsp4` | unreachable |
 | VPN with a next hop on the same link (option B) | `protocol direct { ipv4 { table lsp4; }; }` | |
 
-- The pipe for option C needs no code: it copies resolved next hops and drops the entry which
-  resolved them (`pipe/src/lib.rs:215`).
+- The pipe for option C needs no code: it copies resolved next hops. It keeps the entry which resolved them, so a
+  route which leads to its own next hop is found.
 - A VPN route resolved by a plain IGP route is sent with just the VPN label. That is right only when
   the next hop of BGP is the next router (RFC 4364 5). We cannot see that: the gateway of an adjacent router is its
   address on the link and the next hop its loopback. So the behaviour stays, and `configure` warns
-  when a path protocol exists and a labelled family does not name its table.
+  when a path protocol exists and a labelled family does not name its table (`conf/igp.rs`).
 - Traffic to the egress router itself uses labels only when its paths are in the main table:
   `ipv4 { table master4; }` in `ldp`, `sr` or `rsvp`. That works too, see "Loops", but then filters
   with `source = RTS_OSPF` do not match these networks any more, and a VPN route without a path falls
-  back to the IGP route.
+  back to the IGP route. A route of another protocol which is hidden by a path is not exported to an IGP either.
 
 ### Preference, metric, equal cost paths
 
@@ -113,16 +113,21 @@ are one route with weights by their bandwidth.
 
 ### How next hops are resolved
 
-`rt_get_hostentry` gets a sibling with a list of places. Each place is an entry in the cache of its own
-table, as now, and points to the next one. Applying an entry uses the first of the chain which has a
-way.
+`rt_get_hostentry` has a sibling with a list of places. Each place is an entry in the cache of its own
+table and points to the next one. Applying an entry uses the first of the chain which has a
+way. The key of an entry in its cache has the address of the next one, so chains with the same end share it. The
+places of colors will be entries, too, in the cache of the registry instead of a table.
 
     colors, the highest first -> first table -> second table -> unreachable
 
 - A change in any table of the list walks through the dependent routes by the present code. A chain
   of one entry is what we have today and costs one branch for each use.
-- `mpls/fec.rs:420` resolves the same host again for the MPLS table and has to copy the chain.
-- Changing the list restarts the session, as another `igp table` does now (`bgp/src/reconf.rs:157`).
+- `mpls/fec.rs` resolves the same host again for the MPLS table by `rt_copy_hostentry`.
+- Changing the list restarts the session.
+- An address of our own ends the search: a later table may have a default route.
+- A route is no way to its own next hop, also when it gets back through pipes. For this, all tables of a chain count,
+  also those behind the one which is used now. Otherwise two hosts could begin to depend on each other in the
+  second table at the moment when both lose their ways in the first one.
 
 **Also considered:** a pipe from `master4` to `lsp4` with a low preference works without any change, but
 VPN routes would use it too, and it copies the IGP routes. An option `lsp table` beside `igp table`
@@ -135,9 +140,9 @@ says the same in more words.
 | A path hides the IGP route on which it depends, is withdrawn because of that, and so on (`announce.rs:373`) | Protocols follow the IGP by a channel of the mode `Any`, refuse sources for which `Rts::is_path` is true, and take the best of the routes exported to them, not the best of the table |
 | LDP follows a route of SR and SR one of LDP, and both stay when the IGP route is gone | The same rule. It also works when a pipe brings paths back, as pipes keep the source |
 | LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only |
-| `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` |
+| `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |
-| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor (`bgp/src/nexthop.rs:333`) | `gateway()` gives none for sources of paths, so our own address and label are sent |
+| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose next hop is reached with labels, so our own address and label are sent (RFC 8277 3.2.2) |
 
 ### Colors
 
@@ -487,6 +492,7 @@ pub const MAX_LABEL_STACK: usize = 16;
 // ProtoClassId and Rts: Ldp = 64, Rsvp = 65, Sr = 66, Srv6 = 67, Indirect = 68
 // Attributes of the core: EA_SEG6 = 64, EA_SEG6_LOCAL = 65
 impl Rts { pub fn is_path(self) -> bool }                 // Ldp, Rsvp, Sr
+impl ProtoClassId { pub fn makes_paths(self) -> bool }    // the same
 
 // Hooks of `trait Proto`, with empty defaults
 fn label_describe(&self, core: &Core, label: u32) -> Option<String> { None }
@@ -522,19 +528,38 @@ pub struct LabelTaken { pub by: Option<ProtoId> }
 ```rust
 // crates/core/src/hostcache.rs
 /// Where an address is looked for.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Via { pub colors: SmallVec<[Color; 1]>, pub tables: SmallVec<[TableId; 2]>, pub indirect: bool }
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Via {
+    pub tables: SmallVec<[TableId; 2]>,
+    pub colors: SmallVec<[Color; 1]>, pub indirect: bool,                   // later, by P1 and G1
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Color { pub value: u32, pub co: u8 }
+/// The same for next hops of both families: `of(address)`, and all `tables()`, which a protocol has to lock.
+pub struct Vias { pub ip4: Via, pub ip6: Via }
 impl Core {
-    pub fn rt_get_hostentry_via(&mut self, via: &Via, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry>;
+    /// `None` when there is no table.
+    pub fn rt_get_hostentry_via(&mut self, via: &Via, a: IpAddr, ll: IpAddr, dep: TableId) -> Option<Rc<HostEntry>>;
     /// The same way for routes of another table.
-    pub fn rt_copy_hostentry(&mut self, he: &Rc<HostEntry>, dep: TableId) -> Rc<HostEntry>;
+    pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry>;
     // rt_get_hostentry(tab, a, ll, dep) stays
 }
 impl HostEntry {
     /// The first entry of the chain which has a way, or the last one.
     pub fn resolved(&self) -> &HostEntry;
+    pub fn chain(&self) -> impl Iterator<Item = &HostEntry>;
+    pub fn via(&self) -> Via;
+}
+
+// crates/core/src/conf/igp.rs: the option `igp table`
+pub struct IgpTables { pub ip4: Vec<Rc<TableConfig>>, pub ip6: Vec<Rc<TableConfig>> }
+impl IgpTables {
+    pub fn parse(&mut self, p: &mut Parser<'_>, mismatch: &str) -> CfResult;
+    pub fn vias(&self) -> Vias;
+}
+impl Parser<'_> {
+    /// Warn when a protocol makes paths and none of these tables has them.
+    pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables);
 }
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
@@ -866,6 +891,8 @@ VRF (not supported at first).
 | `show srv6 locators`, `sids` | |
 | `show indirect` | egress routers, labels, users |
 
+`color <n>` of `show mpls path` comes with P1. Without `table` it takes the tables of routes which have this next hop.
+
 ```
 bird> show mpls path 192.0.2.9 table lsp4
 192.0.2.9: no path
@@ -977,8 +1004,9 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: rest, round, taking of a resting label; two protocols ask for one label; restart with old labels.
 
 **N2. Resolution through several tables.** 900 lines. Needs N0.
-- Files: `core/src/hostcache.rs`, new `core/src/paths.rs`, `mpls/fec.rs:420`; `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`;
-  `static/src/{config,lib}.rs`; one condition each in `preexport` of `ospf`, `rip` and `babel`.
+- Files: `core/src/hostcache.rs`, new `core/src/{conf/igp,mpls/path}.rs` and `core/src/paths.rs`, `mpls/fec.rs`;
+  `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`; `static/src/{config,lib}.rs`; one condition each in
+  `preexport` of `ospf`, `rip` and `babel`; `testkit/src/path.rs`, a protocol of paths for tests of those who use them.
 - Content: chains, `igp table A, B`, `show mpls path`, rules against loops, channel of path protocols, the
   warning for VPN families.
 - For users: VPN over static label routes in a table of their own, plain IP with fallback.
