@@ -652,7 +652,8 @@ struct Given {
     gw_mode: Option<GwMode>,
     gr_able: Option<bool>,
     llgr_able: Option<bool>,
-    llgr_aware: Option<bool>,
+    /// The long-lived restart is wanted by the channel itself.
+    llgr_aware: bool,
     llgr_time: Option<u32>,
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
@@ -711,7 +712,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if cf.is_template {
         return Ok(());
     }
-    let has_llgr = bgp_channels(cf).any(|(_, c)| c.given.llgr_aware == Some(true));
+    let has_llgr = bgp_channels(cf).any(|(_, c)| c.given.llgr_aware);
     let c = Rc::make_mut(cf.spec_mut::<Rc<BgpConfig>>());
     c.set_defaults(has_llgr);
     c.check(p)?;
@@ -976,7 +977,7 @@ impl BgpChannelConfig {
         });
         self.gr_able = *g.gr_able.get_or_insert(c.gr_mode == GrMode::Able);
         self.llgr_able = *g.llgr_able.get_or_insert(c.llgr_mode == GrMode::Able);
-        self.llgr_aware = c.llgr_mode.is_on() && (c.llgr_mode_is_set || g.llgr_aware == Some(true));
+        self.llgr_aware = c.llgr_mode.is_on() && (c.llgr_mode_is_set || g.llgr_aware);
         self.llgr_time = *g.llgr_time.get_or_insert(c.llgr_time);
         self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
         self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);

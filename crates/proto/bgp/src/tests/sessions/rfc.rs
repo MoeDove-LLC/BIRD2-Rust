@@ -248,6 +248,39 @@ fn wait_stale(net: &mut Net, expected: bool) {
         assert!(start.elapsed() < PATIENCE, "{:#?}", net.lab.log());
     }
 }
+/// Changes of the option need a new session, but only when they matter.
+#[test]
+fn changes_of_long_lived_restart() {
+    let (on, aware) = ("long lived graceful restart;", "long lived graceful restart aware;");
+    let off = "long lived graceful restart off;";
+    for (old, new, is_restart) in [
+        (("", ""), (aware, ""), true),
+        ((aware, ""), ("", ""), true),
+        (("", ""), ("", aware), true),
+        (("", aware), ("", ""), true),
+        (("", ""), (off, ""), false),
+        (("", ""), ("", off), false),
+        (("", aware), (aware, aware), false),
+        ((aware, ""), (aware, aware), false),
+        ((on, ""), (on, on), false),
+        ((on, ""), (on, off), true),
+    ] {
+        let mut net = Net::passive(old.0, old.1);
+        let _p = net.establish(&open_with(GR));
+        net.lab.log();
+        net.configure(&passive(new.0, new.1));
+        let log = net.lab.log().join("\n");
+        assert_eq!(log.contains("Restarting protocol b1"), is_restart, "{old:?} {new:?} {log}");
+    }
+    // One family becomes different from the others.
+    let two =
+        |opts: &str| passive(opts, aware).replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {");
+    let mut net = Net::new(&two(""));
+    let _p = net.establish(&open_with(GR));
+    net.configure(&two(aware));
+    net.wait_log("Restarting protocol b1");
+}
+
 /// Session with a restarted neighbor which has not announced its route again.
 fn without_end_of_rib(opts: &str, caps: &str) -> (Net, Peer, Vec<u8>) {
     let open = open_msg(65002, 1000, [2, 2, 2, 2], &format!("{CAPS} {caps}"));
