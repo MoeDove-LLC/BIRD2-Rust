@@ -11,6 +11,8 @@ mod convert;
 mod device;
 mod kernel;
 mod learn;
+mod mpls;
+mod show;
 
 pub use attrs::*;
 pub use device::DEVICE;

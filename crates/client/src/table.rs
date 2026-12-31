@@ -124,6 +124,7 @@ pub const COMMANDS: &[Command] = &[
     argument("timeformat us", ""),
     real("show mpls ranges", "[<MPLS domain> | <MPLS range>]", "Show MPLS ranges"),
     real("show mpls labels", "[<label>]", "Show MPLS labels, what they are for and where they lead").added(),
+    real("show mpls kernel", "", "Show what the kernel can do with MPLS labels, and which interfaces accept them").added(),
     group("show bfd", "...", "Show information about BFD protocol"),
     group("show bfd sessions", "...", "Show information about BFD sessions"),
     real("show bfd sessions", "[<name>] [address <ip|prefix>] [(interface|dev) \"<name>\"] [ipv4|ipv6] [direct|multihop] [all]", "Show information about BFD sessions"),

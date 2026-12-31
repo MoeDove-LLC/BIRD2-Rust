@@ -1160,3 +1160,53 @@ before = "With `router information`, the options in the header of the LSA were z
 now = "The E-bit is set outside of stub areas and NSSAs. With `traffic engineering`, the LSA also tells this capability."
 files = ["crates/proto/ospf/src/ls/own.rs"]
 tests = ["router_information", "stub_areas"]
+
+[["MPLS"]]
+title = "Labels after a restart"
+rfc = "RFC 4781 5, RFC 3478 3.2"
+before = "After a restart with `-R`, labels were given from the lowest one again, and label routes of the previous daemon were replaced or removed at the first scan. A neighbor could use a label which already led elsewhere. With `graceful restart` of protocol `kernel`, new label routes waited for the end of the recovery."
+now = "Label routes which the previous daemon has left in the kernel stay as they are until 60 s after the recovery, and nobody gets their labels before that, except who asks for that very label. New label routes are installed at once, also with `graceful restart` of protocol `kernel`. So labels of BGP and `l3vpn` are others than before the restart, and a range should have twice as many labels as are used. When it has no others, the old ones are used again, with a warning."
+files = ["crates/core/src/mpls/lease.rs", "crates/core/src/mpls/setup.rs", "crates/core/src/proto/recovery.rs", "crates/proto/kernel/src/mpls.rs", "crates/proto/kernel/src/kernel.rs"]
+tests = ["labels_from_before_a_restart", "restart_in_a_small_range", "random_restarts", "labelled_bgp", "l3vpn", "old_labels", "small_range"]
+
+[["MPLS"]]
+title = "Weights and MTU of label routes"
+rfc = ""
+before = "Weights of next hops and `krt_mtu` of label routes were ignored, so packets were divided equally."
+now = "Packets are divided by the weights. For the usual module of the kernel, next hops are repeated, at most 16 in sum, so 1 : 256 becomes 1 : 15. The module mpls-router-enhanced is recognized and gets the weights and the MTU of `krt_mtu`, which includes the labels."
+files = ["crates/proto/kernel/src/convert.rs", "crates/proto/kernel/src/mpls.rs", "crates/sys/src/netlink/route.rs"]
+tests = ["weights", "mtu", "mtu_of_packets", "wrong_version", "random_routes", "weights_as_repetitions", "label_routes"]
+
+[["MPLS"]]
+title = "Settings of the kernel for labels"
+rfc = "RFC 8402 8.1"
+before = "When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only."
+now = "Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels."
+option = "mpls setup"
+example = '''
+protocol kernel {
+        mpls {
+                table labels;
+                export filter { krt_mtu = 9000; accept; };      # MTU of label routes
+        };
+        mpls setup on;                          # change settings of the kernel, off by default
+}
+'''
+files = ["crates/proto/kernel/src/mpls.rs", "crates/proto/kernel/src/show.rs", "crates/proto/kernel/src/kernel.rs", "crates/core/src/mpls/setup.rs", "crates/sys/src/mpls.rs"]
+tests = ["settings", "late_module", "read_only_settings", "limit_of_labels", "second_protocol", "interfaces_which_accept_labels", "messages_about_interfaces", "kernel_without_mpls", "settings of the kernel for labels", "settings of the kernel for labels without labels"]
+
+[["MPLS"]]
+title = "Label routes which lead nowhere"
+rfc = ""
+before = "A label route with the destination `unreachable`, `blackhole` or `prohibit` was exported to protocol `kernel`, marked by `!` and counted as refused by the kernel, so every interface which came up caused a scan."
+now = "Protocol `kernel` rejects such routes, as the kernel drops packets with unknown labels anyway. They are not counted as exported, have no mark and cause no work."
+files = ["crates/proto/kernel/src/kernel.rs"]
+tests = ["routes_to_nowhere"]
+
+[["MPLS"]]
+title = "Label routes of other programs"
+rfc = ""
+before = "When another program had a route for a label which BIRD exported too, the kernel refused that of BIRD. But when this was changed or withdrawn later, the route of the other program was replaced or deleted, because the kernel does not look at the origin of label routes."
+now = "A label route of another program is never changed. The route of BIRD for the same label waits with the mark `!` and is tried again by every scan."
+files = ["crates/proto/kernel/src/kernel.rs", "crates/core/src/table/refused.rs"]
+tests = ["routes_of_others", "refused_changes", "changes_in_one_step"]

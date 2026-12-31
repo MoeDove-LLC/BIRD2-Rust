@@ -92,6 +92,8 @@ def main():
     if args.inside:
         return run_inside(args.names[0], discover(args.names)[args.names[0]], args)
 
+    # Some cases wait until labels of a previous daemon are gone, a minute after its restart.
+    os.environ.setdefault("LIMIT", "200")
     kernels = subprocess.run([KERNEL], check=True, stdout=subprocess.PIPE, text=True).stdout.split()
     if args.kernel:
         kernels = [k for k in kernels if k == args.kernel]

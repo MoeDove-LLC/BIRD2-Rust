@@ -9,12 +9,15 @@ use crate::attrs::{attr_text, ATTRS, EA_KRT_METRIC};
 use crate::convert::{from_kernel, to_kernel};
 use crate::device;
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
+use crate::mpls::{Labels, LABEL_TABLE};
+use crate::show::SHOW_MPLS_KERNEL;
 use bird_core::fib::FibWalk;
 use bird_core::krt::{Accepted, EventKinds, InstalledRoute, KernelNotice, KernelTable};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
+use bird_core::mpls::MplsNotice;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{DumpError, Event, Family, Route, RouteOp};
@@ -40,7 +43,9 @@ pub static KERNEL: ProtoClass = ProtoClass {
     init: |core, id, cf| {
         core.protos[id].wants = Wants::ROUTES | Wants::IFACES;
         core.protos[id].rejects_own = true;
-        Box::new(Kernel::new(core, id, cf))
+        let mut p = Kernel::new(core, id, cf);
+        p.init_labels(core);
+        Box::new(p)
     },
     rte: RteHooks {
         better: None,
@@ -51,7 +56,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
         route_info: None,
         attr_text: Some(attr_text),
     },
-    commands: &[],
+    commands: &[SHOW_MPLS_KERNEL],
     parse_global: None,
     with_copy: None,
 };
@@ -85,6 +90,8 @@ struct KernelConfig {
     /// Kernel metric of all routes, zero to use attribute `krt_metric`.
     metric: u32,
     rx_buffer: u32,
+    /// Change settings of the kernel for labels.
+    mpls_setup: bool,
     /// The previous protocol has left its routes in the kernel to the one with this configuration.
     has_inherited: Cell<bool>,
 }
@@ -99,6 +106,7 @@ impl Default for KernelConfig {
             table: libc::RT_TABLE_MAIN.into(),
             metric: 32,
             rx_buffer: 0,
+            mpls_setup: false,
             has_inherited: Cell::new(false),
         }
     }
@@ -115,6 +123,11 @@ impl KernelConfig {
 }
 
 fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
+    // A channel would begin in the same way.
+    if p.eat_kws(&["mpls", "setup"])? {
+        cf.spec_mut::<KernelConfig>().mpls_setup = p.bool()?;
+        return Ok(true);
+    }
     // The last channel is the main one.
     if let Some(ty) = channel_type(p)? {
         let ok = p.proto_item(cf)?;
@@ -179,6 +192,9 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     let (limit, number) = (cf.spec::<KernelConfig>().merge_paths, cf.spec::<KernelConfig>().table_number());
     let ty = cf.net_type;
+    if cf.spec::<KernelConfig>().mpls_setup && ty != Some(NetType::Mpls) {
+        return p.err("Option 'mpls setup' needs an MPLS channel");
+    }
     let Some(ch) = cf.channels.iter_mut().find(|c| Some(c.net_type) == ty) else {
         return p.err("Channel not specified");
     };
@@ -275,6 +291,8 @@ struct Kernel {
     /// routes to it, as the kernel removes them a moment later.
     down_scans: u8,
     alien_limit: RateLimit,
+    /// For label routes only
+    labels: Option<Labels>,
     /// The message about routes with another metric was logged.
     has_seen_others: bool,
 }
@@ -308,6 +326,12 @@ fn running(core: &Core) -> Vec<(ProtoId, KernelTable)> {
     core.proto_order.iter().filter_map(table).collect()
 }
 
+/// The protocol which installs label routes, by its name
+pub(crate) fn labels(core: &Core) -> Option<(&str, &Labels)> {
+    let of = |p: &ProtoSlot| core.proto_ref::<Kernel>(p.id).filter(|k| k.table.is_some())?.labels.as_ref();
+    core.protos_iter().find_map(|p| Some((&*p.name, of(p)?)))
+}
+
 /// `krt_scan`
 fn scan_timer(core: &mut Core, pid: ProtoId) {
     if device::force_scan(core) {
@@ -329,7 +353,7 @@ fn scan(core: &mut Core, pid: ProtoId) {
     let Some((first, _)) = group.first() else { return };
     trace!(core, *first, D_EVENTS, "Scanning routing table");
     for (p, _) in &group {
-        core.with_proto::<Kernel, _>(*p, |p, _| p.scan_start());
+        core.with_proto::<Kernel, _>(*p, |p, core| p.scan_start(core));
     }
     let result = core.krt_dump_routes(None, |core, routes| {
         for route in routes {
@@ -386,6 +410,7 @@ impl Kernel {
             has_unusable: false,
             down_scans: 0,
             alien_limit: RateLimit::log_default(),
+            labels: None,
             has_seen_others: false,
         }
     }
@@ -470,7 +495,8 @@ impl Kernel {
             0 => r.attrs.eattrs.get_int(EA_KRT_METRIC, 0),
             m => m,
         };
-        to_kernel(n, self.table?.1, metric, &r.attrs)
+        let abilities = self.labels.as_ref().map_or_else(Default::default, Labels::kernel);
+        to_kernel(n, self.table?.1, metric, &r.attrs, abilities)
     }
     /// Metric which the route to a network has in the kernel.
     fn installed_metric(&self, n: &NetAddr) -> u32 {
@@ -483,25 +509,30 @@ impl Kernel {
     /// Change what is installed for a network (`krt_replace_rte`).
     fn install(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, old: bool) {
         let Some((family, table)) = self.table else { return };
+        let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
+        let has_room = self.labels.as_mut().is_none_or(|l| l.has_room(core, n));
         let old_metric = self.installed_metric(n);
-        let route = new.and_then(|r| self.encode(n, r));
+        let route = new.filter(|_| has_room).and_then(|r| self.encode(n, r));
         let replace = old && route.as_ref().is_some_and(|r| may_replace(family, r, old_metric));
-        if old && !replace {
+        if old && !replace && has_room {
             let old = Route { priority: old_metric, ..Route::new(n.clone(), table) };
             // It may be missing. The kernel removes routes of an interface
             // which went down, for example.
             core.krt_request_later(old.delete_request(), None, true);
             self.metrics.remove(n);
         }
-        let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
         let Some(new) = new else { return core.rt_set_refused(from, n, self.id, false) };
-        let Some(route) = route else {
+        let Some(mut route) = route else {
             // The result of a previous request must not come later.
             core.krt_flush();
-            core.rt_set_refused(from, n, self.id, true);
+            core.rt_set_refused(from, n, self.id, !is_unknown_label(n, new));
             return self.sync.borrow_mut().clear(new.id);
         };
-        self.request_install(core, n, new.id, &route, if replace { RouteOp::Replace } else { RouteOp::Add });
+        let mut op = if replace { RouteOp::Replace } else { RouteOp::Add };
+        if let Some(l) = &mut self.labels {
+            op = l.prepare(core, &mut route, op, |k| to_kernel(n, table, 0, &new.attrs, k));
+        }
+        self.request_install(core, n, new.id, &route, op);
     }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
         let Some(channel) = self.main else { return };
@@ -513,6 +544,23 @@ impl Kernel {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());
         }
+    }
+    /// May the old route of a network be replaced and deleted? A label may have a route of another
+    /// program instead, and the kernel does not look at the origin of label routes then.
+    fn is_ours(&self, core: &mut Core, n: &NetAddr, old: &Rte) -> bool {
+        let is_accepted = || self.sync.borrow().test(old.id);
+        if self.labels.is_none() || is_accepted() {
+            return true;
+        }
+        // The answer to the last request
+        core.krt_flush();
+        let from = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
+        // After a refusal, the kernel has the version before, if any.
+        if is_accepted() || core.rt_is_refused(from, n) {
+            return true;
+        }
+        self.scan_soon(core);
+        false
     }
     /// The new version of a route is the same for the kernel, which has the old one. This is
     /// usual when only the metric of an internal protocol has changed, or an attribute of BGP.
@@ -556,16 +604,15 @@ impl Kernel {
             self.install(core, &n, None, true);
         }
     }
-    /// The same for routes of the previous protocol, which only the kernel knows.
-    fn flush_inherited(&mut self, core: &mut Core) {
-        let Some(table) = self.table else { return };
-        let mut found = vec![];
+    /// The same for routes of the previous protocol, which only the kernel knows, and for label
+    /// routes, see [`Kernel::is_ours`].
+    fn flush_found(&mut self, core: &mut Core) {
+        let Some(table) = self.table.filter(|_| self.can_scan()) else { return };
         for _ in 0..MAX_FAILURES {
-            found.clear();
             let result = core.krt_dump_routes(Some(table), |core, routes| {
                 for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
                     match self.accept(core, r) {
-                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => found.push(r.into_owned()),
+                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => self.remove(core, &r),
                         _ => {}
                     }
                 }
@@ -574,7 +621,6 @@ impl Kernel {
                 break;
             }
         }
-        found.iter().for_each(|r| self.remove(core, r));
     }
     /// Should routes be removed from the kernel at shutdown? When the configuration has changed,
     /// they are left to a successor. Otherwise, they may stay when the daemon exits, but not when
@@ -603,11 +649,19 @@ impl Kernel {
 
     // Scanning
 
+    /// Without its module, the kernel has no label routes and would list the tables of all other
+    /// families instead.
+    fn can_scan(&self) -> bool {
+        self.labels.as_ref().is_none_or(|l| l.kernel().present)
+    }
     /// Scan a single table.
     fn scan(&mut self, core: &mut Core) {
         let Some(table) = self.table else { return };
         trace!(core, self.id, D_EVENTS, "Scanning routing table");
-        self.scan_start();
+        self.scan_start(core);
+        if !self.can_scan() {
+            return self.scan_end(core, &Ok(()));
+        }
         let result = core.krt_dump_routes(Some(table), |core, routes| {
             self.prefetch(core, routes);
             for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
@@ -625,8 +679,11 @@ impl Kernel {
         }
         self.aliens.prefetch(nets(false));
     }
-    fn scan_start(&mut self) {
+    fn scan_start(&mut self, core: &mut Core) {
         self.scan_started = Btime::now_mono();
+        if let Some(l) = &mut self.labels {
+            l.check(core);
+        }
         self.seen.reset();
         self.duplicates.clear();
         self.aliens.start_scan();
@@ -665,7 +722,12 @@ impl Kernel {
         if !self.ready {
             return self.trace(core, &r.net, "ignored");
         }
-        let Some(new) = self.exported(core, &r.net) else { return self.remove(core, r) };
+        let Some(new) = self.exported(core, &r.net) else {
+            if self.labels.as_mut().is_some_and(|l| l.must_keep(core, r)) {
+                return self.trace(core, &r.net, "kept for neighbors with old labels");
+            }
+            return self.remove(core, r);
+        };
         // Only the network is different when the attributes are the same as before.
         let is_same = |(a, _): &(Rc<Rta>, Option<Route>)| Rc::ptr_eq(a, &new.attrs) || **a == *new.attrs;
         if !self.last_expected.as_ref().is_some_and(is_same) {
@@ -757,6 +819,7 @@ impl Kernel {
         if result.is_ok() {
             self.is_compared = self.ready;
             self.disturbed.clear();
+            self.labels.iter_mut().for_each(|l| l.old_are_removed(core));
         }
         self.remove_duplicates(core);
         self.prune(core);
@@ -1014,17 +1077,49 @@ impl Kernel {
         }
     }
 
+    fn kernel_table(&self) -> Option<KernelTable> {
+        let family = match self.cf.net_type? {
+            NetType::Ip4 => Family::Ip4,
+            NetType::Ip6 | NetType::Ip6Sadr => Family::Ip6,
+            NetType::Mpls => Family::Mpls,
+            _ => return None,
+        };
+        Some((family, self.config().table_number()))
+    }
+    /// Before any protocol starts, others have to know what the kernel can do with labels, and
+    /// nobody may take those which the previous daemon has left.
+    fn init_labels(&mut self, core: &mut Core) {
+        // An instance which is at work goes on until this one can replace it.
+        if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) && core.mpls_kernel().is_none() {
+            let l = self.serve_labels(core);
+            if core.mpls_recovers() && core.krt_open() {
+                l.find_old(core);
+            }
+        }
+    }
+    fn serve_labels(&mut self, core: &mut Core) -> &mut Labels {
+        let (id, has_setup) = (self.id, self.config().mpls_setup);
+        let hook = move |core: &mut Core, n: &MplsNotice| match n {
+            MplsNotice::Iface(i) => {
+                core.with_proto::<Kernel, _>(id, |p, core| p.check_label_iface(core, i));
+            }
+            MplsNotice::Relabelled => scan(core, id),
+        };
+        let l = self.labels.get_or_insert_with(|| Labels::new(id, has_setup));
+        l.serve(core, Rc::new(hook));
+        l
+    }
+    fn check_label_iface(&mut self, core: &mut Core, i: &Iface) {
+        if let Some(l) = self.labels.as_mut().filter(|_| self.table.is_some()) {
+            l.check_iface(core, i);
+        }
+    }
+
     /// Take over the kernel table and begin work, unless another instance has
     /// it (`krt_sys_start`).
     fn attach(&mut self, core: &mut Core) -> bool {
-        let family = match core.protos[self.id].net_type {
-            Some(NetType::Ip4) => Family::Ip4,
-            Some(NetType::Ip6 | NetType::Ip6Sadr) => Family::Ip6,
-            Some(NetType::Mpls) => Family::Mpls,
-            _ => return false,
-        };
-        let number = self.config().table_number();
-        let table = (family, number);
+        let Some(table) = self.kernel_table() else { return false };
+        let number = table.1;
         if let Some(other) = core.krt_watcher_of(table) {
             let name = |p: ProtoId| core.protos[p].name.clone();
             log_err!("{}: Kernel table {number} already registered by {}", name(self.id), name(other));
@@ -1035,6 +1130,9 @@ impl Kernel {
         }
         self.table = Some(table);
         self.has_inherited = self.config().has_inherited.take();
+        if table == LABEL_TABLE {
+            self.serve_labels(core).check(core);
+        }
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
@@ -1052,13 +1150,20 @@ impl Kernel {
         self.timer = Some(timer);
         let check = proto_hook(id, |p: &mut Kernel, core| p.check_lost_addrs(core));
         self.lost_timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), check));
-        if core.protos[id].gr_recovery && self.config().graceful_restart {
+        // New labels have routes at once, as they are announced during the recovery.
+        if core.protos[id].gr_recovery && self.config().graceful_restart && table.0 != Family::Mpls {
             if let Some(ch) = self.main {
                 core.channels[ch].gr_wait = true;
             }
         }
         true
     }
+}
+
+/// Packets with an unknown label are dropped. That is the same as a route for this label which leads
+/// nowhere, and the kernel refuses such a route.
+fn is_unknown_label(n: &NetAddr, r: &Rte) -> bool {
+    matches!(n, NetAddr::Mpls { .. }) && r.attrs.dest != Rtd::Unicast
 }
 
 /// Can a new route be installed by one request instead of the old one?
@@ -1133,14 +1238,18 @@ impl Proto for Kernel {
         }
         self.lost_addrs.clear();
         // Nothing was installed before the first scan.
-        if (self.initialized || self.has_inherited) && self.flush_at_shutdown(core) {
-            if self.initialized {
+        let has_routes = self.initialized || self.has_inherited;
+        let is_end = (has_routes || self.labels.is_some()) && self.flush_at_shutdown(core);
+        if has_routes && is_end {
+            if self.initialized && self.labels.is_none() {
                 self.flush(core);
             } else {
-                self.flush_inherited(core);
+                self.flush_found(core);
             }
         }
         core.krt_unwatch(self.id);
+        core.mpls_serve_no_more(self.id);
+        let labels = self.labels.take().filter(|_| is_end && self.table.is_some());
         if let Some(table) = self.table.take() {
             core.krt_unwatch_routes(table);
             core.defer(start_waiting);
@@ -1149,6 +1258,9 @@ impl Proto for Kernel {
         (self.has_inherited, self.is_compared) = (false, false);
         self.disturbed.clear();
         core.krt_flush();
+        if let Some(l) = labels {
+            l.restore_settings(core);
+        }
         if let Some(ch) = self.main {
             core.rt_forget_refused(core.channels[ch].table, self.id);
         }
@@ -1178,6 +1290,7 @@ impl Proto for Kernel {
         }
         self.cf = new.clone();
         self.has_inherited |= n.has_inherited.take();
+        self.labels.iter_mut().for_each(|l| l.configure(core, n.mpls_setup));
         // The preference may be different.
         self.last_aliens = LastAliens::default();
         if o.scan_time != n.scan_time {
@@ -1207,8 +1320,8 @@ impl Proto for Kernel {
     }
 
     /// `krt_preexport`
-    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
-        if r.src.proto == self.id || r.attrs.dest == Rtd::None {
+    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        if r.src.proto == self.id || r.attrs.dest == Rtd::None || is_unknown_label(n, r) {
             PreExport::Reject
         } else {
             PreExport::Process
@@ -1235,12 +1348,17 @@ impl Proto for Kernel {
             self.tried.clear(r.id);
         }
         if self.initialized {
-            self.install(core, n, new, old.is_some());
+            let has_old = old.is_some_and(|r| self.is_ours(core, n, r));
+            self.install(core, n, new, has_old);
         }
     }
     /// `krt_if_notify`. The kernel removes routes to an interface which went down,
     /// often without a notification.
-    fn if_notify(&mut self, core: &mut Core, change: IfChange, _: &Rc<Iface>) {
+    fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
+        if change.contains(IfChange::UP) {
+            // It may be a new one with the usual settings.
+            self.check_label_iface(core, i);
+        }
         if change.contains(IfChange::DOWN) && self.learns() {
             self.down_scans = DOWN_SCANS;
             self.scan_now(core);

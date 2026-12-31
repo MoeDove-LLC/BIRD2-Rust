@@ -162,7 +162,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 限制
 
 - 只支持 Linux。
-- TCP-AO 和内核里的 MPLS 路由已经实现，但开发用的内核没有这两项功能，所以只测到系统调用为止。
+- TCP-AO 已经实现，但开发用的内核没有这项功能，所以只测到系统调用为止。MPLS 路由已在 Linux 6.12 和 6.18 上用真实报文测过。
 - 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
 
 ## 许可证

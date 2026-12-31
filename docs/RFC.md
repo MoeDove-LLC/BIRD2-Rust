@@ -15,6 +15,33 @@ Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
 - **Stacks of 16 labels** (RFC 3031 3.9, no limit of depth)
   - Before: At most 8 labels in configuration, filters, received routes and next hops.
   - Now: At most 16, as repair paths, policies and services together need more than 8.
+- **Labels after a restart** (RFC 4781 5, RFC 3478 3.2)
+  - Before: After a restart with `-R`, labels were given from the lowest one again, and label routes of the previous daemon were replaced or removed at the first scan. A neighbor could use a label which already led elsewhere. With `graceful restart` of protocol `kernel`, new label routes waited for the end of the recovery.
+  - Now: Label routes which the previous daemon has left in the kernel stay as they are until 60 s after the recovery, and nobody gets their labels before that, except who asks for that very label. New label routes are installed at once, also with `graceful restart` of protocol `kernel`. So labels of BGP and `l3vpn` are others than before the restart, and a range should have twice as many labels as are used. When it has no others, the old ones are used again, with a warning.
+- **Weights and MTU of label routes**
+  - Before: Weights of next hops and `krt_mtu` of label routes were ignored, so packets were divided equally.
+  - Now: Packets are divided by the weights. For the usual module of the kernel, next hops are repeated, at most 16 in sum, so 1 : 256 becomes 1 : 15. The module mpls-router-enhanced is recognized and gets the weights and the MTU of `krt_mtu`, which includes the labels.
+- **Settings of the kernel for labels** (RFC 8402 8.1)
+  - Before: When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only.
+  - Now: Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
+  - Old behaviour: mpls setup
+
+```bird
+protocol kernel {
+        mpls {
+                table labels;
+                export filter { krt_mtu = 9000; accept; };      # MTU of label routes
+        };
+        mpls setup on;                          # change settings of the kernel, off by default
+}
+```
+
+- **Label routes which lead nowhere**
+  - Before: A label route with the destination `unreachable`, `blackhole` or `prohibit` was exported to protocol `kernel`, marked by `!` and counted as refused by the kernel, so every interface which came up caused a scan.
+  - Now: Protocol `kernel` rejects such routes, as the kernel drops packets with unknown labels anyway. They are not counted as exported, have no mark and cause no work.
+- **Label routes of other programs**
+  - Before: When another program had a route for a label which BIRD exported too, the kernel refused that of BIRD. But when this was changed or withdrawn later, the route of the other program was replaced or deleted, because the kernel does not look at the origin of label routes.
+  - Now: A label route of another program is never changed. The route of BIRD for the same label waits with the mark `!` and is tried again by every scan.
 
 ## Protocol rip
 

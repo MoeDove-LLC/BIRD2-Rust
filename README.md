@@ -180,8 +180,8 @@ of the original. The others are:
 ## Limits
 
 - Other systems than Linux are not supported.
-- TCP-AO and MPLS routes in the kernel are implemented, but could be tested only up to
-  the system calls, as the kernel used for the development does not have them.
+- TCP-AO is implemented, but could be tested only up to the system calls, as the kernel used for
+  the development does not have it. MPLS routes are tested with packets in Linux 6.12 and 6.18.
 - Not included, as in the original: IS-IS, LDP, segment routing, BGP-LS, BGPsec.
 
 ## Licence

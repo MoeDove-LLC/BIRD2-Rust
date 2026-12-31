@@ -131,6 +131,7 @@ pub struct Core {
     pub mpls_domains: Arena<mpls::MplsDomain>,
     /// MPLS domains in the order of configuration.
     pub(crate) mpls_order: Vec<mpls::DomainId>,
+    pub(crate) mpls_setup: mpls::MplsSetup,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
     linkstate: linkstate::LinkState,

@@ -245,7 +245,8 @@ impl Route {
         let single = (self.nexthops.len() == 1).then(|| &self.nexthops[0]);
         let onlink = !mpls && single.is_some_and(|n| n.onlink);
         let mut r = self.start_request(libc::RTM_NEWROUTE, flags, self.scope, self.ty, onlink, self.priority);
-        // MPLS code of the kernel refuses all other attributes.
+        // MPLS code of the kernel refuses these attributes. Metrics and weights are left out by
+        // whoever makes the route, as it depends on the module.
         if !mpls {
             if let Some(a) = self.prefsrc {
                 r.attr_ip(libc::RTA_PREFSRC, a);
@@ -253,9 +254,9 @@ impl Route {
             if self.realm != 0 {
                 r.attr_u32(libc::RTA_FLOW, self.realm);
             }
-            if !self.metrics.is_empty() {
-                r.nest(libc::RTA_METRICS, |r| self.put_metrics(r));
-            }
+        }
+        if !self.metrics.is_empty() {
+            r.nest(libc::RTA_METRICS, |r| self.put_metrics(r));
         }
         self.put_nexthops(&mut r, self.realm);
         r
@@ -432,12 +433,11 @@ impl Route {
         }
         if family == Some(Family::Mpls) {
             self.prefsrc = None;
-            self.metrics.clear();
             self.nexthops.iter_mut().for_each(|n| n.onlink = false);
         }
         self.priority = self.reported_priority();
-        if self.nexthops.len() == 1 || family == Some(Family::Mpls) {
-            self.nexthops.iter_mut().for_each(|n| n.weight = 0);
+        if let [n] = &mut self.nexthops[..] {
+            n.weight = 0;
         }
         // Limits from ip_metrics_convert(). Zeros are not reported at all.
         self.metrics.retain_mut(|(id, v)| {
@@ -654,11 +654,9 @@ impl RouteNexthop {
     /// Item of `RTA_MULTIPATH` (`nl_add_multipath`).
     fn put_multipath(&self, r: &mut Request, family: Family, realm: u32) {
         let mut h = [0; NEXTHOP_HEADER];
-        // Flags and weights are refused for MPLS routes.
-        if family != Family::Mpls {
-            h[2] = if self.onlink { RTNH_F_ONLINK } else { 0 };
-            h[3] = self.weight;
-        }
+        // Flags are refused for MPLS routes.
+        h[2] = if self.onlink && family != Family::Mpls { RTNH_F_ONLINK } else { 0 };
+        h[3] = self.weight;
         h[4..8].copy_from_slice(&self.ifindex.to_ne_bytes());
         r.counted(&h, |r| {
             self.put(r, family);
@@ -801,7 +799,6 @@ mod tests {
     fn mpls_requests() {
         let mut r = Route::new(NetAddr::Mpls { label: 100 }, 254);
         r.priority = 32;
-        r.metrics = vec![(RTAX_MTU, Metric::Num(1400))].into();
         r.nexthops = vec![RouteNexthop { labels: vec![200], onlink: true, ..hop("10.0.0.1", 3) }].into();
         // Scope, type and flags as required by the kernel, no metric.
         let text = hex(&mut r.install_request(RouteOp::Replace));
@@ -822,6 +819,12 @@ mod tests {
             text,
             "24000000190005000100000000000000 1c140000fe0c000100000000 0800010000064100".replace(' ', "")
         );
+        // What only mpls-router-enhanced knows
+        r.metrics = vec![(RTAX_MTU, Metric::Num(1400))].into();
+        r.nexthops.push(RouteNexthop { weight: 3, onlink: true, ..hop("10.0.1.1", 4) });
+        let got = parse(&mut r.install_request(RouteOp::Add)).unwrap().unwrap();
+        assert!(got.same_dest(&r.clone().as_reported()) && got.same_attrs(&r.as_reported()));
+        assert_eq!((got.nexthops[1].weight, &got.metrics[..]), (3, &[(RTAX_MTU, Metric::Num(1400))][..]));
     }
 
     /// The deepest stack gets to the kernel and back.

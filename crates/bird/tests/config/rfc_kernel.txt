@@ -1,0 +1,20 @@
+== settings of the kernel for labels
+mpls domain d; mpls table labels;
+protocol kernel { mpls { table labels; export all; }; mpls setup; }
+protocol kernel k2 { mpls setup off; ipv4 { export all; }; }
+template kernel t { mpls setup on; }
+<< t.conf:2:55 Multiple mpls channels
+>>
+== settings of the kernel for labels: wrong value
+mpls domain d; mpls table labels;
+protocol kernel { mpls { table labels; export all; }; mpls setup maybe; }
+<< t.conf:2:55 Multiple mpls channels
+>> t.conf:2:66 syntax error, unknown symbol maybe, expecting ';'
+== settings of the kernel for labels without labels
+protocol kernel { mpls setup on; ipv4 { export all; }; }
+<< t.conf:1:19: No MPLS domain defined
+<< t.conf:1:24 syntax error, unexpected CF_SYM_UNDEFINED, expecting ';' or '{'
+>> t.conf:1:56 Option 'mpls setup' needs an MPLS channel
+== a name of the user as before
+mpls domain setup; mpls table labels;
+protocol kernel { mpls { domain setup; table labels; export all; }; }

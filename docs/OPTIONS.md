@@ -63,6 +63,65 @@ protocol bgp clients {
 
 ## MPLS
 
+```bird
+protocol kernel {
+        mpls {
+                table labels;
+                export filter { krt_mtu = 9000; accept; };      # MTU of label routes, see below
+        };
+        mpls setup on;                          # change settings of the kernel, off by default
+}
+```
+
+**Settings of the kernel.** Linux accepts no labels before it is told to. Protocol `kernel` with a channel
+`mpls` logs each missing setting once, with the command:
+
+    kernel2: Kernel has no MPLS, run: modprobe mpls_router
+    kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
+    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
+
+It looks again at every scan (`scan time`) and after `reload kernel2`, and installs waiting routes then. With
+`mpls setup on;` it changes settings itself, but does not load the module:
+
+- `platform_labels` is raised to the end of each range of labels in use, and above labels of static
+  routes.
+- `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
+  one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
+  Never do it for interfaces of customers, who could send packets to any VPN then.
+- Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
+  graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
+  off, as packets would be lost. The limit stays when other programs have label routes above the old one.
+
+**Weights and MTU.** With the usual module `mpls_router`, next hops of a label route are repeated to respect
+their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module
+[mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced) has weights and an MTU for label
+routes. It is recognized by its version, gets weights as they are, and the MTU from the attribute
+`krt_mtu`, which the usual module does not know. Labels are a part of this MTU. The kernel chooses the next hop by labels and
+addresses, by ports only with `multipath_hash_policy` of the enhanced module.
+
+**Other programs.** A label route of another program is never changed. Ours for the same label waits with the mark
+`!` in `show route` and is tried again by every scan.
+
+**Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
+until 60 s after the recovery, and other labels are given to routes (RFC 4781 5). A range should have twice as
+many labels as are used. `graceful restart` of protocol `kernel` does not delay label routes.
+
+`show mpls kernel` shows what the kernel can do, and the interfaces from which it accepts labels, with
+the protocols which want that. `---` means that nobody does. The reply code is 1039.
+
+```
+bird> show mpls kernel
+Protocol:        kernel2
+Module:          mpls_router
+Labels:          below 10000
+Weights:         by repeated next hops, 16 at most
+MTU of routes:   no
+Settings by:     BIRD
+Interface        Labels     Used by
+lo               accepted   ---
+eth0             accepted   ldp1
+```
+
 `show mpls labels [<label>]` shows labels in use: their protocol, what they are for, and the next
 hops of their routes in the MPLS table. `no route` means that packets with the label are dropped,
 `not in the kernel` that a protocol `kernel` could not install the route. Asked for a label which

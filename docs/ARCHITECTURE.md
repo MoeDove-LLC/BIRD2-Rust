@@ -212,6 +212,8 @@ notifications.
   them. Those about routes go only to the protocol of their table.
 - Several notifications are received by one call. When one of them has consequences, the
   others wait until these are handled.
+- What the kernel can do with labels depends on its module and its settings. Protocol `kernel` finds that out before
+  any protocol starts (`core::mpls::setup`), and makes just such label routes.
 
 ## Configuration
 

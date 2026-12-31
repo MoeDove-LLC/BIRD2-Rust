@@ -1,8 +1,10 @@
 """Routers which forward labelled packets, and counting of packets on their links."""
 
+import errno
 import select
 import socket
 import struct
+import threading
 import time
 from collections import Counter
 
@@ -11,6 +13,8 @@ from scenarios._raw import inside
 
 ETH_ALL, ETH_IP, ETH_IP6, ETH_MPLS = 0x0003, 0x0800, 0x86DD, 0x8847
 PORT = 5000
+# Above the limit for others. Python has no name for it.
+SO_RCVBUFFORCE = 33
 
 
 def router(lab, name, *addresses):
@@ -60,7 +64,7 @@ class Capture:
         for node, iface in places:
             with inside(node):
                 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_ALL))
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+                s.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 22)
                 s.bind((iface, ETH_ALL))
             self.socks[s] = (node.name, iface)
         self.counts = Counter()
@@ -69,7 +73,12 @@ class Capture:
         """Counts by `(node, interface, labels)` of everything since the last call."""
         while ready := select.select(list(self.socks), [], [], 0)[0]:
             for s in ready:
-                data, (_, protocol, kind, *_) = s.recvfrom(65535)
+                try:
+                    data, (_, protocol, kind, *_) = s.recvfrom(65535)
+                except OSError as e:
+                    if e.errno != errno.ENETDOWN:
+                        raise
+                    continue  # said once when an interface goes down
                 if kind == socket.PACKET_OUTGOING or protocol not in (ETH_IP, ETH_IP6, ETH_MPLS):
                     continue
                 labels, packet = labels_of(data[14:]) if protocol == ETH_MPLS else ((), data[14:])
@@ -79,15 +88,17 @@ class Capture:
         return dict(counts)
 
 
-def send(a, b, source, target, count, patience=2):
-    """Send numbered datagrams from one node to another. Returns numbers of those which came."""
+def send(a, b, source, target, count, patience=2, vrf=None):
+    """Send numbered datagrams from one node to another, perhaps in a VRF. Returns numbers of those which came."""
     family = socket.AF_INET6 if ":" in target else socket.AF_INET
     with inside(b):
         receiver = socket.socket(family, socket.SOCK_DGRAM)
         receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+        bind_to_vrf(receiver, vrf)
         receiver.bind((target, PORT))
     with inside(a):
         sender = socket.socket(family, socket.SOCK_DGRAM)
+        bind_to_vrf(sender, vrf)
     came = []
     with sender, receiver:
         sender.bind((source, 0))
@@ -103,12 +114,96 @@ def send(a, b, source, target, count, patience=2):
     return came
 
 
+def bind_to_vrf(sock, vrf):
+    if vrf:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, vrf.encode())
+
+
 def label_routes(node):
-    """Label routes in the kernel by their labels, with the rest of the line of `ip`."""
-    lines = node.ip("-f", "mpls", "route", "show").splitlines()
+    """Label routes in the kernel by their labels, with the rest of the line of `ip` and next hops of others."""
+    lines = node.ip("-f", "mpls", "route", "show").replace("\n\t", " ").splitlines()
     return {int(label): rest.strip() for label, _, rest in (line.partition(" ") for line in lines)}
 
 
 def refused(node):
     """Messages about requests which the kernel has refused."""
     return [line for line in node.log().splitlines() if "Netlink" in line or "<ERR>" in line]
+
+
+def send_flows(node, sources, targets):
+    """Send one datagram from each source to each target. The kernel divides label switched packets by
+    addresses, not by ports."""
+    with inside(node):
+        for source in sources:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.bind((source, 0))
+                for target in targets:
+                    s.sendto(b"flow", (target, PORT))
+            # Queues of interfaces are not a part of the test.
+            time.sleep(0.002)
+
+
+class Changes:
+    """Changes of label routes which the kernel tells everybody."""
+
+    def __init__(self, node):
+        with open(node.path("changes"), "w") as f:
+            node.popen("ip", "-f", "mpls", "monitor", "route", stdout=f)
+        # The monitor has another position in the file.
+        self.file = open(node.path("changes"))
+        time.sleep(0.3)
+
+    def read(self):
+        """Lines since the last call, each with all next hops."""
+        return self.file.read().replace("\n\t", " ").splitlines()
+
+
+class Stream(threading.Thread):
+    """Datagrams of some flows all the time, to see whether any of them gets lost."""
+
+    def __init__(self, *flows):
+        """A flow is `(from, to, source, target, vrf)`, nodes and addresses."""
+        super().__init__(daemon=True)
+        self.is_running, self.sent, self.pairs, self.errors = True, 0, [], Counter()
+        self.came = [set() for _ in flows]
+        for a, b, source, target, vrf in flows:
+            pair = []
+            for node, address in ((a, (source, 0)), (b, (target, PORT))):
+                with inside(node):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                bind_to_vrf(s, vrf)
+                s.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 22)
+                s.bind(address)
+                pair.append(s)
+            self.pairs.append((*pair, target))
+        self.start()
+
+    def run(self):
+        while self.is_running:
+            for i, (sender, _, target) in enumerate(self.pairs):
+                try:
+                    sender.sendto(struct.pack("!II", i, self.sent), (target, PORT))
+                except OSError as e:
+                    self.errors[f"flow {i}: {e}"] += 1  # and the datagram is lost
+            self.sent += 1
+            self.receive()
+            time.sleep(0.004)
+
+    def receive(self):
+        for i, (_, receiver, _) in enumerate(self.pairs):
+            while select.select([receiver], [], [], 0)[0]:
+                flow, number = struct.unpack("!II", receiver.recv(100))
+                # Another VRF may have the same addresses.
+                if flow == i:
+                    self.came[i].add(number)
+
+    def stop(self):
+        """All datagrams must have come. Returns their number."""
+        self.is_running = False
+        self.join()
+        time.sleep(0.2)
+        self.receive()
+        lost = [sorted(set(range(self.sent)) - came) for came in self.came]
+        text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if x)
+        check(not text, f"lost of {self.sent}: {text} {dict(self.errors)}")
+        return self.sent * len(self.pairs)

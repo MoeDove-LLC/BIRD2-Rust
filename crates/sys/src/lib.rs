@@ -3,6 +3,7 @@
 
 #[cfg(feature = "mimalloc")]
 pub mod alloc;
+pub mod mpls;
 pub mod netlink;
 pub mod poll;
 pub mod proc;

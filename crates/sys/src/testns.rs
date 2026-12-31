@@ -4,6 +4,12 @@ use std::io::Write;
 use std::process::{Command, Output};
 
 const INSIDE: &str = "BIRD_TEST_IN_NETNS";
+/// Options of the program `unshare`. In a test kernel, where the user is root and nobody else is
+/// there, it is `-nm`: the root of a new user namespace has no access to files of the user.
+const OPTIONS: &str = "BIRD_TEST_UNSHARE";
+fn options() -> String {
+    std::env::var(OPTIONS).unwrap_or("-Urn".into())
+}
 
 /// Define tests running inside a new network namespace, where they are root and
 /// may change anything. Each is executed in a separate process. They are
@@ -36,7 +42,7 @@ pub fn run(module: &str, name: &str, test: impl FnOnce()) {
     };
     let exe = std::env::current_exe().expect("path of the test program");
     let out = Command::new("unshare")
-        .arg("-Urn")
+        .arg(options())
         .arg(exe)
         .args(["--exact", &path, "--nocapture"])
         .env(INSIDE, "1")
@@ -47,7 +53,7 @@ pub fn run(module: &str, name: &str, test: impl FnOnce()) {
 }
 
 fn available() -> Result<(), String> {
-    match Command::new("unshare").args(["-Urn", "ip", "link", "set", "lo", "up"]).output() {
+    match Command::new("unshare").args([&options(), "ip", "link", "set", "lo", "up"]).output() {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(text(&o).trim().to_owned()),
         Err(e) => Err(e.to_string()),

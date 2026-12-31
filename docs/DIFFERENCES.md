@@ -1447,10 +1447,10 @@ Graceful restart:
 - Learned routes which refer to next hop objects (`ip route add ... nhid`) are
   refused by C when the kernel does not list their next hops; here the objects are
   resolved.
-- MPLS routes are sent to the kernel without weights and flags of next hops and
-  without attributes, as it does not support them and refuses such routes; C
-  sends them. Those with another destination than a next hop (`blackhole` and the like), which it
-  refuses too, are not sent; C tries it again at every scan. Both mark them by `!`.
+- MPLS routes are sent to the kernel without flags of next hops and without attributes which it
+  refuses; C sends them. Weights and the MTU are in [RFC.md](RFC.md). Those with another destination than a
+  next hop (`blackhole` and the like), which it refuses too, are not sent; C marks them by `!` and tries it
+  again at every scan.
 - An MPLS route without a gateway (`via "lo"`) replaces the previous one of the label at once. C
   deletes that before, so packets are lost meanwhile.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
