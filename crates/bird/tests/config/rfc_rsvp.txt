@@ -83,16 +83,16 @@ protocol rsvp two from t { interface "eth1"; }
 == RSVP with an unknown IGP
 protocol rsvp { igp ospf1; }
 << t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:21 syntax error, unknown symbol ospf1
+>> t.conf:1:21 Protocol rsvp1 needs the routes of ospf1, but there is no such protocol above
 == RSVP with a table as IGP
 protocol rsvp { igp master4; }
 << t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:21 master4 is not a protocol, 'igp' is the name of one which is defined above
+>> t.conf:1:21 Protocol rsvp1 needs the routes of master4, but there is no such protocol above
 == RSVP with a template as IGP
 template ospf v2 core { }
 protocol rsvp { igp core; }
 << t.conf:1:25 No configured areas in OSPF
->> t.conf:2:21 core is not a protocol, 'igp' is the name of one which is defined above
+>> t.conf:2:21 Protocol rsvp1 needs the routes of core, but there is no such protocol above
 == RSVP with a wrong router address
 protocol rsvp { router address 2001:db8::1; }
 << t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED

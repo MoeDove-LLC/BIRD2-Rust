@@ -2,6 +2,7 @@
 
 use crate::options::{EgressLabel, InterfaceOptions, Options, TunnelOptions};
 use crate::packet::{Prefix, Step};
+use bird_core::conf::no_such_igp;
 use bird_core::paths::{path_address, path_channel, path_postconfig};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
@@ -85,14 +86,12 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     if path_channel(p, cf, NetType::Ip4)? {
         return Ok(true);
     }
+    let user = cf.name.clone();
     let c = cf.spec_mut::<RsvpConfig>();
     if p.eat_kw("igp")? {
-        let sym = p.symbol_known()?;
+        let sym = p.symbol()?;
         let Some(igp) = sym.proto().filter(|i| !i.is_template) else {
-            return p.err(format!(
-                "{} is not a protocol, 'igp' is the name of one which is defined above",
-                sym.name
-            ));
+            return p.err(no_such_igp(&user, "routes", &sym.name) + " above");
         };
         c.igp = Some(igp.name.clone());
     } else if p.eat_kws(&["router", "address"])? {

@@ -86,9 +86,7 @@ impl IgpName {
     ) -> Result<&'a Rc<ProtoConfig>, String> {
         let name = &user.name;
         let Some(c) = p.cf.protos.iter().find(|c| c.name == *igp) else {
-            return Err(format!(
-                "Protocol {name} needs the link states of {igp}, but there is no such protocol"
-            ));
+            return Err(no_such_igp(name, "link states", igp));
         };
         if c.ls_areas.is_none() {
             return Err(format!("Protocol {igp} has no link states for {name}, only OSPFv2 has them yet"));
@@ -116,6 +114,10 @@ impl IgpName {
     }
 }
 
+/// The error when nobody has the name after the word `igp`. `what` is needed by a protocol.
+pub fn no_such_igp(user: &str, what: &str, igp: &str) -> String {
+    format!("Protocol {user} needs the {what} of {igp}, but there is no such protocol")
+}
 fn has_same_vrf(a: &ProtoConfig, b: &ProtoConfig) -> bool {
     a.vrf.as_ref().map(Rc::as_ptr) == b.vrf.as_ref().map(Rc::as_ptr)
 }

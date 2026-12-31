@@ -23,7 +23,7 @@ mod tests;
 
 pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
 pub(crate) use lexer::errno_text;
-pub use igp::{IgpName, IgpTables};
+pub use igp::{no_such_igp, IgpName, IgpTables};
 pub use lexer::Tok;
 pub use parser::Parser;
 pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
