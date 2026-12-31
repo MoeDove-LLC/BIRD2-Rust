@@ -4,6 +4,7 @@ Everything runs in unprivileged user, network and mount namespaces, so the
 network configuration of the host is never touched.
 """
 
+import filecmp
 import os
 import re
 import shutil
@@ -33,6 +34,12 @@ BGP_AS_ORIGINAL = """long lived graceful restart aware; graceful restart stale t
 
 class Failure(Exception):
     """A check of a scenario did not hold."""
+
+
+def same_binary(new, ref):
+    """A second path or a copy of the candidate is not an independent reference."""
+    a, b = shutil.which(new), shutil.which(ref)
+    return bool(a and b and filecmp.cmp(a, b, shallow=False))
 
 
 def enter_namespace(*, timeout=None):
@@ -118,6 +125,11 @@ class Node:
         self.lab.wait(lambda: self.proc.poll() is not None or self.is_listening(), 10, f"{self.name} to start")
         if self.proc.poll() is not None:
             raise Failure(f"{self.name} ({impl}) exited at start:\n" + open(self.path("stderr")).read()[-2000:])
+
+        if impl in ("new", "ref"):
+            check(os.path.samefile(f"/proc/{self.proc.pid}/exe", shutil.which(binary)),
+                  f"{self.name} did not start {binary}")
+            self.lab.started.add(impl)
 
     def is_listening(self):
         """Clients can connect. The file of the socket is there a moment before that."""
@@ -226,6 +238,18 @@ class Lab:
         self.binaries, self.ref_libs = binaries, ref_libs
         self.dir = tempfile.mkdtemp(prefix="netlab-", dir="/run")
         self.nodes, self.procs = {}, []
+        self.started = set()
+
+    def parse_config(self, impl, text):
+        """Only a positioned parser diagnostic counts as an expected rejection."""
+        env = dict(os.environ, LD_LIBRARY_PATH=self.ref_libs) if impl == "ref" and self.ref_libs else None
+        result = subprocess.run([self.binaries[impl], "-p", "-c", "/dev/stdin"], input=text.encode("latin1", "replace"),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=60, cwd=self.dir)
+        message = result.stdout.decode(errors="replace")
+        rejected = re.search(r"^bird: /dev/stdin:\d+:\d+ .+", message, re.M)
+        check(result.returncode == int(bool(rejected)), f"{impl} exited {result.returncode}: {message[-1000:]}\n{text}")
+        self.started.add(impl)
+        return result.returncode, message
 
     def node(self, name):
         n = self.nodes[name] = self.node_type(self, name)

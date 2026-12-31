@@ -5,6 +5,7 @@ from functools import wraps
 import os
 import shutil
 import subprocess
+from unittest import SkipTest
 
 from netlab import check
 
@@ -24,7 +25,7 @@ def requires(probe, *tools):
                         raise Unavailable(f"missing program: {tool}")
                 return fn(lab, a, b)
             except Unavailable as e:
-                return f"skipped, {e}"
+                raise SkipTest(str(e)) from e
 
         return run
     return decorate

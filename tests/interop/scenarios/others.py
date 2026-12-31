@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess
 import time
+from unittest import SkipTest
 
 from netlab import Failure, check, sh
 from scenarios import vpn
@@ -25,8 +26,10 @@ SSHD = ROOT + "/usr/sbin/sshd"
 
 def requires(path):
     def decorate(f):
-        def run(lab, a, b):
-            return f(lab, a) if ROOT and os.path.exists(path) else f"skipped, {os.path.basename(path)} is not there"
+        def run(lab, a):
+            if not ROOT or not os.path.exists(path):
+                raise SkipTest(f"{os.path.basename(path)} is not there")
+            return f(lab, a)
 
         run.new_only = True
         return run
@@ -461,7 +464,7 @@ def as_in_lsas(links, others):
     return result
 
 
-NO_SEGMENTS = "skipped, it needs cargo build -p bird-testkit --example segments"
+NO_SEGMENTS = "it needs cargo build -p bird-testkit --example segments"
 
 
 def segments_conf(i, bandwidth=125000000, reader="segments"):
@@ -493,7 +496,7 @@ def test_frr_ospf_segments(lab, a):
     lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
     lab.binaries["segments"] = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
     if not os.path.exists(lab.binaries["segments"]):
-        return NO_SEGMENTS
+        raise SkipTest(NO_SEGMENTS)
     conf = segments_conf
     ospfd = start_ospfd(lab, n2, OSPFD_SEGMENTS)
     for i, n in ((1, n1), (3, n3)):
@@ -843,7 +846,7 @@ def test_openssh(lab, a):
     """The subsystem is a program which connects to the cache. Keys of the connection change
     often."""
     if not os.path.exists(STAYRTR):
-        return "skipped, stayrtr is not there"
+        raise SkipTest("stayrtr is not there")
     c = Cache(lab, a)
     n = c.node
     host, known = c.key(n, "host")
