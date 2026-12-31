@@ -1,4 +1,4 @@
-//! Place for a simulated network, which is `bird_testkit::Net`. It is there only with the feature
+//! Place for a simulated network, which is `bird_testkit::net::Net`. It is there only with the feature
 //! `test-net`, so programs do not know about it.
 //!
 //! While a network is set for the current thread, functions of [`crate::sock`] ask it instead of

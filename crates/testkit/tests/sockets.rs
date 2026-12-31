@@ -189,7 +189,7 @@ fn connections() {
     assert_eq!(log.take(), ["client: error 0"]);
     let _ = listener;
 
-    // A connection which has to come from a direct neighbor (RFC 5082)
+    // A connection which has to come from a direct neighbor (RFC 5082); others get no answer.
     let listener = listen(&mut net, c, &log);
     net.lab_mut(c).run(|core| core.sk_set_min_ttl(listener, 255)).unwrap();
     for n in [a, b] {
@@ -203,7 +203,37 @@ fn connections() {
         open(&mut net, n, par).unwrap();
         net.run(second);
     }
-    assert_eq!(log.take()[..2], [format!("client: error {}", libc::ECONNREFUSED), "client: sent".into()]);
+    assert_eq!(log.take(), ["client: sent", "accepted 10.0.1.2 for 10.0.1.3:179"]);
+}
+
+/// Closed connections do not use descriptors for ever, also when both sides close them at once or
+/// another socket gets the number of a closed one.
+#[test]
+fn closed_connections() {
+    let (mut net, [a, _, c]) = line();
+    let log = Log::default();
+    listen(&mut net, c, &log);
+    let to = net.addr_on(c, 1);
+    let files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = files();
+    for i in 0..60 {
+        let client = connect(&mut net, a, to, &log);
+        net.run(Btime::millis(200));
+        let server = net.lab(c).core.socks.iter().find(|s| s.1.par.ty == SkType::Tcp).unwrap().0;
+        let close = |core: &mut bird_core::Core, sk| {
+            core.sk_send(sk, b"bye");
+            core.sk_close(sk);
+        };
+        net.lab_mut(a).run(|core| close(core, client));
+        if i % 2 == 0 {
+            net.lab_mut(c).run(|core| close(core, server));
+        }
+        let another = open(&mut net, a, udp(0, SockHooks::default())).unwrap();
+        net.run(Btime::millis(200));
+        net.lab_mut(a).run(|core| core.sk_close(another));
+    }
+    // Other tests of this program have files, too.
+    assert!(files() < before + 40, "{before} files before, {} after", files());
 }
 
 /// Much data in both directions over bad links, for a side which does not read for a while

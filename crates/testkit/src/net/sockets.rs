@@ -73,7 +73,7 @@ pub(super) struct Socket {
     /// Result of a connection attempt as errno, `None` before it is known
     pub result: Option<i32>,
     /// No connection uses it any more.
-    pub is_over: bool,
+    is_over: bool,
 }
 
 #[derive(Default)]
@@ -262,6 +262,14 @@ impl Sockets {
     pub fn take_connecting(&self) -> Vec<SocketId> {
         std::mem::take(&mut self.0.borrow_mut().connecting)
     }
+    /// No connection uses this socket any more, but perhaps the daemon does.
+    pub fn finish(&self, id: SocketId) {
+        let mut state = self.0.borrow_mut();
+        match state.sockets.get_mut(&id) {
+            Some(s) if !s.is_closed() => s.is_over = true,
+            _ => drop(state.sockets.remove(&id)),
+        }
+    }
     /// Work with a socket which is still there.
     pub fn with<R>(&self, id: SocketId, f: impl FnOnce(&mut Socket) -> R) -> Option<R> {
         self.0.borrow_mut().sockets.get_mut(&id).map(f)
@@ -284,7 +292,7 @@ impl Sockets {
         found.into_iter().for_each(|s| s.put(iface, p));
     }
     /// Socket which waits for connections to this address
-    pub fn listener(&self, node: NodeId, iface: u32, to: Endpoint, ttl: u8) -> Option<SocketId> {
+    pub fn listener(&self, node: NodeId, iface: u32, to: Endpoint) -> Option<SocketId> {
         let state = self.0.borrow();
         let is_it = |s: &Socket| {
             s.kind == SockKind::TcpPassive
@@ -292,7 +300,6 @@ impl Sockets {
                 && s.is_bound_to(iface)
                 && s.has_local(to.addr)
                 && s.af.accepts(to.addr)
-                && ttl >= s.min_ttl
                 && !s.is_closed()
         };
         state.sockets.iter().filter(|s| is_it(s.1)).max_by_key(|s| score(s.1)).map(|s| *s.0)

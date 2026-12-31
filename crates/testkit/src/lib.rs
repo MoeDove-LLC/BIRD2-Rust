@@ -39,6 +39,9 @@ impl Lab {
         let core = &mut self.core;
         let _running = self.host.as_ref().map(|h| h.enter(core));
         let (r, msgs) = log_capture(|| f(core));
+        if let Some(h) = &self.host {
+            h.trace(&msgs);
+        }
         self.log.extend(msgs);
         r
     }

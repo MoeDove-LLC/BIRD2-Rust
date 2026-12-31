@@ -27,10 +27,12 @@ mod stream;
 mod walk;
 
 use crate::Lab;
+use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_sys::test_net::{self, TestNet};
 use forward::Hop;
 use sockets::{Body, Packet, Sockets};
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use stream::Streams;
@@ -105,6 +107,8 @@ impl Random {
 pub(crate) struct Host {
     sockets: Rc<Sockets>,
     node: NodeId,
+    /// Clock and name for messages which are printed at once
+    trace: Option<(Rc<Cell<Btime>>, IpAddr)>,
 }
 /// The daemon runs until this is dropped.
 pub(crate) struct Running(Option<Rc<dyn TestNet>>);
@@ -112,6 +116,11 @@ impl Host {
     pub(crate) fn enter(&self, core: &Core) -> Running {
         self.sockets.set_running(self.node, core);
         Running(test_net::replace(Some(self.sockets.clone())))
+    }
+    pub(crate) fn trace(&self, messages: &[(Level, String)]) {
+        if let Some((clock, name)) = &self.trace {
+            messages.iter().for_each(|(_, m)| eprintln!("{} {name}: {m}", clock.get()));
+        }
     }
 }
 impl Drop for Running {
@@ -126,7 +135,7 @@ pub struct Net {
     sockets: Rc<Sockets>,
     streams: Streams,
     flights: Vec<Flight>,
-    now: Btime,
+    clock: Rc<Cell<Btime>>,
     random: Random,
     /// Events with their times, for messages of failed tests
     events: Vec<String>,
@@ -143,7 +152,7 @@ impl Net {
             sockets: Rc::new(Sockets::new(LOOPBACK)),
             streams: Streams::default(),
             flights: vec![],
-            now: Btime::ZERO,
+            clock: Rc::default(),
             random: Random(seed),
             events: vec![],
             is_traced: std::env::var_os("TRACE").is_some(),
@@ -193,7 +202,8 @@ impl Net {
     fn new_lab(&self, n: NodeId, classes: &[&'static ProtoClass]) -> Lab {
         let mut lab = Lab::new(classes);
         lab.router_id = self.addr(n).to_string();
-        lab.host = Some(Host { sockets: self.sockets.clone(), node: n });
+        let trace = self.is_traced.then(|| (self.clock.clone(), self.addr(n)));
+        lab.host = Some(Host { sockets: self.sockets.clone(), node: n, trace });
         let addrs = [format!("{}/32", self.addr(n)), format!("{}/128", self.addr6(n))];
         let flags = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::LOOPBACK;
         lab.iface_flags("lo", LOOPBACK, flags, &addrs.each_ref().map(String::as_str));
@@ -219,6 +229,7 @@ impl Net {
     pub fn lab(&self, n: NodeId) -> &Lab {
         &self.nodes[n].lab
     }
+    /// Its core uses sockets of this network only in functions of [`Lab`], such as [`Lab::run`].
     pub fn lab_mut(&mut self, n: NodeId) -> &mut Lab {
         &mut self.nodes[n].lab
     }
@@ -290,10 +301,11 @@ impl Net {
         self.note("all links are repaired".into());
     }
     fn note(&mut self, text: String) {
+        let text = format!("{} {text}", self.now());
         if self.is_traced {
-            eprintln!("{} {text}", self.now);
+            eprintln!("{text}");
         }
-        self.events.push(format!("{} {text}", self.now));
+        self.events.push(text);
     }
     /// What has happened, one event in a line
     pub fn events(&self) -> String {
@@ -304,12 +316,12 @@ impl Net {
 
     /// Time since the beginning
     pub fn now(&self) -> Btime {
-        self.now
+        self.clock.get()
     }
     /// Let everybody work for some time.
     pub fn run(&mut self, time: Btime) {
-        let end = self.now + time;
-        while self.now < end {
+        let end = self.now() + time;
+        while self.now() < end {
             self.step();
         }
     }
@@ -318,17 +330,17 @@ impl Net {
     /// # Panics
     /// When it takes longer than `limit`.
     pub fn run_until(&mut self, what: &str, limit: Btime, cond: impl Fn(&Net) -> bool) -> Btime {
-        let start = self.now;
+        let start = self.now();
         while !cond(self) {
-            assert!(self.now - start < limit, "waiting for {what} since {start}\n{}", self.events());
+            assert!(self.now() - start < limit, "waiting for {what} since {start}\n{}", self.events());
             self.step();
         }
-        self.now - start
+        self.now() - start
     }
     fn step(&mut self) {
-        self.now += TICK;
+        let now = self.now() + TICK;
+        self.clock.set(now);
         Lab::skip_time(TICK);
-        let now = self.now;
         let (mut due, later) =
             std::mem::take(&mut self.flights).into_iter().partition::<Vec<_>, _>(|f| f.arrives <= now);
         self.flights = later;
@@ -338,15 +350,9 @@ impl Net {
             self.arrive(f);
         }
         self.run_streams();
-        for n in 0..self.nodes.len() {
-            let lab = &mut self.nodes[n].lab;
-            lab.run(|core| core.run_once(Btime::ZERO));
-            lab.settle();
-            if self.is_traced {
-                for m in self.nodes[n].lab.log() {
-                    eprintln!("{now} {}: {m}", self.addr(n));
-                }
-            }
+        for n in &mut self.nodes {
+            n.lab.run(|core| core.run_once(Btime::ZERO));
+            n.lab.settle();
         }
         self.send_waiting();
     }
@@ -369,7 +375,7 @@ impl Net {
             return self.transmit(n, l, None, p);
         }
         if self.has_addr(n, p.to) {
-            let arrives = self.now + TICK;
+            let arrives = self.now() + TICK;
             return self.flights.push(Flight { arrives, link: None, to: n, packet: p });
         }
         self.forward(n, p);
@@ -429,7 +435,7 @@ impl Net {
             let is_lost = self.random.chance(loss);
             let is_repeated = loss > 0 && self.random.chance(10);
             for _ in 0..usize::from(!is_lost) * (1 + usize::from(is_repeated)) {
-                let arrives = self.now + Btime::millis(self.random.within(&delay) as i64);
+                let arrives = self.now() + Btime::millis(self.random.within(&delay) as i64);
                 self.flights.push(Flight { arrives, link: Some(l), to, packet: packet.clone() });
             }
         }

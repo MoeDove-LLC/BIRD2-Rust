@@ -64,6 +64,18 @@ fn right_paths() {
         net.configure(c, &labels("", own));
         assert_eq!(net.walk_path(a, "lsp4", net.addr(c)).unwrap(), 3, "{last}");
     }
+    // Many routes may share a label of the first router, which leads to the path.
+    let (addr_c, to_b) = (net.addr(c), net.addr_on(b, 0));
+    let label = format!("route mpls 500 via {to_b} mpls 100;");
+    net.configure(a, &labels(&format!("route {addr_c}/32 via \"lo\" mpls 500;"), &label));
+    assert_eq!(net.walk_path(a, "lsp4", addr_c).unwrap(), 3);
+}
+
+/// A mistake in the name of a table is not taken for a network without faults.
+#[test]
+#[should_panic(expected = "no table lsp5")]
+fn unknown_table() {
+    chain().0.check_paths("lsp5");
 }
 
 #[test]

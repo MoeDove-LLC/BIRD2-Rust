@@ -94,18 +94,26 @@ impl Net {
             });
         }
     }
-    /// Work with a connection, which is forgotten when both its ends are.
+    /// Work with a connection, which is forgotten when no daemon has it any more. Nobody would notice
+    /// what happens to data on the way.
     fn with_connection(&mut self, c: usize, f: impl FnOnce(&mut Net, &mut Connection)) {
         let Some(mut connection) = self.streams.0[c].take() else { return };
         f(self, &mut connection);
-        if connection.ends.iter().any(|e| e.socket.is_some()) {
+        let is_used = |e: &End| e.socket.is_some_and(|id| self.is_open(id));
+        if connection.ends.iter().any(is_used) {
             self.streams.0[c] = Some(connection);
+        } else {
+            connection.ends.iter_mut().for_each(|e| self.finish(e));
         }
+    }
+    /// Does the daemon have the socket still open?
+    fn is_open(&self, id: SocketId) -> bool {
+        self.sockets.with(id, |s| !s.is_closed()) == Some(true)
     }
     /// Forget the socket of an end.
     fn finish(&mut self, end: &mut End) {
         if let Some(id) = end.socket.take() {
-            self.sockets.with(id, |s| s.is_over = true);
+            self.sockets.finish(id);
         }
     }
 
@@ -116,8 +124,8 @@ impl Net {
         let Some((node, iface, mut local, remote)) = known else { return };
         if local.addr.is_zero2() {
             let Some(source) = self.source_for(node, iface.max(remote.scope), remote.addr) else {
-                self.sockets.with(id, |s| (s.result, s.is_over) = (Some(libc::EHOSTUNREACH), true));
-                return;
+                self.sockets.with(id, |s| s.result = Some(libc::EHOSTUNREACH));
+                return self.sockets.finish(id);
             };
             local = Endpoint::new(source, local.port, iface.max(remote.scope));
             self.sockets.with(id, |s| s.local = local);
@@ -128,18 +136,13 @@ impl Net {
     }
     fn try_connect(&mut self, c: usize, connection: &mut Connection) {
         let client = &mut connection.ends[0];
-        let Some(id) = client.socket else { return };
-        if self.sockets.with(id, |s| s.is_closed()) != Some(false) {
-            return self.finish(client);
-        }
-        if self.now < client.flow.next_try {
+        if client.socket.is_none() || self.now() < client.flow.next_try {
             return;
         }
         if client.flow.tries == CONNECT_TRIES {
-            self.sockets.with(id, |s| s.result = Some(libc::ETIMEDOUT));
-            return self.finish(client);
+            return self.fail(client, libc::ETIMEDOUT);
         }
-        client.flow.next_try = self.now + Btime::secs(1 << client.flow.tries);
+        client.flow.next_try = self.now() + Btime::secs(1 << client.flow.tries);
         client.flow.tries += 1;
         self.send_segment(c, connection, 0, Kind::Connect);
     }
@@ -158,12 +161,13 @@ impl Net {
             client.flow = Flow::default();
             self.sockets.with(id, |s| s.result = Some(0));
         } else {
-            self.refuse(client);
+            self.fail(client, libc::ECONNREFUSED);
         }
     }
-    fn refuse(&mut self, client: &mut End) {
+    /// There is no connection because of an error.
+    fn fail(&mut self, client: &mut End, errno: i32) {
         if let Some(id) = client.socket {
-            self.sockets.with(id, |s| s.result = Some(libc::ECONNREFUSED));
+            self.sockets.with(id, |s| s.result = Some(errno));
         }
         self.finish(client);
     }
@@ -192,7 +196,7 @@ impl Net {
     }
     /// Send what the daemon at this end has written.
     fn send_data(&mut self, c: usize, connection: &mut Connection, end: usize) {
-        let now = self.now;
+        let now = self.now();
         let sender = &mut connection.ends[end];
         let (Some(id), flow) = (sender.socket, &mut sender.flow) else { return };
         if flow.is_finished {
@@ -261,20 +265,24 @@ impl Net {
         self.with_connection(s.connection, |net, connection| {
             let answer = match s.kind {
                 Kind::Connect if !connection.is_open => {
-                    connection.listener = net.sockets.listener(n, iface, connection.ends[1].addr, ttl);
+                    connection.listener = net.sockets.listener(n, iface, connection.ends[1].addr);
                     let server = &mut connection.ends[1];
                     server.node = n;
                     server.addr.scope = if server.addr.addr.is_link_local() { iface } else { 0 };
-                    match connection.listener.and_then(|l| net.sockets.with(l, |l| l.ttl)) {
-                        Some(ttl) => {
-                            server.ttl = ttl;
+                    match connection.listener.and_then(|l| net.sockets.with(l, |l| (l.ttl, l.min_ttl))) {
+                        // Linux does not answer it (RFC 5082).
+                        Some((_, least)) if ttl < least => return,
+                        Some((own, _)) => {
+                            server.ttl = own;
                             Kind::Accept
                         }
                         None => Kind::Refuse,
                     }
                 }
                 Kind::Accept if !connection.is_open => return net.establish(connection, ttl),
-                Kind::Refuse if !connection.is_open => return net.refuse(&mut connection.ends[0]),
+                Kind::Refuse if !connection.is_open => {
+                    return net.fail(&mut connection.ends[0], libc::ECONNREFUSED)
+                }
                 Kind::Data(number) if net.receive_data(connection, s.end, number, ttl) => Kind::Reset,
                 Kind::Reset => return net.reset(&mut connection.ends[own]),
                 _ => return,

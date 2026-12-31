@@ -73,16 +73,19 @@ impl Net {
         let nodes: HashSet<_> = w.done.iter().map(|s| s.0).collect();
         Ok(nodes.len())
     }
-    /// Follow all paths of a table in all nodes. Returns their number.
+    /// Follow all paths of a table in all nodes, which are its routes to single addresses. Returns
+    /// their number, as a missing path is not a fault here.
     ///
     /// # Panics
-    /// When something is wrong with one of them.
+    /// When something is wrong with one of them, or no node has such a table.
     pub fn check_paths(&self, table: &str) -> usize {
         let mut count = 0;
         let mut faults = vec![];
+        let mut is_known = false;
         for (n, node) in self.nodes.iter().enumerate() {
-            let tables = node.lab.core.tables.iter().filter(|t| t.1.name == table);
-            for net in tables.flat_map(|t| t.1.fib.iter()) {
+            let Some((_, t)) = node.lab.core.tables.iter().find(|t| t.1.name == table) else { continue };
+            is_known = true;
+            for net in t.fib.iter() {
                 let is_used = net.best().is_some_and(|r| r.attrs.dest == Rtd::Unicast);
                 let to = net.addr.prefix();
                 if !is_used || net.addr.pxlen() != to.max_pxlen() {
@@ -92,6 +95,7 @@ impl Net {
                 faults.extend(self.walk_path(n, table, to).err().map(|f| format!("{}: {f}", net.addr)));
             }
         }
+        assert!(is_known, "no table {table}");
         assert!(faults.is_empty(), "paths of {table}:\n{}\nevents:\n{}", faults.join("\n"), self.events());
         count
     }
