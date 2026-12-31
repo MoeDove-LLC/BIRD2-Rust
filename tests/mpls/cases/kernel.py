@@ -1,6 +1,7 @@
 """What protocol `kernel` does with label routes and settings of the kernel."""
 
 import os
+import random
 import re
 import time
 
@@ -29,10 +30,10 @@ def scans(node):
 
 def check_scans(lab, node, what):
     """Three scans find what is there and change nothing."""
-    changes, count = Changes(node), scans(node)
-    updates = node.log().count(": updating")
+    updates = lambda: len(re.findall(": (updating|installing|deleting)", node.log()))
+    changes, count, before = Changes(node), scans(node), updates()
     lab.wait(lambda: scans(node) >= count + 3, 10, "three scans")
-    check(changes.read() == [] and node.log().count(": updating") == updates, f"{what}: scans change routes")
+    check(changes.read() == [] and updates() == before, f"{what}: scans change routes")
     check(not refused(node), f"{what}: {refused(node)}")
 
 
@@ -278,3 +279,39 @@ def test_routes_to_nowhere(lab):
     interface_comes_up()
     check(sorted(label_routes(p)) == [101] and scans(p) == count, f"{label_routes(p)}\n{p.log()}")
     check(not refused(p), refused(p))
+
+
+def test_random_routes(lab):
+    """Thousands of label routes of all kinds: the kernel takes each of them, and shows it as expected."""
+    p = one_router(lab)
+    p.ip("link", "add", "d1", "type", "dummy")
+    p.ip("link", "set", "d1", "up")
+    p.ip("addr", "add", "2001:db8::1/64", "dev", "d1", "nodad")
+    seed = 1
+    rnd = random.Random(seed)
+
+    def hop():
+        gateway = rnd.choice([f"10.0.1.{rnd.randint(2, 200)}", f"2001:db8::{rnd.randint(2, 200):x}"])
+        labels = [str(rnd.choice([0, 2, 16, 1048575, rnd.randint(17, 1048574)])) for _ in range(rnd.choice([0, 1, 1, 2, 3, 16]))]
+        return f" via {gateway}" + (" mpls " + "/".join(labels) if labels else "")
+
+    def route(label):
+        if rnd.random() < 0.1:
+            return f'route mpls {label} via "{rnd.choice(["lo", "d0"])}";'
+        # Next hops of one route are different.
+        hops = {hop(): None for _ in range(rnd.choice([1, 1, 2, 3, 5, 15, 16, 17, 20]))}
+        weights = rnd.choice([[1], [1, 2, 3], [1, 256], range(1, 257)])
+        return f"route mpls {label}" + "".join(f"{h} weight {rnd.choice(weights)}" for h in hops) + ";"
+
+    count = 2000
+    config = lambda: conf(1, swaps="\n".join(route(1000 + i) for i in range(count)), export="export filter { if net.label % 3 = 0 then krt_mtu = net.label; accept; };")
+    p.start("new", config())
+    lab.wait(lambda: len(label_routes(p)) == count, 20, "routes")
+    check_scans(lab, p, f"random routes with the seed {seed}")
+    # Every route changes.
+    p.reconfigure(config())
+    lab.wait(lambda: "!" not in p.show("show route table mtab"), 10, "changed routes")
+    check_scans(lab, p, "changed routes")
+    p.stop()
+    check(label_routes(p) == {} and not refused(p), f"{len(label_routes(p))} routes are left")
+    return f"{2 * count} routes"
