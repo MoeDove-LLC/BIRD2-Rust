@@ -46,6 +46,8 @@ protocol kernel {
   - Now: With `gateway indirect` in a channel of BGP or in protocol `static`, routes get a local label of the other router with the interface `lo`, and only the route for this label changes when the path moves. Protocol `indirect` has the MPLS channel for these labels, which needs the same table as that of protocol `kernel`. Without it, without a free label, or when the kernel cannot do what is needed, routes have their usual next hops and the log says why. `show indirect` shows routers, labels, paths and numbers of routes. Each packet goes through the kernel twice, and large TCP transfers become slower, so the option is off by default.
 
 ```bird
+ipv4 table lsp4;                        # paths to other routers
+
 protocol indirect {
         mpls { table labels; };
         mtu 1500;                               # the largest packet with labels
