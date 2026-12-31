@@ -482,7 +482,8 @@ fn late_answers_to_polls() {
     let with = |min_rx_int| Options { min_rx_int, ..Options::default() };
     let mut sim = Sim::up(with(200_000));
     sim.s.configure(sim.now, with(100_000));
-    // An answer needs 250 ms, so more packets are sent meanwhile.
+    // An answer needs 250 ms, so more packets are sent meanwhile. Later ones need a bit less, as
+    // the next sequence may begin at the time when the last one would come.
     sim.run(250);
     let sent: Vec<_> = sim.sent.iter().filter(|s| s.1 == Flags::POLL).map(|s| s.0).collect();
     assert!(sent.len() >= 3, "{sent:?}");
@@ -491,7 +492,7 @@ fn late_answers_to_polls() {
     sim.s.configure(sim.now, with(50_000));
     sim.sent.clear();
     for t in &sent[1..] {
-        sim.run((*t - sent[0]).0 / MS - (sim.now - sent[0]).0 / MS + 250);
+        sim.run((*t - sent[0]).0 / MS - (sim.now - sent[0]).0 / MS + 249);
         sim.packet(answer);
         assert_eq!(sim.s.req_min_rx_int, 100_000);
     }
@@ -588,6 +589,28 @@ fn polls_in_periodic_packets() {
     let ints = sim.intervals();
     assert!(ints.iter().all(|i| (75 * MS..=90 * MS).contains(i)), "{ints:?}");
     assert_eq!(sim.changes, []);
+
+    // Other intervals while a poll waits for the next packet are not a reason for a failure.
+    let with = |min_tx_int, min_rx_int| Options {
+        demand: true,
+        idle_tx_int: 300_000,
+        min_tx_int,
+        min_rx_int,
+        ..Options::default()
+    };
+    let mut sim = Sim::up(with(1_000_000, 10_000));
+    sim.neighbor = Some((Header { req_min_rx_int: 10_000, ..header(Up, 5) }, sim.now));
+    let poll = Flags::POLL | Flags::DEMAND;
+    while sim.s.hold_deadline().is_none() || sim.count(poll) > 0 {
+        sim.packet(Header { flags: Flags::FINAL, req_min_rx_int: 10_000, ..header(Up, 5) });
+        sim.sent.clear();
+        sim.run(1);
+    }
+    sim.run(100);
+    assert_eq!((sim.sent.len(), sim.changes.len()), (0, 0));
+    sim.s.configure(sim.now, with(10_000, 50_000));
+    sim.run(1);
+    assert_eq!((sim.count(poll), sim.changes.len()), (1, 0));
 }
 
 #[test]
@@ -724,6 +747,81 @@ fn rounded_times_of_packets() {
         if interval >= 10_000 {
             let limit = range.0 / if interval >= 20_000 { 1000 } else { 500 } + 2;
             assert!(times.len() as i64 <= limit, "{} times for {interval}", times.len());
+        }
+    }
+}
+
+/// Two sessions connected by a link with a delay, whose options change all the time. Without
+/// losses, that is never a reason for a failure. Soon after the last change and the last loss, both
+/// are up and use what is configured.
+#[test]
+fn changes_on_both_sides() {
+    use bird_core::sys::random::random_upto;
+    const DELAY: Btime = Btime(3 * MS);
+    let pick = |list: &[u32]| list[random_upto(list.len() as u64 - 1) as usize];
+    let options = || Options {
+        min_rx_int: pick(&[10_000, 50_000, 300_000]),
+        min_tx_int: pick(&[10_000, 100_000, 1_000_000]),
+        multiplier: pick(&[2, 3, 5]) as u8,
+        demand: pick(&[0, 0, 1]) == 1,
+        ..Options::default()
+    };
+    for round in 0..200 {
+        let has_losses = round % 2 == 1;
+        let start = Btime::secs(1000);
+        let (end_of_changes, end) = (start + Btime::secs(6), start + Btime::secs(20));
+        let (mut now, mut next_change) = (start, start + Btime::secs(2));
+        let mut sides = [5, 6].map(|id| Session::new(now, id, options()));
+        // Packets on the way: time of arrival, receiver and contents
+        let mut link: Vec<(Btime, usize, Header)> = vec![];
+        let mut history = vec![];
+        let mut sent = [0; 2];
+        while now < end {
+            let first = link.iter().map(|p| p.0).chain(sides.iter().filter_map(Session::deadline));
+            now = first.chain([next_change]).min().unwrap().max(now);
+            if now >= next_change {
+                let (i, opts) = (random_upto(1) as usize, options());
+                history.push(format!("{} side {i} {opts:?}", now - start));
+                sides[i].configure(now, opts);
+                next_change += Btime(random_upto(400) as i64 * MS);
+                if next_change >= end_of_changes {
+                    next_change = Btime::INFINITY;
+                }
+            }
+            for i in 0..2 {
+                let mut packets = vec![];
+                let s = &mut sides[i];
+                for h in link.extract_if(.., |p| p.0 <= now && p.1 == i).map(|p| p.2) {
+                    history.push(format!("{} side {i} got {:?} {}", now - start, h.state, h.flags));
+                    let change = s.receive(now, &h);
+                    assert!(has_losses || change.is_none_or(|c| c.new != Down), "{history:#?}");
+                    packets.extend(h.flags.contains(Flags::POLL).then(|| s.packet(now, Btime::ZERO, true)));
+                }
+                while let Some(due) = s.due(now) {
+                    if due == Due::Expire {
+                        assert!(has_losses, "{} side {i} expired {history:#?}", now - start);
+                        s.expire(now);
+                    } else {
+                        packets.push(s.packet(now, Btime::ZERO, false));
+                    }
+                }
+                for p in packets {
+                    sent[i] += (now > end - Btime::secs(2)) as u32;
+                    if !has_losses || now > end_of_changes || random_upto(3) > 0 {
+                        link.push((now + DELAY, 1 - i, Header::parse(&p.unwrap().1).unwrap().0));
+                    }
+                }
+            }
+        }
+        for (i, s) in sides.iter().enumerate() {
+            let (own, other) = (&s.opts, &sides[1 - i].opts);
+            assert_eq!(s.loc_state, Up, "{history:#?}");
+            assert_eq!((s.des_min_tx_int, s.req_min_rx_int), (own.min_tx_int, own.min_rx_int), "{history:#?}");
+            let int = own.min_tx_int.max(other.min_rx_int);
+            // In two seconds. Polls and answers to them verify the path in demand mode.
+            let (least, most) = if other.demand { (0, 6) } else { (2_000_000 / int - 1, 8_000_000 / int / 3 + 2) };
+            let answers = if own.demand || other.demand { 6 } else { 0 };
+            assert!((least..=most + answers).contains(&sent[i]), "side {i} sent {} {own:?} {other:?}", sent[i]);
         }
     }
 }

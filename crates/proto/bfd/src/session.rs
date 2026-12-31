@@ -252,8 +252,9 @@ impl Session {
         }
         if self.is_demand_active() {
             // The neighbor is silent except for answers to polls. Our own
-            // parameters apply, RFC 5880 6.8.4.
-            let limit = self.poll_started + self.own_detection_time();
+            // parameters apply, RFC 5880 6.8.4. The time begins with the first packet.
+            let start = self.poll_last.map_or(now, |_| self.poll_started);
+            let limit = start + self.own_detection_time();
             self.hold_timer = (!self.poll_active.is_empty()).then_some(limit);
         } else {
             self.verify_timer = None;
