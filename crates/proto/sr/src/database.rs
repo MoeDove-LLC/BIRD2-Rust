@@ -4,13 +4,12 @@
 //! it. The next hops of all routes are in one list, as many routes have the same. Each of them knows its
 //! router, so a route finds the labels without any search.
 
-use crate::blocks::LabelMap;
 use crate::conflicts::{Claims, PrefixFec};
 use crate::options::{NextHop, Route, RouteHop};
 use crate::sids::Candidate;
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::MPLS_NULL;
-use bird_core::linkstate::LsNode;
+use bird_core::linkstate::{LabelBlocks, LsNode};
 use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -128,13 +127,13 @@ impl Class {
 pub struct Neighbor {
     pub id: u32,
     /// Labels for shortest paths. Without algorithms it does no segment routing (RFC 8665 3.1).
-    pub labels: LabelMap,
+    pub labels: LabelBlocks,
 }
 impl Neighbor {
     pub fn new(id: u32, record: Option<&LsNode>) -> Neighbor {
         let sr = record.filter(|r| r.reachable).and_then(|r| r.sr.as_ref());
         let sr = sr.filter(|sr| sr.algorithms.contains(&0));
-        Neighbor { id, labels: sr.map_or_else(LabelMap::default, |sr| LabelMap::new(&sr.global)) }
+        Neighbor { id, labels: sr.map_or_else(LabelBlocks::default, |sr| sr.global.clone()) }
     }
 }
 

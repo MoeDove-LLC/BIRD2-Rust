@@ -1,39 +1,12 @@
-//! Blocks of labels: indexes to labels and back (RFC 8660 2.3 and 2.4), and changes of our own blocks.
+//! Blocks of labels: labels to indexes (RFC 8660 2.4), and changes of our own blocks.
 
 use bird_core::lib::Btime;
 use bird_core::linkstate::{LabelBlock, LabelBlocks};
 
-/// Labels of another router by their indexes, the same as [`LabelBlocks::label`] gives. That one goes from
-/// block to block, and somebody evil may announce thousands of them, for thousands of prefixes.
-#[derive(Default, PartialEq, Debug)]
-pub struct LabelMap(Vec<(u32, LabelBlock)>);
-impl LabelMap {
-    pub fn new(blocks: &LabelBlocks) -> LabelMap {
-        LabelMap(with_indexes(blocks).collect())
-    }
-    pub fn label(&self, index: u32) -> Option<u32> {
-        let behind = self.0.partition_point(|(first, _)| *first <= index);
-        let (first, block) = self.0.get(behind.checked_sub(1)?)?;
-        (index - first < block.length).then(|| block.start + (index - first))
-    }
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// Blocks with the index of their first labels. All blocks together have less than 2^20 labels.
-fn with_indexes(blocks: &LabelBlocks) -> impl Iterator<Item = (u32, LabelBlock)> + '_ {
-    blocks.iter().scan(0, |next, b| {
-        let first = *next;
-        *next += b.length;
-        Some((first, b))
-    })
-}
-
 /// The index for which a router has this label.
 pub fn index_of(blocks: &LabelBlocks, label: u32) -> Option<u32> {
     let has_it = |(_, b): &(u32, LabelBlock)| label >= b.start && label - b.start < b.length;
-    with_indexes(blocks).find(has_it).map(|(first, b)| first + (label - b.start))
+    blocks.with_indexes().find(has_it).map(|(first, b)| first + (label - b.start))
 }
 pub fn size(blocks: &LabelBlocks) -> u32 {
     blocks.iter().map(|b| b.length).sum()
@@ -77,7 +50,7 @@ impl OwnBlocks {
     }
     /// Is there no global block now because the new one has to wait?
     fn is_waiting(&self) -> bool {
-        self.former.is_some() && size(&self.global) == 0
+        self.former.is_some() && self.global.is_empty()
     }
     /// Take over the blocks of the configuration, as far as it is possible now. Returns whether anything has
     /// changed.
@@ -102,7 +75,7 @@ impl OwnBlocks {
         let old_global = std::mem::replace(&mut self.global, if_any(global, is_possible));
         let old_local = std::mem::replace(&mut self.local, if_any(local, has_local));
 
-        let is_given_up = |old: &LabelBlocks, new: &LabelBlocks| size(old) > 0 && old != new;
+        let is_given_up = |old: &LabelBlocks, new: &LabelBlocks| !old.is_empty() && old != new;
         let must_rest = is_given_up(&old_global, &self.global) || is_given_up(&old_local, &self.local);
         if self.former.is_none() && must_rest {
             self.former = Some(Former { global: old_global, local: old_local, until: now + rest });
@@ -122,8 +95,8 @@ fn have_other_meaning(
     // It is the same for all labels of one block.
     let distance = |(first, b): (u32, LabelBlock)| i64::from(b.start) - i64::from(first);
     let is_moved =
-        |a: (u32, LabelBlock)| with_indexes(global).any(|b| common(a.1, b.1) && distance(a) != distance(b));
-    with_indexes(old_global).any(is_moved) || overlap(old_global, local) || overlap(old_local, global)
+        |a: (u32, LabelBlock)| global.with_indexes().any(|b| common(a.1, b.1) && distance(a) != distance(b));
+    old_global.with_indexes().any(is_moved) || overlap(old_global, local) || overlap(old_local, global)
 }
 
 #[cfg(test)]
@@ -140,17 +113,16 @@ mod tests {
     #[test]
     fn labels_and_indexes() {
         let example = blocks(&[(100, 100), (1000, 100), (500, 100)]);
-        let map = LabelMap::new(&example);
         let pairs = [(0, 100), (99, 199), (100, 1000), (199, 1099), (200, 500), (299, 599)];
         for (index, label) in pairs {
-            assert_eq!((map.label(index), index_of(&example, label)), (Some(label), Some(index)));
+            assert_eq!((example.label(index), index_of(&example, label)), (Some(label), Some(index)));
         }
-        assert_eq!([300, u32::MAX].map(|i| map.label(i)), [None; 2]);
+        assert_eq!([300, u32::MAX].map(|i| example.label(i)), [None; 2]);
         assert_eq!([99, 200, 999, 1100, 600, 0, u32::MAX].map(|l| index_of(&example, l)), [None; 7]);
 
         for list in [&[(16, 1)][..], &[(16, 1), (17, 1), (30, 2)], &[(5000, 7), (16, 3), (1 << 19, 1 << 19)]]
         {
-            let (blocks, map) = (blocks(list), LabelMap::new(&blocks(list)));
+            let blocks = blocks(list);
             let size = super::size(&blocks);
             for i in (0..20).chain(size - 1..size + 2) {
                 let mut j = 0;
@@ -163,11 +135,11 @@ mod tests {
                     }
                     i - temp + bounds(j).0
                 });
-                assert_eq!((map.label(i), blocks.label(i)), (label, label), "{list:?} {i}");
+                assert_eq!(blocks.label(i), label, "{list:?} {i}");
                 assert_eq!(label.and_then(|l| index_of(&blocks, l)), label.map(|_| i));
             }
         }
-        assert_eq!(LabelMap::new(&LabelBlocks::default()).label(0), None);
+        assert_eq!(LabelBlocks::default().label(0), None);
     }
 
     /// Larger or moved blocks: old labels stay beside the new ones for a while.
