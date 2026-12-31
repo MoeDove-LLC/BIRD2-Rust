@@ -404,6 +404,9 @@ fn two_instances() {
     net.run_until("paths of both", secs(60), |net| paths(net, "lsp4") == 1 && paths(net, "lsp5") == 1);
     assert!(net.lab(b).routes("lsp4")[0].starts_with("192.0.2.1/32"));
     assert!(net.lab(b).routes("lsp5")[0].starts_with("192.0.2.3/32"));
+    let text = net.cli(b, "show ldp bindings 192.0.2.1");
+    let headings: Vec<_> = text.lines().filter(|l| l.contains("networks")).collect();
+    assert!(headings.len() == 2 && headings[0].contains("l: 3 networks"), "{text}");
     // The end of one does not concern the other one.
     net.lab_mut(b).log();
     net.lab_mut(b).command("disable l");

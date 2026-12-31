@@ -267,31 +267,33 @@ fn show_bindings(core: &mut Core, cli: &CliRef, net: Option<&NetAddr>, name: Opt
     if protocols.is_empty() {
         return;
     }
-    // The list stays as it is, whatever happens until it was shown.
-    let mut list = vec![];
+    // The list stays as it is, whatever happens until it was shown. `None` is the heading of a protocol.
+    let mut rows = vec![];
     for pid in protocols {
         let Some(p) = core.proto_ref::<Ldp>(pid) else { continue };
-        let mut nets: Vec<_> =
-            p.speaker.nets().filter(|n| net.is_none_or(|net| *n == net)).cloned().collect();
+        let mut nets: Vec<_> = match net {
+            Some(n) => vec![n.clone()],
+            None => p.speaker.nets().cloned().collect(),
+        };
         nets.sort_unstable();
-        cli_msg!(cli, -CODE_BINDING, "{}: {} networks", p.name(core), p.speaker.nets().count());
-        if let Some(n) = net.filter(|_| nets.is_empty()) {
-            cli_msg!(cli, -CODE_BINDING, "{n}: {}", p.why_no_class(core, n));
-        }
-        list.extend(nets.into_iter().map(|n| (pid, n)));
+        rows.push((pid, None));
+        rows.extend(nets.into_iter().map(|n| (pid, Some(n))));
     }
-    let (mut list, mut last) = (list.into_iter(), None);
+    let mut rows = rows.into_iter();
     cli.set_cont(Box::new(move |core, cli| {
-        for (pid, n) in list.by_ref().take(TOGETHER) {
+        for (pid, net) in rows.by_ref().take(TOGETHER) {
             let Some(p) = core.proto_ref::<Ldp>(pid) else { continue };
-            if last.replace(pid).is_some_and(|last| last != pid) {
+            let Some(n) = net else {
                 cli.separator();
-            }
-            if let Some(c) = p.speaker.class(&n) {
-                p.show_class(core, cli, &c);
+                cli_msg!(cli, -CODE_BINDING, "{}: {} networks", p.name(core), p.speaker.nets().count());
+                continue;
+            };
+            match p.speaker.class(&n) {
+                Some(c) => p.show_class(core, cli, &c),
+                None => cli_msg!(cli, -CODE_BINDING, "{n}: {}", p.why_no_class(core, &n)),
             }
         }
-        let is_done = list.len() == 0;
+        let is_done = rows.len() == 0;
         if is_done {
             cli.end();
         }

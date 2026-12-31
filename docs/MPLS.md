@@ -275,7 +275,9 @@ a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may d
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
-| `the state of the protocol is start` | `Waiting for address`: the transport address is missing on this router |
+| `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |
+
+When `show protocols` says `Waiting for address`, the transport address is missing on this router.
 
 **A path is missing.** `show ldp bindings <address>` names the next hop and what is wrong with it:
 
@@ -285,6 +287,7 @@ a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may d
 | `session with ... is ...` | See above |
 | `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP |
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
+| `the export filter refuses its routes in master4` | Our own option `export` |
 
 **A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP. There has to be a path to
 it in the table given by `igp table`. A route of OSPF is not enough.
