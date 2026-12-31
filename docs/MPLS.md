@@ -247,7 +247,7 @@ protocol ldp {
 | `hop count limit <number>` | 254 | Labels with more hops are taken for a loop |
 | `graceful restart aware`, `off` | `aware` | Keep labels of a neighbor which restarts, and packets flow on (RFC 3478). `reconnect time` and `recovery time` are upper limits for what it asks for |
 | `password required <switch>` | off | Neighbors without a password in the blocks below are ignored |
-| `interface <patterns> { ... }` | | Look for neighbors there. `hello <time>` (5 s) is the time between Hellos, `hold <time>` (15 s) says for how long one counts, `bfd <switch>` (off) uses protocol `bfd` to find failures sooner |
+| `interface <patterns> { ... }` | | Look for neighbors there. `hello <time>` (5 s) is the time between Hellos, `hold <time>` (15 s) says for how long one counts, `bfd <switch>` (off) finds failures sooner, which needs `protocol bfd { }` on both sides |
 | `neighbor <router ID> { ... }` | | Options of one neighbor. `password <text>` is TCP-MD5; `authentication` and `keys` are as in BGP. `ttl security <switch>` (on) refuses packets from other networks, when the neighbor supports it (RFC 6720) |
 | `targeted <ip> { ... }` | | A neighbor which need not be on a common link: `hello` (15 s), `hold` (45 s), and a password. The session alone gives no path: packets have to pass routers which know the label |
 | `accept targeted <prefix>[, ...]` | none | Routers which may ask us for such a session |
@@ -266,7 +266,7 @@ all present labels end all sessions, another password or `ttl security` just tha
 |---|---|
 | Other metrics in OSPF, times of Hellos, `export`, `import`, new interfaces | None is lost: labels of all neighbors are known already |
 | `restart ldp1`, or an option which ends all sessions | Paths through this router are gone until its neighbors are back: less than 0.1 s, with ldpd of FRR as a neighbor up to 5 s, as that waits for the time of its next Hello. Where there is another way of the same cost, neighbors use it at once |
-| An interface has no carrier or no address for a moment | The session goes on for 15 s, so paths are there again as soon as OSPF is |
+| An interface has no carrier or no address for a moment | Paths are there again as soon as OSPF is |
 | A link comes up, or a router starts | OSPF uses it before the session is up, which takes up to two seconds with the usual times. Until then VPNs have no path |
 | A link or a router fails | As long as OSPF needs. A failure without loss of the carrier is found by `bfd` in OSPF and LDP |
 
@@ -325,7 +325,7 @@ for it, a router ID or a transport address which is ours, or a targeted Hello wh
 | `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, or TTL security refuses them, see below |
 | `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
-| `its interface is not used any more` | Our own configuration |
+| `its interface is down or not used any more` | Ours |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |

@@ -304,10 +304,11 @@ make more of them.
 
 **Return of sessions:** VPN packets are lost while OSPF uses a neighbor without a session, so nothing waits for a timer when an
 event says more. A changed route to a neighbor, its Hello while we connect, and a new number of its configuration, which it
-has after a restart, begin a new attempt at once. The passive side sends a Hello at such times. Attempts without an answer last
-0.25 s at first and 2 s at most, as TCP repeats its segments later and later. An interface which goes down keeps
-its adjacencies for 15 s: the end of the session could not reach the neighbor, which would wait for minutes when the interface
-is back sooner.
+has after a restart, begin a new attempt at once. The passive side sends a Hello with a new number at such times. Attempts without an answer last
+0.25 s at first and 2 s at most, as TCP repeats its segments later and later. When an interface loses
+its address or carrier, its adjacencies remain for 15 s: the end of the session could not be told to the neighbor, and when that
+one connects, it would do nothing for minutes. Only the active side ends sessions when the carrier is lost, as its neighbor
+may have done the same (ldpd does) and waits for a connection.
 
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.

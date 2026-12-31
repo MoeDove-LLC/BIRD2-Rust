@@ -22,6 +22,9 @@ const MAX_BACKOFF: Btime = Btime::secs(120);
 /// FRR has the same. After our start, connections of all neighbors can come before their Hellos.
 const STRANGER_TIME: Btime = Btime::secs(5);
 const MAX_STRANGERS: usize = 256;
+/// So long after the end of a session, or the first Hello, a neighbor may close our connections because it still has
+/// the old one. It did not hear about its end when the link had failed.
+const OLD_SESSION_TIME: Btime = Btime::secs(30);
 /// So much may wait for a neighbor which sends a lot but does not read, in octets of answers and
 /// in requests. The latter also wait for releases of old labels.
 const MAX_WAITING: usize = 1 << 20;
@@ -43,11 +46,22 @@ impl Speaker {
             }
         }
     }
-    /// An interface has no carrier or no address at present. Its neighbors have time to come back, as if just their
-    /// Hellos were lost: a session which ends here can hardly tell it to the other side, which would wait for minutes.
-    pub fn interface_down(&mut self, now: Btime, iface: u32) {
-        self.discovery.suspend(now, Place::Link(iface));
+    /// An interface has no address at present, or no carrier. Its neighbors have time to come back, as if just their
+    /// Hellos were lost: the end of a session can hardly be told to the other side, and when that is the active one, it
+    /// would wait for minutes. The other way round, it may have noticed the lost carrier and ended the session itself. The
+    /// passive side does not need to know that, as it gets another connection, but the active one has to begin again.
+    pub fn interface_down(&mut self, now: Btime, iface: u32, has_carrier: bool) {
+        let place = Place::Link(iface);
+        self.discovery.suspend(now, place);
         self.leave_link(iface);
+        let has_noticed = |router: &u32| {
+            let neighbor = self.neighbors.find(*router).and_then(|n| self.neighbors.get(n));
+            !has_carrier && neighbor.is_none_or(|n| self.is_active(n))
+        };
+        for router in self.discovery.at(place).map(|(r, _)| r).filter(has_noticed).collect::<Vec<_>>() {
+            self.discovery.remove(place, router);
+            self.adjacency_lost(now, place, router, Cause::NoLink);
+        }
     }
     /// Nobody switches labels there now. Neighbors which restart keep their links without Hellos, but not this one.
     fn leave_link(&mut self, iface: u32) {
@@ -100,7 +114,6 @@ impl Speaker {
         }
         if is_reconfigured {
             self.forgive(now, n);
-            self.return_quickly(now, n);
         }
         if heard.is_new_address {
             let (place, from) = (heard.place, Some(arrival.from));
@@ -116,7 +129,7 @@ impl Speaker {
             self.introduce_strangers(now, router);
         }
         self.invite(now, n);
-        self.follow_hello(now, n);
+        self.follow_hello(now, n, is_reconfigured);
         Ok(())
     }
 
@@ -236,7 +249,7 @@ impl Speaker {
         }
         let (router, to, patience) = (neighbor.router, neighbor.transport, neighbor.patience());
         if neighbor.unanswered == 0 {
-            // The other side refuses us when it has not heard our Hello.
+            // The other side refuses us when it has not heard our Hello. For other attempts, see `connected`.
             self.discovery.hurry(now, router);
         }
         let session = Session::active(now + patience, self.proposal(), LdpId::platform(router));
@@ -245,21 +258,16 @@ impl Speaker {
         self.actions.push_back(Action::Connect { conn, router, to, by_ttl });
         self.bind(now, conn, n);
     }
-    /// A neighbor without a session has another number of its configuration in its Hello. Most often it was restarted
-    /// and is ready now, and paths through it are gone until the session is back.
-    fn return_quickly(&mut self, now: Btime, n: u32) {
-        // It could send new numbers all the time.
-        let is_rare = |n: &&mut Neighbor| !n.is_up && n.tried_at + MIN_PATIENCE <= now;
-        let Some(neighbor) = self.neighbors.get_mut(n).filter(is_rare) else { return };
-        neighbor.tried_at = now;
-        neighbor.unanswered = 0;
-        self.connect_again(now, n);
-    }
     /// The route to a neighbor is another one than before: what had no success up to now may have it now, in both
     /// directions. TCP would try it as late again as it has tried it already.
     pub fn way_changed(&mut self, now: Btime, router: u32) {
         let Some(n) = self.neighbors.find(router) else { return };
         let Some(neighbor) = self.neighbors.get(n).filter(|n| !n.has_answered()) else { return };
+        if !self.is_active(neighbor) {
+            // Another number of our configuration says that there is news, see `follow_hello`. RFC 5036 3.5.2.1 has it
+            // for neighbors which wait before they try again.
+            self.sequence = next_sequence(now, self.sequence);
+        }
         let silent = neighbor.conn.filter(|id| self.is_active(neighbor) && !self.is_connecting(*id));
         if let Some(id) = silent {
             self.finish(now, id, Cause::NoAnswer);
@@ -272,14 +280,31 @@ impl Speaker {
     fn is_connecting(&self, id: ConnId) -> bool {
         self.conns.get(&id).is_some_and(|c| c.session.state() == State::Connecting)
     }
-    /// A Hello of a neighbor which has not answered to our attempt: perhaps it can do that now. It counts once for
-    /// each attempt, as an answer from far away may need longer than the time between Hellos.
-    fn follow_hello(&mut self, now: Btime, n: u32) {
-        let Some(neighbor) = self.neighbors.get_mut(n).filter(|n| !n.is_hurried) else { return };
-        if neighbor.conn.is_some() && neighbor.tried_at + MIN_PATIENCE <= now {
-            neighbor.is_hurried = true;
-            self.connect_again(now, n);
+    /// A Hello of a neighbor without a session: perhaps it can connect or answer now, as it was restarted or has got a
+    /// route to us, and paths through it are gone until the session is back. That counts once after the end of a session
+    /// or attempt, since an answer from far away may need longer than the time between Hellos, and again when the number of
+    /// its configuration is a new one. It could send new numbers all the time, so there is a pause.
+    fn follow_hello(&mut self, now: Btime, n: u32, is_reconfigured: bool) {
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
+        let is_news = is_reconfigured || !neighbor.is_hurried;
+        let soonest = neighbor.tried_at + MIN_PATIENCE;
+        if neighbor.is_up || !is_news {
+            return;
         }
+        if soonest > now {
+            // The present attempt was too early, so another one follows it soon.
+            let conn = neighbor.conn.filter(|_| is_reconfigured).and_then(|id| self.conns.get_mut(&id));
+            if let Some(c) = conn.filter(|c| c.session.state() == State::Connecting) {
+                c.session.wait_until(soonest);
+            }
+            return;
+        }
+        neighbor.is_hurried = true;
+        neighbor.tried_at = now;
+        if is_reconfigured {
+            neighbor.unanswered = 0;
+        }
+        self.connect_again(now, n);
     }
     /// Begin a new attempt instead of one without an answer. The other side may wait for a Hello of ours: the active one
     /// connects then, see [`Self::follow_hello`]. A refusal is an answer, so its delay stays.
@@ -351,6 +376,10 @@ impl Speaker {
     pub fn connected(&mut self, now: Btime, conn: ConnId) {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.session.connected(now);
+        }
+        // When the neighbor has started just now, it accepts connections, but has not heard our Hello.
+        if let Some(router) = self.router_of(conn) {
+            self.discovery.hurry(now, router);
         }
     }
     /// It could not be established, or the neighbor has closed it.
@@ -579,7 +608,10 @@ impl Speaker {
                 !was_up || ![Status::SHUTDOWN, Status::KEEPALIVE_EXPIRED, Status::HOLD_EXPIRED].contains(&s)
             }
             // Nobody closes a connection during the initialization for no reason.
-            Cause::Lost => c.session.state() != State::Connecting && !was_up,
+            Cause::Lost => {
+                let is_new = now < neighbor.since + OLD_SESSION_TIME;
+                c.session.state() != State::Connecting && !was_up && !is_new
+            }
             Cause::Stopped | Cause::NoLink | Cause::NoAnswer | Cause::Replaced => false,
         };
         neighbor.unanswered = if cause == Cause::NoAnswer { neighbor.unanswered + 1 } else { 0 };

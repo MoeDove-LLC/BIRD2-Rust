@@ -126,8 +126,9 @@ impl Ldp {
                 core.sk_close(sk);
             }
             let is_configured = iface_patt_find(&self.conf().ifaces, &link.iface, None).is_some();
+            let has_carrier = link.iface.has(IfFlags::UP | IfFlags::LINK_UP);
             match is_configured && !is_in_vrf(&link.iface) {
-                true => self.speaker.interface_down(now, index),
+                true => self.speaker.interface_down(now, index, has_carrier),
                 false => self.speaker.set_interface(now, index, None),
             }
         }

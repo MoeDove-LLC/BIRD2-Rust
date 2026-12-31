@@ -246,12 +246,16 @@ impl Network {
         }
     }
     fn update_routes(&mut self, r: usize) {
+        let routers = self.nodes.len();
         for d in self.nets() {
             let route = self.route(r, d);
             let net = self.net(d);
             let node = &mut self.nodes[r];
             if let Some(speaker) = &mut node.speaker {
                 speaker.set_route(&net, route.as_ref().filter(|_| !node.unwanted.contains(&d)));
+                if d < routers && d != r && node.routes.get(&d) != route.as_ref() {
+                    speaker.way_changed(self.now, router(d));
+                }
             }
             match route {
                 Some(route) => drop(node.routes.insert(d, route)),
@@ -778,10 +782,16 @@ impl Network {
                 let (r, _, is_on) = &mut self.links[link].members[m];
                 *is_on = !*is_on;
                 let (r, is_on) = (*r, *is_on);
-                self.note(format!("LDP of router {r} on link {link}: {is_on}"));
+                let is_failure = !is_on && self.random.chance(50);
+                self.note(format!("LDP of router {r} on link {link}: {is_on}, failure {is_failure}"));
                 let now = self.now;
                 if let Some(speaker) = &mut self.nodes[r].speaker {
-                    speaker.set_interface(now, link as u32 + 1, is_on.then_some(HelloTimes::LINK));
+                    match is_failure {
+                        true => speaker.interface_down(now, link as u32 + 1, r.is_multiple_of(2)),
+                        false => {
+                            speaker.set_interface(now, link as u32 + 1, is_on.then_some(HelloTimes::LINK))
+                        }
+                    }
                 }
                 self.settle(r);
             }

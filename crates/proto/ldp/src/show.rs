@@ -235,6 +235,9 @@ impl Ldp {
     }
     /// Why a network has no label of ours.
     fn why_no_class(&self, core: &Core, n: &NetAddr) -> String {
+        if n.net_type() != NetType::Ip4 {
+            return "protocol ldp is for IPv4 only".into();
+        }
         let ch = &core.channels[self.channels.igp];
         let table = &core.tables[ch.table];
         if matches!(ch.out_filter, FilterRef::Undef) && n.pxlen() < n.prefix().max_pxlen() {

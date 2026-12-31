@@ -228,28 +228,56 @@ def test_no_answer(lab, a, b):
 
 
 def test_short_failure(lab, a, b):
-    """The link has no carrier or no address for a moment. The end of the session could not be told to the neighbor, which
-    would wait for us until TCP finds a way again, so the session goes on. In the configuration, the end is one."""
+    """The link has no carrier or no address for a moment, and the neighbor does not know that. The session goes on, as its
+    end could not be told to the neighbor, which would wait for us until TCP finds a way again."""
     n, sp = pair(lab, a, routes="route 198.51.100.7/32 via 10.0.0.2;")
     s = sp.session(OURS)
-    s.send(ldp.mapping("198.51.100.7/32", 700))
-    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
-    lab.wait(has_path, 5, "a path")
-    for down, up in (("down", "up"), (("addr", "del"), ("addr", "add"))):
-        change = lambda x: n.ip("link", "set", "to-s", x) if isinstance(x, str) else n.ip(*x, "10.0.0.1/24", "dev", "to-s")
-        change(down)
-        lab.wait(lambda: not has_path(), 5, "the end of the path")
-        time.sleep(1)
-        change(up)
-        sp.node.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", THEIRS[0])
-        lab.wait(has_path, 5, "the path again")
+    for down, up in (("down", "up"), ("del", "add")):
+        interrupt(lab, n, s, down, up, THEIRS[0])
     s.send(ldp.mapping("198.51.100.8/32", 800))
     lab.wait(lambda: "label 800" in n.show("show ldp bindings"), 5, "another label")
     check((n.log().count("is up"), len(sp.sessions)) == (1, 1), f"another session: {n.log()[-1000:]}")
+    # Another configuration is no failure.
     n.reconfigure(config(THEIRS[0]).replace('interface "to-*"', 'interface "none"'))
     s.wait_closed(ldp.SHUTDOWN)
-    lab.wait(lambda: "its interface is not used any more" in n.log(), 5, "the reason")
+    lab.wait(lambda: "its interface is down or not used any more" in n.log(), 5, "the reason")
     end(n, sp)
+
+
+def test_short_failure_when_active(lab, a, b):
+    """The same where we connect. The neighbor may have noticed the lost carrier and ended the session, as ldpd does, and
+    then it waits for us. So there is a new one. It cannot have noticed a lost address."""
+    n, s = nodes(lab, THEIRS[1])
+    n.start(a, config(THEIRS[1], routes="route 198.51.100.7/32 via 10.0.0.2;"))
+    sp = speaker(s, THEIRS[1])
+    first = sp.session(OURS)
+    interrupt(lab, n, first, "del", "add", THEIRS[1])
+    check(len(sp.sessions) == 1, "another session after the address was gone")
+    n.ip("link", "set", "to-s", "down")
+    time.sleep(1)
+    n.ip("link", "set", "to-s", "up")
+    s.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", THEIRS[1])
+    new = lambda: [x for x in sp.sessions if x is not first and x.state == ldp.OPERATIONAL]
+    lab.wait(new, 5, "a new session")
+    new()[0].send(ldp.mapping("198.51.100.7/32", 701))
+    lab.wait(lambda: "mpls 701" in path(n, "198.51.100.7/32"), 5, "the path again")
+    n.stop()
+    sp.stop()
+
+
+def interrupt(lab, n, session, down, up, router):
+    """The interface goes down and up, or its address is deleted and added. The path is gone just as long."""
+    session.send(ldp.mapping("198.51.100.7/32", 700))
+    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
+    lab.wait(has_path, 5, "a path")
+    change = lambda x: n.ip("link", "set", "to-s", x) if x in ("up", "down") else n.ip("addr", x, "10.0.0.1/24", "dev", "to-s")
+    change(down)
+    lab.wait(lambda: not has_path(), 5, "the end of the path")
+    time.sleep(1)
+    change(up)
+    # The kernel removes routes of others with the interface.
+    session.speaker.node.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", router)
+    lab.wait(has_path, 5, "the path again")
 
 
 def test_late_route(lab, a, b):
@@ -263,8 +291,8 @@ def test_late_route(lab, a, b):
     for late in (n, s):
         times = []
         for i in range(7):
-            late.show("restart l")
-            late.show("disable static1")
+            for command in "disable l", "disable static1", "enable l":
+                late.show(command)
             # Not in step with anything that is repeated each second
             time.sleep(2 + 0.13 * i)
             check(not is_up(), "a session without a route")

@@ -69,8 +69,8 @@ fn first_hello() {
     }
 }
 
-/// FRR connects when it hears a Hello. So it gets one a second after the end of a session, and after its
-/// own Hello when there is no connection.
+/// FRR connects when it hears a Hello. So it gets one a second after the end of a session, at once after its own first
+/// Hello since then, and a second after others when there is no connection.
 #[test]
 fn hello_for_a_connection() {
     let mut lab = Lab::new();
@@ -86,10 +86,14 @@ fn hello_for_a_connection() {
     assert_eq!(lab.hellos.len(), 1);
     lab.pass(secs(1));
     lab.hello_with(9, |_| {}).unwrap();
-    lab.pass(Btime::millis(999));
-    assert_eq!(lab.hellos.len(), 1);
-    lab.pass(Btime::millis(1));
+    lab.pass(Btime(0));
     assert_eq!(lab.hellos.len(), 2);
+    lab.pass(secs(1));
+    lab.hello_with(9, |_| {}).unwrap();
+    lab.pass(Btime::millis(999));
+    assert_eq!(lab.hellos.len(), 2);
+    lab.pass(Btime::millis(1));
+    assert_eq!(lab.hellos.len(), 3);
 }
 
 /// The smaller proposal is used. Zero is the usual value, 0xffff never ends.
@@ -597,15 +601,21 @@ fn connection_fails() {
     // Only the last two are worth a message.
     let is_silence = |r: &&Report| matches!(r, Report::Down { cause: Cause::NoAnswer, .. });
     assert_eq!(lab.outside.reports.iter().filter(is_silence).count(), 2);
-    // It closes the connection without a word, which is like a refusal.
-    let (conn, _) = lab.connects.pop().unwrap();
-    lab.speaker.connected(lab.now, conn);
-    lab.speaker.closed(lab.now, conn);
-    assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
+    // It closes the connection without a word. Soon after the last session, it may still have that one, later this is
+    // like a refusal.
+    let since = view(&lab, 1).since;
+    for (after, pause) in [(29, 1), (30, 15)] {
+        lab.pass_with_hellos((since + secs(after) - lab.now).to_s(), &[1]);
+        lab.pass(since + secs(after) - lab.now);
+        let (conn, _) = lab.connects.pop().unwrap();
+        lab.speaker.connected(lab.now, conn);
+        lab.speaker.closed(lab.now, conn);
+        assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(pause)), "{after}");
+    }
 }
 
-/// A neighbor which was restarted has another number in its Hello. The active side connects at once then, and the
-/// passive one sends a Hello, as the other one may not know it yet.
+/// A neighbor comes back after the end of a session. The active side connects with its first Hello, and the passive one
+/// sends a Hello, as the other one may not know it yet. Another number of the configuration is news again.
 #[test]
 fn neighbor_returns() {
     for k in [1, 9] {
@@ -613,14 +623,17 @@ fn neighbor_returns() {
         let conn = lab.up(k);
         lab.pass(secs(1));
         lab.send(conn, k, notification(Status::SHUTDOWN));
+        for (number, is_news) in [(1, true), (1, false), (2, true)] {
+            let before = lab.connects.clone();
+            lab.hellos.clear();
+            lab.hello_with(k, |h| h.sequence = Some(number)).unwrap();
+            lab.pass(Btime(0));
+            assert_eq!(lab.hellos.len(), usize::from(is_news), "{k} {number}");
+            assert_eq!(lab.connects.len(), usize::from(k == 1));
+            assert_eq!(lab.connects != before, is_news && k == 1, "{k} {number}");
+            lab.pass(Btime::millis(260));
+        }
         lab.hellos.clear();
-        lab.hello_with(k, |h| h.sequence = Some(1)).unwrap();
-        lab.pass(Btime(0));
-        assert_eq!((lab.hellos.len(), lab.connects.len()), (0, 0), "{k}");
-        let is_active = usize::from(k == 1);
-        lab.hello_with(k, |h| h.sequence = Some(2)).unwrap();
-        lab.pass(Btime(0));
-        assert_eq!((lab.hellos.len(), lab.connects.len()), (1, is_active), "{k}");
         // It cannot cause more than four attempts in a second, whatever it sends.
         for i in 3..100 {
             for (conn, _) in std::mem::take(&mut lab.connects) {
@@ -635,6 +648,19 @@ fn neighbor_returns() {
             );
         }
     }
+}
+
+/// The neighbor accepts one of several attempts: it has started just now, and refuses us without a Hello.
+#[test]
+fn hello_with_a_connection() {
+    let mut lab = Lab::new();
+    lab.hello(1);
+    lab.pass(Btime::millis(300));
+    lab.hellos.clear();
+    let (conn, _) = lab.connects.pop().unwrap();
+    lab.speaker.connected(lab.now, conn);
+    lab.pass(Btime(0));
+    assert_eq!(lab.hellos.len(), 1);
 }
 
 /// The first Hello after a restart often comes before the last words of the old session. That is no reason to wait.
@@ -653,24 +679,32 @@ fn neighbor_returns_first() {
     }
 }
 
-/// An interface loses its carrier or its address for a moment. The session goes on, unless it takes longer.
+/// An interface loses its carrier or its address for a moment. The session goes on, unless it takes longer. Without a
+/// carrier, the active side ends it, as its neighbor may have done that, too.
 #[test]
 fn interface_down() {
-    for (seconds, survives) in [(14, true), (15, false)] {
+    for (k, has_carrier, seconds, survives) in [
+        (1, true, 14, true),
+        (1, true, 15, false),
+        (1, false, 0, false),
+        (9, true, 14, true),
+        (9, false, 14, true),
+    ] {
         let mut lab = Lab::new();
-        let conn = lab.up(1);
-        lab.send(conn, 1, addresses(false, &[gateway(1)]));
-        lab.send_label(conn, 1, mapping("192.0.2.77/32", 77));
-        lab.route("192.0.2.77/32", Some(via(&[1])));
+        let conn = lab.up(k);
+        lab.send(conn, k, addresses(false, &[gateway(k)]));
+        lab.send_label(conn, k, mapping("192.0.2.77/32", 77));
+        lab.route("192.0.2.77/32", Some(via(&[k])));
         assert_eq!(lab.paths(), 1);
-        lab.speaker.interface_down(lab.now, 1);
+        lab.speaker.interface_down(lab.now, k, has_carrier);
         lab.settle();
         // Nothing is sent there, neither Hellos nor packets with labels.
-        assert_eq!((lab.paths(), view(&lab, 1).links), (0, vec![]));
+        assert_eq!(lab.paths(), 0);
+        assert!(lab.speaker.neighbors().all(|n| n.links.is_empty()));
         lab.hellos.clear();
         lab.pass(secs(seconds));
-        assert_eq!((lab.hellos.len(), lab.state(1).is_some()), (0, survives));
-        lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
+        assert_eq!((lab.hellos.len(), lab.state(k).is_some()), (0, survives), "{k} {has_carrier} {seconds}");
+        lab.speaker.set_interface(lab.now, k, Some(HelloTimes::LINK));
         lab.pass(Btime(0));
         lab.settle();
         assert_eq!((lab.hellos.len(), lab.paths()), (1, usize::from(survives)));
@@ -680,7 +714,7 @@ fn interface_down() {
     lab.speaker.set_interface(lab.now, 1, Some(HelloTimes { interval: secs(5), hold: 0xffff }));
     lab.up_with(1, lab.init());
     lab.hello_with(1, |h| h.hold = 0xffff).unwrap();
-    lab.speaker.interface_down(lab.now, 1);
+    lab.speaker.interface_down(lab.now, 1, true);
     lab.pass(secs(15));
     assert_eq!(lab.speaker.neighbors().count(), 0);
 }
@@ -717,11 +751,26 @@ fn new_way() {
     lab.pass(ms(300));
     lab.hello(1);
     assert_eq!(attempt(&lab), hurried);
-    // The passive side sends the Hello.
+    // The passive side sends the Hello, with a new number, as it would be one of many otherwise.
     lab.hello(9);
     lab.pass(ms(100));
+    let number = |lab: &Lab| lab.hellos.last().unwrap().1.sequence;
+    let before = number(&lab);
     changed(&mut lab, 9);
     assert_eq!((lab.hellos.len(), attempt(&lab)), (1, hurried));
+    assert!(number(&lab) > before);
+    // Such a Hello comes just after the beginning of an attempt, which could last for 2 s.
+    lab.pass(ms(4000));
+    let old = attempt(&lab);
+    while attempt(&lab) == old {
+        lab.pass(ms(50));
+    }
+    let early = attempt(&lab);
+    lab.hello_with(1, |h| h.sequence = Some(2)).unwrap();
+    lab.pass(ms(100));
+    assert_eq!(attempt(&lab), early);
+    lab.pass(ms(150));
+    assert_ne!(attempt(&lab), early);
     // Our Initialization or the answer was lost, and TCP would repeat it much later. The same with a session which is
     // up here, but not on the other side, as nothing has come since then.
     let connected = |lab: &mut Lab, bodies: &[Body]| {
