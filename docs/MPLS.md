@@ -508,7 +508,7 @@ protocol rsvp {
 | `interface <patterns> { ... }` | | RSVP is spoken there, and nowhere else |
 | `refresh <time>` | 30 s | Time between messages about each LSP. Without any for about five times as long, it ends |
 | `hello <time>`, `hello off` | 9 s | Ask neighbors with common LSPs whether they live. After 3.5 times as long without an answer they are lost. Neighbors which have never answered do not have this part of the protocol, and are not watched |
-| `bfd <switch>` | off | Use protocol `bfd` to find failures sooner. Neighbors need it, too |
+| `bfd <switch>` | off | Use protocol `bfd` to find failures sooner. Neighbors need it, too. It watches at most 32 of them on each interface |
 | `tunnel "<name>" { ... }` | | A tunnel which begins here. Another block for the same name changes just the options which it has, so tunnels can come from a template |
 | `to <ip>` | required | The last router, by an address of its loopback. This is the address of the path in the table |
 | `path { <hops>; }`, `path igp` | `path igp` | Paths in the order of preference. A hop is an address of a router or a network. It has to be the very next router, or with `loose` one behind others |
@@ -566,7 +566,8 @@ to pe2 to 192.0.2.2: up for 0:12:07, path 1
 |---|---|
 | `No route to the destination` | The router in brackets has no route to the last router, or to the next loose hop. OSPF has to announce the loopback: `interface "lo" { stub; };`. On this router, the option `igp` or `export` may refuse the route |
 | `No answer` | Path or its answer got lost, and nobody has said why. Look at `show rsvp sessions` from router to router: behind the last one which knows the tunnel, either RSVP is missing on the interface, a firewall drops IP protocol 46, or Linux has dropped the message, see [above](#what-the-kernel-needs-for-rsvp-te) |
-| `Bad strict node in the explicit route` | The router in brackets has no link to the hop, or it is down. Use the address of the next router on their common link, or `loose` |
+| `Bad strict node in the explicit route` | The router in brackets has no way to the next hop of the list, or the link to it is down |
+| `The explicit route does not begin with this router` | The router in brackets stands before the next hop of the list, or it does not have the address which is meant for it. Add its own address, or use `loose` |
 | `Bad loose node in the explicit route` | It has no route to the hop |
 | `Next router was lost` | Its Hellos or BFD have stopped, or the link is down |
 | `No free label` | The label range of the router in brackets is full |

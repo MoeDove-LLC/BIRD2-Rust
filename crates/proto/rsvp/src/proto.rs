@@ -4,8 +4,7 @@
 use crate::config::{self, RsvpConfig};
 use crate::follow::NextHop;
 use crate::options::{Action, Options, Report, TunnelOptions};
-use crate::packet::{Sender, Session};
-use crate::routes::{Path, Routes};
+use crate::routes::{LabelUse, Path, Routes};
 use crate::show::{self, hop_text};
 use crate::sockets::Link;
 use crate::speaker::Speaker;
@@ -47,8 +46,9 @@ const ACTIONS_TOGETHER: usize = 1024;
 const LINGER: Btime = Btime::secs(5);
 /// So many different failures of a tunnel are remembered.
 const MAX_LOGGED: usize = 100;
-/// Everybody on a link can invent routers. No more of them get a BFD session.
-const MAX_BFD: usize = 256;
+/// Everybody on a link can invent routers. No more of them get a BFD session there. All these sessions have one
+/// socket, and packets for neighbors which do not answer the kernel stay in it for some seconds.
+const MAX_BFD: usize = 32;
 
 pub(crate) struct Rsvp {
     pub id: ProtoId,
@@ -89,8 +89,7 @@ pub(crate) struct Rsvp {
     pub paths: BTreeMap<Ip4, Path>,
     /// Egress routers whose route has changed in the table of the IGP.
     pub new_metrics: BTreeSet<Ip4>,
-    /// What our labels are for
-    pub entries: HashMap<u32, (Session, Sender)>,
+    pub labels: HashMap<u32, LabelUse>,
 
     /// Limits for messages: all tunnels may change at once, and neighbors may cause errors all the time.
     log_tunnels: RateLimit,
@@ -136,7 +135,7 @@ impl Rsvp {
             tunnels: BTreeMap::new(),
             paths: BTreeMap::new(),
             new_metrics: BTreeSet::new(),
-            entries: HashMap::new(),
+            labels: HashMap::new(),
             log_tunnels: RateLimit::new(5, 200),
             log_errors: RateLimit::log_default(),
         }
@@ -215,7 +214,7 @@ impl Rsvp {
             }
             Action::Path { to, hops } => self.set_path(core, to, hops),
             Action::Entry { label, session, sender, entry } => {
-                self.set_entry(core, label, (session, sender), entry)
+                self.set_entry(core, label, LabelUse::Lsp(session, sender), entry)
             }
             Action::FreeLabel { label, rest } => self.tables.free_label(core, label, rest),
             Action::Report(r) => self.report(core, &r),
@@ -259,9 +258,11 @@ impl Rsvp {
         }
         (!core.has_stable_address(self.router)).then(|| format!("Waiting for address {}", self.router))
     }
-    /// The same while it waits for that.
-    pub fn waits_for(&self, core: &Core) -> Option<String> {
-        self.obstacle(core).filter(|_| core.protos[self.id].state == PState::Start)
+    /// Why there is nothing to show, unless the protocol is up.
+    pub fn why_not_up(&self, core: &Core) -> Option<String> {
+        let state = core.protos[self.id].state;
+        let obstacle = || self.obstacle(core).filter(|_| state == PState::Start);
+        (state != PState::Up).then(|| obstacle().unwrap_or("is not up".into()))
     }
     /// Begin when nothing is missing any more. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
@@ -347,12 +348,9 @@ impl Rsvp {
     fn update_tunnels(&mut self, core: &mut Core) {
         let cf = self.cf.clone();
         let wanted = &cf.spec::<RsvpConfig>().tunnels;
-        let gone: Vec<_> =
-            self.tunnels.iter().filter(|(_, t)| !wanted.contains_key(&t.name)).map(|(n, _)| *n).collect();
-        for number in gone {
-            if let Some(t) = self.tunnels.remove(&number) {
-                self.numbers.remove(&t.name);
-            }
+        self.numbers.retain(|name, _| wanted.contains_key(name));
+        let gone: Vec<_> = self.tunnels.extract_if(.., |_, t| !wanted.contains_key(&t.name)).collect();
+        for (number, _) in gone {
             self.set_tunnel(core, number, None);
         }
         let mut free = (1..=u16::MAX).filter({
@@ -427,14 +425,18 @@ impl Rsvp {
         if !std::mem::take(&mut self.bfd_changed) {
             return;
         }
-        let mut count = self.neighbors.values().flatten().count();
+        let mut watched: BTreeMap<u32, usize> = BTreeMap::new();
+        for (to, _) in self.neighbors.iter().filter(|(_, b)| b.is_some()) {
+            *watched.entry(to.iface).or_default() += 1;
+        }
         let mut unwatched = vec![];
         for (to, request) in &mut self.neighbors {
             let link = self.links.get(&to.iface).filter(|l| l.cf.bfd && l.has_neighbor(to.address));
+            let count = watched.entry(to.iface).or_default();
             match (link, *request) {
-                (Some(l), None) if count < MAX_BFD => {
+                (Some(l), None) if *count < MAX_BFD => {
                     let (pid, to) = (self.id, *to);
-                    count += 1;
+                    *count += 1;
                     *request = Some(core.bfd_request(BfdRequest {
                         owner: Owner::Proto(pid),
                         addr: to.address.into(),
@@ -501,7 +503,7 @@ impl Proto for Rsvp {
         if core.protos[self.id].state != PState::Up {
             return PState::Down;
         }
-        core.many_released(self.entries.len());
+        core.many_released(self.labels.len());
         self.tell(core, |s, now, routes| s.shutdown(now, routes));
         // At the end of the daemon, protocol `kernel` removes what it finds in the tables.
         let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
@@ -524,7 +526,7 @@ impl Proto for Rsvp {
         self.tunnels.clear();
         self.paths.clear();
         self.new_metrics.clear();
-        self.entries.clear();
+        self.labels.clear();
         self.logged_commands.clear();
     }
 
@@ -535,10 +537,15 @@ impl Proto for Rsvp {
         {
             return false;
         }
-        if core.protos[id].state != PState::Up {
-            self.cf = new.clone();
-            self.try_begin(core);
-            return true;
+        match core.protos[id].state {
+            PState::Up => {}
+            PState::Start => {
+                self.cf = new.clone();
+                self.try_begin(core);
+                return true;
+            }
+            // It is about to end, and begins with the new configuration.
+            _ => return false,
         }
         let options = self.options(core, new);
         if !self.tables.reconfigure(core) || !self.speaker.reconfigure(options) {

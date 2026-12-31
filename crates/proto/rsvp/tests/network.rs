@@ -110,6 +110,11 @@ impl Chain {
     fn routes(&self, i: usize, table: &str) -> Vec<String> {
         self.net.lab(self.nodes[i]).routes(table)
     }
+    /// Those of the first router
+    fn addresses_of_lo(&mut self, addrs: &[&str]) {
+        let flags = self.net.lab(0).core.if_find_by_name("lo").unwrap().flags.get();
+        self.net.lab_mut(0).iface_flags("lo", 1, flags, addrs);
+    }
     fn log(&mut self, i: usize) -> Vec<String> {
         self.net.lab_mut(self.nodes[i]).log()
     }
@@ -482,6 +487,25 @@ fn options_of_a_template() {
     );
 }
 
+/// Tunnels which are gone give their numbers back, also when the protocol waits for something at that time.
+#[test]
+fn numbers_of_other_tunnels() {
+    let text = |names: &str| -> String {
+        let tunnel = |name| format!("tunnel \"{name}\" {{ to 192.0.2.2; }}; ");
+        "router address 192.0.2.77; ".to_string() + &names.chars().map(tunnel).collect::<String>()
+    };
+    let mut c = Chain::new(2, &text("ab"));
+    c.addresses_of_lo(&["192.0.2.1/32", "192.0.2.77/32"]);
+    c.wait_for_path(1);
+    c.addresses_of_lo(&["192.0.2.1/32"]);
+    c.net.run_until("the end", secs(20), |net| status(net, 0) == "Waiting for address 192.0.2.77");
+    c.net.configure(0, &rsvp(&text("c")));
+    c.addresses_of_lo(&["192.0.2.1/32", "192.0.2.77/32"]);
+    c.wait_for_path(1);
+    let text = c.cli(0, "show rsvp tunnels \"c\"");
+    assert!(text.contains("tunnel 1, "), "{text}");
+}
+
 /// Our address is there later than the protocol, is removed, and comes again.
 #[test]
 fn router_address() {
@@ -492,15 +516,11 @@ fn router_address() {
     assert_eq!(log.iter().filter(|l| l.contains("192.0.2.77 is not an address of this router")).count(), 1);
     assert!(c.cli(0, "show protocols all r").contains("Router address:     192.0.2.77"));
     c.net.run(secs(5));
-    let lo = |c: &mut Chain, addrs: &[&str]| {
-        let flags = c.net.lab(0).core.if_find_by_name("lo").unwrap().flags.get();
-        c.net.lab_mut(0).iface_flags("lo", 1, flags, addrs);
-    };
     for _ in 0..2 {
-        lo(&mut c, &["192.0.2.1/32", "192.0.2.77/32"]);
+        c.addresses_of_lo(&["192.0.2.1/32", "192.0.2.77/32"]);
         c.wait_for_path(1);
         assert!(lsps(&mut c.net, 1)[0].contains("from 192.0.2.77 to 192.0.2.2"));
-        lo(&mut c, &["192.0.2.1/32"]);
+        c.addresses_of_lo(&["192.0.2.1/32"]);
         c.net.run_until("the end", secs(20), |net| status(net) == "Waiting for address 192.0.2.77");
         assert!(c.routes(0, "lsp4").is_empty() && c.routes(0, "mtab").is_empty());
         c.net.run(Btime::millis(100));
@@ -631,7 +651,16 @@ fn end_and_beginning() {
     let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
     c.wait_for_path(2);
     let first = c.routes(1, "mtab");
-    c.net.lab_mut(1).command("disable r");
+    // Tables are not empty but unknown now.
+    for command in ["restart r", "disable r"] {
+        c.net.lab_mut(1).cli(command);
+        assert_eq!(c.net.lab(1).state("r"), "stop");
+        for what in ["neighbors", "interfaces", "sessions", "tunnels", "tunnels \"one\""] {
+            let text = c.cli(1, &format!("show rsvp {what}"));
+            assert!(text.contains("r: is not up\n") && text.lines().count() < 3, "{what}: {text}");
+        }
+        c.net.lab_mut(1).settle();
+    }
     assert_eq!(c.net.lab(1).state("r"), "down");
     assert!(c.routes(1, "mtab").is_empty() && !c.cli(1, "show mpls labels").contains(" r "));
     c.net.run(Btime::millis(50));
@@ -782,6 +811,14 @@ fn reasons() {
     assert!(text.starts_with(why), "{text}");
     c.net.configure(0, &rsvp("router address 192.0.2.99;"));
     assert_eq!(describe(&c, "192.0.2.3"), "Waiting for address 192.0.2.99");
+    // Only the router between knows that a strict hop is not the next router.
+    c.net.configure(0, &rsvp("tunnel \"one\" { to 192.0.2.3; path { 192.0.2.3; }; };"));
+    c.net.run(secs(5));
+    let text = c.cli(0, "show rsvp tunnels");
+    assert!(
+        text.contains("The explicit route does not begin with this router (from 10.0.0.2), next"),
+        "{text}"
+    );
 }
 
 /// Failures at random; when all is repaired, all tunnels lead to the right routers, and nothing is left of others.
@@ -994,4 +1031,23 @@ fn random_config(chance: &mut Random) -> String {
     let rsvp = if chance.below(10) == 0 { "" } else { &rsvp };
     let common = COMMON.replace("mpls domain labels", &format!("mpls domain labels {{ {range} }}"));
     format!("{common} {rsvp} {more}")
+}
+
+/// Another configuration comes while the protocol still sends its last messages for a restart.
+#[test]
+fn configuration_during_a_restart() {
+    let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
+    c.wait_for_path(2);
+    let text = rsvp("tunnel \"two\" { to 192.0.2.3; };");
+    c.net.lab_mut(0).cli("restart r");
+    assert_eq!(c.net.lab(0).state("r"), "stop");
+    c.net.configure(0, &text);
+    c.wait_for_path(2);
+    c.net.run(secs(10));
+    let text = c.cli(0, "show rsvp tunnels");
+    assert!(text.contains("two ") && !text.contains("one "), "{text}");
+    assert_eq!(c.net.lab(0).state("r"), "up");
+    assert_eq!(lsps(&mut c.net, 2).len(), 1);
+    let log = c.log_level(0, Level::Bug);
+    assert!(log.is_empty(), "{log:?}");
 }

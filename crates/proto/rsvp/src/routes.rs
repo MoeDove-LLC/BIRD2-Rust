@@ -50,6 +50,13 @@ impl Outside for Routes<'_> {
     }
 }
 
+/// What a label of ours is for.
+pub(crate) enum LabelUse {
+    Lsp(Session, Sender),
+    /// The path to an egress router
+    Path(Ip4),
+}
+
 /// The path to an egress router.
 pub(crate) struct Path {
     hops: Vec<TunnelHop>,
@@ -73,10 +80,14 @@ impl Rsvp {
             if let Some(l) = label {
                 self.tables.put_entry(core, l, None);
                 self.tables.free_label(core, l, LABEL_REST);
+                self.labels.remove(&l);
             }
             return;
         }
         let label = label.or_else(|| self.tables.new_label(core));
+        if let Some(l) = label {
+            self.labels.insert(l, LabelUse::Path(to));
+        }
         self.paths.insert(to, Path { hops, label });
         self.put_path(core, to);
     }
@@ -109,21 +120,15 @@ impl Rsvp {
     }
 
     /// What to do with packets which have a label of ours.
-    pub(crate) fn set_entry(
-        &mut self,
-        core: &mut Core,
-        label: u32,
-        lsp: (Session, Sender),
-        entry: Option<Entry>,
-    ) {
+    pub(crate) fn set_entry(&mut self, core: &mut Core, label: u32, lsp: LabelUse, entry: Option<Entry>) {
         let attrs = match &entry {
             None => None,
             Some(Entry::Forward(h)) => self.tables.forward(core, [self.hop(h, 0)]),
             Some(Entry::Local) => self.tables.local(core),
         };
         match entry {
-            Some(_) => self.entries.insert(label, lsp),
-            None => self.entries.remove(&label),
+            Some(_) => self.labels.insert(label, lsp),
+            None => self.labels.remove(&label),
         };
         self.tables.put_entry(core, label, attrs);
     }

@@ -3,6 +3,7 @@
 use crate::follow::NextHop;
 use crate::packet::{Prefix, Record, Step};
 use crate::proto::Rsvp;
+use crate::routes::LabelUse;
 use crate::speaker::{LspView, TunnelView};
 use crate::trace::{label_text, lsp_text};
 use bird_core::prelude::*;
@@ -103,9 +104,9 @@ fn record_text(records: &[Record]) -> String {
 }
 
 impl Rsvp {
-    /// The name of the protocol above its table. `false` when it waits for something and has nothing to show.
+    /// The name of the protocol above its table. `false` when it is not up and has nothing to show.
     fn show_name(&self, core: &Core, cli: &CliRef, code: i32) -> bool {
-        let why = self.waits_for(core);
+        let why = self.why_not_up(core);
         match &why {
             Some(why) => cli_msg!(cli, -code, "{}: {why}", self.name(core)),
             None => cli_msg!(cli, -code, "{}:", self.name(core)),
@@ -296,11 +297,10 @@ impl Rsvp {
 
     /// What a label of ours is for
     pub(crate) fn describe_label(&self, label: u32) -> Option<String> {
-        if let Some((session, sender)) = self.entries.get(&label) {
-            return Some(lsp_text(session, sender));
-        }
-        let path = self.paths.iter().find(|(_, p)| p.label == Some(label));
-        path.map(|(to, _)| format!("tunnels to {to}"))
+        Some(match self.labels.get(&label)? {
+            LabelUse::Lsp(session, sender) => lsp_text(session, sender),
+            LabelUse::Path(to) => format!("tunnels to {to}"),
+        })
     }
     /// Why there is, or is not, a path to an address.
     pub(crate) fn describe_path(&self, core: &Core, a: IpAddr) -> Option<String> {
@@ -325,7 +325,7 @@ fn show_tunnel(core: &mut Core, cli: &CliRef, name: &str) {
     let protocols = core.proto_walk_named(cli, None, ProtoClassId::Rsvp);
     for pid in &protocols {
         let Some(p) = core.proto_ref::<Rsvp>(*pid) else { continue };
-        if p.waits_for(core).is_some() {
+        if p.why_not_up(core).is_some() {
             p.show_name(core, cli, CODE_TUNNEL);
             return cli.end();
         }
@@ -358,7 +358,7 @@ fn show_sessions(core: &mut Core, cli: &CliRef, name: Option<&str>) {
             let Some((session, sender)) = lsp else {
                 cli.separator();
                 let lsps = || format!("{} LSPs", p.speaker.number_of_lsps());
-                let state = p.waits_for(core).unwrap_or_else(lsps);
+                let state = p.why_not_up(core).unwrap_or_else(lsps);
                 cli_msg!(cli, -CODE_SESSION, "{}: {state}", p.name(core));
                 continue;
             };

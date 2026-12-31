@@ -380,9 +380,11 @@ def memory(node):
 def test_hostile_neighbor(lab, a, b):
     """Floods from one link: new LSPs, other hops, damaged messages, and Hellos of routers which do not exist. Memory has
     a limit, the log too, and an LSP of others does not suffer."""
-    line = Line(lab, a, {"refresh": 5}, iface="refresh 5 s; hello 1 s; bfd;", options="limit 2000;")
+    ours = {"iface": "refresh 5 s; hello 1 s; bfd;", "options": "limit 2000;", "more": 'protocol bfd { interface "to-*"; }'}
+    line = Line(lab, a, {"refresh": 5}, **ours)
     r, evil = line.router, lab.node("evil")
     lab.link(evil, r, ("10.0.3.1/16", "10.0.3.2/16"))
+    lab.link(r, lab.node("late"), ("10.1.0.1/30", "10.1.0.2/30"))
     lab.wait(lambda: "to-evil" in r.show("show rsvp interfaces"), 10, "the interface")
     x = line.path()
     line.ingress.wait(lambda: x.label is not None, "a label")
@@ -419,13 +421,17 @@ def test_hostile_neighbor(lab, a, b):
     count = int(r.show("show rsvp sessions").split()[1])
     check(1500 < count <= 2001, f"{count} LSPs")
     check(grown[0] < 40_000 and grown[2] < grown[0] * 1.3 + 2000, f"memory has grown by {grown} kB")
-    check(r.show("show bfd sessions").count("10.0.") <= 256, "too many BFD sessions")
+    watched = lambda iface: r.show("show bfd sessions").count(f" to-{iface} ")
+    check(watched("evil") == 32, f"{watched('evil')} BFD sessions with strangers")
+    # Neighbors on other links are still watched.
+    r.reconfigure(config(**ours | {"options": 'limit 2000; tunnel "late" { to 192.0.2.77; };', "routes": "route 192.0.2.77/32 via 10.1.0.2;"}))
+    lab.wait(lambda: watched("late") == 1, 10, "a BFD session on another link")
     lines = [text for text in r.log().splitlines() if " r: " in text]
     check(len(lines) < 200, f"{len(lines)} messages in the log")
     check(x.label == label, f"the label of an innocent LSP is {x.label} instead of {label}")
     # Everything goes away with the link.
     r.ip("link", "set", "to-evil", "down")
-    lab.wait(lambda: len(line.sessions()) == 1, 10, "the end of the strangers")
+    lab.wait(lambda: len(line.sessions()) == 2 and not watched("evil"), 10, "the end of the strangers")
     y = line.path(lsp=2)
     line.ingress.wait(lambda: y.label is not None, "a label")
     stranger.stop()
