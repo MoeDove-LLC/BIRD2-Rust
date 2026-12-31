@@ -451,13 +451,18 @@ bird_core::sys::netns_tests! {
         prefixes.sort();
         assert_eq!(prefixes, expected);
 
-        // With initial advertisements exhausted, the unsolicited timer
-        // must observe the configured periodic minimum and maximum.
-        Lab::skip_time(Btime::secs(30));
-        lab.settle();
-        host.expect_nothing();
-        Lab::skip_time(Btime::secs(71));
-        host.receive(&mut lab);
+        // Keep the regular interval after the last solicited multicast
+        // and across an unchanged reload (RFC 4861 sections 6.2.4 and 6.2.6).
+        for reload in [false, true] {
+            if reload {
+                lab.configure(conf);
+            }
+            Lab::skip_time(Btime::secs(30));
+            lab.settle();
+            host.expect_nothing();
+            Lab::skip_time(Btime::secs(71));
+            host.receive(&mut lab);
+        }
 
         // Reload during a split reply. An undo before the final multicast
         // cancels it. A real shutdown announces a lifetime of zero.
@@ -850,6 +855,48 @@ bird_core::sys::netns_tests! {
         assert_eq!(routes(&mut lab)[1], "route 2001:db8:9::/48 00 0");
     }
 
+    fn last_route_before_refeed_ends() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        let conf = r#"protocol static s { ipv6; route ::/0 unreachable; route 2001:db8:5::/48 unreachable; }
+                     protocol radv {
+                         ipv6 { export filter { ra_lifetime = 60; accept; }; };
+                         trigger 2001:db8:5::/48;
+                         propagate routes;
+                         interface "v0";
+                     }"#;
+        lab.configure(conf);
+        // Warm the packet cache, then change only the export filter
+        // just as the next multicast falls due. The trigger stays up.
+        for _ in 0..2 {
+            assert_eq!(host.receive(&mut lab).text, [HEADER, "route ::/0 00 60", PREFIX]);
+            Lab::skip_time(Btime::secs(17));
+        }
+        lab.configure(&conf.replace("ra_lifetime = 60", "ra_lifetime = 0"));
+        assert_eq!(host.receive(&mut lab).text, [HEADER, "route ::/0 00 0", PREFIX]);
+    }
+
+    fn trigger_during_refeed() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        let conf = r#"protocol static s { ipv6; route ::/0 unreachable; }
+                     protocol radv { ipv6 { export all; }; interface "v0"; }"#;
+        lab.configure(conf);
+        assert_eq!(host.receive(&mut lab).text[0], HEADER);
+        let ch = lab.proto("radv1").main_channel.unwrap();
+        let trigger = conf.replace("interface", "trigger ::/0; interface");
+        let missing = conf.replace("interface", "trigger 2001:db8:5::/48; interface");
+        for (next, lifetime) in [(trigger, 1800), (missing, 0)] {
+            // The multicast timer is due before the feed reaches the trigger.
+            lab.run(|core| core.channel_pause_feeding(ch, true));
+            Lab::skip_time(Btime::secs(4));
+            lab.configure(&next);
+            host.expect_nothing();
+            lab.run(|core| core.channel_pause_feeding(ch, false));
+            assert_eq!(host.receive(&mut lab).text[0], HEADER.replace("1800", &lifetime.to_string()));
+        }
+    }
+
     fn trigger() {
         wire();
         let mut lab = router();
@@ -940,6 +987,36 @@ bird_core::sys::netns_tests! {
         assert!((5000..6000).contains(&n), "{n}");
         assert_eq!(lab.log(), ["radv1: Too many RA options on interface v0"]);
     }
+}
+
+#[test]
+fn trigger_requires_an_export() {
+    use bird_core::conf::{CommitResult, Reconfig};
+
+    let mut lab = Lab::new(&[&RADV, &STATIC]);
+    let config = "protocol static detail { ipv6; route 2001:db8:5::/48 unreachable; }
+                  protocol radv { ipv6 { export all; export limit 1 action block; };
+                    trigger ::/0; propagate routes; }";
+    let both = format!("{config} protocol static uplink {{ ipv6; route ::/0 unreachable; }}");
+    let suppressed = |lab: &mut Lab| lab.cli("show protocols radv1").contains("Suppressed");
+
+    // The more specific route already occupies the one export slot.
+    lab.configure(config);
+    lab.configure(&both);
+    assert!(suppressed(&mut lab));
+    lab.configure(&both);
+    assert!(suppressed(&mut lab));
+
+    // Turning off propagation frees the slot for the trigger.
+    let off = both.replace("propagate routes;", "");
+    lab.configure(&off);
+    assert!(!suppressed(&mut lab));
+    let reject = off.replace("export all", "export none");
+    assert_eq!(lab.commit(&reject, Reconfig::Soft), CommitResult::Done);
+    lab.settle();
+    assert!(!suppressed(&mut lab));
+    lab.command("disable uplink");
+    assert!(suppressed(&mut lab));
 }
 
 #[test]

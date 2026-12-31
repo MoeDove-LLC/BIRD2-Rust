@@ -1315,6 +1315,14 @@ protocol bgp pe9 {
 '''
 files = ["crates/core/src/egress.rs", "crates/core/src/krt/objects.rs", "crates/core/src/hostcache.rs", "crates/proto/indirect/src/lib.rs", "crates/proto/indirect/src/show.rs", "crates/proto/kernel/src/indirect.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/static/src/lib.rs"]
 tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free_labels", "refused_label_routes", "obstacles_in_the_kernel", "narrow_links", "random_networks", "random_loops", "changes_without_rest", "moved_path", "reconfiguration", "one_object_for_each_stack", "objects_without_routes_are_removed", "indirect.moving_paths", "indirect.reconfiguration", "indirect.restart", "indirect.many_paths", "indirect.bgp_over_ldp", "indirect.vpn_for_ipv6", "indirect.mixed_routes", "indirect.transfer", "indirect.price", "labels for egress routers"]
+[["Protocol radv"]]
+title = "Multicast router advertisements with many options"
+rfc = "RFC 4861 6.2.4–6.2.6, RFC 4191 4"
+before = "When options did not fit in one packet, all the packets were sent together. Withdrawals could disappear when their linger time ended."
+now = "An unchanged reload keeps the periodic timer. A trigger needs an exported route even when the channel has an export limit. Multicast advertisements rotate through packets. Pending withdrawals can get an earlier turn but do not count as solicitations. When a live option has a short lifetime, the regular rotation takes precedence and expired withdrawals can stay until the rotation wraps. A zero linger time still removes the option immediately. Check the advertised lifetimes against the time for one rotation and the limit of 64 packets."
+files = ["crates/proto/radv/src/iface.rs", "crates/proto/radv/src/packet.rs"]
+tests = ["multicast_spacing_and_reload", "unsolicited_withdrawal_intervals", "withdrawals_preserve_live_routes", "expiring_withdrawals_during_rotation", "short_linger_during_rotation", "trigger_requires_an_export", "trigger_during_refeed", "last_route_before_refeed_ends"]
+
 [["Protocol rpki"]]
 title = "Retry times during cache failover"
 rfc = "RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1"

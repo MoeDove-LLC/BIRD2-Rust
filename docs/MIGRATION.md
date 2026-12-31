@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-127 changes, 39 of them with an option.
+128 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -471,6 +471,8 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Requests on interfaces without a next hop | 8966 3.8.1.1 |  |
 | **[OSPF and RIP: exported routes](RFC.md#ospf-and-rip-exported-routes)**, 1 | | |
 | Gateways which get labels are not announced by OSPF and RIP | 2328 A.4.5, 2453 4.4 |  |
+| **[Protocol radv](RFC.md#protocol-radv)**, 1 | | |
+| Multicast router advertisements with many options | 4861 6.2.4–6.2.6, 4191 4 |  |
 | **[Protocol mrt](RFC.md#protocol-mrt)**, 1 | | |
 | RIB record boundaries and incomplete appends |  |  |
 

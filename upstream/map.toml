@@ -610,6 +610,7 @@ differences = ["Protocol static"]
 "crates/proto/radv/src/iface.rs:open_socket" = ["proto/radv/packets.c:radv_err_hook"]
 "crates/proto/radv/src/lib.rs:is_trigger" = ["proto/radv/radv.c:{radv_trigger_valid,radv_net_match_trigger}"]
 "crates/proto/radv/src/lib.rs:new" = ["proto/radv/radv.c:radv_init"]
+"crates/proto/radv/src/lib.rs:is_trigger_present" = ["proto/radv/radv.c:radv_check_active"]
 "crates/proto/radv/src/lib.rs:reconfigure_routes" = ["proto/radv/radv.c:radv_set_fib"]
 
 "crates/proto/vpn/src/compare.rs:bgp_better" = [

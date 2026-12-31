@@ -154,14 +154,16 @@ impl Radv {
             self.notify_all(core, Event::Change);
         }
     }
-    /// `radv_check_active`; the new configuration is set already.
-    fn is_trigger_present(&mut self, core: &mut Core) -> bool {
-        let cf = self.cf.clone();
-        let Some(trigger) = &cf.spec::<RadvConfig>().trigger else { return true };
+    /// Only an exported route has a matching withdrawal. A route passing
+    /// the filter may still have been refused at the export limit.
+    fn is_trigger_present(&self, core: &Core) -> bool {
+        let Some(trigger) = &self.conf().trigger else { return true };
         let Some(ch) = core.protos[self.id].main_channel else { return false };
         let c = &core.channels[ch];
-        let (table, filter) = (c.table, c.out_filter.clone());
-        core.rt_examine(self, table, trigger, ch, &filter)
+        core.tables[c.table]
+            .find_valid(trigger)
+            .and_then(|net| net.best())
+            .is_some_and(|r| c.export_map.test(r.id))
     }
     /// New or changed route.
     fn update_route(&mut self, core: &mut Core, n: &NetAddr, new: &Rte) {
@@ -210,10 +212,9 @@ impl Radv {
         } else if let Some(t) = &new.trigger {
             self.withdraw_route(core, t);
         }
-        // Routes refused before may be accepted now. That applies to a trigger too:
-        // its removal would not be announced if the route was not exported.
-        let has_started = new.propagate_routes && !old.propagate_routes;
-        if has_started || old.trigger != new.trigger {
+        // Both enabling and disabling propagation change which routes
+        // occupy export slots. A new trigger may need to be exported too.
+        if old.propagate_routes != new.propagate_routes || old.trigger != new.trigger {
             if let Some(ch) = core.protos[self.id].main_channel {
                 core.channel_request_feeding(ch);
             }
@@ -258,16 +259,32 @@ impl Proto for Radv {
 
     /// `radv_reconfigure`
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        // Only a running router can cancel an interface withdrawal. During
+        // shutdown the last closing interface must take this instance down.
+        if core.protos[self.id].state == PState::Stop {
+            return false;
+        }
         let (id, mut neighbor_channel) = (self.id, self.neighbor_channel);
         if !core.proto_configure_channels(self, id, new)
             || !core.proto_configure_channel(self, id, &mut neighbor_channel, new.channel(NetType::Neighbor))
         {
             return false;
         }
+        self.neighbor_channel = neighbor_channel;
+        if let Some(ch) = neighbor_channel {
+            core.channels[ch].reloadable = true;
+        }
         let old = std::mem::replace(&mut self.cf, new.clone());
-        self.active = self.is_trigger_present(core);
-        self.reconfigure_ifaces(core);
-        self.reconfigure_routes(core, old.spec());
+        let old = old.spec::<RadvConfig>();
+        let active = self.is_trigger_present(core);
+        let cf = self.conf();
+        let changed = active != self.active
+            || cf.trigger != old.trigger
+            || cf.propagate_routes != old.propagate_routes
+            || cf.options != old.options;
+        self.active = active;
+        self.reconfigure_ifaces(core, changed);
+        self.reconfigure_routes(core, old);
         true
     }
 
@@ -301,6 +318,11 @@ impl Proto for Radv {
             Some(new) if self.conf().propagate_routes => self.update_route(core, n, new),
             Some(_) => {}
             None => self.withdraw_route(core, n),
+        }
+    }
+    fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {
+        if core.protos[self.id].main_channel == Some(ch) {
+            self.resume_advertising(core);
         }
     }
     fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {

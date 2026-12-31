@@ -813,6 +813,12 @@ protocol babel {
   - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
   - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
 
+## Protocol radv
+
+- **Multicast router advertisements with many options** (RFC 4861 6.2.4–6.2.6, RFC 4191 4)
+  - Before: When options did not fit in one packet, all the packets were sent together. Withdrawals could disappear when their linger time ended.
+  - Now: An unchanged reload keeps the periodic timer. A trigger needs an exported route even when the channel has an export limit. Multicast advertisements rotate through packets. Pending withdrawals can get an earlier turn but do not count as solicitations. When a live option has a short lifetime, the regular rotation takes precedence and expired withdrawals can stay until the rotation wraps. A zero linger time still removes the option immediately. Check the advertised lifetimes against the time for one rotation and the limit of 64 packets.
+
 ## Protocol mrt
 
 - **RIB record boundaries and incomplete appends**

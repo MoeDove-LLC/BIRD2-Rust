@@ -11,6 +11,9 @@ use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod tests;
+
 /// Minimum delay between router advertisements on ordinary multicast links (RFC 4861 6.2.6).
 const MIN_DELAY: Btime = Btime::secs(3);
 /// `MAX_INITIAL_RTR_ADVERTISEMENTS`
@@ -274,7 +277,11 @@ impl Radv {
         };
         self.ifaces[id].timer = timer(Radv::timer_fired);
         self.ifaces[id].answer_timer = timer(Radv::answer_solicitors);
-        let spec = LockSpec {
+        let hook = proto_hook(pid, move |p: &mut Radv, core| p.lock_acquired(core, id));
+        self.ifaces[id].lock = core.olock_acquire(owner, Self::lock_spec(i), hook);
+    }
+    fn lock_spec(i: &Rc<Iface>) -> LockSpec {
+        LockSpec {
             ty: LockType::Ip,
             addr: IpAddr::NONE,
             addr_local: IpAddr::NONE,
@@ -282,9 +289,7 @@ impl Radv {
             inst: 0,
             iface: Some(i.clone()),
             vrf: None,
-        };
-        let hook = proto_hook(pid, move |p: &mut Radv, core| p.lock_acquired(core, id));
-        self.ifaces[id].lock = core.olock_acquire(owner, spec, hook);
+        }
     }
     /// `radv_iface_add`
     fn lock_acquired(&mut self, core: &mut Core, id: IfaceId) {
@@ -359,7 +364,7 @@ impl Radv {
         }
     }
 
-    pub(crate) fn reconfigure_ifaces(&mut self, core: &mut Core) {
+    pub(crate) fn reconfigure_ifaces(&mut self, core: &mut Core, global_change: bool) {
         for i in core.ifaces.list.clone() {
             // Others were removed when they became unusable.
             let old = self.find_iface(&i);
@@ -369,6 +374,7 @@ impl Radv {
                         self.withdraw_routers(core, &i);
                     }
                     let iface = &mut self.ifaces[id];
+                    let changed = global_change || iface.closing || iface.cf != cf;
                     // A quick undo may cancel a still pending final multicast.
                     iface.closing = false;
                     if !cf.solicited_ra_unicast {
@@ -378,11 +384,10 @@ impl Radv {
                     iface.set_config(cf, core.now());
                     if iface.open_failed {
                         self.lock_acquired(core, id);
-                        continue;
+                    } else if changed {
+                        // An unchanged reload must not restart initial advertisements.
+                        self.notify(core, id, Event::Change);
                     }
-                    // Unnecessary when nothing has changed, but it means just a
-                    // few more advertisements.
-                    self.notify(core, id, Event::Change);
                 }
                 (Some(id), None) => self.stop_advertising(core, id),
                 (None, Some(cf)) => self.add_iface(core, &i, cf),
@@ -426,10 +431,36 @@ impl Radv {
         let i = &mut self.ifaces[id];
         i.update_prefixes(cf.spec(), now, |s| trace!(core, pid, D_EVENTS, "{s}"));
     }
+    // A change can make an advertisement due before a feed has reached
+    // the trigger. Wait for its actual export or withdrawal.
+    fn waiting_for_trigger(&self, core: &Core) -> bool {
+        self.conf().trigger.is_some()
+            && core.protos[self.id]
+                .main_channel
+                .is_some_and(|ch| core.channels[ch].export_state == ExportState::Feeding)
+    }
+
+    pub(super) fn resume_advertising(&self, core: &mut Core) {
+        for (_, i) in self.ifaces.iter() {
+            if i.sock.is_none() || i.closing {
+                continue;
+            }
+            if !core.timer_active(i.timer) {
+                core.timer_set(i.timer, core.now());
+            }
+            if !i.solicitors.is_empty() && !core.timer_active(i.answer_timer) {
+                core.timer_set(i.answer_timer, core.now());
+            }
+        }
+    }
+
     /// `radv_timer`
     fn timer_fired(&mut self, core: &mut Core, id: IfaceId) {
         let (pid, now) = (self.id, core.now());
         let Some(i) = self.ifaces.get(id) else { return };
+        if !i.closing && self.waiting_for_trigger(core) {
+            return;
+        }
         trace!(core, pid, D_EVENTS, "Timer fired on {}", i.iface.name);
         let sent = self.send_ra(core, id, None);
         let i = &mut self.ifaces[id];
@@ -476,6 +507,9 @@ impl Radv {
         }
     }
     fn answer_solicitors(&mut self, core: &mut Core, id: IfaceId) {
+        if self.waiting_for_trigger(core) {
+            return;
+        }
         let now = core.now();
         let Some(i) = self.ifaces.get_mut(id) else { return };
         let due: Vec<_> = i.solicitors.extract_if(.., |s| s.0 <= now).map(|s| s.1).collect();
@@ -545,7 +579,9 @@ impl Radv {
     pub(crate) fn current_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
         let i = &self.ifaces[id];
         match &i.packets {
-            Some(p) if i.valid_time > core.now() => p.clone(),
+            // A timer can fire after the last feed batch but before its
+            // route-change event invalidates the previous advertisement.
+            Some(p) if i.valid_time > core.now() && !core.event_active(self.routes_event) => p.clone(),
             _ => self.prepare_ra(core, id),
         }
     }
