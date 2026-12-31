@@ -1116,7 +1116,7 @@ def ledger(args):
         book.finish(git, args.rev[0])
         book.write()
         print(f"The base version is {book.base.name} now, followed are {', '.join(f.name for f in book.follow)}.")
-        print("Change the version in Cargo.toml.")
+        print("Keep the bird5 version in Cargo.toml unchanged.")
     elif not args.check:
         source = Source(git, book.base.commit)
         book.update(git, Map([i for same in source.items().values() for i in same[:1]]), args.rev)

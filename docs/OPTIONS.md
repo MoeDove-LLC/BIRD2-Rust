@@ -1,8 +1,8 @@
 # New options
 
 All additions to the configuration language of BIRD 2.20.1 in one place, with an example of
-each. A configuration without them works as before, and their names are not reserved: when it
-uses them as names of its own, it keeps its meaning. What they are for and where the original
+each. Their names are not reserved. For changed defaults and checks on existing configurations,
+see [MIGRATION.md](MIGRATION.md). What the options are for and where the original
 differs is in [DIFFERENCES.md](DIFFERENCES.md). Details of route flap damping are in
 [DAMPING.md](DAMPING.md), those of `l3vpn`, `evpn`, `bridge`, `aggregator` and `perf` in
 [VPN.md](VPN.md), those of `ldp`, `rsvp` and `sr` in [MPLS.md](MPLS.md).
@@ -32,14 +32,31 @@ protocol bgp uplink {
 }
 ```
 
+An import filter using `roa_check` or `aspa_check`, even through a function, requires an import table.
+The channel enables it automatically. Remove an explicit `import table off;` from the channel or its parent.
+If the session has no saved input yet, use `configure` without `soft` to add validation. The first fill
+requires a route refresh or a session restart.
+
+For IPv4 and IPv6 unicast, `configure soft timeout 60` also checks whether undo can recover the inputs
+needed by the current validation policy. For example, moving a channel to another routing table while
+removing its last import check restarts the session without the automatic import table. Dropping the
+last check from a dynamic range also leaves new neighbors without that table, even when existing
+sessions keep theirs. In either case, keep `import table on;` in the temporary configuration
+or use `configure timeout 60`. A tighter `receive limit` can lose input even with an import table.
+A regular reload may refresh routes or restart the session.
+
 ## BGP
+
+With `from`, a child inherits explicit settings. Defaults such as gateway mode and IGP tables are
+determined for each session. For an external neighbor outside the confederation, give each address family
+both an import and an export policy, directly or by inheritance.
 
 ```bird
 protocol bgp downstream {
         local 192.0.2.1 as 65001;
         neighbor 192.0.2.3 as 65003;
         graceful restart;
-        graceful restart stale time 600;        # limit for the end of the initial transfer
+        graceful restart stale time 600;        # wait for End-of-RIB or End-of-RIB-Refresh
         graceful restart notification;          # RFC 8538
         disable after cease { hard reset, bfd down };
         send hold time standard;                # RFC 9687, at least 8 minutes
@@ -59,6 +76,11 @@ protocol bgp clients {
 }
 ```
 
+With ordinary graceful restart, the default time to keep stale routes runs from the first disconnect.
+It is 180 seconds, or 360 if the neighbor reports a restart when it returns. The neighbor's Restart Time
+also limits the wait for reconnection. The explicit stale time above runs from session establishment
+or the first Begin-of-RIB-Refresh. See [RFC.md](RFC.md) for long-lived recovery.
+
 `show bgp statistics [<name>]` shows numbers of messages, of octets and of established sessions.
 
 ## MPLS
@@ -74,19 +96,20 @@ protocol kernel {
 ```
 
 **Settings of the kernel.** Linux accepts no labels before it is told to. Protocol `kernel` with a channel
-`mpls` logs each missing setting once, with the command:
+`mpls` logs a missing module or an insufficient label limit and suggests a command.
 
     kernel2: Kernel has no MPLS, run: modprobe mpls_router
     kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
-    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
 
 It looks again at every scan (`scan time`) and after `reload kernel2`, and installs waiting routes then. With
 `mpls setup on;` it changes settings itself, but does not load the module:
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.
-- `input` is set for `lo` and for interfaces of the protocols `rsvp` and `sr`. For interfaces of protocol `ldp`, and for that of a
-  session of BGP with labels whose neighbor is on the same link, set it by hand: these protocols do not name their interfaces yet.
+- `input` is set for `lo` and interfaces registered by `rsvp` and `sr`.
+  Enable it manually on interfaces used for LDP and directly connected
+  labelled BGP sessions, for example with `sysctl -w net.mpls.conf.eth0.input=1`. Neither protocol
+  registers those interfaces yet, so a missing setting there produces no warning.
   Never do it for interfaces of customers, who could send packets to any VPN then.
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
@@ -100,12 +123,18 @@ routes. It is recognized by its version, gets weights as they are, and the MTU f
 `krt_mtu`, which the usual module does not know. Labels are a part of this MTU. The kernel chooses the next hop by labels and
 addresses, by ports only with `multipath_hash_policy` of the enhanced module.
 
-**Other programs.** A label route of another program is never changed. Ours for the same label waits with the mark
-`!` in `show route` and is tried again by every scan.
+**Other programs.** Use one BIRD writer for the MPLS table in each network namespace. Assign disjoint
+label ranges to other programs. A label occupied by a different routing protocol stays unavailable
+until a complete scan confirms that its route is gone.
 
-**Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
-until 60 s after the recovery, and other labels are given to routes (RFC 4781 5). A range should have twice as
-many labels as are used. `graceful restart` of protocol `kernel` does not delay label routes.
+**Restart.** A new daemon leaves pre-existing `proto bird` label routes untouched. Their labels stay
+reserved for the life of this process, even if a route disappears. Allow room for new bindings and
+expand the range if it fills up. Before cleaning up old bindings and restarting to reclaim their numbers,
+verify that no router still uses them. `graceful restart` of protocol `kernel` does not delay label routes.
+
+Keeping old labels alone does not guarantee forwarding. During recovery with `-R`, BGP sets the Restart State bit
+in its Graceful Restart capability but leaves the Forwarding State bit clear. Peers can withdraw routes
+until they are announced again.
 
 `show mpls kernel` shows what the kernel can do, and the interfaces from which it accepts labels, with
 the protocols which want that. `---` means that nobody does. The reply code is 1039.
@@ -150,9 +179,10 @@ protocol static services {
 
 - Tables for IPv4 and IPv6 can be in one list, and each next hop is looked for in those of its family. A second `igp
   table` replaces only the tables of the families which it names.
-- A route `unreachable` is no way, so the next table is asked. A route `blackhole` or `prohibit` is one.
-- A VPN needs a path: with a plain route its packets would come to the next router with just the label of the VPN, which
-  it does not know (RFC 4364 5). When a protocol makes paths (`ldp`, `rsvp`, `sr`) and the channel of a labelled family does
+- A static `unreachable` route lets the lookup continue in the next table. In the last table it is an
+  explicit discard. A `blackhole` or `prohibit` route ends the lookup immediately.
+- A VPN needs a labelled path unless the next router is itself the endpoint that understands the VPN label
+  (RFC 4364 5). When a protocol makes paths (`ldp`, `rsvp`, `sr`) and the channel of a labelled family does
   not name its table, there is a warning.
 - Another list restarts the session or the protocol.
 
@@ -178,11 +208,10 @@ bird> show mpls path 192.0.2.7 table lsp4, master4
 
 `show mpls labels [<label>]` shows labels in use: their protocol, what they are for, and the next
 hops of their routes in the MPLS table. `no route` means that packets with the label are dropped,
-`not in the kernel` that a protocol `kernel` could not install the route. Asked for a label which
-nobody has, the command tells whether it is free, rests after its last use, or is still in the
-kernel since before a restart with `-R`. Labels of MPLS routes written in the configuration of
-protocol `static` are not taken from a range. The command does not know them, `show route table`
-does. The reply codes are 2030 for the heading and 1030 for the rest.
+`not in the kernel` that a protocol `kernel` could not install the route. Ask for a particular
+label to see whether it is free or why it is reserved. A static MPLS route reserves its label
+across domains. Use `show route table labels` to see the routes in the example's MPLS table.
+The reply codes are 2030 for the heading and 1030 for the rest.
 
 ```
 bird> show mpls labels
@@ -502,6 +531,25 @@ filter additions {
 
 The attributes `bgp_pmsi_type`, `bgp_pmsi_label`, `bgp_pmsi_endpoint` and `evpn_gateway` give access
 to parts of EVPN routes, whose networks with IP prefixes have the type `NET_EVPN_PREFIX`.
+
+For [ASPA validation on the receiving session](RFC.md#filters), set the local BGP
+role and populate the ASPA table, for example from an RPKI cache. BGP enables the import
+table automatically and rejects an explicit `import table off`. The filter decides which
+results to accept. This example accepts both `ASPA_VALID` and `ASPA_UNKNOWN`.
+
+```bird
+aspa table customer_aspa;
+
+protocol bgp downstream {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.3 as 65003;
+        local role provider;
+        ipv4 {
+                import where aspa_check_session(customer_aspa) != ASPA_INVALID;
+                export none;
+        };
+}
+```
 
 ## Logs
 
