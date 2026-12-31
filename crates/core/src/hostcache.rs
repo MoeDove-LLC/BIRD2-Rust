@@ -125,7 +125,7 @@ impl HostEntry {
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
     fn is_reached_without(&self, host: &HostEntry) -> bool {
-        self.is_reached() && !self.may_lead_over(host, &mut SmallVec::new())
+        self.is_reached() && !self.may_lead_over(host)
     }
     /// Does the present way end with a route which has its next hop from its protocol?
     fn is_reached(&self) -> bool {
@@ -141,21 +141,24 @@ impl HostEntry {
     }
     /// Tables which are not used now count, too. Otherwise two hosts could begin to depend on each
     /// other when a way in the table before is lost, and nobody would look at them again.
-    fn may_lead_over(&self, host: &HostEntry, seen: &mut SmallVec<[*const HostEntry; 8]>) -> bool {
+    pub(crate) fn may_lead_over(&self, host: &HostEntry) -> bool {
         /// More entries make no sense, and a neighbor could make very long ways.
         const MAX_ENTRIES: usize = 128;
-        self.chain().any(|he| {
-            if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
-                return true;
-            }
-            if seen.contains(&(he as *const HostEntry)) {
-                return false;
-            }
-            seen.push(he);
-            let way = he.src.borrow();
-            let next = way.as_ref().and_then(|a| a.hostentry.as_ref());
-            next.is_some_and(|next| next.may_lead_over(host, seen))
-        })
+        fn search(he: &HostEntry, host: &HostEntry, seen: &mut SmallVec<[*const HostEntry; 8]>) -> bool {
+            he.chain().any(|he| {
+                if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
+                    return true;
+                }
+                if seen.contains(&(he as *const HostEntry)) {
+                    return false;
+                }
+                seen.push(he);
+                let way = he.src.borrow();
+                let next = way.as_ref().and_then(|a| a.hostentry.as_ref());
+                next.is_some_and(|next| search(next, host, seen))
+            })
+        }
+        search(self, host, &mut SmallVec::new())
     }
 }
 impl Rta {
@@ -250,8 +253,9 @@ pub(crate) struct Lookup<'a> {
 }
 pub(crate) enum NoWay<'a> {
     NoRoute,
-    /// The route to this network leads to its own next hop, or depends on another recursive one.
-    Recursive(&'a NetAddr),
+    /// The routes to this network lead back to the host, have no way themselves, or are recursive ones of
+    /// this table.
+    Recursive(&'a Net),
     /// The network and the interface which has the address.
     Own(&'a NetAddr, Rc<Iface>),
 }
@@ -437,8 +441,8 @@ impl Core {
                 }
             }
             Err(NoWay::NoRoute) => no_way(0, false),
-            Err(NoWay::Recursive(n)) => {
-                let n = n.clone();
+            Err(NoWay::Recursive(net)) => {
+                let n = net.addr.clone();
                 log_limited!(
                     self,
                     hostcache_log,
@@ -485,7 +489,7 @@ impl Core {
                 net.best()
             } else {
                 has_outdated |= !is_present;
-                looped = looped.or((!is_free).then_some(&net.addr));
+                looped = looped.or((!is_free).then_some(net));
                 let is_better = |a: &Rte, b: &Rte| {
                     rte_better(self, &net.addr, &with_present_metric(b), Some(&with_present_metric(a)))
                 };
@@ -501,7 +505,7 @@ impl Core {
         };
         let may_change = looped.is_some() || has_outdated;
         let found = match found {
-            Some((net, best)) if has_recursive(net, best) => Err(NoWay::Recursive(&net.addr)),
+            Some((net, best)) if has_recursive(net, best) => Err(NoWay::Recursive(net)),
             Some((net, best)) => match interface_of(&best.attrs, he.addr) {
                 Some(i) => Err(NoWay::Own(&net.addr, i)),
                 None => Ok((net, best)),

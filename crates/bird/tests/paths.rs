@@ -165,6 +165,53 @@ fn command() {
     assert_eq!(error("10.0.0.1 table lsp4, lsp4"), "9001 IGP table lsp4 is given twice\n");
 }
 
+/// The command follows a next hop without a way as well, so it ends with the reason.
+#[test]
+fn command_about_lost_ways() {
+    let mut l = lab();
+    let mut path = |labelled: &str, igp: &str| {
+        l.configure(&format!(
+            "{TABLES}
+             protocol static igp1 {{ ipv4; {igp} }}
+             protocol static lu1 {{ ipv4 {{ table lu4; }}; igp table lsp4; {labelled} }}
+             protocol pipe {{ table lu4; peer table lsp4; import none; export all; }}
+             protocol static s1 {{ ipv4 {{ table services; }}; igp table lsp4, master4; route 172.16.0.0/16 recursive 192.0.2.9; }}"
+        ));
+        show(&mut l, "show mpls path 192.0.2.9 table lsp4, master4")
+    };
+    let next = "route 192.0.2.9/32 recursive 192.0.2.5 mpls 300;";
+    let nothing = "\
+192.0.2.9: no path
+  lsp4: 192.0.2.9/32 unreachable [lu1], next hop 192.0.2.5
+    192.0.2.5: no path
+      lsp4: no route
+  master4: no route
+
+";
+    assert_eq!(path(next, ""), nothing);
+    // The route covers its own next hop.
+    let own = "\
+192.0.2.9: path without labels in table master4
+  lsp4: 192.0.2.0/24 unreachable [lu1], next hop 192.0.2.9, not used as it leads back to 192.0.2.9
+  master4: 192.0.2.0/24 [igp1]
+\tvia 10.0.1.2 on eth1
+
+";
+    assert_eq!(path("route 192.0.2.0/24 recursive 192.0.2.9;", IGP), own);
+    // Two routes which need each other
+    let circle = "\
+192.0.2.9: no path
+  lsp4: 192.0.2.9/32 unreachable [lu1], next hop 192.0.2.5
+    192.0.2.5: no path
+      lsp4: 192.0.2.5/32 unreachable [lu1], next hop 192.0.2.9
+        192.0.2.9: no path
+          lsp4: 192.0.2.9/32 unreachable [lu1], next hop 192.0.2.5
+  master4: no route
+
+";
+    assert_eq!(path(&format!("{next} route 192.0.2.5/32 recursive 192.0.2.9;"), ""), circle);
+}
+
 /// With `export all`, an IGP announces other routes but no paths, also when these are in the main table.
 #[test]
 fn igps_refuse_paths() {
