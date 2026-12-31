@@ -1568,12 +1568,8 @@ fn hints() {
     c.net.run(secs(20));
     let mut log = c.net.lab_mut(0).log_level(Level::Warn);
     log.retain(|m| m.starts_with("s: "));
-    log.sort();
-    let expected = [
-        "s: SID of 198.51.100.1/32 is not announced: the network is not in the area of o",
-        "s: SID of 198.51.100.2/32 is not announced: the network is not on this router",
-    ];
-    assert_eq!(log, expected);
+    let expected = "s: SID of 198.51.100.1/32 is not announced: the network is not in the area of o (and 1 more), see show sr sids";
+    assert_eq!(log, [expected]);
     // It has one of these addresses in its area, but no route to it.
     let o = Options { ifaces: "stubnet 198.51.100.1/32;".into(), ..c.usual(0).with_sr(&sr) };
     c.configure(0, o);

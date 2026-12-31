@@ -248,7 +248,7 @@ impl fmt::Display for Report {
                 write!(f, "SID of {net} from {} is not used: {why}", RouterId(*router))?;
                 match others {
                     0 => Ok(()),
-                    n => write!(f, " (and {n} more prefixes with problems)"),
+                    n => write!(f, " (and {n} more)"),
                 }
             }
             Report::NewBlock { rest } => {

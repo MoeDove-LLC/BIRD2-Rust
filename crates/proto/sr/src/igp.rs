@@ -138,7 +138,7 @@ impl Sr {
         core.ls_set_wish(self.id, self.igp_name(), Some(wish));
     }
 
-    /// Tell the administrator about SIDs of the configuration which others never hear of.
+    /// Tell the administrator about SIDs of the configuration which others never hear of, just once for all.
     pub(crate) fn check_own_sids(&mut self, core: &Core) {
         if self.recovery.is_some() || self.area(core).is_none() {
             // The IGP does not announce anything yet.
@@ -147,14 +147,17 @@ impl Sr {
         }
         self.check_due = None;
         let own = self.speaker.options().router_id;
-        for s in self.speaker.sids().filter(|s| s.router == own) {
-            let why = match &s.label {
-                Err(why @ Unused::NotOurs) => why.to_string(),
-                Ok(_) if !self.is_announced(core, &s.net) => self.not_announced(),
-                // It is in the log already.
-                _ => continue,
-            };
-            log_warn!("{}: SID of {} is not announced: {why}", self.name(core), s.net);
+        let reasons = self.speaker.sids().filter(|s| s.router == own).filter_map(|s| match &s.label {
+            Err(why @ Unused::NotOurs) => Some((s.net, why.to_string())),
+            Ok(_) if !self.is_announced(core, &s.net) => Some((s.net, self.not_announced())),
+            // Other ones are in the log already.
+            _ => None,
+        });
+        let list: Vec<_> = reasons.collect();
+        if let Some(((net, why), others)) = list.split_first() {
+            let more =
+                if others.is_empty() { String::new() } else { format!(" (and {} more)", others.len()) };
+            log_warn!("{}: SID of {net} is not announced: {why}{more}, see show sr sids", self.name(core));
         }
     }
     /// Does the IGP announce our SID of the network? It does so just for its own networks.

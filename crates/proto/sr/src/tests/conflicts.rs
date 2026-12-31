@@ -209,7 +209,7 @@ fn few_reports() {
     lab.settle();
     let texts: Vec<_> = lab.reports.iter().map(Report::to_string).collect();
     let [text] = &texts[..] else { panic!("{texts:?}") };
-    assert!(text.ends_with(" for the prefix (and 999 more prefixes with problems)"), "{text}");
+    assert!(text.ends_with(" for the prefix (and 999 more)"), "{text}");
     // Nothing new
     lab.speaker.set_route(&host(1), Some(&via(&[hop(1, 1)])));
     lab.settle();
