@@ -57,9 +57,9 @@ def document(entries):
         if e["area"] != area:
             area = e["area"]
             out.append(f"\n## {area}\n")
-        text = f"- **{e['title']}** ({e['rfc']}). Before: {e['before']} Now: {e['now']}"
+        text = f"- **{e['title']}** ({e['rfc']})\n  - Before: {e['before']}\n  - Now: {e['now']}"
         if e.get("option"):
-            text += f" Old behaviour: {e['option']}"
+            text += f"\n  - Old behaviour: {e['option']}"
         for key, kind in (("example", "bird"), ("channel_example", "bird channel")):
             if key in e:
                 text += f"\n\n```{kind}\n{e[key].strip(chr(10))}\n```\n"
@@ -67,8 +67,18 @@ def document(entries):
     return "\n".join(out) + "\n"
 
 
+def has_test(name, sources):
+    """Is there a scenario `file.name`, a case of the configuration tests, or a function in Rust or Python?"""
+    module, dot, function = name.rpartition(".")
+    scenarios = sources.get(f"tests/interop/scenarios/{module}.py") if dot else None
+    if scenarios is not None:
+        return re.search(rf"^def test_{re.escape(function)}\b", scenarios, re.M)
+    pattern = re.compile(rf"^== {re.escape(name)}$|\b(fn|def) (test_)?{re.escape(name)}\b", re.M)
+    return any(pattern.search(text) for text in sources.values())
+
+
 def problems(entries, doc, sources):
-    """Mistakes in the data. `sources` is the text of all files with tests."""
+    """Mistakes in the data. `sources` are the texts of all files with tests by their paths."""
     for e in entries:
         name = f"{DATA}: {e.get('title', '(no title)')}"
         if missing := NEEDED - e.keys():
@@ -79,10 +89,7 @@ def problems(entries, doc, sources):
         if not e["tests"]:
             yield f"{name}: no test"
         yield from (f"{name}: no file {f}" for f in e["files"] if not os.path.exists(os.path.join(ROOT, f)))
-        # A case of the configuration tests, or a function in Rust or Python
-        for t in e["tests"]:
-            if not re.search(rf"^== {re.escape(t)}$|\b(fn|def) (test_)?{re.escape(t)}\b", sources, re.M):
-                yield f"{name}: no test {t}"
+        yield from (f"{name}: no test {t}" for t in e["tests"] if not has_test(t, sources))
         if sum(o.get("title") == e["title"] for o in entries) > 1:
             yield f"{name}: the title is used several times"
     if doc != document([e for e in entries if NEEDED <= e.keys()]):
@@ -91,7 +98,7 @@ def problems(entries, doc, sources):
 
 def test_sources():
     files = git("ls-files", "--cached", "--others", "--exclude-standard", "crates", "tests").splitlines()
-    return "\n".join(read(f) for f in files if f.endswith((".rs", ".py", ".txt")) and os.path.exists(os.path.join(ROOT, f)))
+    return {f: read(f) for f in files if f.endswith((".rs", ".py", ".txt")) and os.path.exists(os.path.join(ROOT, f))}
 
 
 def check(_args):

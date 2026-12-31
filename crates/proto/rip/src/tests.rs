@@ -79,6 +79,20 @@ impl Router {
         }
         self.receive_packet(index, from, &pkt);
     }
+    /// A neighbor acknowledges the last update.
+    fn acknowledge(&mut self, index: u32, from: &str) {
+        let id = self.iface(index);
+        self.with(|p, core| {
+            let (n, seq) = (p.find_neighbor(id, ip(from)).unwrap(), p.ifaces[id].seq);
+            p.receive_ack(core, id, n, seq);
+        });
+    }
+    fn pass(&mut self, seconds: usize) {
+        for _ in 0..seconds {
+            Lab::skip_time(Btime::secs(1));
+            self.lab.wait(Btime::millis(1));
+        }
+    }
     fn routes(&self) -> Vec<String> {
         self.lab.routes(if self.ng { "master6" } else { "master4" })
     }
@@ -142,7 +156,7 @@ fn equal_routes_to_several_networks() {
             "10.5.0.0/16 unicast 10.0.2.2%eth2 [r]",
         ]
     );
-    // The tag is known only when all routes have the same one.
+    // The tag is the one of the first route, whatever others have.
     pkt.clear();
     Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
     Block::route(&net(nets[4]), 7, IpAddr::NONE, 3).write(&mut pkt);
@@ -153,7 +167,7 @@ fn equal_routes_to_several_networks() {
             let (_, t) = core.tables.iter().next().unwrap();
             t.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99)
         };
-        assert_eq!((tag(core, nets[4]), tag(core, nets[2])), (7, 0));
+        assert_eq!((tag(core, nets[4]), tag(core, nets[2])), (7, 7));
         // Attributes are not kept after the hook.
         assert!(p.last_update.is_none());
     });
@@ -167,6 +181,31 @@ fn equal_routes_to_several_networks() {
     let (_, table) = r.lab.core.tables.iter().next().unwrap();
     let tag = |n: &str| table.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99);
     assert_eq!(nets.map(tag), [4, 4, 5, 0, 6]);
+}
+
+/// The tag has to be preserved and advertised with a route (RFC 2453 4.2), also when there is
+/// another route with the same metric but with another tag.
+#[test]
+fn tags_of_multipath_routes() {
+    let mut r = Router::new("", "");
+    let response = |r: &mut Router, index, from, tag, metric| {
+        let mut pkt = vec![];
+        Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+        Block::route(&net(N), tag, IpAddr::NONE, metric).write(&mut pkt);
+        r.receive_packet(index, from, &pkt);
+    };
+    let sent = |r: &mut Router| {
+        r.with(|p, _| p.table.iter().next().unwrap().out.as_ref().map(|a| (a.metric, a.tag)))
+    };
+    response(&mut r, 1, "10.0.1.2", 5, 3);
+    response(&mut r, 2, "10.0.2.2", 7, 3);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 10.0.2.2%eth2 [r]"]);
+    assert_eq!(sent(&mut r), Some((4, 5)));
+    response(&mut r, 1, "10.0.1.2", 6, 3);
+    assert_eq!(sent(&mut r), Some((4, 6)));
+    // The other one is the first now.
+    response(&mut r, 1, "10.0.1.2", 6, 16);
+    assert_eq!(sent(&mut r), Some((4, 7)));
 }
 
 /// A route of a neighbor which is not there any more does not compete with a worse one,
@@ -387,6 +426,40 @@ fn triggered_updates() {
     assert_eq!((r.triggered(1), r.triggered(2).len()), (vec!["10.7.0.0/16".into()], 2));
 }
 
+/// There is a random time from 1 to 5 s between triggered updates (RFC 2453 3.10.1, RFC 2080
+/// 2.5.1), and none when a regular one is due.
+#[test]
+fn intervals_of_triggered_updates() {
+    // The other limit is for quick updates.
+    for (update_time, limits) in [(100, 1.0..=5.0), (4, 1.0..=2.0), (1, 0.5..=0.5)] {
+        let mut r = Router::new("", &format!("update time {update_time};"));
+        r.set_active(1, true);
+        let id = r.iface(1);
+        let mut delays = vec![];
+        for round in 0..30 {
+            r.with(|p, core| {
+                p.ifaces[id].next_triggered = core.now();
+                p.ifaces[id].next_regular = core.now() + Btime::secs(50);
+            });
+            r.response(2, "10.0.2.2", None, &[(N, 1 + round % 2)]);
+            assert_eq!(r.triggered(1).len(), 1);
+            let before = r.with(|_, core| core.now());
+            Lab::skip_time(Btime::millis(100));
+            r.lab.run_until("a triggered update", |core| {
+                core.proto_ref::<Rip>(core.find_proto("r").unwrap()).unwrap().ifaces[id]
+                    .want_triggered
+                    .is_none()
+            });
+            // It was sent between these times.
+            let (next, now) = r.with(|p, core| (p.ifaces[id].next_triggered, core.now()));
+            delays.push([before, now].map(|t| (next - t).to_us() as f64 / 1e6));
+        }
+        let is_right = |[from, to]: &[f64; 2]| from >= limits.start() && to <= limits.end();
+        assert!(delays.iter().all(is_right), "{update_time}: {delays:?}");
+        assert!(update_time < 100 || delays.iter().any(|d| d[0] < 4.0), "{delays:?}");
+    }
+}
+
 /// One interface cannot send anything, while routes are changing all the time.
 #[test]
 fn many_changes() {
@@ -544,6 +617,22 @@ fn shared_adverts() {
     assert_eq!(log.iter().filter(|l| l.contains("Invalid rip_metric value 17")).count(), 3, "{log:?}");
 }
 
+/// A packet has a metric from 1 to the infinity, whatever filters do.
+#[test]
+fn zero_metric_is_not_sent() {
+    let mut r = Router::new("", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.with(|p, core| {
+        let route =
+            core.tables.iter().find_map(|(_, t)| t.fib.find(&net(N))?.routes.first().cloned()).unwrap();
+        let mut a = (*route.attrs).clone();
+        a.eattrs.set_int(EA_METRIC, 0, EaType::Int, 0);
+        let route = Rte { attrs: core.rta_intern(a), ..route };
+        p.route_notify(core, &net(N), Some(&route));
+    });
+    assert_eq!(r.advert(N), Some((1, vec!["eth1".into()])));
+}
+
 /// Usually, there is one route in an entry. A better one replaces it without a longer list,
 /// which would stay there.
 #[test]
@@ -601,6 +690,48 @@ fn replay_after_a_loss_of_the_neighbor() {
     assert_eq!(r.routes().len(), 1);
 }
 
+/// Somebody has to know when a key expires, above all when it is the last one (RFC 4822 5.1).
+#[test]
+fn messages_about_expired_keys() {
+    let auth = "authentication cryptographic; password \"abc\" { id 7; };";
+    for (option, end) in [
+        ("", "the expired key 7 is used until there is another one"),
+        ("authentication fail secure;", "the expired key 7 is not used"),
+    ] {
+        let mut r = Router::new("", &format!("{auth} {option}"));
+        r.set_active(1, true);
+        let id = r.iface(1);
+        let mut set_keys = |keys: &[(u32, i64)]| {
+            r.with(|p, core| {
+                let mut cf = (*p.ifaces[id].cf).clone();
+                let first = cf.passwords[0].clone();
+                let key = |(id, ms): &(u32, i64)| {
+                    let to = core.now_real() + Btime::millis(*ms);
+                    bird_core::password::Password { id: *id, generate_to: to, accept_to: to, ..first.clone() }
+                };
+                cf.passwords = keys.iter().map(key).collect();
+                p.ifaces[id].cf = Rc::new(cf);
+                p.main_timer(core);
+            });
+            r.lab.wait(Btime::millis(600));
+            r.lab.log().into_iter().filter(|l| l.contains(" key")).collect::<Vec<_>>()
+        };
+        // Old keys are not worth a message, only that there is no valid one.
+        let missing = format!("r: No valid key for authentication on eth1, {end}");
+        assert_eq!(
+            set_keys(&[(3, -10_000), (7, 300), (8, 100_000)]),
+            ["r: Authentication key 7 on eth1 has expired"]
+        );
+        assert_eq!(
+            set_keys(&[(3, -10_000), (7, 300)]),
+            ["r: Authentication key 7 on eth1 has expired", &missing]
+        );
+        assert_eq!(set_keys(&[(3, -10_000), (7, -5_000)]), [""; 0]);
+        assert_eq!(set_keys(&[(8, 100_000)]), [""; 0]);
+        assert_eq!(set_keys(&[(3, -10_000), (7, -5_000)]), [missing]);
+    }
+}
+
 /// Datagrams may come repeatedly and in another order.
 #[test]
 fn delayed_updates_on_demand_circuits() {
@@ -621,6 +752,8 @@ fn delayed_updates_on_demand_circuits() {
     Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
     Block::whole_table(false, 16).write(&mut request);
     r.receive_packet(1, "10.0.1.2", &request);
+    // The answer has two packets.
+    (0..2).for_each(|_| r.acknowledge(1, "10.0.1.2"));
     r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
     assert_eq!(r.advert(N).unwrap().0, 2);
     // A neighbor which was restarted has another number, but the last packets from the time
@@ -789,6 +922,42 @@ fn changes_visible_somewhere() {
     assert_eq!((r.triggered(1), r.triggered(2).len()), (vec![N.into()], 0));
     r.response(2, "10.0.2.2", None, &[(N, 16)]);
     assert_eq!((r.triggered(1).len(), r.triggered(2).len()), (1, 1));
+}
+
+/// Other routers of a WAN may not reach each other, so there are no foreign next hops on a demand
+/// circuit (RFC 2091 5.3), and their changes do not matter there.
+#[test]
+fn next_hops_on_demand_circuits() {
+    const OTHER: &str = "10.8.0.0/16";
+    for (is_demand, next_hop) in [(false, "10.0.1.9"), (true, "0.0.0.0")] {
+        let mut r = Router::new("", if is_demand { "demand circuit;" } else { "" });
+        r.set_active(1, true);
+        let id = r.iface(1);
+        r.response(2, "10.0.2.2", is_demand.then(UpdateHeader::default), &[(N, 3)]);
+        let table = r.lab.table("master4");
+        let route = table.fib.find(&net(N)).unwrap().routes[0].clone();
+        // As a static route: nobody has sent it to this protocol.
+        let mut announce = |gw: &str| {
+            r.forget_triggered(1);
+            r.with(|p, core| {
+                let mut a = (*route.attrs).clone();
+                let iface = Some(p.ifaces[id].iface.clone());
+                a.nh = nexthops_of([Nexthop { gw: ip(gw), iface, ..Nexthop::default() }]);
+                let route = Rte { attrs: core.rta_intern(a), ..route.clone() };
+                p.route_notify(core, &net(OTHER), Some(&route));
+            });
+            r.triggered(1)
+        };
+        announce("10.0.1.8");
+        assert_eq!(announce("10.0.1.9").is_empty(), is_demand);
+        let sent = r.with(|p, core| {
+            let (mut pkt, slot) = (vec![], p.table.find_slot(&net(OTHER)).unwrap());
+            p.put_routes(core, id, &mut pkt, TableWalk::new(&p.table, slot));
+            pkt
+        });
+        let routes: Vec<_> = Block::parse_all(&sent, false).collect();
+        assert_eq!(routes, [Block::route(&net(OTHER), 0, ip(next_hop), 4)]);
+    }
 }
 
 /// Routes which are not used because of the limit do not cause announcements, but they
@@ -962,6 +1131,167 @@ fn late_acknowledgement() {
     assert!(is_served(&mut r));
     ack(&mut r, "10.0.1.3");
     assert!(!is_served(&mut r));
+}
+
+/// Routes on a demand circuit stay while a neighbor is silent because nothing has changed. When
+/// it does not answer for the timeout, they are lost and it is asked again (RFC 2091 6.3).
+#[test]
+fn dead_neighbor_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 100; garbage time 50;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    let id = r.iface(1);
+    let addr = ip("10.0.1.2");
+    let ack = |r: &mut Router| r.acknowledge(1, "10.0.1.2");
+    // Something is sent to the neighbor.
+    let change = |r: &mut Router| {
+        r.with(|p, core| {
+            let to = p.ifaces[id].everybody();
+            p.send_table(core, id, to, None);
+        })
+    };
+    let missing = |r: &mut Router| r.with(|p, _| p.unheard_neighbors(id));
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    ack(&mut r);
+    r.pass(1000);
+    assert_eq!(r.routes().len(), 1);
+    // Late acknowledgments are good enough.
+    change(&mut r);
+    r.pass(90);
+    ack(&mut r);
+    r.pass(90);
+    change(&mut r);
+    r.pass(95);
+    assert_eq!((r.routes().len(), missing(&mut r)), (1, vec![]));
+    // It gets no more time when it is still heard but does not hear us.
+    r.response(1, "10.0.1.2", update(false, 2), &[("10.8.0.0/16", 3)]);
+    r.pass(10);
+    assert_eq!((r.routes(), missing(&mut r)), (vec![], vec![addr]));
+    assert_eq!(r.advert(N), Some((16, vec![])));
+    r.pass(60);
+    assert_eq!(r.advert(N), None);
+    // Both sides exchange everything when it returns.
+    r.response(1, "10.0.1.2", update(true, 7), &[(N, 4)]);
+    assert_eq!((r.routes().len(), missing(&mut r)), (1, vec![]));
+    r.with(|p, _| assert!(p.ifaces[id].session.as_ref().is_some_and(|s| s.is_unheard())));
+    ack(&mut r);
+    r.pass(1000);
+    assert_eq!(r.routes().len(), 1);
+}
+
+/// A neighbor which returns gets the whole table at once. It does not wait until an update from the
+/// time when it was lost is repeated, as delays between repetitions are long then.
+#[test]
+fn returning_neighbor_gets_the_table_at_once() {
+    let whole = Block::whole_table(false, 16);
+    for (command, flush, body) in [
+        (cmd::UPDATE_REQUEST, false, Some(whole)),
+        (cmd::UPDATE_RESPONSE, true, None),
+        (cmd::UPDATE_ACK, false, None),
+    ] {
+        // The update which is lost has a change for all, or the table for this neighbor.
+        for is_whole in [false, true] {
+            let mut r = Router::new("", "demand circuit; timeout time 100;");
+            let update = |flush, seq| Some(UpdateHeader { flush, seq });
+            r.set_active(1, true);
+            let id = r.iface(1);
+            r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+            r.acknowledge(1, "10.0.1.2");
+            r.with(|p, core| {
+                let i = &p.ifaces[id];
+                assert!(i.session.is_none());
+                let mut to = i.everybody();
+                to.only = i.neighbors.first().copied().filter(|_| is_whole);
+                let since = (!is_whole).then(|| Changed { number: 1, at: core.now() });
+                p.send_table(core, id, to, since);
+            });
+            r.pass(101);
+            assert_eq!(r.with(|p, _| p.ifaces[id].neighbors.len()), 0);
+            let mut pkt = vec![];
+            Header { command, version: 2, update: update(flush, 7) }.write(&mut pkt);
+            body.into_iter().for_each(|b| b.write(&mut pkt));
+            r.receive_packet(1, "10.0.1.2", &pkt);
+            let is_served = r.with(|p, _| {
+                let n = p.find_neighbor(id, ip("10.0.1.2"));
+                p.ifaces[id].session.as_ref().is_some_and(|s| s.is_whole_for(n))
+            });
+            assert!(is_served, "command {command}, whole table {is_whole}");
+        }
+    }
+}
+
+/// The same when something has changed meanwhile. That is sent first.
+#[test]
+fn returning_neighbor_gets_changes_and_the_table() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.with(|p, core| {
+        let to = p.ifaces[id].everybody();
+        p.send_table(core, id, to, Some(Changed { number: 1, at: core.now() }));
+        p.ifaces[id].next_triggered = Btime::ZERO;
+        p.ifaces[id].want_triggered = Some(1);
+    });
+    r.pass(101);
+    assert_eq!(r.with(|p, _| p.ifaces[id].neighbors.len()), 0);
+    let mut request = vec![];
+    Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
+    Block::whole_table(false, 16).write(&mut request);
+    r.receive_packet(1, "10.0.1.2", &request);
+    for _ in 0..3 {
+        r.pass(1);
+        let is_whole = r.with(|p, _| {
+            let n = p.find_neighbor(id, ip("10.0.1.2"));
+            p.ifaces[id].session.as_ref().map(|s| s.is_whole_for(n))
+        });
+        match is_whole {
+            Some(true) => return,
+            Some(false) => r.acknowledge(1, "10.0.1.2"),
+            None => {}
+        }
+    }
+    panic!("the table was not sent");
+}
+
+/// What a neighbor did not acknowledge before it was restarted does not matter.
+#[test]
+fn restarted_neighbor_is_not_dead() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.with(|p, core| {
+        let to = p.ifaces[id].everybody();
+        p.send_table(core, id, to, None);
+    });
+    r.pass(95);
+    r.response(1, "10.0.1.2", update(true, 5000), &[(N, 3)]);
+    r.pass(90);
+    assert_eq!(r.routes().len(), 1);
+    // It has the same time as before.
+    r.response(1, "10.0.1.2", update(true, 5001), &[(N, 3)]);
+    r.pass(15);
+    assert_eq!(r.routes().len(), 0);
+}
+
+/// Routes of a neighbor which never sends the table we ask for are lost too.
+#[test]
+fn unanswered_requests_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    r.set_active(1, true);
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    // The beginning was missed.
+    r.response(1, "10.0.1.2", update(false, 5), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.pass(95);
+    assert_eq!(r.routes().len(), 1);
+    r.pass(15);
+    assert_eq!(r.routes().len(), 0);
 }
 
 /// Packets from many addresses do not fill the memory, and routes of old neighbors stay.

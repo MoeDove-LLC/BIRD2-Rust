@@ -116,17 +116,19 @@ ALGORITHMS = [
 def test_algorithms(lab, a, b):
     """All algorithms, one after another by reconfiguration of keys."""
 
-    def conf(i, k):
+    def conf(i, k, impl):
+        # The branch `bird5` follows RFC 4822 for long keys of HMAC, unless it is told otherwise.
+        keys = "authentication long keys whole;" if impl == "new" else ""
         # A long key is hashed or cut; the password is at least as long as Blake2 wants.
         key = "0123456789abcdef" * (2 if k % 2 else 5) if "blake" not in ALGORITHMS[k] else "0123456789abcdef"
-        auth = f'authentication cryptographic; password "{key}" {{ id {k + 1}; algorithm {ALGORITHMS[k]}; }};'
+        auth = f'{keys} authentication cryptographic; password "{key}" {{ id {k + 1}; algorithm {ALGORITHMS[k]}; }};'
         return config(i, more4=f"route 10.{i}.{k}.0/24 blackhole;", iface4="update time 1;" + auth)
 
-    n1, n2 = pair(lab, a, b, conf(1, 0), conf(2, 0))
+    n1, n2 = pair(lab, a, b, conf(1, 0, a), conf(2, 0, b))
     for k, alg in enumerate(ALGORITHMS):
         if k:
-            n1.reconfigure(conf(1, k))
-            n2.reconfigure(conf(2, k))
+            n1.reconfigure(conf(1, k, a))
+            n2.reconfigure(conf(2, k, b))
         lab.wait(lambda: has(n1, f"10.2.{k}.0/24") and has(n2, f"10.1.{k}.0/24"), 10, f"routes with {alg}")
 
 
@@ -629,8 +631,8 @@ def test_auth_length(lab, a, b):
 
 
 def test_no_key(lab, a, b):
-    """Nothing is sent without a valid key."""
-    n, u4, _ = alone(lab, a, iface4='authentication cryptographic; password "abc" { to "2001-01-01"; };')
+    """Nothing is sent without a valid key. The last one is not used any more when it is wanted."""
+    n, u4, _ = alone(lab, a, iface4='authentication cryptographic; authentication fail secure; password "abc" { to "2001-01-01"; };')
     lab.wait(lambda: "r4: No suitable password found for authentication" in n.log(), 5, "a message")
     check(u4.receive(3) is None, "a packet without authentication")
 

@@ -226,7 +226,10 @@ impl Rip {
             core.many_released(usize::MAX);
         }
 
-        next = next.min(self.expire_neighbors(core, now));
+        next = next.min(self.expire_neighbors(core, now)).min(self.check_keys(core));
+        if self.has_lost_neighbor {
+            next = now;
+        }
         core.timer_start(self.timer, (next - now).max(KICK));
     }
 }

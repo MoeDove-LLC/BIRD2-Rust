@@ -59,6 +59,11 @@ impl Session {
     pub fn is_for_all(&self) -> bool {
         self.to.only.is_none()
     }
+    /// Were all neighbors lost for which a packet is repeated? A new one needs the whole table instead.
+    fn is_abandoned(&self) -> bool {
+        let is_waiting = |d: &Demand| d.retry.is_some() && !d.is_acked && d.waiting.is_empty();
+        !self.is_unheard() && self.demand.as_ref().is_some_and(is_waiting)
+    }
     /// Will that neighbor get the whole table? Its beginning has not been acknowledged yet.
     pub fn is_whole_for(&self, neighbor: Option<NeighborId>) -> bool {
         neighbor.is_some() && self.to.only == neighbor && self.demand.as_ref().is_some_and(|d| d.flush)
@@ -95,6 +100,7 @@ struct Demand {
 struct View {
     iface: IfaceId,
     ifindex: u32,
+    has_next_hops: bool,
     split_horizon: bool,
     poison_reverse: bool,
     infinity: u32,
@@ -115,7 +121,7 @@ impl View {
         }
         // RIPng accepts just link-local addresses.
         let is_usable = |a: IpAddr| if self.ng { a.is_link_local() } else { a.is_ip4() };
-        let is_here = r.ifindex == self.ifindex && is_usable(r.next_hop);
+        let is_here = self.has_next_hops && r.ifindex == self.ifindex && is_usable(r.next_hop);
         Some((if is_here { r.next_hop } else { IpAddr::NONE }, r.metric))
     }
     /// The same for all routes which share the properties.
@@ -260,6 +266,13 @@ impl Rip {
     fn repeat_request(&mut self, core: &mut Core, id: IfaceId) {
         let mut list = self.unheard_neighbors(id);
         let i = &mut self.ifaces[id];
+        for n in &i.neighbors {
+            // The original does not answer when it has nothing to send.
+            let is_missing = |n: &&mut RipNeighbor| !n.has_sent_table && n.routes > 0;
+            if let Some(n) = self.neighbors.get_mut(*n).filter(is_missing) {
+                n.unanswered_since.get_or_insert(core.now());
+            }
+        }
         if i.neighbors.is_empty() {
             list = vec![i.addr];
         }
@@ -411,6 +424,11 @@ impl Rip {
                 Some(n) => vec![n],
                 None => i.neighbors.iter().copied().filter(|n| !self.neighbors[*n].is_silent).collect(),
             };
+            for n in &d.waiting {
+                if let Some(n) = self.neighbors.get_mut(*n) {
+                    n.unanswered_since.get_or_insert(core.now());
+                }
+            }
             self.schedule_retry(core, id);
         }
         trace!(core, self.id, D_PACKETS, "Sending response via {}", self.ifaces[id].iface.name);
@@ -433,7 +451,7 @@ impl Rip {
     }
     /// Add as many entries as possible. Returns the position of the first one which has
     /// not been processed.
-    fn put_routes<'a>(
+    pub(crate) fn put_routes<'a>(
         &self,
         core: &Core,
         id: IfaceId,
@@ -445,6 +463,7 @@ impl Rip {
         let view = View {
             iface: id,
             ifindex: i.iface.index.get(),
+            has_next_hops: i.has_next_hops(),
             split_horizon: i.cf.split_horizon,
             poison_reverse: i.cf.poison_reverse,
             infinity: self.conf().infinity,
@@ -525,6 +544,10 @@ impl Rip {
     /// A neighbor was heard for the first time. If it does not get the whole table now, it
     /// needs it: it may have been here before a restart of this router, with old routes.
     pub(crate) fn greet_neighbor(&mut self, core: &mut Core, id: IfaceId, n: NeighborId, has_table: bool) {
+        if self.ifaces[id].session.as_ref().is_some_and(|s| s.is_abandoned()) {
+            self.reset_session(core, id);
+            self.schedule_update(core, id);
+        }
         let session = self.ifaces[id].session.as_mut();
         let to_all = session.filter(|s| s.to.only.is_none()).and_then(|s| s.demand.as_mut());
         let is_whole = to_all.filter(|d| d.flush).is_some_and(|d| {
@@ -634,7 +657,7 @@ impl Rip {
         let Some(n) = self.neighbors.get_mut(from) else { return };
         let (addr, name) = (n.addr, i.iface.name.clone());
         trace!(core, self.id, D_PACKETS, "Acknowledge received from {addr} on {name}");
-        (n.has_acked, n.is_proven, n.failures) = (true, true, 0);
+        (n.has_acked, n.is_proven, n.failures, n.unanswered_since) = (true, true, 0, None);
         // It may have missed something unless it is just getting the whole table.
         let is_served = i.session.as_ref().is_some_and(|s| s.to.only == Some(from));
         // When both routers were restarted, it cannot know that an update is from the time

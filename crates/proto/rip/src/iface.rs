@@ -1,7 +1,7 @@
 //! Interfaces, their sockets and timers of updates.
 
 use crate::auth;
-use crate::config::{IfaceConfig, Mode, RipConfig, TtlSecurity};
+use crate::config::{AuthType, IfaceConfig, Mode, RipConfig, TtlSecurity};
 use crate::neighbor::NeighborId;
 use crate::send::{Changed, Destination, Retry, Session};
 use crate::table::Concerned;
@@ -20,8 +20,8 @@ const IP4_HEADER_LENGTH: usize = 20;
 const IP6_HEADER_LENGTH: usize = 40;
 const UDP_HEADER_LENGTH: usize = 8;
 
-/// Triggered updates are not sent more often.
-const TRIGGERED_INTERVAL: Btime = Btime::secs(5);
+/// Limits of the random time between two triggered updates (RFC 2453, section 3.10.1).
+const TRIGGERED_INTERVAL: (Btime, Btime) = (Btime::secs(1), Btime::secs(5));
 /// Whole tables sent to single neighbors which have asked for them. One small packet causes
 /// thousands of them when the table is large.
 const TABLES: RateLimit = RateLimit::new(1, 20);
@@ -65,6 +65,9 @@ pub struct RipIface {
     pub auth_seq: u32,
     /// The first packet has the number zero, which is accepted after a restart.
     pub was_authenticated: bool,
+    /// Wall clock time of the last look for expired keys.
+    keys_checked: Btime,
+    has_no_valid_key: bool,
 
     // Demand circuits.
     pub retry_timer: TimerId,
@@ -79,8 +82,8 @@ pub struct RipIface {
     pub repetitions: RateLimit,
     /// Repetition of a request which nobody has answered.
     pub request: Option<Retry>,
-    /// Neighbors lost because of BFD. Nobody else would ask them for their tables when they
-    /// are reachable again.
+    /// Neighbors which do not answer any more. Nobody else would ask them for their tables when
+    /// they are reachable again.
     pub lost: Vec<IpAddr>,
 }
 
@@ -95,6 +98,11 @@ impl RipIface {
     /// Where updates are sent usually.
     pub fn everybody(&self) -> Destination {
         Destination { addr: self.addr, port: self.cf.port, only: None }
+    }
+    /// Are routes advertised with next hops other than this router? A demand circuit has none
+    /// (RFC 2091, section 5.3).
+    pub fn has_next_hops(&self) -> bool {
+        !self.cf.demand_circuit
     }
     /// Do updates have to be sent here?
     pub fn is_active(&self) -> bool {
@@ -193,6 +201,10 @@ impl Rip {
                 self.ifaces[id].request = None;
                 self.reset_session(core, id);
                 self.send_flush(core, id);
+                // Nothing is repeated from now on, so a lost packet would mean a lost neighbor.
+                for n in &self.ifaces[id].neighbors {
+                    self.neighbors[*n].unanswered_since = None;
+                }
             }
         }
         self.update_state(core, id);
@@ -257,6 +269,8 @@ impl Rip {
             tables: TABLES,
             auth_seq: 0,
             was_authenticated: false,
+            keys_checked: Btime::ZERO,
+            has_no_valid_key: false,
             retry_timer: core.timer_new(
                 owner,
                 Btime::ZERO,
@@ -370,6 +384,10 @@ impl Rip {
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
         self.is_triggered = false;
+        if i.cf.auth_type == AuthType::Cryptographic {
+            // The main timer looks for expired keys.
+            core.timer_set_min(self.timer, core.now() + KICK);
+        }
         if i.cf.demand_circuit {
             i.next_regular = Btime::INFINITY;
         } else {
@@ -407,6 +425,42 @@ impl Rip {
         core.timer_stop(i.retry_timer);
     }
 
+    /// Tell the administrator about expired keys (RFC 4822, section 5.1). Returns the time when
+    /// the next one may expire.
+    pub(crate) fn check_keys(&mut self, core: &Core) -> Btime {
+        let (name, now) = (&core.protos[self.id].name, core.now_real());
+        let mut next = Btime::INFINITY;
+        for (_, i) in self.ifaces.iter_mut() {
+            if !i.is_up || i.cf.auth_type != AuthType::Cryptographic {
+                continue;
+            }
+            let (last, iface) = (std::mem::replace(&mut i.keys_checked, now), &i.iface.name);
+            for p in &i.cf.passwords {
+                let ends =
+                    [p.generate_to, p.accept_to].map(|t| if t.is_zero() { Btime::INFINITY } else { t });
+                ends.iter().filter(|t| **t > now).for_each(|t| next = next.min(*t));
+                let end = ends[0].max(ends[1]);
+                if end <= now && end > last && !last.is_zero() {
+                    log_auth!("{name}: Authentication key {} on {iface} has expired", p.id);
+                }
+            }
+            let expired = auth::expired_key(&i.cf, now);
+            if let Some(key) = expired.filter(|_| !i.has_no_valid_key) {
+                let what = if i.cf.fail_secure { "not used" } else { "used until there is another one" };
+                log_auth!(
+                    "{name}: No valid key for authentication on {iface}, the expired key {} is {what}",
+                    key.id
+                );
+            }
+            i.has_no_valid_key = expired.is_some();
+        }
+        if next == Btime::INFINITY {
+            next
+        } else {
+            core.now() + (next - now)
+        }
+    }
+
     // Updates
 
     /// Send a regular or a triggered update. An update is not started while the
@@ -431,7 +485,8 @@ impl Rip {
             self.send_table(core, id, to, None);
         } else if let Some(since) = i.want_triggered.filter(|_| now >= i.next_triggered) {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates for {}", i.iface.name);
-            i.next_triggered = now + TRIGGERED_INTERVAL.min(period / 2);
+            let (min, max) = TRIGGERED_INTERVAL;
+            i.next_triggered = now + (min + random_time(max - min)).min(period / 2);
             i.want_triggered = None;
             let since = Changed { number: since, at: i.triggered_at };
             self.is_triggered = false;
@@ -496,5 +551,8 @@ impl Rip {
 /// Time of the first regular update, random to avoid synchronization of
 /// routers.
 fn first_update(now: Btime, period: Btime) -> Btime {
-    now + Btime::micros(random_upto(period.to_us().max(1) as u64 - 1) as i64) + KICK
+    now + random_time(period) + KICK
+}
+fn random_time(limit: Btime) -> Btime {
+    Btime::micros(random_upto(limit.to_us().max(1) as u64 - 1) as i64)
 }

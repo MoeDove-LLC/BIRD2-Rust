@@ -69,7 +69,7 @@ impl Advert {
             (false, false) => {
                 let index = i.iface.index.get();
                 let next_hop = |a: &Advert| (a.ifindex == index).then_some(a.next_hop);
-                next_hop(self) != next_hop(other)
+                i.has_next_hops() && next_hop(self) != next_hop(other)
             }
             _ => true,
         }
@@ -229,9 +229,10 @@ impl Rip {
             let weight = if ecmp > 0 { ifa.cf.ecmp_weight } else { 0 };
             Some(Nexthop { gw: r.next_hop, iface: Some(ifa.iface.clone()), weight, ..Nexthop::default() })
         }));
-        let tag = if routes().all(|(r, _)| r.tag == first.tag) { first.tag } else { 0 };
+        // The first one is the route; others with the same metric only add next hops. Its tag has
+        // to be advertised again (RFC 2453, section 4.2).
         a.eattrs.set_int(EA_METRIC, 0, EaType::Int, first.metric);
-        a.eattrs.set_int(EA_TAG, 0, EaType::Int, tag.into());
+        a.eattrs.set_int(EA_TAG, 0, EaType::Int, first.tag.into());
         let (keys, attrs) = (keys().collect(), core.rta_intern(a));
         self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
         self.last_update = Some((keys, attrs));
@@ -412,9 +413,9 @@ impl Rip {
         let mut is_valid = true;
         let mut metric = r.attrs.eattrs.get_int(EA_METRIC, 1);
         let mut tag = r.attrs.eattrs.get_int(EA_TAG, 0);
-        if metric > infinity {
+        if !(1..=infinity).contains(&metric) {
             log_warn!("{}: Invalid rip_metric value {metric} for route {net}", self.name(core));
-            metric = infinity;
+            metric = if metric == 0 { 1 } else { infinity };
             is_valid = false;
         }
         if tag > 0xffff {

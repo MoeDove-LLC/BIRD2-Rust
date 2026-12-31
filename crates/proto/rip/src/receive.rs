@@ -26,6 +26,7 @@ struct Packet<'a> {
     body: &'a [u8],
     /// Key and sequence number of authentication.
     sequence: Option<(u8, u32)>,
+    has_other_form: bool,
 }
 
 enum Problem {
@@ -97,7 +98,7 @@ impl Rip {
         }
         let header = Header::parse(data, i.cf.version_only.then_some(i.cf.version))?;
         let mut start = header.length();
-        let (mut length, mut sequence) = (data.len(), None);
+        let (mut length, mut sequence, mut has_other_form) = (data.len(), None, false);
         if !self.is_ng() {
             let n = self.find_neighbor(id, info.faddr).map(|n| &self.neighbors[n]);
             let last = Sequence {
@@ -105,7 +106,7 @@ impl Rip {
                 may_restart: n.is_none_or(|n| n.routes == 0),
             };
             let v = auth::check(&i.cf, data, start, &last, core.now_real()).map_err(Problem::Auth)?;
-            (length, sequence) = (v.length, v.sequence);
+            (length, sequence, has_other_form) = (v.length, v.sequence, v.has_other_form);
             if i.cf.auth_type != AuthType::None {
                 start += BLOCK_LENGTH;
             }
@@ -117,7 +118,7 @@ impl Rip {
         if header.update.is_some() != i.cf.demand_circuit {
             return refuse("demand circuit mode mismatch", header.update.is_some().into());
         }
-        Ok(Packet { header, body, sequence })
+        Ok(Packet { header, body, sequence, has_other_form })
     }
 
     fn process_packet(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &Packet<'_>) {
@@ -127,6 +128,15 @@ impl Rip {
         let is_new = self.find_neighbor(id, info.faddr).is_none();
         let Some(from) = self.get_neighbor(core, id, info.faddr) else { return };
         self.neighbors[from].last_seen = core.now();
+        if is_new && pkt.has_other_form {
+            // We understand it, but the original does not understand hashed keys.
+            log_warn!(
+                "{}: {} on {} uses long keys in another way than `authentication long keys` says, it may refuse our packets",
+                self.name(core),
+                info.faddr,
+                self.ifaces[id].iface.name
+            );
+        }
         if let Some((key, seq)) = pkt.sequence {
             self.sequences.set(info.lifindex, info.faddr, key, seq);
         }
@@ -260,6 +270,8 @@ impl Rip {
                 return true;
             }
             n.previous_update = n.last_update.map(|(last, _)| (last, now));
+            // After a restart, nobody answers what was sent before.
+            n.unanswered_since = n.unanswered_since.map(|_| now);
         }
         n.last_update = Some((seq, now));
         false
@@ -271,7 +283,10 @@ impl Rip {
         if update.flush {
             let expires = core.now() + self.ifaces[id].cf.timeout_time;
             self.flush_routes(from, expires);
-            self.neighbors[from].has_sent_table = true;
+            let n = &mut self.neighbors[from];
+            if !std::mem::replace(&mut n.has_sent_table, true) {
+                n.unanswered_since = None;
+            }
             // This answers the request.
             if self.unheard_neighbors(id).is_empty() {
                 self.ifaces[id].request = None;

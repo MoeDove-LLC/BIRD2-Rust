@@ -9,7 +9,7 @@ sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 import bird5  # noqa: E402
 
 ENTRY = {"area": "BGP", "title": "AS 0", "rfc": "RFC 7607 2", "before": "Accepted.", "now": "Withdrawn.", "files": ["Cargo.toml"], "tests": ["as_zero"]}
-SOURCES = "    fn as_zero() {\n== no table\ndef test_other(lab):\n"
+SOURCES = {"a.rs": "    fn as_zero() {\n", "b.txt": "== no table\n", "tests/interop/scenarios/rip.py": "def test_other(lab):\n"}
 
 
 def problems(*entries, sources=SOURCES):
@@ -19,11 +19,12 @@ def problems(*entries, sources=SOURCES):
 class Changes(unittest.TestCase):
     def test_complete_entries(self):
         self.assertEqual(problems(ENTRY), [])
-        self.assertEqual(problems({**ENTRY, "tests": ["no table", "other"]}), [])
+        self.assertEqual(problems({**ENTRY, "tests": ["no table", "other", "rip.other"]}), [])
 
     def test_mistakes(self):
         for change, message in (
             ({"tests": ["as_zer"]}, "no test as_zer"),
+            ({"tests": ["rip.as_zero"]}, "no test rip.as_zero"),
             ({"tests": []}, "no test"),
             ({"files": ["missing.rs"]}, "no file missing.rs"),
             ({"optoin": "x"}, "unknown optoin"),
@@ -39,7 +40,7 @@ class Changes(unittest.TestCase):
     def test_document(self):
         text = bird5.document([{**ENTRY, "option": "`x on`", "channel_example": "x on;\n"}])
         self.assertIn("## BGP\n", text)
-        self.assertIn("Old behaviour: `x on`\n\n```bird channel\nx on;\n```\n", text)
+        self.assertIn("  - Old behaviour: `x on`\n\n```bird channel\nx on;\n```\n", text)
 
 
 if __name__ == "__main__":

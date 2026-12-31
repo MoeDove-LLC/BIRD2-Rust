@@ -560,6 +560,19 @@ NETS4 = [f"10.{i}.0.0/{16 + i % 9}" for i in range(40)] + ["0.0.0.0/0", "198.51.
 NETS6 = [f"2001:db8:{i:x}::/{48 + i % 17}" for i in range(40)] + ["::/0", "2001:db8:ffff::1/128", "2001:db8::/32"]
 
 
+def has_invalid_rip_entry(data, is_ng):
+    """Is there an entry which the branch `bird5` does not understand as the original: with the
+    metric zero, for a part of the network zero, or without a mask? The unit test `validation`
+    has them."""
+    for pos in range(4, len(data) - 19, 20):
+        e = data[pos : pos + 20]
+        net, mask, metric = (e[:16], e[18:19], e[19:]) if is_ng else (e[4:8], e[8:12], e[16:])
+        is_zero = any(mask) and not any(net[: 16 if is_ng else 1])
+        if not any(metric) or is_zero or not is_ng and any(net) and not any(mask):
+            return True
+    return False
+
+
 def test_same_rip_routes(lab, a, b):
     def make(rnd, i):
         if i // 15 % 2 == 0:
@@ -568,8 +581,14 @@ def test_same_rip_routes(lab, a, b):
         entries = [rnd.choice([rip.hop6("fe80::3"), rip.hop6("::"), b""]) + rip.block6(rnd.choice(NETS6), rnd.choice([1, 2, 5, 15, 16]), rnd.choice([0, 7])) for _ in range(rnd.randint(1, 25))]
         return rip.header(2, 1) + b"".join(entries)
 
+    def damage(rnd, i):
+        data = make(rnd, i)
+        while has_invalid_rip_entry(d := maybe_changed(rnd, data), i // 15 % 2 == 1):
+            pass
+        return d
+
     start = lambda lab, impl, i: rip.alone(lab, impl, i, iface="update time 60; timeout time 600; garbage time 600;")  # noqa: E731
-    return same_reactions(lab, a, b, start, ("r4", "r6"), lambda rnd, i: maybe_changed(rnd, make(rnd, i)))
+    return same_reactions(lab, a, b, start, ("r4", "r6"), damage)
 
 
 def test_same_babel_routes(lab, a, b):

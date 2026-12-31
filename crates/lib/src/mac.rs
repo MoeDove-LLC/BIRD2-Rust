@@ -139,6 +139,22 @@ pub fn mac_compute(alg: MacAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     }
 }
 
+/// Key for HMAC as RFC 4822 2.5 wants it, when it is another one than `key`: each one which is
+/// longer than the code is hashed. RFC 2104 does it only when it is longer than a block of the
+/// hash function.
+pub fn hashed_key(alg: MacAlg, key: &[u8]) -> Option<Vec<u8>> {
+    let hash = match alg {
+        MacAlg::HmacMd5 => MacAlg::Md5,
+        MacAlg::HmacSha1 => MacAlg::Sha1,
+        MacAlg::HmacSha224 => MacAlg::Sha224,
+        MacAlg::HmacSha256 => MacAlg::Sha256,
+        MacAlg::HmacSha384 => MacAlg::Sha384,
+        MacAlg::HmacSha512 => MacAlg::Sha512,
+        _ => return None,
+    };
+    (key.len() > alg.length()).then(|| mac_compute(hash, b"", &[key]))
+}
+
 /// Compare the computed code with `mac` in constant time.
 pub fn mac_verify(alg: MacAlg, key: &[u8], parts: &[&[u8]], mac: &[u8]) -> bool {
     let code = mac_compute(alg, key, parts);

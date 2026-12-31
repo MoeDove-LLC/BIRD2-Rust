@@ -111,6 +111,14 @@ class Subject:
         return out
 
 
+def forget_mixed_tags(x, y):
+    """When next hops of a route come with different tags, the original has none, and the branch
+    `bird5` the one of the first."""
+    for net in x.keys() & y.keys():
+        if x[net].count(" via ") > 1 and not all(re.search(r" \[[0-9a-f]{4}\]", t[net]) for t in (x, y)):
+            x[net], y[net] = (re.sub(r" \[[0-9a-f]{4}\]| RIP.tag: [0-9a-f]{4}", "", t[net]) for t in (x, y))
+
+
 def test_same_packets(lab, a, b):
     rnd = random.Random(SEED)
     text, is_single = conf(rnd)
@@ -119,6 +127,7 @@ def test_same_packets(lab, a, b):
     def same():
         infinity = int(re.search(r"infinity (\d+)", text)[1])
         views = [s.view(infinity, is_single) for s in subjects]
+        forget_mixed_tags(*(v["routes"] for v in views))
         for part in views[0]:
             check(views[0][part] == views[1][part], f"{part}:\n{views[0][part]}\n{views[1][part]}\n{text}")
         return True

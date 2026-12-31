@@ -123,6 +123,15 @@ impl Block4 {
     pub fn class_length(&self) -> u8 {
         self.network.class_mask().masklen().unwrap_or(32)
     }
+    /// Length of the prefix, `None` for an invalid mask. A mask of zero means that there is none
+    /// (RFC 2453, section 4.3), so the entry is understood as in RIPv1.
+    fn length(&self) -> Option<u8> {
+        if self.netmask.is_zero() {
+            Some(self.class_length())
+        } else {
+            self.netmask.masklen()
+        }
+    }
     /// Without fields missing in RIPv1.
     pub fn into_v1(self) -> Block4 {
         Block4 { tag: 0, netmask: Ip4::default(), next_hop: Ip4::default(), ..self }
@@ -200,7 +209,7 @@ impl Block {
     pub fn network(&self) -> Option<NetAddr> {
         let mut net = match self {
             _ if !self.is_route() => return None,
-            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.netmask.masklen()? },
+            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length()? },
             Block::V6(b) if b.pxlen > IP6_MAX_PREFIX_LENGTH => return None,
             Block::V6(b) => NetAddr::Ip6 { prefix: b.prefix, pxlen: b.pxlen },
         };
@@ -268,7 +277,7 @@ pub struct RxRoute {
     pub tag: u16,
     /// Zero for the sender.
     pub next_hop: IpAddr,
-    /// At most the infinity.
+    /// From one to the infinity.
     pub metric: u32,
 }
 
@@ -298,7 +307,8 @@ impl RouteReader {
         const INVALID: u8 = 255;
         let (mut net, mut tag, mut next_hop, metric) = match b {
             Block::V4(b) => {
-                let pxlen = b.netmask.masklen().unwrap_or(INVALID);
+                // RIPv1 has no mask, which is checked below.
+                let pxlen = if self.v1 { b.netmask.masklen() } else { b.length() }.unwrap_or(INVALID);
                 (NetAddr::Ip4 { prefix: b.network, pxlen }, b.tag, IpAddr::from_ip4(b.next_hop), b.metric)
             }
             Block::V6(b) => {
@@ -320,11 +330,16 @@ impl RouteReader {
             return Err((net, "invalid prefix length"));
         }
         net.normalize();
+        // The class of zero is the one of the default route, but there are no such hosts.
+        let is_zero = match &net {
+            NetAddr::Ip4 { prefix, pxlen } => prefix.is_zero() && *pxlen >= 8,
+            _ => net.prefix().is_zero() && net.pxlen() == IP6_MAX_PREFIX_LENGTH,
+        };
         match net.classify() {
-            Some((AddrClass::Host, scope)) if scope > Scope::Link => {}
+            Some((AddrClass::Host, scope)) if scope > Scope::Link && !is_zero => {}
             _ => return Err((net, "invalid prefix")),
         }
-        if metric > self.infinity {
+        if !(1..=self.infinity).contains(&metric) {
             return Err((net, "invalid metric"));
         }
         Ok(RxRoute { net, tag, next_hop, metric })
@@ -417,6 +432,54 @@ mod tests {
         );
         let mut r = RouteReader { check_zero: false, ..reader(true) };
         assert_eq!(read(&mut r, &pkt, false)[3], "11.0.0.0/8 tag 0 via :: metric 1");
+    }
+
+    /// Entries without a mask, and others which RFC 2453 3.9.2 and RFC 2080 2.4.2 do not allow.
+    #[test]
+    fn validation() {
+        let route = |a: &str, mask: &str, metric| {
+            Block::V4(Block4 {
+                family: AF_IPV4,
+                tag: 7,
+                network: ip(a).to_ip4(),
+                netmask: ip(mask).to_ip4(),
+                next_hop: ip("10.0.0.1").to_ip4(),
+                metric,
+            })
+        };
+        let check = |r: &mut RouteReader, b: Block| match r.read(&b).unwrap() {
+            Ok(r) => format!("{} tag {} via {}", r.net, r.tag, r.next_hop),
+            Err((n, e)) => format!("{n} {e}"),
+        };
+        for (a, mask, want) in [
+            // The mask is not zero but missing (RFC 2453 4.3).
+            ("10.0.0.0", "0.0.0.0", "10.0.0.0/8 tag 7 via 10.0.0.1"),
+            ("172.16.0.0", "0.0.0.0", "172.16.0.0/16 tag 7 via 10.0.0.1"),
+            ("10.1.2.3", "0.0.0.0", "10.1.2.3/32 tag 7 via 10.0.0.1"),
+            ("127.0.0.0", "0.0.0.0", "127.0.0.0/8 invalid prefix"),
+            ("0.0.0.0", "0.0.0.0", "0.0.0.0/0 tag 7 via 10.0.0.1"),
+            ("0.0.0.0", "128.0.0.0", "0.0.0.0/1 tag 7 via 10.0.0.1"),
+            ("0.0.0.0", "255.0.0.0", "0.0.0.0/8 invalid prefix"),
+            ("0.0.0.0", "255.255.255.255", "0.0.0.0/32 invalid prefix"),
+        ] {
+            assert_eq!(check(&mut reader(false), route(a, mask, 1)), want);
+        }
+        let mut r = reader(true);
+        r.check_zero = false;
+        assert_eq!(check(&mut r, route("10.0.0.0", "255.255.0.0", 1)), "10.0.0.0/8 tag 0 via ::");
+        // It is the same in a request.
+        assert_eq!(route("10.0.0.0", "0.0.0.0", 0).network(), Some(net("10.0.0.0/8")));
+        assert_eq!(route("0.0.0.0", "0.0.0.0", 0).network(), Some(net("0.0.0.0/0")));
+
+        for n in ["10.7.0.0/16", "2001:db8::/32"] {
+            for (metric, is_valid) in [(0, false), (1, true), (16, true), (17, false)] {
+                let result = reader(false).read(&Block::route(&net(n), 0, IpAddr::NONE, metric)).unwrap();
+                assert_eq!(result.err(), (!is_valid).then(|| (net(n), "invalid metric")), "{metric}");
+            }
+        }
+        let v6 = |n: &str| check(&mut reader(false), Block::route(&net(n), 0, IpAddr::NONE, 1));
+        assert_eq!(v6("2001:db8::/0"), "::/0 tag 0 via ::");
+        assert_eq!(v6("::/128"), "::/128 invalid prefix");
     }
 
     #[test]
