@@ -224,6 +224,11 @@ impl Ldp {
         }
     }
     fn run(&mut self, core: &mut Core) {
+        if core.protos[self.id].state == PState::Start {
+            // Something may be there which we wait for.
+            self.try_begin(core);
+            return;
+        }
         if std::mem::take(&mut self.ifaces_changed) && !self.update_ifaces(core) {
             return;
         }
@@ -316,7 +321,9 @@ impl Ldp {
     }
 
     fn find_obstacle(&self, core: &Core) -> Option<Obstacle> {
-        if !core.mpls_can_forward() {
+        // While protocol `kernel` restarts, who waits for it goes on waiting.
+        let has_no_answer = self.obstacle == Some(Obstacle::Kernel) && core.mpls_kernel_restarts();
+        if !core.mpls_can_forward() || has_no_answer {
             return Some(Obstacle::Kernel);
         }
         (!has_address(core, self.transport)).then_some(Obstacle::Address(self.transport))
@@ -338,11 +345,9 @@ impl Ldp {
             if old != new {
                 self.log_obstacle(core, o);
             }
-            if o == Obstacle::Kernel {
-                // The administrator should hear about all settings at once.
-                let links = self.wanted_links(core);
-                self.update_label_ifaces(core, &links);
-            }
+            // The administrator should hear about all settings at once.
+            let links = self.wanted_links(core);
+            self.update_label_ifaces(core, &links);
             return false;
         }
         self.warn_without_kernel(core);
@@ -387,8 +392,6 @@ impl Ldp {
     /// Another module, another limit of labels, or another protocol `kernel`
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
-            // It will answer soon.
-            PState::Start if core.mpls_kernel_restarts() => {}
             PState::Start => drop(self.try_begin(core)),
             PState::Up if !core.mpls_can_forward() => {
                 log_warn!("{}: Kernel does not accept labels any more", self.name(core));
@@ -621,10 +624,12 @@ impl Proto for Ldp {
     }
 
     fn if_notify(&mut self, core: &mut Core, _: IfChange, _: &Rc<Iface>) {
-        self.interfaces_notify(core);
+        self.ifaces_changed = true;
+        self.wake(core);
     }
     fn ifa_notify(&mut self, core: &mut Core, _: IfChange, _: &Rc<Ifa>) {
-        self.interfaces_notify(core);
+        self.ifaces_changed = true;
+        self.wake(core);
     }
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
@@ -656,16 +661,5 @@ impl Proto for Ldp {
     }
     fn path_describe(&self, core: &Core, a: IpAddr) -> Option<String> {
         self.describe_path(core, a)
-    }
-}
-
-impl Ldp {
-    fn interfaces_notify(&mut self, core: &mut Core) {
-        if core.protos[self.id].state == PState::Start {
-            self.try_begin(core);
-        } else {
-            self.ifaces_changed = true;
-            self.wake(core);
-        }
     }
 }

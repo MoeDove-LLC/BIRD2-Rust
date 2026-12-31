@@ -7,6 +7,7 @@ use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_testkit::kernel::FORWARDER;
 use bird_testkit::net::{Net, NodeId, Quality};
+use bird_testkit::Lab;
 
 const LDP: &ProtoClass = &bird_proto_ldp::LDP;
 const OSPF: &ProtoClass = &bird_proto_ospf::OSPF;
@@ -662,6 +663,15 @@ fn chain_with_kernel(limit: u32) -> Chain {
 fn state_of(c: &Chain, i: usize) -> (&'static str, String) {
     (c.net.lab(c.nodes[i]).state("l"), sessions(&c.net, c.nodes[i]))
 }
+/// From which interfaces protocol `ldp` wants labels
+fn used_ifaces(c: &Chain, i: usize) -> Vec<String> {
+    let core = &c.net.lab(c.nodes[i]).core;
+    let l = core.find_proto("l").unwrap();
+    let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&l));
+    let mut names: Vec<_> = used.map(|(i, _)| i.name.to_string()).collect();
+    names.sort();
+    names
+}
 fn count_of(log: &[String], what: &str) -> usize {
     log.iter().filter(|l| l.contains(what)).count()
 }
@@ -736,6 +746,13 @@ fn end_of_the_kernel() {
     restart(&mut c);
     c.net.run(secs(5));
     assert_eq!((state_of(&c, 1).0, c.log(1)), ("start", vec!["Restarting protocol k".to_string()]));
+    // The same when something else changes in this moment.
+    let lab = c.net.lab_mut(c.nodes[1]);
+    lab.cli("restart k");
+    let flags = lab.core.if_find_by_name("l0").unwrap().flags.get();
+    lab.iface_flags("l0", 2, flags, &["10.0.0.2/24", "10.7.0.1/24"]);
+    c.net.run(secs(5));
+    assert_eq!((state_of(&c, 1).0, c.log(1)), ("start", vec!["Restarting protocol k".to_string()]));
     // Nobody can answer any more.
     c.configure(1, &ldp("table lsp4;", ""));
     c.wait_for_paths();
@@ -752,6 +769,11 @@ fn several_obstacles() {
     assert_eq!(state_of(&c, 1).1, "Kernel has no MPLS");
     c.configure(1, &with_kernel(5000, options));
     assert_eq!(state_of(&c, 1), ("start", "Waiting for address 192.0.2.77".into()));
+    // An interface which is taken out meanwhile accepts no labels any more.
+    assert_eq!(used_ifaces(&c, 1), ["l0", "l1"]);
+    let one = |text: String| text.replace("interface \"l*\" { hello 1", "interface \"l0\" { hello 1");
+    c.configure(1, &one(with_kernel(5000, options)));
+    assert_eq!(used_ifaces(&c, 1), ["l0"]);
     let text = c.cli(1, "show ldp neighbors");
     assert!(text.contains("l: Waiting for address 192.0.2.77") && text.lines().count() < 3, "{text}");
     assert_eq!(count_of(&c.log(1), "192.0.2.77 is not an address of this router"), 1);
@@ -759,19 +781,30 @@ fn several_obstacles() {
     c.wait_for_paths();
 }
 
+/// Somebody who waits looks at all interfaces once, not after each one which he hears of. With 3000 of them, the daemon did
+/// nothing else for 8 s.
+#[test]
+fn many_interfaces_while_waiting() {
+    let mut l = Lab::new(&[LDP, &FORWARDER]);
+    for i in 0..3000 {
+        l.iface(&format!("l{i}"), i + 1, &[&format!("10.{}.{}.1/24", i / 256, i % 256)]);
+    }
+    let began = std::time::Instant::now();
+    l.configure(
+        "ipv4 table lsp4; mpls domain labels; mpls table mtab;
+        protocol ldp l { ipv4 { table lsp4; }; mpls { table mtab; }; interface \"l*\"; }
+        protocol forwarder k { mpls { table mtab; export all; }; limit 0; }",
+    );
+    assert_eq!((l.state("l"), l.core.mpls_used_ifaces().count()), ("start", 3000));
+    assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+}
+
 /// Labels are accepted from links with neighbors only, and from the loopback when explicit null is above others.
 #[test]
 fn interfaces_with_labels() {
     let mut c = chain_with_kernel(5000);
     let n = c.nodes[1];
-    let used = |c: &Chain| {
-        let core = &c.net.lab(n).core;
-        let l = core.find_proto("l").unwrap();
-        let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&l));
-        let mut names: Vec<_> = used.map(|(i, _)| i.name.to_string()).collect();
-        names.sort();
-        names
-    };
+    let used = |c: &Chain| used_ifaces(c, 1);
     c.net.run(secs(1));
     assert_eq!(used(&c), ["l0", "l1"]);
     let just_one = |options: &str| {
