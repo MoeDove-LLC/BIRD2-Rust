@@ -143,8 +143,8 @@ protocol ldp l {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface "to-
 """
 
 
-class LdpChain:
-    """Routers 1.1.1.1, 2.2.2.2 and so on in a line with OSPF and LDP, each of which is BIRD or FRR."""
+class RouterChain:
+    """Routers 1.1.1.1, 2.2.2.2 and so on in a line, each of which is BIRD or FRR."""
 
     def __init__(self, lab, a, kinds):
         self.lab, self.impl, self.kinds = lab, a, kinds
@@ -158,12 +158,23 @@ class LdpChain:
     def id(i):
         return ".".join([str(i + 1)] * 4)
 
+    def ifaces(self, i):
+        """Names of interfaces to the neighbors of a router."""
+        return [f"to-{other.name}" for other in self.nodes[max(i - 1, 0) : i + 2] if other is not self.nodes[i]]
+
+    def wait(self, what, timeout=40):
+        self.lab.wait(self.agree, timeout, what)
+
+
+class LdpChain(RouterChain):
+    """The routers have OSPF and LDP."""
+
     def start(self, i, options="", family="", more=""):
         """`options` are those of LDP, `family` those of ldpd for the address family, and `more` is for BIRD."""
         n = self.nodes[i]
         if self.kinds[i] == "bird":
             return n.start(self.impl, BIRD_LDP.format(id=self.id(i), options=options) + more)
-        ifaces = [f"to-{other.name}" for other in self.nodes[max(i - 1, 0) : i + 2] if other is not n]
+        ifaces = self.ifaces(i)
         ospf = OSPFD.format(id=self.id(i), ifaces="".join(map(OSPFD_IFACE.format, ifaces)))
         ldp = LDPD.format(id=self.id(i), ifaces="\n  ".join(f"interface {x}\n  exit" for x in ifaces), options=options, family=family)
         self.frr[i] = Frr(self.lab, n, ospfd=ospf, ldpd=ldp)
@@ -209,9 +220,6 @@ class LdpChain:
                     want = None if j == i else [] if want == 3 else ["mpls", str(want)]
                     check((found.get(net) or [None] * 4)[4:] == want if want is not None else net not in found, f"{self.id(i)}: path to {net}: {found}")
         return True
-
-    def wait(self, what, timeout=40):
-        self.lab.wait(self.agree, timeout, what)
 
 
 def says_where_it_is(host, address):
@@ -361,9 +369,15 @@ protocol ospf v2 o {{
     interface "p*" {{ type ptp; te metric 20; admin group 1, 33; srlg 100, 200; hello 1; dead 4; }};
     interface "b*" {{ type broadcast; hello 1; dead 4; }}; }};
 }}
-protocol segments s {{ igp "o"; global labels 16000 size 8000; local labels 15000 size 1000; adjacency labels 15000;
-  prefix 192.0.2.{i}/32 index {i}; bandwidth {bandwidth}; stack limit {i}; }}
+{reader}
 """
+# A protocol for tests announces bandwidth, as RSVP-TE will do, and another limit for each router. The other one is ours.
+READERS = {
+    "segments": """protocol segments s {{ igp "o"; global labels 16000 size 8000; local labels 15000 size 1000; adjacency labels 15000;
+  prefix 192.0.2.{i}/32 index {i}; bandwidth {bandwidth}; stack limit {i}; }}""",
+    "sr": """ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; prefix sid 192.0.2.{i}/32 index {i}; }}""",
+}
 UNITS = {"kbit": 125, "mbit": 125000, "gbit": 125000000}
 
 
@@ -450,23 +464,16 @@ def as_in_lsas(links, others):
 NO_SEGMENTS = "skipped, it needs cargo build -p bird-testkit --example segments"
 
 
-def segments_conf(i, bandwidth=125000000):
-    return SEGMENTS.format(i=i, bandwidth=bandwidth)
+def segments_conf(i, bandwidth=125000000, reader="segments"):
+    return SEGMENTS.format(i=i, reader=READERS[reader].format(i=i, bandwidth=bandwidth))
 
 
-def start_segments(lab, node, conf, *nodes):
-    """Start ospfd on a node, and our daemon with the protocol `segments` on other nodes. Returns a function
-    for commands to ospfd, or `None` when it is not possible."""
-    program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
-    if not os.path.exists(program):
-        return None
-    lab.binaries["segments"] = program
+def start_ospfd(lab, node, conf):
+    """Start ospfd with options of an interface for traffic engineering. Returns a function for commands."""
     # Zebra gets options of interfaces only from this daemon, whose socket has a fixed place.
     os.makedirs("/run/frr", exist_ok=True)
     f = Frr(lab, node, mgmtd="", zebra="", ospfd=conf)
     f.show("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
-    for n in nodes:
-        n.start("segments", segments_conf(int(n.name[1:])))
     return lambda command: f.show("ospfd", command)
 
 
@@ -484,10 +491,13 @@ def test_frr_ospf_segments(lab, a):
     lab.link(n1, n2, ("10.1.0.1/24", "10.1.0.2/24"), names=("p1", "p1"))
     lab.link(n1, n2, ("10.2.0.1/24", "10.2.0.2/24"), names=("b1", "b1"))
     lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
-    conf = segments_conf
-    ospfd = start_segments(lab, n2, OSPFD_SEGMENTS, n1, n3)
-    if ospfd is None:
+    lab.binaries["segments"] = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
+    if not os.path.exists(lab.binaries["segments"]):
         return NO_SEGMENTS
+    conf = segments_conf
+    ospfd = start_ospfd(lab, n2, OSPFD_SEGMENTS)
+    for i, n in ((1, n1), (3, n3)):
+        n.start("segments", conf(i))
 
     def is_same(count):
         theirs, ours = frr_topology(ospfd), our_topology(n1)
@@ -526,8 +536,8 @@ def test_frr_ospf_unnumbered(lab, a):
     n1, n2 = (lab.node(f"n{i}") for i in (1, 2))
     for name in ("p1", "p3"):
         lab.link(n1, n2, ("192.0.2.1/32", "192.0.2.2/32"), names=(name, name))
-    if start_segments(lab, n2, re.sub(r"interface b1\n( .*\n)+", "", OSPFD_SEGMENTS), n1) is None:
-        return NO_SEGMENTS
+    start_ospfd(lab, n2, re.sub(r"interface b1\n( .*\n)+", "", OSPFD_SEGMENTS))
+    n1.start(a, segments_conf(1, reader="sr"))
     numbers = [int(n2.run("cat", f"/sys/class/net/{x}/ifindex")) for x in ("p1", "p3")]
 
     def has_all():
@@ -543,6 +553,138 @@ def test_frr_ospf_unnumbered(lab, a):
 
     lab.wait(has_all, 40, "both links with their segments")
     check_no_mistakes(n1)
+
+
+# --- Segment routing ---
+
+OSPFD_SR = OSPFD + """ capability opaque
+ mpls-te on
+ router-info area
+ segment-routing on
+ segment-routing global-block {block} {end}
+ segment-routing node-msd 8
+ segment-routing prefix {id}/32 index {index} {flag}
+"""
+BIRD_SR = """
+router id {id};
+ipv4 table lsp4;
+mpls domain labels {{ label range srgb {{ start {block}; length 1000; }}; }}
+mpls table mtab;
+protocol device {{ scan time 1; }}
+protocol kernel {{ ipv4 {{ export all; }}; }}
+protocol ospf v2 o {{ ipv4 {{ import all; }}; area 0 {{ interface "lo" {{ stub; }}; interface "to-*" {{ type ptp; hello 1; dead 3; }}; }}; }}
+protocol sr s {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; prefix sid {id}/32 index {index} {{ {flag} }}; {options} }}
+"""
+
+
+class SrChain(RouterChain):
+    """The routers have OSPF and segment routing, with different blocks. `flags` is what each router wants for its own
+    prefix: nothing, `php off` or `explicit null`."""
+
+    FRR_FLAGS = {"": "", "php off;": "no-php-flag", "explicit null;": "explicit-null"}
+
+    def __init__(self, lab, a, kinds):
+        super().__init__(lab, a, kinds)
+        count = len(kinds)
+        self.blocks, self.indexes, self.flags = [16000 + 1000 * i for i in range(count)], [i + 1 for i in range(count)], [""] * count
+        # Other options of protocol `sr`, and more protocols
+        self.options, self.more = [""] * count, [""] * count
+
+    def config(self, i):
+        text = BIRD_SR.format(id=self.id(i), block=self.blocks[i], index=self.indexes[i], flag=self.flags[i], options=self.options[i])
+        return text + self.more[i]
+
+    def start(self, i):
+        n = self.nodes[i]
+        if self.kinds[i] == "bird":
+            return n.start(self.impl, self.config(i))
+        self.frr[i] = Frr(self.lab, n, ospfd=self.ospfd_config(i))
+
+    def ospfd_config(self, i):
+        block, flag = self.blocks[i], self.FRR_FLAGS[self.flags[i]]
+        ifaces = "".join(map(OSPFD_IFACE.format, self.ifaces(i)))
+        return OSPFD_SR.format(ifaces=ifaces, id=self.id(i), block=block, end=block + 999, index=self.indexes[i], flag=flag)
+
+    def start_again(self, i):
+        """Start ospfd with the present values."""
+        self.nodes[i].write("ospfd.conf", self.ospfd_config(i))
+        self.frr[i].start("ospfd")
+
+    def change(self, i):
+        """Use other values of a router."""
+        if self.kinds[i] == "bird":
+            return self.nodes[i].reconfigure(self.config(i))
+        prefix = f"segment-routing prefix {self.id(i)}/32"
+        block = f"segment-routing global-block {self.blocks[i]} {self.blocks[i] + 999}"
+        new = f"{prefix} index {self.indexes[i]} {self.FRR_FLAGS[self.flags[i]]}".strip()
+        self.frr[i].show("ospfd", "configure terminal", "router ospf", "no " + prefix, block, new, "end")
+
+    def known(self, i):
+        """What a router says: labels of prefixes, those which it wants and those which it sends, 3 for none, and SIDs
+        of adjacencies by routers."""
+        labels, adjacencies = {}, {self.id(j): set() for j in range(len(self.nodes))}
+        if self.kinds[i] == "bird":
+            text = self.nodes[i].show("show sr sids")
+            for net, own, rest in re.findall(r"^(\S+/32): label (\d+)\n((?:\t.*\n?)*)", text, re.M):
+                out = re.search(r"via .*: (?:label (\d+) of|.* removes the label)", rest)
+                if out:
+                    labels[net] = int(own), int(out[1] or 3)
+            for part in self.nodes[i].show("show te topology").split("\n\trouter ")[1:]:
+                adjacencies[part.split()[0]] |= {int(x) for x in re.findall(r"adjacency \S+ label (\d+)", part)}
+            return labels, adjacencies
+        for node in json.loads(self.frr[i].show("ospfd", "show ip ospf database segment-routing json"))["srNodes"]:
+            # There is an empty place for a second one behind each SID of an adjacency.
+            adjacencies[node["routerID"]] |= {x["sid"] for x in node.get("extendedLink", [])} - {0}
+            for p in node.get("extendedPrefix", []) if node["routerID"] != self.id(i) else []:
+                labels[p["prefix"]] = p["inputLabel"], p.get("prefixRoute", [{}])[0].get("outputLabel")
+        return labels, adjacencies
+
+    def agree(self):
+        """Labels are those which follow from the blocks, indexes and flags, and everybody knows the same adjacencies."""
+        known = [self.known(i) for i in range(len(self.nodes))]
+        for i, (labels, adjacencies) in enumerate(known):
+            wanted = {}
+            for j in (j for j in range(len(self.nodes)) if j != i):
+                hop = i + 1 if j > i else i - 1
+                at_end = {"": 3, "explicit null;": 0}.get(self.flags[j])
+                out = at_end if hop == j and at_end is not None else self.blocks[hop] + self.indexes[j]
+                wanted[f"{self.id(j)}/32"] = self.blocks[i] + self.indexes[j], out
+            check(labels == wanted, f"{self.id(i)} has the labels {labels} instead of {wanted}")
+            check(adjacencies == known[0][1], f"adjacencies of {self.id(i)} are {adjacencies} instead of {known[0][1]}")
+        # ospfd has two for each neighbor.
+        links = lambda i: len(self.ifaces(i)) * (1 if self.kinds[i] == "bird" else 2)
+        numbers = [len(s) for s in known[0][1].values()]
+        check(numbers == [links(i) for i in range(len(self.nodes))], f"numbers of adjacencies are {numbers}")
+        return True
+
+
+@requires(FRR + "ospfd")
+def test_frr_sr(lab, a):
+    """Segment routing with ospfd in both directions, as a next router, as the last one and in transit."""
+    c = SrChain(lab, a, ["bird", "frr", "bird", "frr"])
+    c.options[0] = 'interface "to-r2" { adjacency sid 15007; };'
+    for i in range(4):
+        c.start(i)
+    c.wait("labels")
+    check("4.4.4.4         19000-19999" in c.nodes[0].show("show sr nodes"), "the block of ospfd is missing")
+    check(c.known(1)[1]["1.1.1.1"] == {15007}, f"ospfd knows adjacencies {c.known(1)[1]}")
+    # The next router looks at the flags of the last one.
+    for flag in ("php off;", "explicit null;"):
+        for i in (0, 3):
+            c.flags[i] = flag
+            c.change(i)
+        c.wait(f"labels for {flag}")
+    for i in range(4):
+        c.flags[i], c.indexes[i], c.blocks[i] = "", 100 - i, c.blocks[i] + 20000
+        c.change(i)
+    c.wait("labels after changes of indexes and blocks")
+    c.nodes[2].stop()
+    c.frr[1].stop("ospfd")
+    c.start(2)
+    c.start_again(1)
+    c.wait("labels after a restart of both")
+    for n in (c.nodes[0], c.nodes[2]):
+        check("Mistake" not in n.log() and "<BUG>" not in n.log(), n.log()[-2000:])
 
 
 SRV6_ZEBRA = """
