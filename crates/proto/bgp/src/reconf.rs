@@ -141,7 +141,8 @@ impl BgpProto {
             || new.allow_uninstalled != old.allow_uninstalled
             || new.llnh_format != old.llnh_format
             || new.aigp != old.aigp
-            || new.aigp_originate != old.aigp_originate;
+            || new.aigp_originate != old.aigp_originate
+            || new.prefix_sid != old.prefix_sid;
         self.channels[i].conf = new.clone();
         core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
         core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
@@ -187,5 +188,6 @@ fn has_other_attributes(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool 
         || new.next_hop_prefer != old.next_hop_prefer
         || new.ignore_otc != old.ignore_otc
         || new.aigp != old.aigp
+        || new.prefix_sid != old.prefix_sid
         || new.cost != old.cost
 }

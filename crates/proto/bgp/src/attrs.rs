@@ -6,9 +6,10 @@
 //! [`crate::update`].
 
 use crate::af::{AfDesc, Afi};
-use crate::config::Role;
+use crate::config::{BgpChannelConfig, Role};
 use crate::nexthop::NextHop;
 use crate::nlri::{ERR_MALFORMED, ERR_OPTIONAL_ATTR};
+use crate::prefix_sid;
 use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::filter::AttrPart;
@@ -47,6 +48,7 @@ pub const BA_PMSI_TUNNEL: u8 = 22;
 pub const BA_AIGP: u8 = 26;
 pub const BA_LARGE_COMMUNITY: u8 = 32;
 pub const BA_OTC: u8 = 35;
+pub const BA_PREFIX_SID: u8 = 40;
 
 pub const ORIGIN_IGP: u32 = 0;
 pub const ORIGIN_INCOMPLETE: u32 = 2;
@@ -65,6 +67,7 @@ pub const fn bgp_ea(code: u8) -> EaCode {
 pub const EA_AS_PATH: EaCode = bgp_ea(BA_AS_PATH);
 pub const EA_NEXT_HOP: EaCode = bgp_ea(BA_NEXT_HOP);
 pub const EA_AIGP: EaCode = bgp_ea(BA_AIGP);
+pub const EA_PREFIX_SID: EaCode = bgp_ea(BA_PREFIX_SID);
 /// Labels of the route. They are encoded in NLRI, never as an attribute.
 pub const EA_LABEL_STACK: EaCode = EA_BGP_LABEL_STACK;
 
@@ -102,6 +105,7 @@ const KNOWN: &[AttrDesc] = &[
     desc(BA_AIGP, "aigp", "AIGP", BAF_OPTIONAL, EaType::Opaque),
     desc(BA_LARGE_COMMUNITY, "large_community", "LARGE_COMMUNITY", OPT_TRANS, EaType::LcSet),
     desc(BA_OTC, "otc", "OTC", OPT_TRANS, EaType::Int),
+    desc(BA_PREFIX_SID, "prefix_sid", "PREFIX_SID", OPT_TRANS, EaType::Opaque),
 ];
 
 /// Positions in `KNOWN` by code
@@ -170,6 +174,10 @@ pub static ATTRS: &[AttrDef] = &[
     attr("bgp_pmsi_endpoint", EaType::Opaque, Ty::Ip, BA_PMSI_TUNNEL, OPT_TRANS)
         .part(&PMSI_ENDPOINT)
         .readonly(),
+    attr("bgp_prefix_sid", EaType::Opaque, Ty::EnumEmpty, BA_PREFIX_SID, OPT_TRANS),
+    attr("bgp_prefix_sid_index", EaType::Opaque, Ty::Int, BA_PREFIX_SID, OPT_TRANS).part(&LABEL_INDEX),
+    attr("bgp_srv6_l3_sid", EaType::Opaque, Ty::Ip, BA_PREFIX_SID, OPT_TRANS).part(&SRV6_L3_SID).readonly(),
+    attr("bgp_srv6_l2_sid", EaType::Opaque, Ty::Ip, BA_PREFIX_SID, OPT_TRANS).part(&SRV6_L2_SID).readonly(),
 ];
 
 /// Replace four octets of an attribute with a fixed length of 8 octets.
@@ -202,6 +210,17 @@ static PMSI_ENDPOINT: AttrPart = AttrPart {
     get: |d| Some(pmsi_endpoint(d)).filter(|a| !a.is_zero()).map(Val::Ip),
     set: |old, _| old.into(),
 };
+static LABEL_INDEX: AttrPart = AttrPart {
+    get: |d| prefix_sid::label_index(d).map(Val::Int),
+    set: |old, v| if let Val::Int(i) = v { prefix_sid::set_label_index(old, i) } else { old.into() },
+};
+fn srv6_sid(d: &[u8], service: prefix_sid::Service) -> Option<Val> {
+    prefix_sid::incomplete_sid(d, service).map(|a| Val::Ip(IpAddr::from_ip6(a)))
+}
+static SRV6_L3_SID: AttrPart =
+    AttrPart { get: |d| srv6_sid(d, prefix_sid::Service::Ip), set: |old, _| old.into() };
+static SRV6_L2_SID: AttrPart =
+    AttrPart { get: |d| srv6_sid(d, prefix_sid::Service::Ethernet), set: |old, _| old.into() };
 
 // Decoding
 
@@ -497,6 +516,8 @@ fn decode_known<'a>(
             aigp_check(data).map_err(|e| Discard(format!("Malformed AIGP attribute - {e}")))?;
             set_data(to, code, flags, data);
         }
+        // It is checked by `finish_attrs`, as errors have other consequences for other families.
+        BA_PREFIX_SID => set_data(to, code, flags, data),
         _ => {}
     }
     Ok(())
@@ -929,6 +950,7 @@ pub fn attr_text(_: &Core, a: &Eattr) -> AttrText {
         BA_CLUSTER_LIST => sets::format::<u32>(data, |id| RouterId(id).to_string()),
         BA_PMSI_TUNNEL => pmsi_text(data),
         BA_AIGP => aigp_metric(data).map_or("?".into(), |m| m.to_string()),
+        BA_PREFIX_SID => prefix_sid::text(data),
         _ => return AttrText::Name(d.name.into()),
     };
     AttrText::Full(format!("{}: {text}", d.name))
@@ -969,23 +991,23 @@ pub fn set_label_stack(to: &mut EaList, labels: &[u32]) {
 pub fn finish_attrs(
     s: &SessionInfo,
     af: Afi,
-    aigp: bool,
-    ignore_otc: bool,
+    conf: &BgpChannelConfig,
     attrs: &mut EaList,
 ) -> Result<(), String> {
-    if !aigp && attrs.remove(EA_AIGP).is_some() {
+    if !conf.aigp && attrs.remove(EA_AIGP).is_some() {
         report(s, format_args!("Discarding AIGP attribute received on non-AIGP session"));
     }
+    prefix_sid::finish_received(s, af, conf.prefix_sid, attrs)?;
     if !af.is_role_applicable() {
         return Ok(());
     }
     // Route leaks, RFC 9234 5
     let otc = attrs.find(bgp_ea(BA_OTC)).map(|a| a.val.int());
     match (s.conf.local_role, otc) {
-        (Some(Role::Provider | Role::RsServer), Some(_)) if !ignore_otc => {
+        (Some(Role::Provider | Role::RsServer), Some(_)) if !conf.ignore_otc => {
             return Err("Route leak detected - OTC attribute from downstream".into());
         }
-        (Some(Role::Peer), Some(asn)) if !ignore_otc && asn != s.remote_as => {
+        (Some(Role::Peer), Some(asn)) if !conf.ignore_otc && asn != s.remote_as => {
             return Err(format!("Route leak detected - OTC attribute with mismatched ASN ({asn})"));
         }
         (Some(Role::Customer | Role::Peer | Role::RsClient), None) => {

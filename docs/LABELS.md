@@ -531,8 +531,15 @@ Plain IP routes which are not in a table of paths have no backup, unless they us
 - Services (RFC 9252): `srv6 locator main;` in `l3vpn` takes a SID for the VRF instead of a label. BGP sends and
   receives it in the attribute Prefix-SID, with a part of it in the label field. A received route is
   resolved by the address of its SID with a zero function, one entry for each router.
-- A VPN route with a service SID must not be used as an MPLS route. Today its bits are taken for a
-  label. This is repaired before the rest.
+- A VPN route with a service SID is not an MPLS route: the label field has bits of the SID. BGP gives it
+  neither the labels nor one of ours, and `l3vpn` and `evpn` refuse it, until they can use the SID. It is
+  reflected as it was received. A route without a valid SID is treated as withdrawn: RFC 9252 7 says that it must
+  not be selected, which is the same for others.
+- The function begins at the highest bit of the label field (RFC 9252 3.2.1 with erratum 7652).
+- Whether a channel accepts and sends the attribute is its option `prefix sid`, on for interior neighbors and
+  those in the confederation. Without the attribute, VPN routes with a SID are not sent either. With another
+  next hop they need a SID of ours, so they are refused then.
+- Plain IPv4 and IPv6 routes with a SID (RFC 9252 5.3, 5.4) are used without it until V1.
 
 ## 7. Interfaces
 
@@ -1196,12 +1203,15 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 ### SRv6
 
-**V0. The attribute Prefix-SID.** 400 lines. Needs N2 (the same crate).
-- Files: new `bgp/src/prefix_sid.rs`; `bgp/src/{attrs,update}.rs`.
+**V0. The attribute Prefix-SID.** Written.
+- Files: new `bgp/src/prefix_sid.rs`; `bgp/src/{attrs,update,export}.rs`; one condition in `l3vpn` and `evpn`.
 - Content: VPN routes with a service SID are not used as MPLS; the attribute from an exterior neighbor is discarded unless an
   option allows it.
-- Fulfils: RFC 9252 7; RFC 8669 4 and 6.
-- Tests: every malformed form; the attribute is passed on unchanged between interior neighbors.
+- Fulfils: RFC 9252 2 without SIDs of ours, 3, 7; RFC 8669 3, 4 without 4.1, 5, 6, 8.
+- For V1: `service_sid(net, attributes, Service::Ip)` is the whole SID of a route, `ServiceSid::locator` what it is resolved by,
+  and `encode` makes the attribute and the label field. BGP sends an own route with a SID, but `update_next_hop` still writes
+  implicit null to its label field, so V1 has to keep the field there. For B1: `label_index`, `set_label_index`, `originator_srgb`.
+- Tests: every malformed form; the attribute is passed on unchanged between interior neighbors; bgpd as both ends of a VPN.
 
 **V1. Locators and VPN.** 2800 lines. Needs V0, N3.
 - Files: new `core/src/srv6.rs`, crate `srv6`, new `sys/src/netlink/seg6.rs`; `sys/src/netlink/{route,link}.rs`, `kernel/src/convert.rs`,
@@ -1268,11 +1278,14 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - mgmtd gives the options of interfaces to zebra (`link-params`), only by its socket and `/run/frr`.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
-- bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252
-  3.2.1 says "greater", but its own example is equal: accept that.
+- bgpd puts the function of a SID left-aligned into the label field, as RFC 9252 wants (erratum 7652). A second SID sub-TLV is an error for it.
+- bgpd 10.3 announces VPN over SRv6 also when the kernel has no SRv6 (`CONFIG_IPV6_SEG6_LWTUNNEL`), so
+  `others.frr_srv6_vpn` runs in the usual namespaces. It sends an IPv6 next hop for IPv4 only with `capability extended-nexthop`.
+  A session which begins before bgpd knows its interfaces from zebra withdraws all routes with link-local next hops, so start our side later.
 
 ### Texts which contradict each other
 
+- RFC 9252 3.2.1: the sum of the parts of a SID may be equal to the end of the transposed bits (erratum 7817).
 - RFC 5918: the length in the typed wildcard has one octet (erratum 2474). RFC 5036: labels are right-aligned in 4 octets.
 - RFC 3209 and RFC 4090 have the masks of groups in different orders.
 - RFC 7684 5 refuses a malformed LSA, RFC 8665 9 only ignores it: a broken structure is refused, a wrong length inside of a TLV ignored for SR.

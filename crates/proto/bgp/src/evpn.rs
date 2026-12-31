@@ -9,10 +9,15 @@ use bird_core::sets;
 /// Extended community EVPN Router's MAC, RFC 9135 8.1.
 const EC_ROUTER_MAC: u64 = 0x0603;
 
-/// An IP prefix route has to say how to forward packets: by a label or a VNI, or by an overlay index,
-/// which is a gateway, a segment or a MAC address. Others are treated as withdrawn, RFC 9136 3.1
+/// An IP prefix route has to say how to forward packets: by a label, a VNI or an SRv6 SID, or by an overlay
+/// index, which is a gateway, a segment or a MAC address. Others are treated as withdrawn, RFC 9136 3.1
 /// and 3.2.
-pub fn check_ip_prefix(n: &EvpnNet, own: Option<&OwnAttrs>, attrs: &EaList) -> Result<(), String> {
+pub fn check_ip_prefix(
+    n: &EvpnNet,
+    own: Option<&OwnAttrs>,
+    has_sid: bool,
+    attrs: &EaList,
+) -> Result<(), String> {
     if !matches!(n, EvpnNet::Prefix { .. }) {
         return Ok(());
     }
@@ -27,7 +32,7 @@ pub fn check_ip_prefix(n: &EvpnNet, own: Option<&OwnAttrs>, attrs: &EaList) -> R
     if let Some(mac) = macs.iter().find(|mac| !mac.is_unicast()) {
         return Err(format!("invalid MAC address {mac} of the router"));
     }
-    let has_label = own.labels.iter().flatten().any(|l| *l != 0);
+    let has_label = has_sid || own.labels.iter().flatten().any(|l| *l != 0);
     if own.esi.is_zero() && !has_label && macs.iter().all(|mac| mac.is_zero()) {
         return Err("neither label nor overlay index".into());
     }

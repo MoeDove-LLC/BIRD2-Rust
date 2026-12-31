@@ -1210,3 +1210,28 @@ before = "When another program had a route for a label which BIRD exported too, 
 now = "A label route of another program is never changed. The route of BIRD for the same label waits with the mark `!` and is tried again by every scan."
 files = ["crates/proto/kernel/src/kernel.rs", "crates/core/src/table/refused.rs"]
 tests = ["routes_of_others", "refused_changes", "changes_in_one_step"]
+
+[["BGP: messages and routes"]]
+title = "The attribute Prefix-SID stays inside of the network"
+rfc = "RFC 8669 4, 5.1, 6 and 8, RFC 9252 7"
+before = "The attribute (code 40) was unknown, so it was accepted from everybody and sent to everybody, whatever its contents were."
+now = "It is known (`BGP.prefix_sid` in `show route all`, `bgp_prefix_sid` in filters) and checked. Neighbors in the same AS or confederation get it as it was received, without repeated TLVs of known kinds. From other neighbors it is discarded with a message, and it is not sent to them. A malformed one is discarded, or the routes are treated as withdrawn when they belong to a service over SRv6, a VPN or EVPN. `attribute bgp 40 bytestring <name>` works as before."
+option = "`prefix sid on` in the channel, for a neighbor in another AS of the same operator"
+example = '''
+ipv4 table labelled;
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.9 as 65009;            # another AS of the same operator
+        ipv4 mpls { table labelled; import all; export all; prefix sid on; };
+}
+'''
+files = ["crates/proto/bgp/src/prefix_sid.rs", "crates/proto/bgp/src/attrs.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/reconf.rs"]
+tests = ["kinds_of_neighbors", "reflection", "malformed", "repeated", "another_next_hop", "prefix_sid_allowed_later", "filters", "prefix sid of channels", "the attribute Prefix-SID defined by the user"]
+
+[["BGP: messages and routes"]]
+title = "VPN routes with an SRv6 SID have no label"
+rfc = "RFC 9252 3.2.1, 5, 6 and 7"
+before = "The label field of a VPN or EVPN route whose service has a SID of SRv6 has a part of the SID. It was taken for an MPLS label or a VNI, so packets were sent to a wrong place."
+now = "Such a route is in the table of BGP, and a route reflector passes it on with its SID and label field, but `l3vpn` and `evpn` do not import it and no label is assigned to it. `show route` says `not used as an MPLS route: the service has an SRv6 SID`. A route without a valid SID is treated as withdrawn. A route with a SID is not sent with another next hop, nor to a neighbor for which `prefix sid` is off."
+files = ["crates/proto/bgp/src/prefix_sid.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/evpn.rs", "crates/proto/bgp/src/compare.rs", "crates/proto/l3vpn/src/lib.rs", "crates/proto/evpn/src/lib.rs"]
+tests = ["not_an_mpls_route", "valid_sids", "transposition", "evpn_types", "evpn_routes", "another_next_hop", "imported_routes", "frr_srv6_vpn"]

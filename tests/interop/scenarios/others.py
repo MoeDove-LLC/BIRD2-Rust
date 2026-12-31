@@ -72,8 +72,8 @@ class Frr:
         popen(self.node, FRR + name, "-i", f"{d}/{name}.pid", "-u", "root", "-g", "root", "--vty_socket", d, *args)
         self.lab.wait(lambda: os.path.exists(f"{d}/{name}.vty"), 10, name)
 
-    def start_zebra(self):
-        self.start("zebra", "-z", self.dir + "/zserv", "-f", self.node.write("zebra.conf", ""))
+    def start_zebra(self, conf=""):
+        self.start("zebra", "-z", self.dir + "/zserv", "-f", self.node.write("zebra.conf", conf))
         self.lab.wait(lambda: os.path.exists(self.dir + "/zserv"), 10, "zebra")
 
     def start_protocol(self, name, conf):
@@ -91,10 +91,10 @@ class Frr:
         return reply[:-4].decode()
 
 
-def frr(lab, node, conf):
+def frr(lab, node, conf, zebra=""):
     """Zebra and bgpd."""
     f = Frr(lab, node)
-    f.start_zebra()
+    f.start_zebra(zebra)
     f.start_protocol("bgpd", conf)
     return lambda command: f.ask("bgpd", command)
 
@@ -392,6 +392,103 @@ def test_frr_ospf_unnumbered(lab, a):
 
     lab.wait(has_all, 40, "both links with their segments")
     check_no_mistakes(n1)
+
+
+SRV6_ZEBRA = """
+segment-routing
+ srv6
+  locators
+   locator main
+    prefix 2001:db8:a{i}::/48 block-len 32 node-len 16 func-bits 16
+"""
+
+
+def srv6_pe(i):
+    """A router with the VRF red, whose routes have SIDs, and a prefix with an index for labels."""
+    peer = f"neighbor 2001:db8:1{i}::1"
+    vpn_family = f"""  {{}}
+  sid vpn export auto
+  rd vpn export 65000:{i}
+  rt vpn both 65000:1
+  nexthop vpn export 2001:db8:1{i}::{i}
+  export vpn
+  import vpn
+ exit-address-family
+"""
+    families = "".join(f" address-family {f}\n  {peer} activate\n exit-address-family\n" for f in ("ipv4 vpn", "ipv6 vpn", "ipv4 labeled-unicast"))
+    return f"""
+router bgp 65000
+ bgp router-id {i}.{i}.{i}.{i}
+ no bgp default ipv4-unicast
+ {peer} remote-as 65000
+ {peer} timers connect 2
+ {peer} capability extended-nexthop
+ segment-routing srv6
+  locator main
+ exit
+{families} address-family ipv4 unicast
+  network 198.51.100.{i}/32 label-index {i}0
+ exit-address-family
+router bgp 65000 vrf red
+ bgp router-id {i}.{i}.{i}.9
+ no bgp network import-check
+ address-family ipv4 unicast
+{vpn_family.format(f"network 10.{i}.0.0/16")} address-family ipv6 unicast
+{vpn_family.format(f"network 2001:db8:{i}00::/48")}"""
+
+
+REFLECTOR = """
+router id 1.1.1.1;
+mpls domain labels; mpls table mt; vpn4 table v4; vpn6 table v6; ipv4 table l4; ipv4 table red4;
+protocol device { scan time 1; }
+protocol direct { ipv4; ipv6; }
+template bgp pe {
+  local as 65000; rr client; connect delay time 1; connect retry time 2;
+  vpn4 mpls { table v4; import all; export all; extended next hop on; };
+  vpn6 mpls { table v6; import all; export all; };
+  ipv4 mpls { table l4; import all; export all; extended next hop on; };
+  mpls { label policy prefix; };
+}
+protocol bgp p2 from pe { neighbor 2001:db8:12::2 as 65000; }
+protocol bgp p3 from pe { neighbor 2001:db8:13::3 as 65000; }
+protocol l3vpn red { ipv4 { table red4; }; vpn4 { table v4; }; mpls; rd 65000:1; route target (rt, 65000, 1); }
+"""
+
+
+@requires(FRR + "bgpd")
+def test_frr_srv6_vpn(lab, a):
+    """A reflector between two routers whose VPN has SIDs of SRv6 instead of labels."""
+    n1, n2, n3 = lab.node("n1"), lab.node("n2"), lab.node("n3")
+    show = {}
+    for i, n in ((2, n2), (3, n3)):
+        lab.link(n1, n, (f"2001:db8:1{i}::1/64", f"2001:db8:1{i}::{i}/64"))
+        n.ip("link", "add", "red", "type", "vrf", "table", "100")
+        n.ip("link", "set", "red", "up")
+        n.ip("addr", "add", f"198.51.100.{i}/32", "dev", "lo")
+        n.ip("-6", "route", "add", "default", "via", f"2001:db8:1{i}::1")
+        show[i] = frr(lab, n, srv6_pe(i), SRV6_ZEBRA.format(i=i))
+    # Before bgpd knows its interfaces from zebra, it withdraws routes with link-local next hops.
+    for i in show:
+        lab.wait(lambda: "Remote SID" in show[i](f"show bgp ipv4 vpn 10.{i}.0.0/16"), 15, f"a SID in FRR {i}")
+    n1.start(a, REFLECTOR)
+    for i in show:
+        lab.wait_up(n1, f"p{i}", "Established")
+    for f, table, net, behavior, label in (("ipv4", "v4", "10.2.0.0/16", "End.DT4", 16), ("ipv6", "v6", "2001:db8:200::/48", "End.DT6", 32)):
+        lab.wait(lambda: f"65000:2 {net}" in n1.routes(f"table {table}"), 15, f"{net} from FRR")
+        r = "\n".join(n1.routes(f"table {table} all")[f"65000:2 {net}"])
+        for text in (f"prefix_sid: l3 2001:db8:a2:: {behavior} structure 32/16/16/0 bits 48-63 in label", f"mpls_label_stack: {label}", "not used as an MPLS route", "next_hop: 2001:db8:12::2"):
+            check(text in r, f"{text!r} is not in {r}")
+        # FRR gets the same SID and label as they were sent.
+        shown = lambda: show[3](f"show bgp {f} vpn {net}")
+        lab.wait(lambda: "Remote SID: 2001:db8:a2::" in shown() and f"Remote label: {label}\n" in shown(), 15, f"{net} in the other FRR")
+        lab.wait(lambda: "valid" in show[3](f"show bgp vrf red {f} unicast {net}"), 5, f"{net} in its VRF")
+    net = "198.51.100.2/32"
+    lab.wait(lambda: len(n1.routes("table l4")) == 2, 5, "networks with an index")
+    # Only these have labels which can be used here.
+    check(not n1.routes("table red4") and len(n1.routes("table mt")) == 2, "a SID is used as a label")
+    r = "\n".join(n1.routes("table l4 all")[net])
+    check("prefix_sid: index 20" in r, r)
+    lab.wait(lambda: "Label Index: 20" in show[3](f"show bgp ipv4 labeled-unicast {net}"), 5, "the index in FRR")
 
 
 # --- RPKI -----------------------------------------------------------------

@@ -290,6 +290,7 @@ name = "bird-proto-l3vpn"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-bgp",
  "bird-proto-static",
  "bird-testkit",
  "bird-vpn",

@@ -44,6 +44,7 @@ ORIGIN = (0x40, 1, "00")
 PATH4 = (0x40, 2, "02030000fdea0001000000000007")
 PATH2 = (0x40, 2, "0203fdea5ba00007")
 LOCAL_PREF = (0x40, 5, "000000c8")
+PREFIX_SID = 40
 # Attributes which may be added to any message
 OTHERS = [
     (0x80, 4, "00000007"),
@@ -155,7 +156,9 @@ def damaged(rnd, m):
         elif what == 3:
             m.attrs[i] = (rnd.choice([0x40, 0x80, 0xC0, 0xE0, 0x00, 0x60]), c, v)
         elif what == 4:
-            m.attrs[i] = (f, rnd.randrange(130), v)
+            # The original does not know Prefix-SID, so it does not check it.
+            code = rnd.randrange(130)
+            m.attrs[i] = (f, 41 if code == PREFIX_SID else code, v)
         elif what == 5:
             rnd.shuffle(m.attrs)
         else:

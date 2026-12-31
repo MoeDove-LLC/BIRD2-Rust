@@ -1,0 +1,39 @@
+The attribute Prefix-SID of BGP in the branch bird5
+
+== prefix sid of channels
+vpn4 table v4; evpn table ev; ipv4 table l4;
+template bgp inside { local as 65000; vpn4 mpls { table v4; prefix sid; }; evpn { table ev; prefix sid off; }; }
+protocol bgp from inside { neighbor 10.0.0.2 as 65000; ipv4 mpls { table l4; prefix sid yes; }; }
+protocol bgp outside { local as 65000; neighbor 10.0.0.3 as 65001; ipv6 { import all; export all; prefix sid on; }; }
+<< t.conf:2:61 syntax error, unexpected PREFIX
+>>
+== prefix sid of a session
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; prefix sid on; ipv4 { import all; export all; }; }
+<< t.conf:1:60 syntax error, unexpected PREFIX
+== names from the option prefix sid
+define sid = 5; define prefix_sid = 7;
+filter f { if bgp_med = sid then bgp_med = prefix_sid; accept; }
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { import filter f; }; }
+== parts of the attribute Prefix-SID
+filter f {
+  if defined(bgp_prefix_sid) && bgp_prefix_sid_index > 100 then bgp_prefix_sid_index = 100;
+  if bgp_srv6_l3_sid ~ [ 2001:db8::/32+ ] || bgp_srv6_l2_sid = 2001:db8:: then unset(bgp_prefix_sid);
+  accept;
+}
+protocol static { ipv4; route 192.0.2.1/32 blackhole { bgp_prefix_sid_index = 1; }; }
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { import filter f; }; }
+<< t.conf:2:14 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== a SID cannot be set
+filter f { bgp_srv6_l3_sid = 2001:db8::1; accept; }
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:41 This attribute is read-only.
+== the attribute Prefix-SID defined by the user
+attribute bgp 40 bytestring prefix_sid;
+filter f { if ! defined(prefix_sid) then prefix_sid = hex:01:00:07:00:00:00:00:00:00:05; accept; }
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter f; export filter f; }; }
+== the same with the name of the new attribute
+attribute bgp 40 bytestring bgp_prefix_sid;
+filter f { bgp_prefix_sid = hex:01:00:07:00:00:00:00:00:00:05; accept; }
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter f; export filter f; }; }

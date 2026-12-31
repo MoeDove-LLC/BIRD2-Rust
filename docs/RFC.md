@@ -227,6 +227,23 @@ protocol bgp {
   - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
   - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.
   - Old behaviour: `interpret communities on`
+- **The attribute Prefix-SID stays inside of the network** (RFC 8669 4, 5.1, 6 and 8, RFC 9252 7)
+  - Before: The attribute (code 40) was unknown, so it was accepted from everybody and sent to everybody, whatever its contents were.
+  - Now: It is known (`BGP.prefix_sid` in `show route all`, `bgp_prefix_sid` in filters) and checked. Neighbors in the same AS or confederation get it as it was received, without repeated TLVs of known kinds. From other neighbors it is discarded with a message, and it is not sent to them. A malformed one is discarded, or the routes are treated as withdrawn when they belong to a service over SRv6, a VPN or EVPN. `attribute bgp 40 bytestring <name>` works as before.
+  - Old behaviour: `prefix sid on` in the channel, for a neighbor in another AS of the same operator
+
+```bird
+ipv4 table labelled;
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.9 as 65009;            # another AS of the same operator
+        ipv4 mpls { table labelled; import all; export all; prefix sid on; };
+}
+```
+
+- **VPN routes with an SRv6 SID have no label** (RFC 9252 3.2.1, 5, 6 and 7)
+  - Before: The label field of a VPN or EVPN route whose service has a SID of SRv6 has a part of the SID. It was taken for an MPLS label or a VNI, so packets were sent to a wrong place.
+  - Now: Such a route is in the table of BGP, and a route reflector passes it on with its SID and label field, but `l3vpn` and `evpn` do not import it and no label is assigned to it. `show route` says `not used as an MPLS route: the service has an SRv6 SID`. A route without a valid SID is treated as withdrawn. A route with a SID is not sent with another next hop, nor to a neighbor for which `prefix sid` is off.
 
 ## Protocol evpn
 

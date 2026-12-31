@@ -1465,6 +1465,39 @@ fn rpki_used_later() {
     p.expect(&mut net.lab, NOTIFICATION);
 }
 
+/// Both sides send their routes again when the attribute is allowed, and the session stays.
+#[test]
+fn prefix_sid_allowed_later() {
+    let config = |options: &str| {
+        let own = "protocol static { ipv4; route 10.7.0.0/16 blackhole { bgp_prefix_sid_index = 7; }; }";
+        let channel = "export where source = RTS_STATIC; next hop address 10.0.0.1;";
+        format!("{own} {}", passive("", &format!("{channel} {options}")))
+    };
+    let is_sent = |body: &[u8]| body.windows(13).any(|x| x == hex("c0280a 01000700000000000007"));
+    let mut net = Net::new(&config(""));
+    let mut p = net.establish(&standard_open());
+    assert!(!is_sent(&p.expect(&mut net.lab, UPDATE)));
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    let announcement = update("", &format!("{ATTRS} c02803 630000"), NET);
+    let shown = |net: &mut Net| net.lab.cli("show route all").contains("BGP.prefix_sid: type 99");
+    p.send(UPDATE, &announcement);
+    net.wait_route(true);
+    assert!(!shown(&mut net));
+    for (options, is_allowed) in [("prefix sid;", true), ("", false)] {
+        net.configure(&config(options));
+        assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+        assert_eq!(is_sent(&p.expect(&mut net.lab, UPDATE)), is_allowed);
+        p.send(UPDATE, &announcement);
+        net.lab.run_until("attribute", |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            let has_sid = |r: &Rte| r.attrs.eattrs.find(crate::attrs::EA_PREFIX_SID).is_some();
+            t.fib.iter().any(|n| n.routes.iter().any(|r| has_sid(r) == is_allowed))
+        });
+        assert_eq!(shown(&mut net), is_allowed);
+        assert_eq!(net.lab.state("b1"), "up");
+    }
+}
+
 /// Nothing is prepared for a session which is over, and the next one has just one table.
 #[test]
 fn reconfiguration_of_a_closing_session() {
