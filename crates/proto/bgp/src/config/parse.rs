@@ -343,7 +343,7 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
     } else if p.eat_kws(&["deterministic", "med"])? {
         (c.deterministic_med, c.deterministic_med_is_set) = (p.bool()?, true);
     } else if p.eat_kws(&["interpret", "communities"])? {
-        c.interpret_communities = Some(if p.bool()? { Interpret::All } else { Interpret::None });
+        c.interpret_communities = Some(p.bool()?);
     } else if p.eat_kws(&["check", "link"])? {
         (c.check_link, c.check_link_is_set) = (p.bool()?, true);
     } else {

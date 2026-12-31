@@ -60,6 +60,7 @@ flow4 table f4;
 template bgp t { local as 65000; flow4 { table f4; import all; export all; }; }
 protocol bgp first from t { neighbor 10.0.0.2 as 65001; }
 protocol bgp second from first { neighbor as 65000; }
+protocol bgp sender from t { neighbor 10.0.0.3 as 65001; flow4 { import none; }; }
 << t.conf:3:25: Symbol 'first' overrides existing keyword
 >> t.conf:3:25: Symbol 'first' overrides existing keyword
 >> t.conf:3:57: first.flow4: Flow specifications are valid only for networks of the neighbor in table master4, see option validate

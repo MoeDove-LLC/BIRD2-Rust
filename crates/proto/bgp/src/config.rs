@@ -267,8 +267,8 @@ pub struct BgpConfig {
     pub confederation: u32,
     pub confederation_member: bool,
     pub passive: bool,
-    /// Always known after [`postconfig`].
-    pub interpret_communities: Option<Interpret>,
+    /// What the user wants, see [`BgpConfig::interprets`].
+    pub interpret_communities: Option<bool>,
     /// Number of occurrences of the local AS allowed in received paths.
     pub allow_local_as: u32,
     /// Accept routes with our cluster ID from neighbors which are not clients.
@@ -497,7 +497,7 @@ impl BgpConfig {
             confederation,
             confederation_member,
             passive,
-            interpret_communities,
+            interpret_communities: _,
             allow_local_as,
             allow_local_cluster,
             allow_local_pref,
@@ -587,7 +587,7 @@ impl BgpConfig {
             && *confederation == new.confederation
             && *confederation_member == new.confederation_member
             && *passive == new.passive
-            && *interpret_communities == new.interpret_communities
+            && self.interprets() == new.interprets()
             && *allow_local_as == new.allow_local_as
             && *allow_local_cluster == new.allow_local_cluster
             && *allow_local_pref == new.allow_local_pref
@@ -763,6 +763,13 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 }
 
 impl BgpConfig {
+    pub fn interprets(&self) -> Interpret {
+        match self.interpret_communities {
+            Some(false) => Interpret::None,
+            None if self.rs_client => Interpret::Stale,
+            _ => Interpret::All,
+        }
+    }
     /// Values which depend on other options.
     fn set_defaults(&mut self) {
         // Zero remote AS should mean unspecified external one.
@@ -776,8 +783,6 @@ impl BgpConfig {
         if !std::mem::replace(&mut self.llgr_mode_is_set, true) {
             self.llgr_mode = if self.gr_mode.is_on() { GrMode::Aware } else { GrMode::Off };
         }
-        let by_kind = if self.rs_client { Interpret::Stale } else { Interpret::All };
-        self.interpret_communities.get_or_insert(by_kind);
         if !std::mem::replace(&mut self.check_link_is_set, true) {
             self.check_link = self.multihop.is_none();
         }
@@ -1051,7 +1056,8 @@ impl BgpChannelConfig {
         let Some(t) = &self.base_table else { return };
         t.opts.borrow_mut().trie_needed = true;
         let unicast = if self.afi == Afi::FLOW4 { Afi::IPV4 } else { Afi::IPV6 };
-        if !bgp_channels(cf).any(|c| c.1.afi == unicast) {
+        let is_receiving = !matches!(ch.in_filter, FilterRef::Reject);
+        if is_receiving && !bgp_channels(cf).any(|c| c.1.afi == unicast) {
             p.warn(format!(
                 "{}.{}: Flow specifications are valid only for networks of the neighbor in table {}, see option validate",
                 cf.name, ch.name, t.name
