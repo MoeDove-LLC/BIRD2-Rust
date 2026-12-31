@@ -345,6 +345,7 @@ impl OspfProto {
         if self.config().spf_delay.is_none() && self.calcrt != CalcRt::No {
             self.rt_spf(core);
         }
+        self.ls_forget_returning(core);
         // Cleanup after graceful restart
         if self.gr_cleanup {
             self.cleanup_gr_recovery(core);

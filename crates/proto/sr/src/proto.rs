@@ -64,6 +64,9 @@ pub(crate) struct Sr {
     /// The daemon was restarted, and services do not notice that. This is the time when they have found our new paths,
     /// `INFINITY` before the IGP has its routes.
     pub recovery: Option<Btime>,
+    /// Networks whose routes have changed before the IGP has recovered. What it finds until then may be wrong, as some
+    /// neighbors are missing, while the kernel still has entries which are right (RFC 3623 2.1).
+    pub held: BTreeSet<NetAddr>,
     /// Channels which have not told all of their routes yet. Neighbors must not hear of our blocks before, as
     /// entries would be missing.
     unfed: BTreeSet<ChannelId>,
@@ -121,6 +124,7 @@ impl Sr {
             waits_for: None,
             lacks_labels: false,
             recovery: None,
+            held: BTreeSet::new(),
             unfed: BTreeSet::new(),
             records_due: None,
             own: OwnAddresses::default(),
@@ -294,7 +298,11 @@ impl Sr {
     fn finish_recovery(&mut self, core: &mut Core) {
         let Some(end) = self.recovery.filter(|_| !self.igp_recovers(core)) else { return };
         let now = core.now();
-        let end = end.min(now + RECOVERY_CHECK);
+        if end == Btime::INFINITY {
+            self.recovery = Some(now + RECOVERY_CHECK);
+            std::mem::take(&mut self.held).iter().for_each(|n| self.update_route(core, n));
+            return self.wake(core);
+        }
         self.recovery = Some(end).filter(|end| *end > now);
         if self.recovery.is_none() {
             core.channel_graceful_restart_unlock(self.channels.paths);
@@ -364,6 +372,7 @@ impl Proto for Sr {
         self.waits_for = None;
         self.lacks_labels = false;
         self.recovery = None;
+        self.held.clear();
         self.own = OwnAddresses::default();
         self.loopback = None;
         self.labelled_ifaces.clear();

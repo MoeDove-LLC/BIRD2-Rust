@@ -90,6 +90,8 @@ pub struct OspfNeighbor {
     pub gr_since: Btime,
     /// It has our router-LSA from the time before our restart.
     pub got_my_rt_lsa: bool,
+    /// It was fully adjacent and does not know us any more, as after a restart. See `ls_forget_returning`.
+    pub is_returning: bool,
 
     /// Exchange of the database: sequence number and flags of the last packet sent.
     pub dds: u32,
@@ -189,6 +191,7 @@ impl OspfProto {
                 gr_active: false,
                 gr_since: Btime::ZERO,
                 got_my_rt_lsa: false,
+                is_returning: false,
                 dds: 0,
                 myimms: 0,
                 ddr: 0,
@@ -303,6 +306,8 @@ impl OspfProto {
         let ifa = x.ifa;
         let was_adjacent = x.is_adjacent();
         x.state = state;
+        x.is_returning = old == NeighState::Full && state == NeighState::Init;
+        self.ls.has_returning |= x.is_returning;
         let is_adjacent = x.is_adjacent();
         let is_restarting = x.gr_active;
         let (rid, name) = self.neigh_name(n);

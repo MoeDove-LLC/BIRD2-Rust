@@ -7,7 +7,7 @@ use bird_core::conf::Reconfig;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_testkit::kernel::FORWARDER;
-use bird_testkit::net::{FaultKind, Net, NodeId, Random};
+use bird_testkit::net::{FaultKind, Net, NodeId, Quality, Random};
 use bird_testkit::segments::SEGMENTS;
 use bird_testkit::{show_route, Lab};
 
@@ -1346,6 +1346,44 @@ fn graceful_restart() {
     assert!((40..200).contains(&steps_with_paths), "{steps_with_paths}");
     assert_eq!(wanted(&c), Some(2));
     c.check_paths();
+}
+
+/// A neighbor is slower than the others when we come back, so OSPF finds other ways for some time, or none. Entries of the
+/// previous daemon are still right, and those neighbors who help us count on them (RFC 3623 2.1).
+#[test]
+fn slow_neighbor_in_a_recovery() {
+    let ring = |net: &Net, n| Options { ospf: "graceful restart;".into(), ..Options::new(net, n) }.text();
+    let mut net = Net::new(5);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+    let links: Vec<_> = (0..4).map(|i| net.link(&[nodes[i], nodes[(i + 1) % 4]])).collect();
+    for n in &nodes {
+        let text = ring(&net, *n);
+        net.configure(*n, &text);
+    }
+    wait_for_all(&mut net, &nodes);
+    net.run(secs(20));
+    let before = net.lab(1).routes("mtab");
+    let to_neighbor = |routes: &[String]| routes.iter().find(|r| r.starts_with("18003 ")).cloned();
+    assert!(to_neighbor(&before).is_some_and(|r| r.contains("10.0.1.3%")), "{before:?}");
+
+    net.restart_gracefully(1);
+    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
+    let (mut wrong, mut steps) = (vec![], 0);
+    while net.cli(1, "show status").contains("Graceful restart recovery in progress") {
+        steps += 1;
+        assert!(steps < 1000, "the recovery does not end");
+        if steps == 60 {
+            net.set_quality(links[1], Quality::default());
+        }
+        net.run(Btime::millis(100));
+        let routes = net.lab(1).routes("mtab");
+        wrong.extend(to_neighbor(&routes).filter(|r| !r.contains("10.0.1.3%")));
+    }
+    assert!(steps > 60, "{steps}");
+    wrong.dedup();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert_eq!(net.lab(1).routes("mtab"), before);
+    check_all(&mut net, &nodes);
 }
 
 /// The same with LDP, which has labels for the table of paths. Its routes are read before we begin, also in a recovery.

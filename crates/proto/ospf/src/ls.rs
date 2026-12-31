@@ -46,6 +46,8 @@ pub const USED: [LsaType; 6] = [
 
 pub struct LinkStates {
     pub own: OwnLsas,
+    /// There may be neighbors which are [`OspfNeighbor::is_returning`].
+    pub has_returning: bool,
     /// Somebody reads our records. The rest is empty otherwise.
     is_read: bool,
     /// Used opaque LSAs: router, type, area and ID.
@@ -61,6 +63,7 @@ impl LinkStates {
     pub fn new() -> LinkStates {
         LinkStates {
             own: OwnLsas::default(),
+            has_returning: false,
             is_read: false,
             opaque: BTreeSet::new(),
             changed: BTreeSet::new(),
@@ -97,9 +100,10 @@ impl OspfProto {
         let was_read = self.ls.is_read;
         self.ls.is_read = core.ls_is_wanted(self.id);
         if !self.ls.is_read {
-            let (own, timer) = (std::mem::take(&mut self.ls.own), self.ls.timer);
-            core.timer_stop(timer);
-            self.ls = LinkStates { own, timer, ..LinkStates::new() };
+            let old = std::mem::replace(&mut self.ls, LinkStates::new());
+            core.timer_stop(old.timer);
+            let LinkStates { own, has_returning, timer, .. } = old;
+            self.ls = LinkStates { own, has_returning, timer, ..LinkStates::new() };
             return;
         }
         if !was_read {
@@ -210,7 +214,19 @@ impl OspfProto {
     /// The router can be the next hop of routes (RFC 8665 7.4.2: from the state 2-Way, also without an
     /// adjacency), or it will be soon after its restart.
     fn is_next_hop(n: &OspfNeighbor) -> bool {
-        n.state >= NeighState::TwoWay || n.gr_active
+        n.state >= NeighState::TwoWay || n.gr_active || n.is_returning
+    }
+    /// A neighbor which has just started again often is adjacent once more before anybody has noticed anything, and
+    /// routes stay as they are. So readers do not hear of it before the routes are calculated without it.
+    pub fn ls_forget_returning(&mut self, core: &mut Core) {
+        if self.calcrt != CalcRt::No || !std::mem::take(&mut self.ls.has_returning) {
+            return;
+        }
+        for n in self.neighbors.ids() {
+            if std::mem::take(&mut self.neighbors[n].is_returning) {
+                self.ls_neighbor_changed(core, n, self.neighbors[n].ip);
+            }
+        }
     }
     /// To be called when the state of a neighbor or its address changes, with the old address.
     pub fn ls_neighbor_changed(&mut self, core: &mut Core, n: NeighId, old: IpAddr) {

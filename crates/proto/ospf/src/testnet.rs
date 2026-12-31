@@ -233,6 +233,7 @@ impl TestNet {
             if p.calcrt != proto::CalcRt::No {
                 p.rt_spf(core);
             }
+            p.ls_forget_returning(core);
         });
         self.lab.settle();
     }
