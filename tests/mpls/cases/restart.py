@@ -26,11 +26,12 @@ def set_up(node):
     node.run("sh", "-c", "cd /proc/sys/net/mpls; echo 0 > platform_labels; echo 0 > conf/lo/input")
 
 
-def restart(lab, node, config, how):
+def restart(lab, node, config, how, slow):
     """Restart the daemon and wait until neighbors have new labels and the old ones are gone. Meanwhile
-    old routes must not change."""
+    old routes must not change. The recovery waits for the neighbor `slow`."""
     old = label_routes(node)
     changes = Changes(node)
+    slow.proc.send_signal(signal.SIGSTOP)
     how()
     node.proc.wait(10)
     node.stop()
@@ -38,8 +39,9 @@ def restart(lab, node, config, how):
     node.start("new", config, "-R")
     began = time.monotonic()
     is_done = lambda: "Graceful restart done" in node.log().rsplit("Graceful restart started", 1)[-1]
-    lab.wait(lambda: len(label_routes(node)) > len(old), 10, "the first new label")
-    check(not is_done(), "new labels had to wait for the end of the recovery")
+    lab.wait(lambda: len(label_routes(node)) > len(old), 10, "new labels before the end of the recovery")
+    check(not is_done(), "the recovery did not wait")
+    slow.proc.send_signal(signal.SIGCONT)
     lab.wait(is_done, 60, "the recovery")
     lab.wait(lambda: len(label_routes(node)) >= 2 * len(old), 20, "new labels")
     both = label_routes(node)
@@ -78,10 +80,10 @@ def test_labelled_bgp(lab):
     a.start("new", edge(1, 1, 1))
     c.start("new", edge(3, 2, 2))
     d.start("new", edge(4, 3, 3))
-    session = lambda i, wait: f"protocol bgp b{i} from session {{ local 10.0.{i}.1 as 65002; neighbor 10.0.{i}.2 as 6500{i + (i > 1)}; connect delay time {wait}; {channel} }}\n"
-    config = lambda *waits: BASE.format(number=2, policy="prefix") + kernel + "".join(session(i, w) for i, w in enumerate(waits, 1))
+    session = lambda i: f"protocol bgp b{i} from session {{ local 10.0.{i}.1 as 65002; neighbor 10.0.{i}.2 as 6500{i + (i > 1)}; {channel} }}\n"
+    config = BASE.format(number=2, policy="prefix") + kernel + "".join(map(session, (1, 2, 3)))
     set_up(p)
-    p.start("new", config(1, 1, 3))
+    p.start("new", config)
     lab.wait(lambda: len(label_routes(p)) == 9, 30, "labels of p")
     old = label_routes(p)
     lab.wait(lambda: len(a.kernel_routes().splitlines()) == 6, 20, "routes of a")
@@ -90,8 +92,8 @@ def test_labelled_bgp(lab):
     flows = [(a, n, "198.51.1.1", f"198.51.{net}.{x}", None) for n, net in ((c, 2), (d, 3)) for x in (1, 2, 3)]
     stream = Stream(*flows)
     time.sleep(1)
-    # Without the marks, networks of d would get labels which c had.
-    kept, new = restart(lab, p, config(1, 4, 1), lambda: p.cli("graceful restart"))
+    # The networks of c are the last ones now. Without the marks, others would get their labels.
+    kept, new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c)
     lab.wait(lambda: not any(f" {label} " in a.kernel_routes() for label in old), 5, "other labels at a")
     count = stream.stop()
     check(kept > 60, f"old labels were there for {kept:.0f} s")
@@ -147,7 +149,7 @@ def test_l3vpn(lab):
     flows = [(a, b, f"10.{i}.0.1", f"10.{3 - i}.0.1", v) for a, b, i in ((pe1, pe2, 1), (pe2, pe1, 2)) for v in ("red", "blue")]
     stream = Stream(*flows)
     time.sleep(1)
-    kept, new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL))
+    kept, new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1)
     lab.wait(lambda: not any(f" {label} " in r for label in old for r in path(pe1, "10.2.0.0/24")), 5, "other labels at pe1")
     count = stream.stop()
     check(kept > 60, f"old labels were there for {kept:.0f} s")
