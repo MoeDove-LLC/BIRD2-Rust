@@ -207,6 +207,46 @@ def test_beside_ldp(lab):
     return f"{COUNT} packets over SIDs and LDP"
 
 
+def test_migration(lab):
+    """A network with a VPN changes from LDP to segment routing in the steps of docs/MPLS.md, router by router. No packet is
+    lost."""
+    net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    for i, n in ((1, r1), (4, r3)):
+        add_site(n, i)
+    for n, name in net.places:
+        n.run("sh", "-c", f"echo 1 > /proc/sys/net/mpls/conf/{name}/input")
+    vpn = lambda i: "" if i == 2 else VPN.format(i=i, j=4 - i)
+    beside = lambda i: config(i, more=LDP + vpn(i))
+    steps = [lambda i: beside(i).replace("preference 165; ", ""), beside, lambda i: config(i, more=vpn(i))]
+    net.start({i: config(i, more=LDP + vpn(i), has_sr=False) for i in net.routers})
+    lab.wait(net.has_paths, 30, "paths")
+    wait_for_vpn(lab, r1, r3)
+    outer = lambda n, to: re.search(r"encap mpls +(\d+)/", n.ip("route", "show", "table", "100", to))
+    used = lambda: [int(m[1]) if m else None for m in (outer(r1, "10.4.0.0/24"), outer(r3, "10.1.0.0/24"))]
+    labels = [first_label(2) + 3, first_label(2) + 1]
+    of_ldp = used()
+    check(None not in of_ldp and max(of_ldp) < 10000, f"labels of LDP are {of_ldp}")
+    stream = Stream((r1, r3, "10.1.0.1", "10.4.0.1", "red"), (r3, r1, "10.4.0.1", "10.1.0.1", "red"))
+    for k, step in enumerate(steps):
+        for i, n in net.routers.items():
+            n.reconfigure(step(i))
+            time.sleep(1)
+        knows_all = lambda n: all(f" {first_label(i)}-" in n.show("show sr nodes") for i in net.routers)
+        lab.wait(lambda: all(map(knows_all, net.routers.values())), 20, "blocks of all routers")
+        # The way of packets is the choice of the first router alone.
+        lab.wait(lambda: used() == (labels if k else of_ldp), 20, f"the labels in step {k + 1}")
+        time.sleep(1)
+    total = stream.stop()
+    for n in net.routers.values():
+        paths = n.show("show route table lsp4")
+        check(paths.count("[s ") == 2 and "[l " not in paths, f"paths of {n.name}: {paths}")
+    for n, name in net.places:
+        n.run("sh", "-c", f"echo 0 > /proc/sys/net/mpls/conf/{name}/input")
+    net.stop()
+    return f"{total} packets while three routers change"
+
+
 def test_restart(lab):
     """The daemon in the middle of a VPN and that at one end are upgraded one after the other. No packet is lost."""
     net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
