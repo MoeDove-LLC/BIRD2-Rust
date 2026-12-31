@@ -30,7 +30,7 @@ use bird_core::prelude::*;
 use config::{RpkiConfig, Server, Transport};
 use hashbrown::HashMap;
 use records::Records;
-use session::{End, Query, State};
+use session::{CacheTiming, Query, State};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use transport::Connection;
@@ -101,21 +101,23 @@ pub struct Rpki {
     notified: Option<u32>,
     /// All data have to be requested once more after this synchronisation.
     reset_pending: bool,
-    /// The cache has said that its session is not that of the routes any more.
-    is_session_over: bool,
     /// When everything was begun again at once because of an error.
     last_restart: Option<Btime>,
     /// Time of the last PDU or query.
     last_activity: Btime,
-    /// End of the last complete synchronisation.
-    last_update: Option<Btime>,
+    /// Start of the current response. Bounds early batches without an EoD.
+    response_started: Btime,
+    /// Timing from each server's last successful reply. Only the origin has routes.
+    timing: HashMap<Server, CacheTiming>,
     last_error: Option<String>,
 
     /// The table may contain routes of the protocol.
     has_routes: bool,
-    /// The server from which they are, and whether it is that of the connection.
+    /// The server of the last accepted EoD and whether it is the current one.
     origin: Option<Server>,
     is_origin: bool,
+    /// Failed attempts during failover, forgotten at the next successful sync.
+    failed: HashMap<Server, Btime>,
     /// A refresh cycle of the channels is in progress.
     is_refreshing: bool,
     /// Records of the present synchronisation, and whether they are all what the cache has.
@@ -128,8 +130,11 @@ pub struct Rpki {
     /// Number of records in complete data which did not make sense, now and since the start.
     wrong_records: u32,
     all_wrong_records: u64,
-    /// What follows when all are used.
-    end: Option<End>,
+    /// Serial of the accepted EoD, committed when all batches are in the table.
+    pending_serial: Option<u32>,
+    /// Projection of the published ROAs. A configuration change takes effect
+    /// with a fresh set from a Reset Query, never in the middle of a delta.
+    ignore_max_length: bool,
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
     /// max length`.
     lengths: HashMap<NetAddr, SmallVec<[u8; 8]>>,
@@ -140,8 +145,6 @@ pub struct Rpki {
     /// For messages which the cache may cause again and again by a few octets.
     limit_log: RateLimit,
 
-    /// Current values, which may come from the cache.
-    intervals: packet::Intervals,
     refresh_timer: TimerId,
     retry_timer: TimerId,
     expire_timer: TimerId,
@@ -180,14 +183,15 @@ impl Rpki {
             query: Query::Reset,
             notified: None,
             reset_pending: false,
-            is_session_over: false,
             last_restart: None,
             last_activity: Btime::ZERO,
-            last_update: None,
+            response_started: Btime::ZERO,
+            timing: HashMap::new(),
             last_error: None,
             has_routes: false,
             origin: None,
             is_origin: false,
+            failed: HashMap::new(),
             is_refreshing: false,
             records: Records::default(),
             is_complete: false,
@@ -195,12 +199,12 @@ impl Rpki {
             has_begun: false,
             wrong_records: 0,
             all_wrong_records: 0,
-            end: None,
+            pending_serial: None,
+            ignore_max_length: c.ignore_max_length,
             lengths: HashMap::new(),
             kept_lengths: 0,
             roa_attrs: None,
             limit_log: RateLimit::new(10, 1000),
-            intervals: c.intervals,
             refresh_timer: TimerId::NONE,
             retry_timer: TimerId::NONE,
             expire_timer: TimerId::NONE,
@@ -252,7 +256,11 @@ impl Rpki {
             trace!(core, pid, D_EVENTS, "{what} changed");
             is_other = true;
         }
+        self.failed.retain(|s, _| new.servers().any(|n| &n == s));
         self.reconfigure_intervals(core, old, new);
+        if self.state == State::Down {
+            return;
+        }
         if old.ignore_max_length != new.ignore_max_length {
             trace!(core, pid, D_EVENTS, "Ignore max length changed");
         }
@@ -265,27 +273,6 @@ impl Rpki {
             self.request_all(core);
         }
     }
-    fn reconfigure_intervals(&mut self, core: &mut Core, old: &RpkiConfig, new: &RpkiConfig) {
-        let (o, n) = (old.intervals, new.intervals);
-        let changes = [
-            ("Refresh", (o.refresh, old.keep.refresh), (n.refresh, new.keep.refresh)),
-            ("Retry", (o.retry, old.keep.retry), (n.retry, new.keep.retry)),
-            ("Expire", (o.expire, old.keep.expire), (n.expire, new.keep.expire)),
-        ];
-        for (name, _, (value, keep)) in changes.iter().filter(|c| c.1 != c.2) {
-            match *name {
-                "Refresh" => self.intervals.refresh = *value,
-                "Retry" => self.intervals.retry = *value,
-                _ => self.intervals.expire = *value,
-            }
-            let keep = if *keep { "and keep it" } else { "" };
-            trace!(core, self.id, D_EVENTS, "{name} interval changed to {value} seconds {keep}");
-        }
-        if changes.iter().any(|c| c.1 != c.2) {
-            self.reschedule_timers(core);
-        }
-    }
-
     fn show_timer(core: &Core, cli: &CliRef, name: &str, interval: u32, timer: TimerId) {
         if core.timer_active(timer) {
             cli_msg!(cli, -1006, "  {name:<16}: {}/{interval}", core.timer_remains(timer));
@@ -364,20 +351,24 @@ impl Proto for Rpki {
             Some(s) => cli_msg!(cli, -1006, "  Session ID:       {s}"),
             None => cli_msg!(cli, -1006, "  Session ID:       ---"),
         }
-        if let Some(t) = self.last_update {
+        if let Some(t) = self.published() {
             cli_msg!(cli, -1006, "  Serial number:    {}", self.serial);
-            cli_msg!(cli, -1006, "  Last update:      before {} s", core.now() - t);
+            cli_msg!(cli, -1006, "  Last update:      before {} s", core.now() - t.received);
         } else {
             cli_msg!(cli, -1006, "  Serial number:    ---");
             cli_msg!(cli, -1006, "  Last update:      ---");
         }
+        if self.ignore_max_length != c.ignore_max_length {
+            let active = if self.ignore_max_length { "on" } else { "off" };
+            cli_msg!(cli, -1006, "  Ignore max length: {active} (change pending full update)");
+        }
         if self.all_wrong_records > 0 {
             cli_msg!(cli, -1006, "  Wrong records:    {}", self.all_wrong_records);
         }
-        let i = &self.intervals;
-        Rpki::show_timer(core, cli, "Refresh timer", i.refresh, self.refresh_timer);
-        Rpki::show_timer(core, cli, "Retry timer", i.retry, self.retry_timer);
-        Rpki::show_timer(core, cli, "Expire timer", i.expire, self.expire_timer);
+        let refresh = self.published().map_or(c.intervals.refresh, |t| t.effective.refresh);
+        Rpki::show_timer(core, cli, "Refresh timer", refresh, self.refresh_timer);
+        Rpki::show_timer(core, cli, "Retry timer", self.retry_interval(), self.retry_timer);
+        Rpki::show_timer(core, cli, "Expire timer", self.expiry().1, self.expire_timer);
         for (ch, ty) in self.channels.iter().zip(TYPES) {
             match ch {
                 Some(ch) => core.channel_show_info(cli, *ch),

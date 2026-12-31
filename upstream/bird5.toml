@@ -479,27 +479,27 @@ tests = ["session_and_its_end", "end_after_the_neighbor", "bfd.admin_down"]
 
 [["Protocol rpki"]]
 title = "Another session of the RPKI cache"
-rfc = "RFC 8210 5.1"
+rfc = "RFC 6810 5.1, RFC 8210 5.1, draft-ietf-sidrops-8210bis-32 5.1"
 before = "When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval."
-now = "The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval."
+now = "A conflicting Session ID in Serial Notify, Cache Response or End of Data invalidates this cache and closes the connection with error 0. Notifications during negotiation are ignored. A Reset Query can establish a new ID. An error 0 received in response to Serial Query also invalidates this cache, without a reply. Only one immediate reconnect is allowed per retry interval."
 files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/transport.rs"]
-tests = ["wrong_session", "wrong_session_of_another_server", "errors_which_keep_routes", "malformed_messages", "random_cache"]
+tests = ["notifications_during_negotiation", "notification_of_another_session", "wrong_session", "wrong_session_of_another_server", "end_requires_an_open_response", "errors_which_keep_routes"]
 
 [["Protocol rpki"]]
 title = "Records which do not fit to known ones"
-rfc = "RFC 8210 5.6 and 12"
+rfc = "RFC 8210 5.6 and 12, draft-ietf-sidrops-8210bis-32 5.12 and 13"
 before = "Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it."
-now = "In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`)."
+now = "An incremental duplicate prefix or unknown withdrawal elicits error 7 or 6 when the router can tell. Matching uses the original maximum length. A change to `ignore max length` takes effect on a full update. In version 2, an ASPA announcement replaces the provider list for its customer. Fatal errors invalidate the cache. Full updates count repeated announcements and version 2 rejects withdrawals."
 files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/lib.rs", "crates/core/src/channel.rs"]
-tests = ["records_which_do_not_fit", "changes_during_reconfiguration", "withdrawal_of_a_refused_record", "repeated_records_in_all_data", "faults_of_records", "random_cache"]
+tests = ["records_which_do_not_fit", "changes_during_reconfiguration", "withdrawal_of_a_refused_record", "repeated_records_in_all_data", "ignored_maximum_length", "rejected_delta_and_recovery", "malformed_messages", "v2_errors_clear_only_fatal_data"]
 
 [["Protocol rpki"]]
 title = "RPKI records are used at the end of a synchronisation"
-rfc = "draft-ietf-sidrops-8210bis 11"
+rfc = "RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 12"
 before = "Records were used as soon as they were received. A part of them could make valid routes invalid, and an interrupted synchronisation left a table changed halfway."
-now = "Records wait for End of Data. They are used in parts of about 4096, but those of overlapping networks, which decide about the same routes, in one step. Nothing of an interrupted synchronisation is used, and a complete one is used to its end even if the server is changed meanwhile. More than 32 MB of records (about two million) do not wait, so limits still protect the memory."
+now = "Records wait for End of Data up to a staging limit of 32 MiB. An interruption before publication leaves the previous complete version intact. If early batches have been published, an interrupted transfer invalidates the incomplete data. The first such transfer is bounded from Cache Response. Once valid End of Data arrives, its receipt time determines expiry even through batch processing, reconnects and configuration changes."
 files = ["crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/lib.rs"]
-tests = ["interrupted_synchronisation", "use_of_many_records", "reconfiguration_during_use", "random_cache", "order", "size_of_records", "floods.rpki"]
+tests = ["interrupted_synchronisation", "use_of_many_records", "reconfiguration_during_use", "interrupted_large_delta", "first_large_transfer_cannot_extend_its_own_lifetime", "expiry_after_removing_override", "interval_changes_keep_their_own_deadlines", "expired_records_stay_expired_after_undo", "order", "size_of_records", "floods.rpki"]
 
 [["Protocol rpki"]]
 title = "Cache Reset of a backup server"
@@ -1315,6 +1315,14 @@ protocol bgp pe9 {
 '''
 files = ["crates/core/src/egress.rs", "crates/core/src/krt/objects.rs", "crates/core/src/hostcache.rs", "crates/proto/indirect/src/lib.rs", "crates/proto/indirect/src/show.rs", "crates/proto/kernel/src/indirect.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/static/src/lib.rs"]
 tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free_labels", "refused_label_routes", "obstacles_in_the_kernel", "narrow_links", "random_networks", "random_loops", "changes_without_rest", "moved_path", "reconfiguration", "one_object_for_each_stack", "objects_without_routes_are_removed", "indirect.moving_paths", "indirect.reconfiguration", "indirect.restart", "indirect.many_paths", "indirect.bgp_over_ldp", "indirect.vpn_for_ipv6", "indirect.mixed_routes", "indirect.transfer", "indirect.price", "labels for egress routers"]
+[["Protocol rpki"]]
+title = "Retry times during cache failover"
+rfc = "RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1"
+before = "After the last cache failed, BIRD waited a full retry interval before trying the list again."
+now = "With a valid snapshot, each failed server has a deadline measured from its own failure. BIRD uses the effective retry interval from that server if its last End of Data was still valid at failure. Otherwise it uses the configured interval. A successful backup replaces the routes but preserves the timing of the primary. Neither expiry of the old reply nor a disconnect following No Data resets a running countdown. BIRD tries eligible servers in preference order, one at a time. Removing a failed backup recalculates the next deadline."
+files = ["crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/transport.rs"]
+tests = ["cache_restart_retry_survives_failover", "remove_backup_while_waiting_for_retry", "retry_after_replacing_the_published_source", "retry_after_invalidating_the_session", "expiry_during_retry", "disconnect_after_no_data"]
+
 [["Protocol mrt"]]
 title = "RIB record boundaries and incomplete appends"
 rfc = ""

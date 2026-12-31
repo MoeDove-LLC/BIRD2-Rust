@@ -449,18 +449,21 @@ protocol bgp a4 {
 
 ## Protocol rpki
 
-- **Another session of the RPKI cache** (RFC 8210 5.1)
+- **Another session of the RPKI cache** (RFC 6810 5.1, RFC 8210 5.1, draft-ietf-sidrops-8210bis-32 5.1)
   - Before: When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval.
-  - Now: The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval.
-- **Records which do not fit to known ones** (RFC 8210 5.6 and 12)
+  - Now: A conflicting Session ID in Serial Notify, Cache Response or End of Data invalidates this cache and closes the connection with error 0. Notifications during negotiation are ignored. A Reset Query can establish a new ID. An error 0 received in response to Serial Query also invalidates this cache, without a reply. Only one immediate reconnect is allowed per retry interval.
+- **Records which do not fit to known ones** (RFC 8210 5.6 and 12, draft-ietf-sidrops-8210bis-32 5.12 and 13)
   - Before: Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it.
-  - Now: In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`).
-- **RPKI records are used at the end of a synchronisation** (draft-ietf-sidrops-8210bis 11)
+  - Now: An incremental duplicate prefix or unknown withdrawal elicits error 7 or 6 when the router can tell. Matching uses the original maximum length. A change to `ignore max length` takes effect on a full update. In version 2, an ASPA announcement replaces the provider list for its customer. Fatal errors invalidate the cache. Full updates count repeated announcements and version 2 rejects withdrawals.
+- **RPKI records are used at the end of a synchronisation** (RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 12)
   - Before: Records were used as soon as they were received. A part of them could make valid routes invalid, and an interrupted synchronisation left a table changed halfway.
-  - Now: Records wait for End of Data. They are used in parts of about 4096, but those of overlapping networks, which decide about the same routes, in one step. Nothing of an interrupted synchronisation is used, and a complete one is used to its end even if the server is changed meanwhile. More than 32 MB of records (about two million) do not wait, so limits still protect the memory.
+  - Now: Records wait for End of Data up to a staging limit of 32 MiB. An interruption before publication leaves the previous complete version intact. If early batches have been published, an interrupted transfer invalidates the incomplete data. The first such transfer is bounded from Cache Response. Once valid End of Data arrives, its receipt time determines expiry even through batch processing, reconnects and configuration changes.
 - **Cache Reset of a backup server** (RFC 8210 8.3)
   - Before: After Cache Reset, all data were requested from the same backup server.
   - Now: The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed.
+- **Retry times during cache failover** (RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1)
+  - Before: After the last cache failed, BIRD waited a full retry interval before trying the list again.
+  - Now: With a valid snapshot, each failed server has a deadline measured from its own failure. BIRD uses the effective retry interval from that server if its last End of Data was still valid at failure. Otherwise it uses the configured interval. A successful backup replaces the routes but preserves the timing of the primary. Neither expiry of the old reply nor a disconnect following No Data resets a running countdown. BIRD tries eligible servers in preference order, one at a time. Removing a failed backup recalculates the next deadline.
 
 ## Core: next hops
 

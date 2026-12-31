@@ -688,14 +688,15 @@ differences = ["Protocol static"]
 "crates/proto/rpki/src/packet.rs:serial_query" = ["proto/rpki/packets.c:rpki_send_serial_query"]
 "crates/proto/rpki/src/packet.rs:reset_query" = ["proto/rpki/packets.c:rpki_send_reset_query"]
 "crates/proto/rpki/src/session.rs:send" = ["proto/rpki/packets.c:{rpki_send_pdu,rpki_fire_tx}"]
-"crates/proto/rpki/src/session.rs:set_intervals" = ["proto/rpki/packets.c:rpki_check_interval"]
+"crates/proto/rpki/src/session.rs:effective_intervals" = ["proto/rpki/packets.c:rpki_check_interval"]
 "crates/proto/rpki/src/session.rs:update" = ["proto/rpki/rpki.c:rpki_table_{add,remove}_{roa,aspa}"]
 "crates/proto/rpki/src/session.rs:server_name" = [
     "proto/rpki/rpki.c:rpki_get_cache_ident", "proto/rpki/tcp_transport.c:rpki_tr_tcp_ident", "proto/rpki/ssh_transport.c:rpki_tr_ssh_ident",
 ]
-"crates/proto/rpki/src/session.rs:reschedule_timers" = [
-    "proto/rpki/rpki.c:rpki_schedule_next_{refresh,retry,expire_check}", "proto/rpki/rpki.c:rpki_stop_{refresh,retry,expire}_timer_event",
-]
+"crates/proto/rpki/src/session.rs:schedule_refresh" = ["proto/rpki/rpki.c:rpki_schedule_next_refresh"]
+"crates/proto/rpki/src/session.rs:schedule_retry" = ["proto/rpki/rpki.c:rpki_schedule_next_retry"]
+"crates/proto/rpki/src/session.rs:reconfigure_intervals" = ["proto/rpki/rpki.c:rpki_schedule_next_expire_check"]
+"crates/proto/rpki/src/session.rs:change_state" = ["proto/rpki/rpki.c:rpki_stop_{refresh,retry,expire}_timer_event"]
 "crates/proto/rpki/src/lib.rs:Rpki" = ["proto/rpki/rpki.c:rpki_init_cache"]
 "crates/proto/rpki/src/lib.rs:new" = ["proto/rpki/rpki.c:rpki_init"]
 "crates/proto/rpki/src/lib.rs:start" = ["proto/rpki/rpki.c:rpki_start", "proto/rpki/rpki.c:rpki_start_cache"]

@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-126 changes, 39 of them with an option.
+127 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -406,11 +406,12 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Source port of a BFD session | 5881 4 |  |
 | TTL of packets of direct BFD sessions | 5881 5 |  |
 | End of a BFD session is repeated until the neighbor reacts | 5880 6.8.16 |  |
-| **[Protocol rpki](RFC.md#protocol-rpki)**, 4 | | |
-| Another session of the RPKI cache | 8210 5.1 |  |
-| Records which do not fit to known ones | 8210 5.6 and 12 |  |
-| RPKI records are used at the end of a synchronisation | draft-ietf-sidrops-8210bis 11 |  |
+| **[Protocol rpki](RFC.md#protocol-rpki)**, 5 | | |
+| Another session of the RPKI cache | 6810 5.1, 8210 5.1, draft-ietf-sidrops-8210bis-32 5.1 |  |
+| Records which do not fit to known ones | 8210 5.6 and 12, draft-ietf-sidrops-8210bis-32 5.12 and 13 |  |
+| RPKI records are used at the end of a synchronisation | 8210 6, draft-ietf-sidrops-8210bis-32 6 and 12 |  |
 | Cache Reset of a backup server | 8210 8.3 |  |
+| Retry times during cache failover | 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1 |  |
 | **[Core: next hops](RFC.md#core-next-hops)**, 4 | | |
 | A route which comes through pipes does not resolve its own next hop | 4271 9.1.2.1 |  |
 | Next hops set by filters are lost with their interface | 1812 5.3.12.3 | `check link off` |
