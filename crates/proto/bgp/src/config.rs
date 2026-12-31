@@ -11,6 +11,7 @@ pub use parse::{parse_item, parse_start};
 use crate::af::{AfDesc, Afi};
 use bird_core::bfd::BfdOptions;
 use bird_core::conf::IgpTables;
+use bird_core::hostcache::Vias;
 use bird_core::prelude::*;
 
 /// Well-known port.
@@ -177,6 +178,14 @@ impl MultipleLabels {
 pub enum GwMode {
     Direct,
     Recursive,
+    /// The same with a local label for the next hop, when protocol `indirect` has one.
+    Indirect,
+}
+impl GwMode {
+    /// Is the next hop looked for in a table?
+    pub fn is_recursive(self) -> bool {
+        self != GwMode::Direct
+    }
 }
 
 /// Directions of ADD-PATH, RFC 7911. Values are those of the capability.
@@ -1043,12 +1052,16 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
 /// Routes with labels are of use only with a path to the next hop.
 fn check_paths(p: &mut Parser<'_>, cf: &ProtoConfig, index: usize) {
     let Some(c) = channel_conf(&cf.channels[index]) else { return };
-    if c.desc.is_labelled() && c.gw_mode == GwMode::Recursive {
+    if c.desc.is_labelled() && c.gw_mode.is_recursive() {
         p.channel_needs_paths(format!("{}.{}", cf.name, c.desc.name), &c.igp_tables);
     }
 }
 
 impl BgpChannelConfig {
+    /// Where next hops are looked for
+    pub(crate) fn vias(&self) -> Vias {
+        self.igp_tables.vias(self.gw_mode == GwMode::Indirect)
+    }
     fn set_defaults(&mut self, c: &BgpConfig) {
         let g = &mut self.given;
         self.next_hop_keep = *g.next_hop_keep.get_or_insert(match (c.rr_client, c.rs_client) {
@@ -1060,7 +1073,7 @@ impl BgpChannelConfig {
         self.gw_mode = *g.gw_mode.get_or_insert(by_distance);
         self.next_hop_prefer = *g.next_hop_prefer.get_or_insert(match self.gw_mode {
             GwMode::Direct => NhPrefer::Global,
-            GwMode::Recursive => NhPrefer::Local,
+            GwMode::Recursive | GwMode::Indirect => NhPrefer::Local,
         });
         self.gr_able = *g.gr_able.get_or_insert(c.gr_mode == GrMode::Able);
         self.llgr_able = *g.llgr_able.get_or_insert(c.llgr_mode == GrMode::Able);
@@ -1076,7 +1089,7 @@ impl BgpChannelConfig {
     }
 
     fn set_tables(&mut self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) -> CfResult {
-        if self.gw_mode == GwMode::Recursive && !self.desc.no_igp {
+        if self.gw_mode.is_recursive() && !self.desc.no_igp {
             let (ip4, ip6) = (self.afi.is_ipv4(), self.afi.is_ipv6());
             // The last one by RFC 4659 3.2.1
             let both = self.ext_next_hop || !(ip4 || ip6) || self.afi == Afi::VPN6_MPLS;
@@ -1162,7 +1175,10 @@ impl BgpChannelConfig {
         if c.multihop.is_some() && self.gw_mode == GwMode::Direct {
             return p.err("Multihop BGP cannot use direct gateway mode");
         }
-        if self.gw_mode == GwMode::Recursive && is_sorted {
+        if self.gw_mode == GwMode::Indirect && (self.desc.no_igp || self.afi == Afi::EVPN) {
+            return p.err("Indirect gateway mode limited to IP, VPN and labelled channels");
+        }
+        if self.gw_mode.is_recursive() && is_sorted {
             return p.err("BGP in recursive mode prohibits sorted table");
         }
         if c.deterministic_med && c.deterministic_med_is_set && is_sorted {

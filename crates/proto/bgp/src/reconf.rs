@@ -143,7 +143,7 @@ impl BgpProto {
             || new.aigp != old.aigp
             || new.aigp_originate != old.aigp_originate
             || new.prefix_sid != old.prefix_sid;
-        self.channels[i].conf = new.clone();
+        (self.channels[i].conf, self.channels[i].igp) = (new.clone(), new.vias());
         core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
         core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
         // The filter has begun to use RPKI. That is no reason to lose the session: the neighbor

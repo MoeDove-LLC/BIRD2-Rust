@@ -83,7 +83,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
-| [docs/MPLS.md](docs/MPLS.md) | LDP：完整的 VPN 配置示例、选项、命令和故障排查 |
+| [docs/MPLS.md](docs/MPLS.md) | LDP：完整的 VPN 配置示例、选项、命令和故障排查；大量路由的快速收敛（`gateway indirect`） |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 程序结构，给开发者看 |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | 怎样跟进原版的新版本 |

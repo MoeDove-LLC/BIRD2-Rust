@@ -491,9 +491,10 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
         }
         p.warn(format!("{proto}.{name}: Missing lladdr option is deprecated and ignored, remove it"));
     } else if p.eat_kw("gateway")? {
-        c.given.gw_mode = Some(match p.one_of(&["direct", "recursive"])? {
+        c.given.gw_mode = Some(match p.one_of(&["direct", "recursive", "indirect"])? {
             Some(0) => GwMode::Direct,
-            Some(_) => GwMode::Recursive,
+            Some(1) => GwMode::Recursive,
+            Some(_) => GwMode::Indirect,
             None => return p.syntax_error(),
         });
     } else if p.eat_kw("secondary")? {

@@ -93,7 +93,7 @@ In addition:
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
-| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, problems and how to find them |
+| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, quick convergence of many routes (`gateway indirect`), problems and how to find them |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | developers: structure of the program, rules for hooks |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | maintainers: new versions of the original, where a change belongs, releases |

@@ -194,6 +194,33 @@ Label   Protocol         Meaning
         dev red
 ```
 
+### Many routes over one path
+
+```bird
+protocol indirect {
+        mpls { table labels; label range dynamic; };
+        mtu 1500;                               # the largest packet with labels, 1280 to 65520
+}
+protocol bgp pe8 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.8 as 65000;
+        ipv4 { gateway indirect; import all; export none; };           # besides `direct` and `recursive`
+}
+protocol static far {
+        ipv4;
+        gateway indirect;                       # of `recursive` routes; the default is `recursive`
+        route 203.0.113.0/24 recursive 192.0.2.8;
+}
+```
+
+With `gateway indirect`, routes get a local label of their next hop, and only the route for this label changes when the path
+moves. Each packet goes through the kernel twice. Without protocol `indirect`, it is the same as `gateway recursive`. When to use
+it, what it costs and what to look at is in [MPLS.md](MPLS.md#many-routes-over-one-path-gateway-indirect).
+
+- The option is not for channels `evpn` and `flow`, nor for source-specific static routes.
+- There can be one protocol `indirect`, for all tables and VRFs.
+- `show indirect` shows the next hops with their labels, paths and numbers of routes. The reply code is 1040.
+
 ### The attribute Prefix-SID of BGP
 
 It has an index from which every router makes its label for a network (RFC 8669), or the SIDs of a

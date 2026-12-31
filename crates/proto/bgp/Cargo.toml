@@ -14,6 +14,7 @@ smallvec.workspace = true
 [dev-dependencies]
 bird-testkit.workspace = true
 bird-proto-aggregator = { path = "../aggregator" }
+bird-proto-indirect = { path = "../indirect" }
 bird-proto-l3vpn = { path = "../l3vpn" }
 bird-proto-static = { path = "../static" }
 

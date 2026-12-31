@@ -305,7 +305,7 @@ impl BgpChannel {
             desc: conf.desc,
             conf: conf.clone(),
             active: false,
-            igp: conf.igp_tables.vias(false),
+            igp: conf.vias(),
             base_table: conf.base_table.as_ref().map(|t| t.table.get()),
             tx: TxQueue::new(conf.desc.net == NetType::Ip4),
             origins: Origins::default(),
