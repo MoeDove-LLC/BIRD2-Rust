@@ -439,6 +439,18 @@ fn reconfiguration() {
     assert_eq!(c.net.walk_path(0, "lsp4", c.net.addr(1)), Ok(2));
     // Linux drops what is below this label unless `lo` accepts labels. Protocol `kernel` cares for that.
     assert!(uses_lo(&c));
+    // The loopback is there later than the protocol, as in a new network namespace.
+    let flags = |c: &Chain, name: &str| c.net.lab(1).core.if_find_by_name(name).unwrap().flags.get();
+    let (of_lo, of_link) = (flags(&c, "lo"), flags(&c, "l0"));
+    let lab = c.net.lab_mut(1);
+    lab.command("disable r");
+    lab.iface_delete("lo");
+    lab.iface_flags("l0", 2, of_link, &["10.0.0.2/24", "192.0.2.2/32"]);
+    lab.command("enable r");
+    assert_eq!((c.net.lab(1).state("r"), uses_lo(&c)), ("up", false));
+    c.net.lab_mut(1).iface_flags("lo", 100, of_lo, &["127.0.0.1/8"]);
+    c.net.run(secs(1));
+    assert!(uses_lo(&c));
 }
 
 /// Tunnels of a template, and more blocks for one of them: each changes the options which it has.

@@ -57,6 +57,9 @@ impl Rsvp {
         core.path_links().filter_map(link).collect()
     }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
+        if self.conf().explicit_null {
+            core.path_use_loopback(self.id);
+        }
         let wanted = self.wanted_links(core);
         let mut old = std::mem::replace(&mut self.links, wanted);
         let (mut changed, mut new) = (vec![], vec![]);

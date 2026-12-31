@@ -186,7 +186,7 @@ impl Core {
         s.state = State::Leaving;
         self.egress_update();
         // At the end of the daemon, protocol `kernel` removes everything by itself.
-        if self.config.as_ref().is_some_and(|c| c.shutdown) {
+        if self.is_ending() {
             self.egress_left();
         } else {
             self.egress_settle();

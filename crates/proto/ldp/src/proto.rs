@@ -493,8 +493,7 @@ impl Proto for Ldp {
             core.many_released(self.speaker.nets().count() * (1 + self.peers.len()));
             let now = core.now();
             self.speaker.shutdown(now);
-            // At the end of the daemon, protocol `kernel` removes what it finds in the tables.
-            let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
+            let is_end = core.is_ending();
             while let Some(action) = self.speaker.next_action(now, &mut || None) {
                 if !is_end || matches!(action, Action::Close { .. } | Action::Report(_)) {
                     self.act(core, action);

@@ -219,6 +219,12 @@ impl Core {
         }
     }
 
+    /// The daemon ends, and so do all protocols. Protocol `kernel` is the last one and removes what it finds in the
+    /// tables, so others need not withdraw anything.
+    pub fn is_ending(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.shutdown)
+    }
+
     /// Commit the previous configuration again.
     fn config_do_undo(&mut self) -> bool {
         match self.conf.old.take() {

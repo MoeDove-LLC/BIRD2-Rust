@@ -1146,8 +1146,7 @@ impl Kernel {
     /// Not when the daemon ends: others end first. Before a restart, routes stay for their neighbors, and so must the
     /// settings.
     fn labels_at_work(&mut self, core: &Core) -> Option<&mut Labels> {
-        let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
-        self.labels.as_mut().filter(|_| self.table.is_some() && !is_end)
+        self.labels.as_mut().filter(|_| self.table.is_some() && !core.is_ending())
     }
     fn check_label_iface(&mut self, core: &mut Core, i: &Iface) {
         if let Some(l) = self.labels_at_work(core) {

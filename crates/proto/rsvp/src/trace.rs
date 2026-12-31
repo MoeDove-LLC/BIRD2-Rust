@@ -2,6 +2,7 @@
 
 use crate::packet::*;
 use crate::speaker::Datagram;
+use bird_core::paths::label_text;
 use bird_core::prelude::*;
 
 /// Log a message of ours by its first packet, behind the IP header.
@@ -28,13 +29,6 @@ pub(crate) fn message(core: &Core, pid: ProtoId, what: &str, who: Ip4, data: &[u
 pub(crate) fn lsp_text(session: &Session, sender: &Sender) -> String {
     let Session { endpoint, tunnel, .. } = session;
     format!("LSP {} of tunnel {tunnel} from {} to {endpoint}", sender.lsp, sender.address)
-}
-pub(crate) fn label_text(label: u32) -> String {
-    match label {
-        IMPLICIT_NULL => "implicit null".into(),
-        EXPLICIT_NULL | EXPLICIT_NULL6 => "explicit null".into(),
-        l => format!("label {l}"),
-    }
 }
 
 fn text(m: &Message<'_>) -> String {

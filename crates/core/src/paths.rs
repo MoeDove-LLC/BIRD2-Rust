@@ -10,11 +10,13 @@
 
 mod hop;
 mod own;
+mod show;
 mod tables;
 mod way;
 
 pub use hop::{PathEntry, PathHop, RouteHop};
 pub use own::{is_in_vrf, OwnAddresses};
+pub use show::label_text;
 pub use tables::{path_attributes, PathTables};
 pub use way::Way;
 

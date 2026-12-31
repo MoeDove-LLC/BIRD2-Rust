@@ -6,7 +6,8 @@ use crate::proto::Rsvp;
 use crate::routes::LabelUse;
 use crate::sockets::wrong_settings;
 use crate::speaker::{LspView, TunnelView};
-use crate::trace::{label_text, lsp_text};
+use crate::trace::lsp_text;
+use bird_core::paths::label_text;
 use bird_core::prelude::*;
 use std::fmt::Write;
 
@@ -68,11 +69,6 @@ fn walk(core: &mut Core, cli: &CliRef, name: Option<&str>, show: fn(&Rsvp, &Core
     });
 }
 
-/// Hours, minutes and seconds
-fn age(core: &Core, since: Btime) -> String {
-    let s = (core.now() - since).to_s().max(0);
-    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
 pub(crate) fn hop_text(core: &Core, h: &NextHop) -> String {
     let iface = core.if_find_by_index(h.iface).map_or("?".into(), |i| i.name.clone());
     format!("{} on {iface}", h.address)
@@ -221,7 +217,7 @@ impl Rsvp {
                 Some((path, since, _)) => ("Up", *since, (path + 1).to_string()),
                 None => ("Down", t.down_since, String::new()),
             };
-            let time = age(core, since);
+            let time = core.time_since(since);
             row([&o.name, &o.endpoint.to_string(), state, &time, &path, &self.tunnel_details(core, t)]);
         }
     }
@@ -256,8 +252,8 @@ impl Rsvp {
         let row = |text: String| cli_msg!(cli, -CODE_TUNNEL, "{text}");
         let o = &t.options;
         let state = match &t.active {
-            Some((path, since, _)) => format!("up for {}, path {}", age(core, *since), path + 1),
-            None => format!("down for {}", age(core, t.down_since)),
+            Some((path, since, _)) => format!("up for {}, path {}", core.time_since(*since), path + 1),
+            None => format!("down for {}", core.time_since(t.down_since)),
         };
         row(format!("\"{}\" to {}: {state}", o.name, o.endpoint));
         row(format!(
@@ -281,7 +277,7 @@ impl Rsvp {
         }
         if let Some(f) = &t.last_failure {
             let why = self.why_failed(core, t.id, f.path, &f.cause);
-            row(format!("\tlast failure {} ago, path {}: {why}", age(core, f.at), f.path + 1));
+            row(format!("\tlast failure {} ago, path {}: {why}", core.time_since(f.at), f.path + 1));
         }
         if let Some(at) = t.attempt_at {
             let paths = if t.active.is_some() { " for a better path" } else { "" };

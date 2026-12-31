@@ -6,6 +6,7 @@ use crate::proto::Ldp;
 use crate::session::{Cause, State};
 use crate::speaker::{ClassView, HopState, NeighborView};
 use bird_core::lib::ip::RouterId;
+use bird_core::paths::label_text;
 use bird_core::prelude::*;
 use std::fmt::Write;
 
@@ -64,11 +65,6 @@ fn walk(core: &mut Core, cli: &CliRef, name: Option<&str>, code: i32, show: fn(&
     });
 }
 
-/// Hours, minutes and seconds
-fn age(core: &Core, since: Btime) -> String {
-    let s = (core.now() - since).to_s().max(0);
-    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-}
 fn state_name(state: Option<State>) -> &'static str {
     match state {
         None => "Idle",
@@ -98,7 +94,7 @@ impl Ldp {
             let router = RouterId(n.router).to_string();
             let address = n.transport.to_string();
             let state = state_name(n.state);
-            let time = age(core, n.since);
+            let time = core.time_since(n.since);
             let details = self.neighbor_details(core, n);
             let line = format!("{router:<16}{address:<16}{state:<12}{time:>9} {:>7}  {details}", n.labels);
             cli_msg!(cli, -CODE_NEIGHBOR, "{}", line.trim_end());
@@ -202,7 +198,8 @@ impl Ldp {
                 }
                 HopState::NoLabel { router } => {
                     let since = self.peers.get(router).and_then(|p| p.up_since);
-                    let time = since.map_or(String::new(), |t| format!(" (session up {})", age(core, t)));
+                    let time =
+                        since.map_or(String::new(), |t| format!(" (session up {})", core.time_since(t)));
                     format!("{} has not announced a label{time}", RouterId(*router))
                 }
                 HopState::NoSession => self.why_no_session(core, to.iface, to.gateway),
@@ -280,14 +277,6 @@ impl Ldp {
 /// Said by the log and by commands
 pub(crate) fn no_route(to: IpAddr) -> String {
     format!("no route to {to}")
-}
-fn label_text(label: u32) -> String {
-    use crate::packet::{EXPLICIT_NULL, IMPLICIT_NULL};
-    match label {
-        IMPLICIT_NULL => "implicit null".into(),
-        EXPLICIT_NULL => "explicit null".into(),
-        l => format!("label {l}"),
-    }
 }
 
 fn show_bindings(core: &mut Core, cli: &CliRef, net: Option<&NetAddr>, name: Option<&str>) {

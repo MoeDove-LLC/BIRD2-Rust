@@ -1,6 +1,7 @@
 //! What a path protocol has to know of this router: its addresses, and links to others.
 
 use crate::iface::{IfFlags, Iface};
+use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::{Ip4, Scope};
 use std::collections::BTreeSet;
@@ -42,6 +43,14 @@ impl Core {
     /// Packets for this router go there when their label is taken off.
     pub fn path_loopback(&self) -> Option<&Rc<Iface>> {
         self.ifaces.list.iter().find(|i| i.is_up() && i.has(IfFlags::LOOPBACK) && !is_in_vrf(i))
+    }
+    /// Neighbors send packets for this router with the label explicit null. Linux takes it off and looks at the next one as
+    /// if the packet had come from the loopback, so labels have to be accepted there. To be repeated when
+    /// interfaces have changed.
+    pub fn path_use_loopback(&mut self, pid: ProtoId) {
+        if let Some(lo) = self.path_loopback().cloned() {
+            self.mpls_use_iface(pid, &lo, true);
+        }
     }
     /// Does an interface outside of VRFs have the address, whatever its state is? Protocols need one which
     /// stays the same when a link fails.

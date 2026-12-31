@@ -370,10 +370,8 @@ impl Proto for Sr {
         }
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
-        // At the end of the daemon, protocol `kernel` removes what it finds in the tables, and the IGP says
-        // goodbye for us, or that it will be back soon.
-        let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
-        if core.protos[self.id].state == PState::Up && !is_end {
+        // At the end of the daemon, the IGP says goodbye for us, or that it will be back soon.
+        if core.protos[self.id].state == PState::Up && !core.is_ending() {
             self.speaker.shutdown();
             core.many_released(self.speaker.count_classes());
             self.take_all_actions(core);

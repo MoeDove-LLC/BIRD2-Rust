@@ -274,11 +274,6 @@ impl Rsvp {
         if let Some(why) = self.lacks_kernel_routes(core) {
             log_warn!("{}: {why}, so LSPs of others cannot get through this router", self.name(core));
         }
-        if self.conf().explicit_null {
-            // The kernel takes the label away and looks at the next one as if the packet had come from there.
-            let lo = core.ifaces.list.iter().find(|i| i.has(IfFlags::LOOPBACK)).cloned();
-            lo.into_iter().for_each(|lo| core.mpls_use_iface(self.id, &lo, true));
-        }
         self.tables.begin(core);
         self.speaker = Speaker::new(self.options(core, &self.cf), random_u64());
         self.update_addresses(core);
@@ -536,8 +531,7 @@ impl Proto for Rsvp {
         }
         core.many_released(self.labels.len());
         self.tell(core, |s, now, routes| s.shutdown(now, routes));
-        // At the end of the daemon, protocol `kernel` removes what it finds in the tables.
-        let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
+        let is_end = core.is_ending();
         while let Some(action) = self.speaker.next_action() {
             if !is_end || matches!(action, Action::Write { .. } | Action::Neighbor { .. }) {
                 self.act(core, action);

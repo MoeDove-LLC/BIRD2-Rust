@@ -115,17 +115,18 @@ impl Ldp {
     }
     /// Neighbors on links send packets with labels. Nobody else may do that: who can, gets to any VPN (RFC 8402 8.1).
     ///
-    /// An interface which is down for a moment remains, as its neighbors keep our labels. The loopback gets packets
-    /// again whose label explicit null was above that of a service.
+    /// An interface which is down for a moment remains, as its neighbors keep our labels.
     pub(crate) fn update_label_ifaces(&self, core: &mut Core, links: &BTreeMap<u32, Link>) {
         // Another value of `explicit null` restarts the protocol, which ends all of its wishes.
         let is_ours = |i: &Rc<Iface>| i.has(IfFlags::LOOPBACK) || self.link_config(i).is_some();
         let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&self.id));
         let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_ours(i)).collect();
         others.iter().for_each(|i| core.mpls_use_iface(self.id, i, false));
-        let loopback = core.path_loopback().filter(|_| self.conf().explicit_null).cloned();
-        for i in links.values().map(|l| &l.iface).chain(&loopback) {
-            core.mpls_use_iface(self.id, i, true);
+        for l in links.values() {
+            core.mpls_use_iface(self.id, &l.iface, true);
+        }
+        if self.conf().explicit_null {
+            core.path_use_loopback(self.id);
         }
     }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
