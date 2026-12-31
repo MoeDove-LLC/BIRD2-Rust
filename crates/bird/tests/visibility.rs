@@ -96,7 +96,7 @@ fn merge_sees_previous_groups() {
             reject;
         }; }";
     let l = start(&format!("{ANCHOR} {OTHER}"), "all", merge);
-    assert_eq!(l.routes("mirror"), [A, B]);
+    assert_eq!(l.routes("mirror"), ["10.0.0.0/8-24 AS65001 [agg]", "10.0.0.0/24-24 AS65002 [agg]"]);
 }
 
 #[test]

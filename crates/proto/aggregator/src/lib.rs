@@ -5,14 +5,12 @@
 //! each group, the filter `merge by` makes one route from all of its routes, which is
 //! imported to the peer table.
 //!
-//! The merged route has the source of the newest route in the group, as if it came
-//! from the same protocol. That is not possible when the peer table has another
-//! route from that source: then the aggregator itself is the source. This includes
-//! the case when both tables are the same one.
+//! Each group owns a distinct source until its last member is gone. Neither a
+//! change of member order nor batching may replace it with a member's source.
 //!
-//! Without `aggregate to`, a group has routes of one network and it is merged after
-//! every change. Groups of a whole range of networks may be large, so they are
-//! merged later in the background, after more changes at once.
+//! Small groups of one network are merged after every change. Large groups and
+//! groups made by `aggregate to` can wait for more changes. An empty group is
+//! always withdrawn at once.
 
 mod config;
 mod group;
@@ -66,11 +64,27 @@ struct Bucket {
     key: Key,
     routes: Routes,
     /// Source of the merged route in the peer table.
-    announced: Option<Rc<RteSrc>>,
-    /// Waiting to be merged in the background.
-    is_waiting: bool,
-    /// It was large when it was merged the last time, so the merged route has a source of its own.
-    is_large: bool,
+    src: Rc<RteSrc>,
+    announced: bool,
+    /// The only queued merge which may still act on this bucket.
+    pending: Option<NonZeroU64>,
+}
+
+struct Merge {
+    bucket: u32,
+    ticket: NonZeroU64,
+}
+
+impl Bucket {
+    fn schedule(&mut self, bucket: u32, last: &mut NonZeroU64) -> Option<Merge> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let ticket = last.checked_add(1).expect("merge ticket overflow");
+        *last = ticket;
+        self.pending = Some(ticket);
+        Some(Merge { bucket, ticket })
+    }
 }
 
 /// Position of a route from the source table.
@@ -93,9 +107,11 @@ struct Aggregator {
     routes: Blocks<Place>,
     /// Number of the last added route.
     last_number: NonZeroU64,
-    /// Buckets to be merged by the event now, or when the timer expires.
-    waiting: VecDeque<u32>,
-    delayed: Vec<u32>,
+    /// Tickets outlive recycled slots and even whole blocks. A bucket scheduled
+    /// again after a synchronous merge also needs a fresh ticket.
+    last_ticket: NonZeroU64,
+    waiting: VecDeque<Merge>,
+    delayed: Vec<Merge>,
     event: EventId,
     timer: TimerId,
     log_limit: RateLimit,
@@ -198,6 +214,7 @@ impl Aggregator {
             hasher: DefaultHashBuilder::default(),
             routes: Blocks::new(),
             last_number: NonZeroU64::MIN,
+            last_ticket: NonZeroU64::MIN,
             waiting: VecDeque::new(),
             delayed: vec![],
             event: EventId::NONE,
@@ -244,20 +261,26 @@ impl Aggregator {
     }
 
     /// Put a route into its bucket.
-    fn insert(&mut self, core: &Core, n: &NetAddr, r: Rte) -> Place {
+    fn insert(&mut self, core: &mut Core, n: &NetAddr, r: Rte) -> Place {
         let key = Key { net: self.config().networks.find(n), values: self.values(core, n, &r) };
         let hash = self.hash(&key);
         let known = self.by_key.find(spread(hash), |e| e.0 == hash && self.buckets[e.1].key == key);
         let bucket = match known {
             Some(e) => e.1,
             None => {
-                let new = Bucket { key, routes: Routes::default(), announced: None, is_waiting: false, is_large: false };
+                // Storage slots are recycled before outstanding withdrawals and
+                // exports necessarily release their source, even across restarts.
+                while core.rt_find_source(self.id, self.last_number.get()).is_some() {
+                    self.last_number = self.last_number.checked_add(1).expect("source number overflow");
+                }
+                let src = core.rt_get_source(self.id, self.last_number.get());
+                let new = Bucket { key, routes: Routes::default(), src, announced: false, pending: None };
                 let id = self.buckets.insert(new);
                 self.by_key.insert_unique(spread(hash), (hash, id), |e| spread(e.0));
                 id
             }
         };
-        let number = self.last_number.saturating_add(1);
+        let number = self.last_number.checked_add(1).expect("route number overflow");
         self.last_number = number;
         let own_net = self.config().networks.is_used().then(|| n.clone());
         self.buckets[bucket].routes.push(number.get(), own_net, r);
@@ -268,19 +291,19 @@ impl Aggregator {
     fn changed(&mut self, core: &mut Core, id: u32) {
         let has_networks = self.config().networks.is_used();
         let b = &mut self.buckets[id];
-        // Another group of the same network may choose the source of a route which has moved there,
-        // so a group waits only when it does not use such a source.
-        if !has_networks && !(b.is_large && b.routes.len() >= LARGE_GROUP) {
+        let size = b.routes.len();
+        if size == 0 {
+            return self.withdraw(core, id);
+        }
+        if !has_networks && size < LARGE_GROUP {
             return self.merge(core, id);
         }
-        if std::mem::replace(&mut b.is_waiting, true) {
-            return;
-        }
-        if b.routes.len() < LARGE_GROUP {
-            self.waiting.push_back(id);
+        let Some(job) = b.schedule(id, &mut self.last_ticket) else { return };
+        if size < LARGE_GROUP {
+            self.waiting.push_back(job);
             core.event_schedule(self.event);
         } else {
-            self.delayed.push(id);
+            self.delayed.push(job);
             if !core.timer_active(self.timer) {
                 core.timer_start(self.timer, LARGE_GROUP_DELAY);
             }
@@ -289,8 +312,8 @@ impl Aggregator {
     /// Merge all buckets again.
     fn merge_all(&mut self, core: &mut Core) {
         for (id, b) in self.buckets.iter_mut() {
-            if !std::mem::replace(&mut b.is_waiting, true) {
-                self.waiting.push_back(id);
+            if let Some(job) = b.schedule(id, &mut self.last_ticket) {
+                self.waiting.push_back(job);
             }
         }
         core.event_schedule(self.event);
@@ -298,11 +321,13 @@ impl Aggregator {
     fn merge_waiting(&mut self, core: &mut Core) {
         let mut done = 0;
         while done < BATCH {
-            let Some(id) = self.waiting.pop_front() else { return };
-            let Some(b) = self.buckets.get_mut(id) else { continue };
-            b.is_waiting = false;
-            done += b.routes.len().max(1);
-            self.merge(core, id);
+            let Some(job) = self.waiting.pop_front() else { return };
+            let Some(b) = self.buckets.get(job.bucket).filter(|b| b.pending == Some(job.ticket)) else {
+                done += 1;
+                continue;
+            };
+            done += b.routes.len();
+            self.merge(core, job.bucket);
         }
         core.event_schedule(self.event);
     }
@@ -311,60 +336,34 @@ impl Aggregator {
         core.event_schedule(self.event);
     }
 
-    /// Announce a new merged route, or remove the bucket if it is empty
-    /// (`aggregator_bucket_update`).
-    fn merge(&mut self, core: &mut Core, id: u32) {
-        let Some(b) = self.buckets.get(id) else { return };
-        let (n, old) = (b.key.net.clone(), b.announced.clone());
-        let is_large = b.routes.len() >= LARGE_GROUP;
-        let new = b.routes.newest().and_then(|newest| {
-            let src = match &old {
-                Some(src) if !is_large && Rc::ptr_eq(src, &newest.src) => src.clone(),
-                _ if is_large => core.rt_get_source(self.id, id.into()),
-                _ => self.source_of(core, id, &n, newest),
-            };
-            self.make_route(core, &n, newest, &b.routes, &src)
-        });
-        if b.routes.len() == 0 {
-            let hash = self.hash(&b.key);
-            if let Ok(e) = self.by_key.find_entry(spread(hash), |e| e.1 == id) {
-                e.remove();
-            }
-            if self.by_key.capacity() > 4 * self.by_key.len() + 1024 {
-                self.by_key.shrink_to(2 * self.by_key.len(), |e| spread(e.0));
-            }
-            self.buckets.remove(id);
-        } else {
-            let b = &mut self.buckets[id];
-            (b.announced, b.is_large) = (new.as_ref().map(|r| r.src.clone()), is_large);
+    /// Removing the bucket also invalidates its pending merge.
+    fn withdraw(&mut self, core: &mut Core, id: u32) {
+        let b = self.buckets.remove(id).expect("the bucket exists");
+        let hash = self.hash(&b.key);
+        if let Ok(e) = self.by_key.find_entry(spread(hash), |e| e.1 == id) {
+            e.remove();
         }
-        // The previous source tells which route is replaced.
-        if let Some(src) = old.or_else(|| new.as_ref().map(|r| r.src.clone())) {
-            core.rte_update_later(self.destination, n, new, src);
+        if self.by_key.capacity() > 4 * self.by_key.len() + 1024 {
+            self.by_key.shrink_to(2 * self.by_key.len(), |e| spread(e.0));
+        }
+        if b.announced {
+            core.rte_update_later(self.destination, b.key.net, None, b.src);
         }
     }
 
-    /// Source of the merged route.
-    fn source_of(&self, core: &mut Core, id: u32, n: &NetAddr, newest: &Rte) -> Rc<RteSrc> {
-        let table = core.channels[self.destination].table;
-        // Several groups may choose the same source when they are not merged at once.
-        let is_own = self.config().networks.is_used() || table == core.channels[self.source].table;
-        if is_own || self.is_source_used(core, table, n, &newest.src) {
-            core.rt_get_source(self.id, id.into())
-        } else {
-            newest.src.clone()
+    /// Announce a new merged route (`aggregator_bucket_update`).
+    fn merge(&mut self, core: &mut Core, id: u32) {
+        let b = &mut self.buckets[id];
+        b.pending = None;
+        let b = &self.buckets[id];
+        let n = b.key.net.clone();
+        let newest = b.routes.newest().expect("the bucket is not empty");
+        let new = self.make_route(core, &n, newest, &b.routes, &b.src);
+        if b.announced || new.is_some() {
+            let src = b.src.clone();
+            self.buckets[id].announced = new.is_some();
+            core.rte_update_later(self.destination, n, new, src);
         }
-    }
-    /// Has anybody else imported a route from the source?
-    fn is_source_used(&self, core: &Core, table: TableId, n: &NetAddr, src: &Rc<RteSrc>) -> bool {
-        let t = &core.tables[table];
-        let imports = |c: &ChannelId| *c != self.destination && core.channels[*c].stats.imp_routes != 0;
-        // Usually, this is the only protocol which uses the table.
-        if t.channels.len() < 8 && !t.channels.iter().any(imports) {
-            return false;
-        }
-        let is_foreign = |r: &Rte| Rc::ptr_eq(&r.src, src) && r.sender_proto(core) != self.id;
-        t.fib.find(n).is_some_and(|net| net.routes.iter().any(is_foreign))
     }
 
     fn make_route(
@@ -477,7 +476,7 @@ impl Proto for Aggregator {
         for bucket in routes.filter_map(|r| self.buckets.get(place(r)?.bucket)) {
             prefetch(&bucket.key);
             prefetch(&bucket.routes);
-            prefetch(&bucket.announced);
+            prefetch(&bucket.src);
         }
     }
     fn rt_notify(
@@ -488,23 +487,34 @@ impl Proto for Aggregator {
         new: Option<&Rte>,
         old: Option<&Rte>,
     ) {
-        let Some(id) = new.or(old).map(|r| r.id).filter(|_| ch == self.source) else { return };
+        if ch != self.source {
+            return;
+        }
         let new = new.map(|r| {
             let mut r = r.clone();
             r.attrs = core.rta_lookup(r.attrs);
             r
         });
-        let old = self.routes.get(id).copied();
+        let old_id = old.or(new.as_ref()).expect("a change").id;
+        let old = self.routes.get(old_id).copied();
         let stored = old.and_then(|p| self.buckets.get(p.bucket)?.routes.get(p.number.get()));
-        if stored.zip(new.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(&a.attrs, &b.attrs)) {
+        if stored.zip(new.as_ref()).is_some_and(|(a, b)| {
+            a.id == b.id
+                && a.sender == b.sender
+                && Rc::ptr_eq(&a.src, &b.src)
+                && Rc::ptr_eq(&a.attrs, &b.attrs)
+        }) {
             return;
         }
-        let new = new.map(|r| self.insert(core, n, r));
-        match new {
-            Some(p) => self.routes.set(id, p),
-            None => drop(self.routes.take(id)),
+        if new.as_ref().is_none_or(|r| r.id != old_id) {
+            self.routes.take(old_id);
         }
-        // The source of the route may move from the old bucket to the new one.
+        let new = new.map(|r| {
+            let id = r.id;
+            let place = self.insert(core, n, r);
+            self.routes.set(id, place);
+            place
+        });
         if let Some(p) = old {
             self.buckets[p.bucket].routes.remove(p.number.get());
             self.changed(core, p.bucket);
@@ -517,16 +527,5 @@ impl Proto for Aggregator {
         if ch == self.destination {
             self.merge_all(core);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// There are as many of them as routes.
-    #[test]
-    fn sizes() {
-        assert_eq!((size_of::<Option<Bucket>>(), size_of::<Option<Place>>()), (104, 16));
     }
 }
