@@ -227,13 +227,13 @@ impl Database {
     }
 
     pub fn set_route(&mut self, net: &NetAddr, route: Option<&Route>) {
+        let route = route.filter(|r| !matches!(r, Route::Via { hops, .. } if hops.is_empty()));
         if route.is_none() && self.find(net).is_none() {
             return;
         }
         let c = self.create(net);
         let new = match route {
             None => ClassRoute::None,
-            Some(Route::Via { hops, .. }) if hops.is_empty() => ClassRoute::None,
             Some(Route::Local) => ClassRoute::Local,
             Some(Route::Via { hops, metric }) => {
                 let hops = hops.iter().map(|h| ClassHop {

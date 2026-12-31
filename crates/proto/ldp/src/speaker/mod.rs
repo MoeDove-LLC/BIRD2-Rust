@@ -28,6 +28,10 @@ struct Neighbor {
     connect_at: Option<Btime>,
     /// Sessions which one of us has refused, one after another.
     refusals: u32,
+    /// The present session is up since then, or there is none since then.
+    since: Btime,
+    /// Why the last session or attempt has ended.
+    last_end: Option<Cause>,
 
     /// Interfaces on which it switches labels.
     links: Vec<u32>,
@@ -58,9 +62,19 @@ struct Neighbor {
 
     /// Something is to be sent, see [`Speaker::transmit`].
     is_dirty: bool,
-    needs_end_of_lib: bool,
+    all_labels: AllLabels,
     /// It was told that we have no labels.
     knows_shortage: bool,
+}
+
+/// Sending of all labels at the beginning of a session, or because the neighbor has asked for them by
+/// the message with this identifier. Requests which come before the first answer are one.
+#[derive(Clone, Copy)]
+enum AllLabels {
+    Wanted(Option<u32>),
+    /// They are among those which are pending.
+    Pending(Option<u32>),
+    Sent,
 }
 
 /// First and longest time before a request is repeated.
@@ -68,7 +82,7 @@ const MIN_RETRY: Btime = Btime::secs(1);
 const MAX_RETRY: Btime = Btime::secs(60);
 
 impl Neighbor {
-    fn new(router: u32, transport: IpAddr) -> Neighbor {
+    fn new(now: Btime, router: u32, transport: IpAddr) -> Neighbor {
         Neighbor {
             router,
             transport,
@@ -77,6 +91,8 @@ impl Neighbor {
             is_up: false,
             connect_at: None,
             refusals: 0,
+            since: now,
+            last_end: None,
             links: vec![],
             addresses: HashSet::new(),
             old_addresses: HashSet::new(),
@@ -92,7 +108,7 @@ impl Neighbor {
             has_refused_more: false,
             is_excessive: false,
             is_dirty: false,
-            needs_end_of_lib: false,
+            all_labels: AllLabels::Sent,
             knows_shortage: false,
         }
     }
@@ -163,7 +179,7 @@ const SHORTAGE_RETRY: Btime = Btime::secs(5);
 
 pub struct Speaker {
     options: Options,
-    /// Number of our configuration in Hellos.
+    /// Number of our configuration in Hellos, see [`next_sequence`].
     sequence: u32,
     discovery: Discovery,
     /// Ours, in order.
@@ -178,11 +194,17 @@ pub struct Speaker {
     actions: VecDeque<Action>,
 }
 
+/// Neighbors try again when the number of our configuration changes (RFC 5036 3.5.2.1). It is a time, as an
+/// instance with other options does not know the number of the one before.
+fn next_sequence(now: Btime, last: u32) -> u32 {
+    (now.to_s() as u32).max(last.wrapping_add(1))
+}
+
 impl Speaker {
-    pub fn new(options: Options) -> Speaker {
+    pub fn new(now: Btime, options: Options) -> Speaker {
         Speaker {
             options,
-            sequence: 1,
+            sequence: next_sequence(now, 0),
             discovery: Discovery::default(),
             addresses: vec![],
             neighbors: Neighbors::default(),
@@ -204,7 +226,8 @@ impl Speaker {
     }
 
     /// Apply other options. `false` when that is not possible in a running instance, and
-    /// nothing has changed then.
+    /// nothing has changed then. Another password or TTL security counts from the next session of a
+    /// neighbor, see [`Self::restart_session`].
     pub fn reconfigure(&mut self, now: Btime, options: Options) -> bool {
         let fixed = |o: &Options| {
             (o.router_id, o.transport, o.keepalive, o.explicit_null, o.hop_limit, o.path_limit, o.max_classes)
@@ -215,7 +238,7 @@ impl Speaker {
             return false;
         }
         self.options = options;
-        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence = next_sequence(now, self.sequence);
         let refused = |a: &IpAddr| !self.options.accept_targeted.iter().any(|n| n.contains(*a));
         for a in self.discovery.answered().filter(refused).collect::<Vec<_>>() {
             self.set_target(now, a, None);
@@ -239,8 +262,8 @@ impl Speaker {
     pub fn set_target(&mut self, now: Btime, addr: IpAddr, times: Option<HelloTimes>) {
         self.set_sender(now, Place::Target(addr), times);
     }
-    /// An IPv4 address on an interface of ours is there or not. Neighbors have to know all of
-    /// them, since they are next hops of their routes.
+    /// An IPv4 address is there on any interface of ours, or on none. Neighbors have to know all of
+    /// them, since they are next hops of their routes. Addresses of the scope host do not belong to them.
     pub fn set_address(&mut self, addr: Ip4, is_present: bool) {
         let addr = addr.into();
         match (self.addresses.binary_search(&addr), is_present) {
@@ -298,8 +321,8 @@ impl Speaker {
         for (place, hold, is_configured) in self.discovery.due(now) {
             self.send_hello(place, hold, is_configured);
         }
-        for router in self.discovery.expire(now) {
-            self.adjacency_lost(now, router, Status::HOLD_EXPIRED);
+        for (place, router) in self.discovery.expire(now) {
+            self.adjacency_lost(now, place, router, Status::HOLD_EXPIRED);
         }
         let due = |c: &Conn| c.session.next_time() <= now;
         for id in self.conns.iter().filter(|(_, c)| due(c)).map(|(id, _)| *id).collect::<Vec<_>>() {
@@ -341,6 +364,10 @@ pub struct NeighborView {
     pub state: Option<State>,
     pub is_active: bool,
     pub keepalive: Option<Btime>,
+    /// The session is up since then, or there is none since then.
+    pub since: Btime,
+    /// Why the last session or attempt has ended.
+    pub last_end: Option<Cause>,
     /// Interfaces with Hellos from it.
     pub links: Vec<u32>,
     /// Its addresses, in order.
@@ -400,9 +427,11 @@ impl Speaker {
                 state: session.map(|s| s.state()),
                 is_active: self.is_active(n),
                 keepalive: session.filter(|_| n.is_up).map(|s| s.keepalive()),
+                since: n.since,
+                last_end: n.last_end,
                 links: n.links.clone(),
                 addresses,
-                labels: n.labels.all_learned().count(),
+                labels: n.labels.known().count(),
                 is_complete: n.is_complete,
                 stale_until: n.stale_until,
                 connect_at: n.connect_at,

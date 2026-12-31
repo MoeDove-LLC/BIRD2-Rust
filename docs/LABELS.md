@@ -279,7 +279,8 @@ a null label; when their route gets a gateway, they get a real one, and never th
 
 **Loops:** a label with too many hops or our ID in its path vector goes back to the neighbor, which may not
 announce it again by itself (RFC 5036 A.1.4). So we request it when it is needed, after 1 s, 2 s and up
-to 60 s. The same is done for labels above the limit of classes (262144, without our own routes).
+to 60 s. The same is done for labels which come when there are 262144 classes already. Only our own routes
+make more of them.
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
 

@@ -102,6 +102,13 @@ pub enum Action {
         router: u32,
         transport: Option<IpAddr>,
     },
+    /// Hellos of a router come from this address to a place, or not any more. When BFD is wanted there, this
+    /// is the other end of its session.
+    Adjacency {
+        place: Place,
+        router: u32,
+        from: Option<IpAddr>,
+    },
     /// Connect from our transport address to this one, and call `connected` or `closed`.
     Connect {
         conn: ConnId,
@@ -158,6 +165,8 @@ pub enum Report {
     Up { router: u32 },
     /// A session or an attempt has ended. The active side tries it again after `delay`.
     Down { router: u32, cause: Cause, was_up: bool, delay: Option<Btime> },
+    /// Somebody who is not a neighbor has connected to us.
+    Refused { from: IpAddr, status: Status },
     /// All first labels of the neighbor are here, or there were no more for a while.
     Complete { router: u32 },
     /// The neighbor did not like a message of ours.
@@ -180,6 +189,7 @@ impl fmt::Display for Report {
                     None => Ok(()),
                 }
             }
+            Report::Refused { from, status } => write!(f, "Connection from {from} was refused: {status}"),
             Report::Complete { router } => write!(f, "Labels of {} are complete", name(router)),
             Report::Complaint { router, status } => {
                 write!(f, "Neighbor {} has not accepted a message: {status}", name(router))

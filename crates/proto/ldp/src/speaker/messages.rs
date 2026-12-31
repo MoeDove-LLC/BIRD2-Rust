@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::exchange::{Extra, Learned};
+use crate::session::MAX_UNKNOWN;
+use std::rc::Rc;
 
 /// So many addresses of a neighbor are kept.
 const MAX_ADDRESSES: usize = 1 << 14;
-/// Unknown TLVs of a mapping, which are passed on, are dropped when they are longer.
-const MAX_UNKNOWN: usize = 64;
 /// Without new labels for this time, the first ones are complete (RFC 5919 4.1).
 pub(super) const COMPLETE_TIME: Btime = Btime::secs(60);
 
@@ -52,8 +52,7 @@ impl Speaker {
         for a in m.addresses {
             if m.withdraw {
                 // Both are fine: an address which was never announced, and one announced twice.
-                neighbor.old_addresses.remove(&a);
-                if neighbor.addresses.remove(&a) {
+                if neighbor.old_addresses.remove(&a) | neighbor.addresses.remove(&a) {
                     db.remove_owner(a, n);
                 }
             } else if neighbor.addresses.len() < MAX_ADDRESSES {
@@ -93,8 +92,8 @@ impl Speaker {
         let (Fec::Nets(nets), Some(label)) = (&l.fec, l.label) else { return };
         let is_loop = self.is_loop(&l);
         let Some(neighbor) = self.neighbors.get_mut(n) else { return };
-        if !neighbor.is_complete {
-            neighbor.complete_by = Some(now + COMPLETE_TIME);
+        if let Some(t) = &mut neighbor.complete_by {
+            *t = now + COMPLETE_TIME;
         }
         if l.request.and_then(|id| neighbor.labels.answered(id)).is_some() && !is_loop {
             neighbor.retry_delay = MIN_RETRY;
@@ -103,7 +102,8 @@ impl Speaker {
             path: self.options.path_limit.and(l.path).unwrap_or_default(),
             unknown: if l.unknown.len() <= MAX_UNKNOWN { l.unknown } else { vec![] },
         };
-        let learned = Learned::new(label, l.hops, extra != Extra::default());
+        let extra = (extra != Extra::default()).then(|| Rc::new(extra));
+        let learned = Learned::new(label, l.hops, extra.is_some());
         for net in nets {
             let c = match self.db.find(net) {
                 None if self.db.len() < self.options.max_classes => Some(self.db.create(net)),
@@ -114,7 +114,7 @@ impl Speaker {
                     self.refuse_label(now, n, c, net, label);
                     self.release(n, net, label, Some(refusal));
                 }
-                Some(c) => self.keep_label(n, c, net, learned, &extra),
+                Some(c) => self.keep_label(n, c, net, learned, extra.as_ref()),
                 None => {
                     // As with conservative retention. We ask for the label when we need it.
                     self.release(n, net, label, None);
@@ -126,23 +126,22 @@ impl Speaker {
             }
         }
     }
-    fn keep_label(&mut self, n: u32, c: u32, net: &NetAddr, learned: Learned, extra: &Extra) {
+    fn keep_label(&mut self, n: u32, c: u32, net: &NetAddr, learned: Learned, extra: Option<&Rc<Extra>>) {
         let Some((neighbor, db)) = self.neighbor_and_db(n) else { return };
-        let old = neighbor.labels.learned(c);
-        if neighbor.labels.learn(db, c, learned, extra.clone()) && db.uses(c, n) {
+        let old = neighbor.labels.replaced(c, learned.label());
+        if neighbor.labels.learn(db, c, learned, extra) && db.uses(c, n) {
             db.mark(c);
         }
         neighbor.labels.settle(db, c);
-        // A label from before a restart is just replaced (RFC 3478 3.3).
-        if let Some(old) = old.filter(|old| old.label() != learned.label() && !old.is_stale()) {
-            self.release(n, net, old.label(), None);
+        if let Some(old) = old {
+            self.release(n, net, old, None);
         }
     }
     /// The label leads into a loop, so it cannot be kept. One which we had before was replaced by it. The
     /// neighbor may not announce it again by itself, so we have to ask when the class needs it.
     fn refuse_label(&mut self, now: Btime, n: u32, c: u32, net: &NetAddr, label: u32) {
         let Some((neighbor, db)) = self.neighbor_and_db(n) else { return };
-        let old = neighbor.labels.learned(c).filter(|old| old.label() != label && !old.is_stale());
+        let old = neighbor.labels.replaced(c, label);
         neighbor.labels.refuse(db, c);
         neighbor.labels.forget(db, c);
         if db.uses(c, n) {
@@ -150,7 +149,7 @@ impl Speaker {
             self.ask_later(now, n, c);
         }
         if let Some(old) = old {
-            self.release(n, net, old.label(), None);
+            self.release(n, net, old, None);
         }
     }
     fn release(&mut self, n: u32, net: &NetAddr, label: u32, event: Option<Event>) {
@@ -164,7 +163,11 @@ impl Speaker {
         let labels = &mut neighbor.labels;
         let classes: Vec<u32> = match &l.fec {
             Fec::Nets(nets) => nets.iter().filter_map(|net| db.find(net)).collect(),
-            Fec::All | Fec::Family(_) => labels.all_learned().map(|(c, _)| c).collect(),
+            // We may have refused a label. When all are meant, that one is, too.
+            Fec::All | Fec::Family(_) if l.label.is_none() => {
+                labels.known().chain(labels.refused.iter()).collect()
+            }
+            Fec::All | Fec::Family(_) => labels.known().collect(),
         };
         for c in classes {
             let is_it = |old: Learned| l.label.is_none_or(|label| label == old.label());
@@ -188,7 +191,7 @@ impl Speaker {
         let labels = &mut neighbor.labels;
         let classes: Vec<u32> = match &l.fec {
             Fec::Nets(nets) => nets.iter().filter_map(|net| db.find(net)).collect(),
-            Fec::All | Fec::Family(_) => labels.holds.iter().chain(labels.waits.iter()).collect(),
+            Fec::All | Fec::Family(_) => labels.unreleased(),
         };
         let refusal = l.event.filter(|e| e.status == Status::LOOP_DETECTED);
         for c in classes {
@@ -222,7 +225,11 @@ impl Speaker {
         let net = match &l.fec {
             Fec::Nets(nets) => nets.first(),
             Fec::All | Fec::Family(_) => {
-                self.send_everything_again(n);
+                // Answer to a typed wildcard (RFC 5918 4, RFC 5919 5.3)
+                if let Some(neighbor) = self.neighbors.get_mut(n) {
+                    neighbor.all_labels = AllLabels::Wanted(Some(id));
+                    neighbor.is_dirty = true;
+                }
                 return Ok(());
             }
         };
@@ -234,23 +241,10 @@ impl Speaker {
             return Err(Status::LOOP_DETECTED);
         }
         if let Some((neighbor, db)) = self.neighbor_and_db(n) {
-            neighbor.labels.released.clear(c);
             neighbor.labels.request(db, c, id);
             neighbor.is_dirty = true;
         }
         Ok(())
-    }
-    /// Answer to a typed wildcard (RFC 5918 4, RFC 5919 5.3)
-    fn send_everything_again(&mut self, n: u32) {
-        let Speaker { neighbors, db, conns, .. } = self;
-        let Some(neighbor) = neighbors.get_mut(n) else { return };
-        neighbor.labels.released.reset();
-        for (c, _) in db.iter().filter(|(_, class)| class.announced.is_some()) {
-            neighbor.labels.pending.set(c);
-        }
-        let session = neighbor.conn.and_then(|id| conns.get(&id)).map(|c| &c.session);
-        neighbor.needs_end_of_lib = session.is_some_and(|s| s.ignores_unknown());
-        neighbor.is_dirty = true;
     }
 
     /// Label Abort Request (RFC 5036 A.1.3)

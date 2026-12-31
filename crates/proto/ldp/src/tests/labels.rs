@@ -48,6 +48,18 @@ fn entries() {
     assert_eq!(lab.take_labels(), ["Withdraw 192.0.2.77/32 100", "Withdraw 192.0.2.77/32 100"]);
 }
 
+/// A route without next hops is none.
+#[test]
+fn route_without_next_hops() {
+    let mut lab = Lab::new();
+    let nothing = Route::Via { hops: Default::default(), metric: 10 };
+    lab.route(N, Some(nothing.clone()));
+    assert_eq!(lab.speaker.classes().count(), 0);
+    lab.route(N, Some(via(&[1])));
+    lab.route(N, Some(nothing));
+    assert_eq!((lab.speaker.classes().count(), lab.outside.labels_in_use()), (0, 0));
+}
+
 /// A network which is not a host gets an entry but no path.
 #[test]
 fn networks() {
@@ -276,6 +288,22 @@ fn released_without_a_reason() {
     assert_eq!(lab.take_labels().len(), 1);
 }
 
+/// It gives the label back and has asked for it before, so it is about an older one than the answer.
+#[test]
+fn released_before_the_answer() {
+    let mut lab = Lab::new();
+    let a = lab.up(1);
+    lab.route(N, Some(Route::Local));
+    lab.take();
+    lab.blocked.push(a);
+    lab.send_label(a, 1, message(LabelKind::Request, N, None));
+    lab.send_label(a, 1, message(LabelKind::Release, N, Some(3)));
+    lab.unblock(a);
+    assert_eq!(lab.take_labels().len(), 1);
+    lab.route(N, Some(via(&[3])));
+    assert_eq!(lab.take_labels(), ["Mapping 192.0.2.77/32 100"]);
+}
+
 /// The neighbor refuses a mapping, while the next one is on its way to it. When it accepts that one,
 /// it has the label.
 #[test]
@@ -303,8 +331,23 @@ fn late_refusal() {
     lab.send_label(b, 2, LabelMessage { hops: Some(2), ..mapping(N, 777) });
     let ids = sent(&mut lab);
     assert_eq!(ids.len(), 1, "it still hears what is new");
-    lab.send_label(a, 1, refuse(ids[0]));
+    // Without the identifier, the last one is meant.
+    lab.send_label(a, 1, refuse(0));
     lab.send_label(b, 2, LabelMessage { hops: Some(3), ..mapping(N, 777) });
+    assert_eq!(sent(&mut lab).len(), 0);
+
+    // The first mapping of a class which has come back is the last one, too. The refusal of a mapping before
+    // is not the answer to the withdrawal.
+    lab.route(N, None);
+    assert_eq!(sent(&mut lab).len(), 1);
+    lab.send_label(a, 1, refuse(ids[0]));
+    lab.route(N, Some(via(&[2])));
+    assert_eq!(sent(&mut lab).len(), 0);
+    lab.send_label(a, 1, message(LabelKind::Release, N, Some(100)));
+    let ids = sent(&mut lab);
+    assert_eq!(ids.len(), 1);
+    lab.send_label(a, 1, refuse(ids[0]));
+    lab.send_label(b, 2, LabelMessage { hops: Some(4), ..mapping(N, 777) });
     assert_eq!(sent(&mut lab).len(), 0);
 }
 
@@ -335,9 +378,21 @@ fn requests() {
         let id = lab.send_label(a, 1, request(N));
         assert_eq!(lab.take_labels(), [format!("Mapping 192.0.2.77/32 101 for {id}")]);
     }
+    // The same message once more is a mistake (A.1.1, LRq.7).
+    lab.blocked.push(a);
+    let id = lab.send_label(a, 1, request(N));
+    lab.next_id -= 1;
+    lab.send_label(a, 1, request(N));
+    lab.unblock(a);
+    assert_eq!(lab.take_labels(), [format!("Mapping 192.0.2.77/32 101 for {id}")]);
     // A request which has gone round
     let id = lab.send_label(a, 1, LabelMessage { hops: Some(255), ..request(N) });
     assert_eq!(lab.take_labels(), [format!("Loop detected about {id}")]);
+    // Nothing is left of all this.
+    lab.route(N, None);
+    lab.send_label(a, 1, message(LabelKind::Release, N, None));
+    lab.send_label(a, 1, message(LabelKind::Withdraw, N, None));
+    assert!(lab.speaker.class(&net(N)).is_none());
 }
 
 /// A request waits while the old label is not released. It can be aborted then (RFC 5036 3.5.9.1).
@@ -473,15 +528,38 @@ fn end_of_lib() {
     lab.up_with(9, lab.init());
     let expected = ["Mapping 192.0.2.77/32 100", "Mapping 192.0.2.78/32 3", "End of LIB Ip4"];
     assert_eq!(lab.take_labels()[2..], expected);
-    let c = lab.up_with(8, Init { capabilities: vec![], ..lab.init() });
+    lab.up_with(8, Init { capabilities: vec![], ..lab.init() });
     assert_eq!(lab.take_labels(), expected[..2]);
-    // Everything once more (RFC 5919 5.3)
+}
+
+/// Everything once more for a neighbor which asks for it, with the identifier of its request (RFC 5036 3.5.7),
+/// also what it has given back, and then the end (RFC 5919 5.3).
+#[test]
+fn request_for_all_labels() {
+    let mut lab = Lab::new();
+    let other = "192.0.2.78/32";
+    lab.route(N, Some(via(&[3])));
+    lab.route(other, Some(Route::Local));
+    let a = lab.up(1);
+    let b = lab.up_with(2, Init { capabilities: vec![], ..lab.init() });
     let all = LabelMessage::new(LabelKind::Request, Fec::Family(Family::Ip4), None);
-    lab.send_label(c, 8, all.clone());
-    assert_eq!(lab.take_labels(), expected[..2]);
-    let b = lab.up(9 - 7);
-    lab.send_label(b, 2, all);
-    assert_eq!(lab.take_labels(), expected);
+    lab.take();
+    lab.send_label(a, 1, message(LabelKind::Release, N, Some(100)));
+    let id = lab.send_label(a, 1, all.clone());
+    let expected = |id| [format!("Mapping {N} 100 for {id}"), format!("Mapping {other} 3 for {id}")];
+    let sent = lab.take_labels();
+    assert_eq!((&sent[..2], &sent[2..]), (&expected(id)[..], &["End of LIB Ip4".to_string()][..]));
+    let id = lab.send_label(b, 2, all.clone());
+    assert_eq!(lab.take_labels(), expected(id));
+    // Later labels are not an answer.
+    lab.route("192.0.2.79/32", Some(Route::Local));
+    assert_eq!(lab.take_labels(), ["Mapping 192.0.2.79/32 3"; 2]);
+    // Many requests at once have one answer.
+    lab.blocked.push(a);
+    let ids = [(); 5].map(|()| lab.send_label(a, 1, all.clone()));
+    lab.unblock(a);
+    let sent = lab.take_labels();
+    assert_eq!((sent.len(), &sent[0]), (4, &expected(ids[4])[0]));
 }
 
 /// When the labels of the neighbor are complete: it says so, or nothing has come for 60 seconds.
@@ -574,10 +652,19 @@ fn asking_again() {
     lab.send_label(a, 1, LabelMessage { request: Some(id), hops: Some(2), ..mapping(N, 778) });
     assert_eq!(lab.path(N), Some(&hops(&[(1, Some(778))])[..]));
 
-    // The next hop is another one, and the first one again.
+    // After the success, the times begin again.
     lab.send_label(a, 1, loops(778));
     assert_eq!(lab.path(N), None);
     lab.sent.clear();
+    lab.pass_with_hellos(1, &[1]);
+    let id = request(&lab).unwrap();
+    // The next hop is another one, and the first one again. A second question would be too much.
+    lab.sent.clear();
+    lab.route(N, Some(via(&[3])));
+    lab.route(N, Some(via(&[1])));
+    assert_eq!(request(&lab), None);
+    refusal.event.message = id;
+    lab.send(a, 1, Body::Notification(refusal.clone()));
     lab.route(N, Some(via(&[3])));
     assert_eq!(request(&lab), None);
     lab.route(N, Some(via(&[1])));
@@ -590,6 +677,17 @@ fn asking_again() {
     assert_eq!(request(&lab), None);
     lab.send(a, 1, notification(Status::LABELS_AVAILABLE));
     assert!(request(&lab).is_some());
+
+    // When the neighbor has withdrawn the label, it will announce the next one by itself.
+    for fec in [net(N).into(), Fec::All, Fec::Family(Family::Ip4)] {
+        let mut lab = Lab::new();
+        let a = lab.up(1);
+        lab.send_label(a, 1, loops(777));
+        lab.send_label(a, 1, LabelMessage::new(LabelKind::Withdraw, fec, None));
+        assert_eq!(lab.speaker.classes().count(), 0);
+        lab.route(N, Some(via(&[1])));
+        assert_eq!(request(&lab), None);
+    }
 }
 
 /// Loop detection by path vectors (RFC 5036 2.8), an option
@@ -630,12 +728,19 @@ fn path_vectors() {
     assert_eq!(lab.path(N), None);
     let releases = ["Release 192.0.2.77/32 777", "Release 192.0.2.77/32 778 (Loop detected)"];
     assert_eq!(lab.take_labels()[..2], releases);
+    // All requests which we send are those of an ingress (A.2.7).
+    lab.pass_with_hellos(1, &[1]);
+    assert_eq!(lab.take_labels(), ["Request 192.0.2.77/32 hops 1"]);
     // Without the option, paths mean nothing.
     let mut lab = Lab::new();
     let a = lab.up(1);
     lab.route(N, Some(via(&[1])));
     lab.send_label(a, 1, with(2, &[1, 5], 777));
     assert!(lab.path(N).is_some());
+    lab.take();
+    let changes = lab.outside.changes;
+    lab.send_label(a, 1, with(2, &[1, 7], 777));
+    assert_eq!((lab.outside.changes, lab.take_labels().len()), (changes, 0));
 }
 
 /// Unknown TLVs with the bits U and F are passed on, when all next hops have them (RFC 5036 A.2.8).
@@ -671,9 +776,14 @@ fn too_many_classes() {
     }
     assert_eq!(lab.take_labels(), ["Release 192.0.2.4/32 704", "Release 192.0.2.5/32 705"]);
     assert_eq!(lab.outside.reports.iter().filter(|r| **r == Report::TooMany { router: id(1) }).count(), 1);
+    // The class is gone before the answer. Another one with its number has a question of its own.
+    lab.route("192.0.2.6/32", Some(via(&[1])));
+    lab.route("192.0.2.6/32", None);
+    lab.send_label(a, 1, message(LabelKind::Release, "192.0.2.6/32", Some(100)));
+    lab.take();
     lab.route("192.0.2.4/32", Some(via(&[1])));
     let sent = lab.take_labels();
-    assert_eq!(sent, ["Request 192.0.2.4/32", "Mapping 192.0.2.4/32 100"]);
+    assert_eq!(sent, ["Request 192.0.2.4/32", "Mapping 192.0.2.4/32 101"]);
     lab.send_label(a, 1, mapping("192.0.2.4/32", 804));
     assert!(lab.path("192.0.2.4/32").is_some());
 
@@ -709,6 +819,41 @@ fn congestion() {
     lab.unblock(a);
     assert_eq!(lab.reading, [(a, false), (a, true)]);
     assert_eq!(lab.speaker.receive(lab.now, a, &data), data.len());
+
+    // Requests wait for the socket, too.
+    let mut lab = Lab::new();
+    let a = lab.up(1);
+    lab.route(N, Some(via(&[3])));
+    lab.blocked.push(a);
+    let mut sent = 0;
+    while lab.reading.is_empty() {
+        lab.send_label(a, 1, message(LabelKind::Request, N, None));
+        sent += 1;
+        assert!(sent < 100_000);
+    }
+    assert_eq!(sent, (1 << 16) + 1);
+    lab.unblock(a);
+    assert_eq!(lab.reading, [(a, false), (a, true)]);
+}
+
+/// Many labels for a neighbor are not made at once.
+#[test]
+fn many_labels() {
+    let mut lab = Lab::new();
+    let a = lab.up(1);
+    lab.blocked.push(a);
+    for i in 0..10_000 {
+        lab.speaker.set_route(&NetAddr::ip4(Ip4(0x0b00_0000 + i), 32), Some(&Route::Local));
+    }
+    lab.settle();
+    let mut sizes = vec![];
+    loop {
+        match lab.speaker.transmit(lab.now, a).len() {
+            0 => break,
+            n => sizes.push(n),
+        }
+    }
+    assert!(sizes.len() > 3 && sizes.iter().all(|n| *n < 70_000), "{sizes:?}");
 }
 
 /// A stream may be cut anywhere.

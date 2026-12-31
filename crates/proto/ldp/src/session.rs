@@ -15,8 +15,10 @@ const INIT_TIME: Btime = Btime::secs(15);
 const PDUS_PER_KEEPALIVE: i64 = 3;
 /// Values up to this one stand for the usual length.
 const USUAL_MAX_PDU: u16 = 255;
-/// Space for a message about a label with everything except for a path vector and unknown TLVs.
-pub(crate) const LABEL_MESSAGE: usize = 80;
+/// Unknown TLVs of a mapping, which are passed on, are dropped when they are longer.
+pub(crate) const MAX_UNKNOWN: usize = 64;
+/// Space for a message about a label with everything except for a path vector.
+const LABEL_MESSAGE: usize = 80 + MAX_UNKNOWN;
 /// Longer TLVs are not returned to their sender. The rest fits into the shortest PDU, 256 octets.
 const MAX_RETURNED: usize = 200;
 
@@ -37,6 +39,8 @@ pub enum Cause {
     Sent(Status),
     /// The neighbor has ended it.
     Received(Status),
+    /// We do not want it any more, or not with this configuration.
+    Stopped,
     /// The connection was lost or could not be made.
     Lost,
     /// The neighbor has a new connection, so it does not know this one any more.
@@ -47,6 +51,7 @@ impl fmt::Display for Cause {
         match self {
             Cause::Sent(s) => write!(f, "{s}"),
             Cause::Received(s) => write!(f, "neighbor says: {s}"),
+            Cause::Stopped => f.write_str("ended by us"),
             Cause::Lost => f.write_str("connection lost"),
             Cause::Replaced => f.write_str("replaced by a new connection"),
         }
@@ -171,9 +176,10 @@ impl Session {
             self.deadline = now + INIT_TIME;
         }
     }
-    /// The passive side has found out who it talks to.
-    pub fn introduce(&mut self, peer: LdpId) {
+    /// The passive side has found out who it talks to. This may have taken most of the time.
+    pub fn introduce(&mut self, now: Btime, peer: LdpId) {
         self.peer = Some(peer);
+        self.deadline = now + INIT_TIME;
     }
     /// Wait until then for something else than the neighbor.
     pub fn wait_until(&mut self, t: Btime) {

@@ -268,7 +268,7 @@ impl Network {
         let node = &mut self.nodes[r];
         let first = node.labels;
         node.outside = Outside::new(first..first + labels);
-        let mut speaker = Speaker::new(node.options.clone());
+        let mut speaker = Speaker::new(self.now, node.options.clone());
         speaker.set_address(loopback(r).to_ip4(), true);
         for (i, l) in self.links.iter().enumerate() {
             if let Some((.., is_on)) = l.members.iter().find(|m| m.0 == r) {
@@ -720,7 +720,7 @@ impl Network {
     fn random_event(&mut self) {
         let link = self.random.below(self.links.len());
         let r = self.random.below(self.nodes.len());
-        match self.random.below(13) {
+        match self.random.below(15) {
             0..=2 => {
                 let l = &mut self.links[link];
                 l.is_cut = !l.is_cut;
@@ -782,6 +782,20 @@ impl Network {
                 let now = self.now;
                 if let Some(speaker) = &mut self.nodes[r].speaker {
                     speaker.set_interface(now, link as u32 + 1, is_on.then_some(HelloTimes::LINK));
+                }
+                self.settle(r);
+            }
+            12 | 13 => {
+                let n = self.random.below(self.nodes.len());
+                let is_bfd = self.random.chance(50);
+                let what = if is_bfd { "sees by BFD the end of" } else { "restarts the session with" };
+                self.note(format!("router {r} {what} router {n} on link {link}"));
+                let now = self.now;
+                if let Some(speaker) = &mut self.nodes[r].speaker {
+                    match is_bfd {
+                        true => speaker.adjacency_failed(now, Place::Link(link as u32 + 1), router(n)),
+                        false => speaker.restart_session(now, router(n)),
+                    }
                 }
                 self.settle(r);
             }

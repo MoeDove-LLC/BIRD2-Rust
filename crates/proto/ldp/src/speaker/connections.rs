@@ -12,9 +12,9 @@ const RECONNECT: Btime = Btime::secs(1);
 const MIN_BACKOFF: Btime = Btime::secs(15);
 const MAX_BACKOFF: Btime = Btime::secs(120);
 /// How long somebody without an adjacency may wait for one. A refusal would cost it the time above.
-/// FRR has the same.
+/// FRR has the same. After our start, connections of all neighbors can come before their Hellos.
 const STRANGER_TIME: Btime = Btime::secs(5);
-const MAX_STRANGERS: usize = 32;
+const MAX_STRANGERS: usize = 256;
 /// So much may wait for a neighbor which sends a lot but does not read, in octets of answers and
 /// in requests. The latter also wait for releases of old labels.
 const MAX_WAITING: usize = 1 << 20;
@@ -24,7 +24,7 @@ const MAX_REQUESTS: usize = 1 << 16;
 impl Speaker {
     pub(super) fn set_sender(&mut self, now: Btime, place: Place, times: Option<HelloTimes>) {
         for router in self.discovery.set_sender(now, place, times) {
-            self.adjacency_lost(now, router, Status::SHUTDOWN);
+            self.adjacency_lost(now, place, router, Status::SHUTDOWN);
         }
         if let (Place::Link(iface), None) = (place, times) {
             // Neighbors which restart keep their links without Hellos, but not this one.
@@ -64,8 +64,9 @@ impl Speaker {
         let heard = self.discovery.receive(now, arrival, router, &hello, accepted)?;
         let n = self.neighbors.find(router).unwrap_or_else(|| {
             self.actions.push_back(Action::Neighbor { router, transport: Some(heard.transport) });
-            self.neighbors.add(Neighbor::new(router, heard.transport))
+            self.neighbors.add(Neighbor::new(now, router, heard.transport))
         });
+        self.stop_if_moved(now, n, heard.transport);
         let Some(neighbor) = self.neighbors.get_mut(n) else { return Ok(()) };
         let is_moved = neighbor.transport != heard.transport && neighbor.conn.is_none();
         let is_reconfigured = neighbor.sequence != heard.sequence;
@@ -77,13 +78,30 @@ impl Speaker {
         if is_reconfigured {
             self.forgive(now, n);
         }
+        if heard.is_new_address {
+            let (place, from) = (heard.place, Some(arrival.from));
+            self.actions.push_back(Action::Adjacency { place, router, from });
+            self.links_changed = true;
+        }
         if heard.is_new || is_moved {
+            // An attempt which has to wait after a refusal still waits.
+            let at = self.neighbors.get(n).and_then(|neighbor| neighbor.connect_at).unwrap_or(now);
             self.refresh_links(n);
-            self.plan_connection(n, now);
+            self.plan_connection(n, at);
             self.connect_if_due(now, n);
             self.introduce_strangers(now, router);
         }
         Ok(())
+    }
+
+    /// There is no sense in waiting for a connection to an address which the neighbor has no more. A session
+    /// which is open does not depend on it.
+    fn stop_if_moved(&mut self, now: Btime, n: u32, transport: IpAddr) {
+        let Some(neighbor) = self.neighbors.get(n).filter(|n| n.transport != transport) else { return };
+        let Some(id) = neighbor.conn else { return };
+        if self.conns.get(&id).is_some_and(|c| c.session.state() == State::Connecting) {
+            self.finish(now, id, Cause::Stopped);
+        }
     }
 
     /// Remove a neighbor of which nothing is left.
@@ -100,13 +118,25 @@ impl Speaker {
         self.discovery.of(router).next().is_some()
     }
 
+    /// BFD says that a router is not reachable in a place, although its last Hello still counts. With the next
+    /// one, it is there again.
+    pub fn adjacency_failed(&mut self, now: Btime, place: Place, router: u32) {
+        if self.discovery.remove(place, router) {
+            self.adjacency_lost(now, place, router, Status::HOLD_EXPIRED);
+        }
+    }
     /// The last adjacency ends the session (RFC 5036 2.5.5).
-    pub(super) fn adjacency_lost(&mut self, now: Btime, router: u32, status: Status) {
+    pub(super) fn adjacency_lost(&mut self, now: Btime, place: Place, router: u32, status: Status) {
+        self.actions.push_back(Action::Adjacency { place, router, from: None });
         let Some(n) = self.neighbors.find(router) else { return };
-        if self.is_present(router) {
+        let is_present = self.is_present(router);
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
+        if is_present {
+            if neighbor.is_up {
+                neighbor.links.retain(|l| Some(*l) != place.link());
+            }
             return self.refresh_links(n);
         }
-        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         neighbor.connect_at = None;
         if let Some(conn) = neighbor.conn {
             self.stop(now, conn, status);
@@ -117,16 +147,16 @@ impl Speaker {
     pub(super) fn discovery_lost(&mut self, now: Btime, router: u32) {
         for place in self.discovery.of(router).map(|(place, _)| place).collect::<Vec<_>>() {
             self.discovery.remove(place, router);
-            self.adjacency_lost(now, router, Status::SHUTDOWN);
+            self.adjacency_lost(now, place, router, Status::SHUTDOWN);
         }
     }
 
     /// Labels are used on links with Hellos. While the neighbor restarts there are none, and the
-    /// links stay as they were.
+    /// links stay as they were until everything from before the restart is removed.
     pub(super) fn refresh_links(&mut self, n: u32) {
         let Some(neighbor) = self.neighbors.get(n) else { return };
         let mut links: Vec<u32> = self.discovery.of(neighbor.router).filter_map(|(p, _)| p.link()).collect();
-        if neighbor.stale_until.is_some() && !neighbor.is_up {
+        if neighbor.stale_until.is_some() {
             links.extend(&neighbor.links);
             links.sort();
             links.dedup();
@@ -204,7 +234,9 @@ impl Speaker {
         let strangers = self.conns.iter().filter(|(_, c)| c.neighbor.is_none());
         let (same, others): (Vec<_>, Vec<_>) = strangers.partition(|(_, c)| c.remote == remote);
         let (same, others) = (same.first().map(|(id, _)| **id), others.len());
-        if others >= MAX_STRANGERS {
+        // Strangers cannot keep neighbors away.
+        let is_known = self.neighbors.iter().any(|n| n.transport == remote);
+        if others >= MAX_STRANGERS && !is_known {
             return None;
         }
         if let Some(old) = same {
@@ -305,7 +337,7 @@ impl Speaker {
         }
         self.bind(id, n);
         if let Some(c) = self.conns.get_mut(&id) {
-            c.session.introduce(sender);
+            c.session.introduce(now, sender);
             let step = c.session.receive(now, init);
             self.take_step(now, id, step);
         }
@@ -352,19 +384,17 @@ impl Speaker {
 
     fn session_up(&mut self, now: Btime, id: ConnId) {
         let Some(c) = self.conns.get(&id) else { return };
-        let (restart, needs_end_of_lib) = (c.session.restart(), c.session.ignores_unknown());
+        let restart = c.session.restart();
         let Some(n) = c.neighbor else { return };
         let longest = self.options.restart_help.map_or(Btime::ZERO, |(_, recovery)| recovery);
-        let Some((neighbor, db)) = self.neighbor_and_db(n) else { return };
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         neighbor.is_up = true;
+        neighbor.since = now;
         neighbor.refusals = 0;
         neighbor.restart = restart;
         neighbor.is_dirty = true;
-        neighbor.needs_end_of_lib = needs_end_of_lib;
+        neighbor.all_labels = AllLabels::Wanted(None);
         neighbor.complete_by = Some(now + COMPLETE_TIME);
-        for (class, _) in db.iter().filter(|(_, class)| class.announced.is_some()) {
-            neighbor.labels.pending.set(class);
-        }
         let router = neighbor.router;
         if neighbor.stale_until.is_some() {
             // How long the neighbor keeps its old labels (RFC 3478 3.3).
@@ -378,40 +408,51 @@ impl Speaker {
         self.report(Report::Up { router });
     }
 
-    /// End a session with a status.
+    /// End a session with a status. This is not the way of a neighbor which sends something wrong during the
+    /// initialization, although it gets a `SHUTDOWN` for that, too.
     pub(super) fn stop(&mut self, now: Btime, id: ConnId, status: Status) {
         if let Some(c) = self.conns.get_mut(&id) {
-            if let Step::End(cause) = c.session.end(status.into(), None) {
-                self.finish(now, id, cause);
-            }
+            c.session.end(status.into(), None);
+            let cause = if status == Status::SHUTDOWN { Cause::Stopped } else { Cause::Sent(status) };
+            self.finish(now, id, cause);
         }
     }
-    /// End all sessions, as the instance ends.
+    /// End all sessions, as the instance ends. It would open them again after a second, so nothing but the actions
+    /// is taken from it after this.
     pub fn shutdown(&mut self, now: Btime) {
         for id in self.conns.keys().copied().collect::<Vec<_>>() {
             self.stop(now, id, Status::SHUTDOWN);
         }
     }
-    /// End the session with this router and begin a new one, for example with another password.
+    /// End the session with this router and begin a new one, for example with another password. Refusals of
+    /// attempts before do not matter any more.
     pub fn restart_session(&mut self, now: Btime, router: u32) {
-        let conn = self.neighbors.find(router).and_then(|n| self.neighbors.get(n)?.conn);
-        if let Some(id) = conn {
+        let Some(n) = self.neighbors.find(router) else { return };
+        if let Some(id) = self.neighbors.get(n).and_then(|neighbor| neighbor.conn) {
             self.stop(now, id, Status::SHUTDOWN);
         }
+        self.forgive(now, n);
     }
     /// Close a connection. What the session still has to say was given to it before.
     fn finish(&mut self, now: Btime, id: ConnId, cause: Cause) {
         let Some(c) = self.conns.get_mut(&id) else { return };
-        let is_heard = matches!(cause, Cause::Sent(_) | Cause::Received(_));
-        let last = if is_heard { c.session.take(now) } else { vec![] };
+        let is_heard = matches!(cause, Cause::Sent(_) | Cause::Received(_) | Cause::Stopped);
+        let is_open = c.session.state() != State::Connecting;
+        let last = if is_heard && is_open { c.session.take(now) } else { vec![] };
         self.actions.push_back(Action::Close { conn: id, last });
         self.remove(now, id, cause);
     }
     fn remove(&mut self, now: Btime, id: ConnId, cause: Cause) {
         let Some(c) = self.conns.remove(&id) else { return };
-        let Some(n) = c.neighbor else { return };
+        let Some(n) = c.neighbor else {
+            if let Cause::Sent(status) = cause {
+                self.report(Report::Refused { from: c.remote, status });
+            }
+            return;
+        };
         let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         neighbor.conn = None;
+        neighbor.last_end = Some(cause);
         let (router, was_up) = (neighbor.router, neighbor.is_up);
         let is_refusal = match cause {
             Cause::Sent(s) | Cause::Received(s) => {
@@ -419,7 +460,7 @@ impl Speaker {
             }
             // Nobody closes a connection during the initialization for no reason.
             Cause::Lost => c.session.state() != State::Connecting && !was_up,
-            Cause::Replaced => false,
+            Cause::Stopped | Cause::Replaced => false,
         };
         let delay = if is_refusal {
             neighbor.refusals += 1;
@@ -442,7 +483,7 @@ impl Speaker {
         let is_failure = match cause {
             Cause::Lost | Cause::Replaced => true,
             Cause::Sent(s) => s == Status::KEEPALIVE_EXPIRED || s == Status::HOLD_EXPIRED,
-            Cause::Received(_) => false,
+            Cause::Received(_) | Cause::Stopped => false,
         };
         let help = self.options.restart_help;
         let Some((neighbor, db)) = self.neighbor_and_db(n) else { return };
@@ -452,10 +493,11 @@ impl Speaker {
         neighbor.old_addresses.extend(neighbor.addresses.drain());
         neighbor.labels.make_stale();
         // Everything else begins again with the next session.
-        let new = Neighbor::new(neighbor.router, neighbor.transport);
+        let new = Neighbor::new(now, neighbor.router, neighbor.transport);
         let old = std::mem::replace(neighbor, new);
         neighbor.sequence = old.sequence;
         neighbor.refusals = old.refusals;
+        neighbor.last_end = old.last_end;
         neighbor.links = old.links;
         neighbor.old_addresses = old.old_addresses;
         neighbor.labels = old.labels;
@@ -470,8 +512,7 @@ impl Speaker {
     /// announced again.
     pub(super) fn end_restart(&mut self, n: u32) {
         let Some((neighbor, db)) = self.neighbor_and_db(n) else { return };
-        let stale = neighbor.labels.all_learned().filter(|(_, l)| l.is_stale());
-        for c in stale.map(|(c, _)| c).collect::<Vec<_>>() {
+        for c in neighbor.labels.stale().collect::<Vec<_>>() {
             neighbor.labels.forget(db, c);
             if db.uses(c, n) {
                 db.mark(c);

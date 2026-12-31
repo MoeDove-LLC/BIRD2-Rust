@@ -32,8 +32,9 @@ pub struct Outside {
     pub entries: BTreeMap<u32, (NetAddr, Entry)>,
     pub paths: BTreeMap<NetAddr, Path>,
     pub reports: Vec<Report>,
-    /// Transport addresses of neighbors.
+    /// Transport addresses of neighbors, and where their Hellos come from.
     pub neighbors: BTreeMap<u32, IpAddr>,
+    pub adjacencies: BTreeMap<(Place, u32), IpAddr>,
     /// Number of changes of entries and paths.
     pub changes: usize,
 }
@@ -53,6 +54,7 @@ impl Outside {
             paths: BTreeMap::new(),
             reports: vec![],
             neighbors: BTreeMap::new(),
+            adjacencies: BTreeMap::new(),
             changes: 0,
         }
     }
@@ -66,7 +68,11 @@ impl Outside {
                 used.push(label);
                 Some(label)
             };
-            match speaker.next_action(now, &mut new_label)? {
+            let Some(action) = speaker.next_action(now, &mut new_label) else {
+                self.compare(speaker);
+                return None;
+            };
+            match action {
                 Action::Path { net, metric, label, hops } => {
                     self.changes += 1;
                     assert_eq!(net.pxlen(), 32, "a path to a network which is not a host");
@@ -99,10 +105,19 @@ impl Outside {
                         None => assert!(self.neighbors.remove(&router).is_some()),
                     };
                 }
+                Action::Adjacency { place, router, from } => match from {
+                    Some(a) => drop(self.adjacencies.insert((place, router), a)),
+                    None => assert!(self.adjacencies.remove(&(place, router)).is_some()),
+                },
                 Action::Report(r) => self.reports.push(r),
                 other => return Some(other),
             }
         }
+    }
+    /// Actions have told the same as the speaker says now.
+    fn compare(&self, speaker: &Speaker) {
+        assert_eq!(self.neighbors, speaker.neighbors().map(|n| (n.router, n.transport)).collect());
+        assert_eq!(self.adjacencies, speaker.adjacencies().map(|(p, r, a)| ((p, r), a.from)).collect());
     }
     pub fn labels_in_use(&self) -> usize {
         self.used.len()
@@ -151,7 +166,7 @@ struct Lab {
 impl Lab {
     fn with(options: Options) -> Lab {
         let mut lab = Lab {
-            speaker: Speaker::new(options),
+            speaker: Speaker::new(secs(1000), options),
             now: secs(1000),
             outside: Outside::new(100..200),
             sent: vec![],
@@ -245,20 +260,15 @@ impl Lab {
     }
 
     fn hello_with(&mut self, k: u32, change: impl FnOnce(&mut Hello)) -> Result<(), &'static str> {
-        let mut h = Hello {
-            hold: 15,
-            targeted: false,
-            request: false,
-            ttl_security: false,
-            transport: Some(transport(k).to_ip4()),
-            transport6: None,
-            sequence: Some(1),
-        };
+        let mut h = hello(k);
         change(&mut h);
         let arrival = match h.targeted {
             true => Arrival { iface: 1, from: transport(k), is_multicast: false },
             false => Arrival { iface: k, from: gateway(k), is_multicast: true },
         };
+        self.hear(k, h, arrival)
+    }
+    fn hear(&mut self, k: u32, h: Hello, arrival: Arrival) -> Result<(), &'static str> {
         let data = datagram(LdpId::platform(id(k)), &Body::Hello(h));
         let result = self.speaker.receive_hello(self.now, &arrival, &data);
         self.settle();
@@ -357,6 +367,18 @@ impl Speaker {
     }
 }
 
+/// A link Hello of neighbor k.
+fn hello(k: u32) -> Hello {
+    Hello {
+        hold: 15,
+        targeted: false,
+        request: false,
+        ttl_security: false,
+        transport: Some(transport(k).to_ip4()),
+        transport6: None,
+        sequence: Some(1),
+    }
+}
 fn decode(data: &[u8]) -> (LdpId, Vec<Message>) {
     let (pdu, len) = first_pdu(data, MAX_PDU.into()).unwrap().unwrap();
     assert_eq!(len, data.len());

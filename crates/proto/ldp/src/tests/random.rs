@@ -3,7 +3,6 @@
 //! from it.
 
 use super::*;
-use std::collections::BTreeSet;
 
 struct Random(u64);
 impl Random {
@@ -30,8 +29,8 @@ struct Peer {
     /// Labels which it has from the speaker, and withdrawn ones without an answer.
     knows: BTreeMap<NetAddr, u32>,
     withdrawn: Vec<(NetAddr, u32)>,
-    /// It has given these back and has not asked for them.
-    returned: BTreeSet<NetAddr>,
+    /// It has given these back by itself. Has it asked for them since then, or are they new ones?
+    returned: BTreeMap<NetAddr, bool>,
     requests: Vec<u32>,
 }
 
@@ -148,7 +147,7 @@ impl Test {
                 let gone: Vec<NetAddr> = gone.into_iter().map(|(n, _)| n.clone()).collect();
                 for net in gone {
                     peer.knows.remove(&net);
-                    peer.returned.insert(net);
+                    peer.returned.insert(net, false);
                 }
                 // This also answers withdrawals.
                 peer.withdrawn.retain(|(net, l)| !is_meant(net) || !has_label(*l));
@@ -165,7 +164,9 @@ impl Test {
                     speaker.class(net).is_some_and(|c| c.next_hops.iter().any(|(_, s)| is_it(s)))
                 };
                 let is_typed = matches!(m.fec, Fec::Family(_));
-                peer.returned.retain(|net| !is_meant(net) || !is_typed && is_next_hop(net));
+                for (net, is_asked) in &mut peer.returned {
+                    *is_asked |= is_meant(net) && (is_typed || !is_next_hop(net));
+                }
             }
             LabelKind::Abort => {}
         }
@@ -185,24 +186,35 @@ impl Test {
                         "a new label before the old one was released\n{}",
                         self.log.join("\n")
                     );
-                    assert!(!peer.returned.contains(net), "{net} was not wanted\n{}", self.log.join("\n"));
+                    let is_wanted = peer.returned.remove(net).unwrap_or(true);
+                    assert!(
+                        is_wanted || m.request.is_some(),
+                        "{net} was not wanted\n{}",
+                        self.log.join("\n")
+                    );
                     peer.knows.insert(net.clone(), label);
                 }
                 (LabelKind::Withdraw, Some(label)) => {
                     // Also one which it has given back by itself.
                     let known = peer.knows.remove(net);
-                    let is_right = known == Some(label) || known.is_none() && peer.returned.contains(net);
+                    let was_returned = peer.returned.remove(net).is_some();
+                    let is_right = known == Some(label) || known.is_none() && was_returned;
                     assert!(is_right, "{net} {known:?}\n{}", self.log.join("\n"));
                     peer.withdrawn.push((net.clone(), label));
                 }
                 _ => {}
             }
         }
-        // A class without a route is forgotten, also that somebody did not want it.
-        for i in 0..NETS {
-            if self.lab.speaker.class(&class(i)).is_none_or(|c| c.label.is_none()) {
-                self.peers.iter_mut().for_each(|p| p.returned.retain(|n| *n != class(i)));
-            }
+        // A class without a route is forgotten, also that somebody did not want it. Who does not read will
+        // hear later that the label was withdrawn.
+        let Lab { speaker, blocked, .. } = &self.lab;
+        for peer in &mut self.peers {
+            let is_blocked = peer.conn.is_some_and(|c| blocked.contains(&c));
+            peer.returned.retain(|net, is_wanted| {
+                let has_label = speaker.class(net).is_some_and(|c| c.label.is_some());
+                *is_wanted |= !has_label;
+                has_label || is_blocked
+            });
         }
     }
 
@@ -251,6 +263,15 @@ impl Test {
             (11, _) => {
                 self.lab.pass_with_hellos(3, &[1, 2, 3]);
             }
+            // Its socket has no space, or has some again.
+            (12, Some(conn)) => {
+                let is_blocked = self.lab.blocked.contains(&conn);
+                self.log.push(format!("neighbor {k} reads: {is_blocked}"));
+                match is_blocked {
+                    true => self.unblock(conn),
+                    false => self.lab.blocked.push(conn),
+                }
+            }
             (_, Some(conn)) => {
                 let m = self.random_message(i);
                 self.log.push(format!("neighbor {k}: {}", short(&Body::Label(m.clone())).unwrap()));
@@ -265,6 +286,11 @@ impl Test {
         self.keep_alive();
         self.hear();
         self.check();
+    }
+    fn unblock(&mut self, conn: ConnId) {
+        self.lab.blocked.retain(|c| *c != conn);
+        self.lab.write(conn);
+        self.lab.settle();
     }
     fn keep_alive(&mut self) {
         for i in 0..3 {
@@ -295,6 +321,10 @@ impl Test {
     }
     /// Everybody answers. Then neighbors have all labels, and without routes nothing is left.
     fn finish(&mut self) {
+        for conn in self.lab.blocked.clone() {
+            self.unblock(conn);
+        }
+        self.hear();
         for i in 0..3 {
             while let (Some((net, label)), Some(conn)) = (self.peers[i].withdrawn.pop(), self.peers[i].conn) {
                 self.lab.send_label(
@@ -310,7 +340,8 @@ impl Test {
         for peer in self.peers.iter().filter(|p| p.conn.is_some()) {
             for c in (0..NETS).map(class) {
                 let label = self.lab.speaker.class(&c).and_then(|c| c.label);
-                let label = label.filter(|_| !peer.returned.contains(&c));
+                // It has not asked for it, or has aborted that.
+                let label = label.filter(|_| !peer.returned.contains_key(&c));
                 assert_eq!(peer.knows.get(&c).copied(), label, "{c}\n{}", self.log.join("\n"));
             }
         }

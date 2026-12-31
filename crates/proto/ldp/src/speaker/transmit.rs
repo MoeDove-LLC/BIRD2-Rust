@@ -80,6 +80,10 @@ impl Output<'_> {
 
     /// All messages about labels, or a part of them. `true` when there may be more.
     fn labels(&mut self) -> bool {
+        if let AllLabels::Wanted(request) = self.neighbor.all_labels {
+            self.mark_all();
+            self.neighbor.all_labels = AllLabels::Pending(request);
+        }
         let has_early_request = self.answer_requests();
         self.ask();
         loop {
@@ -100,13 +104,23 @@ impl Output<'_> {
         if has_early_request || self.neighbor.labels.pending.iter().next().is_some() {
             return true;
         }
-        if std::mem::take(&mut self.neighbor.needs_end_of_lib) {
+        let last = std::mem::replace(&mut self.neighbor.all_labels, AllLabels::Sent);
+        if matches!(last, AllLabels::Pending(_)) && self.session.ignores_unknown() {
             // RFC 5919 4
             let end = Notification::from(Event::from(Status::END_OF_LIB));
             let fec = Some(Fec::Family(Family::Ip4));
             self.session.push(&Body::Notification(Notification { fec, ..end }));
         }
         false
+    }
+
+    /// The neighbor gets everything, also what it has already or has given back.
+    fn mark_all(&mut self) {
+        let labels = &mut self.neighbor.labels;
+        labels.released.reset();
+        for (c, _) in self.db.iter().filter(|(_, class)| class.announced.is_some()) {
+            labels.pending.set(c);
+        }
     }
 
     /// Announce the label of a class, or withdraw it.
@@ -119,7 +133,11 @@ impl Output<'_> {
         let Some(class) = self.db.get(c) else { return };
         if class.announced.is_some() {
             if !labels.released.test(c) {
-                self.send_mapping(c, None);
+                let request = match self.neighbor.all_labels {
+                    AllLabels::Pending(request) => request,
+                    _ => None,
+                };
+                self.send_mapping(c, request);
             }
         } else if labels.holds.test(c) {
             let label = if labels.is_null.test(c) { Some(self.null) } else { class.label };
@@ -135,11 +153,7 @@ impl Output<'_> {
         m.hops = class.attributes.hops;
         if let Some(extra) = &class.attributes.extra {
             m.path = (!extra.path.is_empty()).then(|| extra.path.clone());
-            // They are not worth a session which cannot send the rest.
-            let needed = crate::session::LABEL_MESSAGE + 4 * extra.path.len() + extra.unknown.len();
-            if needed <= self.session.max_pdu() {
-                m.unknown.clone_from(&extra.unknown);
-            }
+            m.unknown.clone_from(&extra.unknown);
         }
         let is_null = class.announced != class.label;
         let id = self.session.push(&Body::Label(m));

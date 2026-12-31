@@ -127,11 +127,22 @@ fn messages(classes: u32, k: u32) -> Vec<u8> {
     w.take()
 }
 
+/// A neighbor which means all of its labels, all of ours and all once more, again and again.
+fn wildcards(k: u32) -> Vec<u8> {
+    let mut w = Writer::new(LdpId::platform(router(k)));
+    for _ in 0..1000 {
+        for kind in [LabelKind::Withdraw, LabelKind::Release, LabelKind::Request] {
+            w.push(&Body::Label(LabelMessage::new(kind, Fec::Family(Family::Ip4), None)));
+        }
+    }
+    w.take()
+}
+
 fn main() {
     let mut args = std::env::args().skip(1).map(|a| a.parse().expect("a number"));
     let (classes, neighbors) = (args.next().unwrap_or(20_000), args.next().unwrap_or(20));
     let mut load = Load {
-        speaker: Speaker::new(Options::new(router(0), Ip4(router(0)).into())),
+        speaker: Speaker::new(NOW, Options::new(router(0), Ip4(router(0)).into())),
         conns: vec![],
         next_label: 100_000,
         changes: 0,
@@ -168,6 +179,10 @@ fn main() {
         load.set_routes(classes, neighbors, first);
         step("all next hops change", &mut load);
     }
+    let conn = load.conns[0];
+    load.speaker.receive(NOW, conn, &wildcards(1));
+    load.settle();
+    step("3000 wildcards", &mut load);
     (0..classes).for_each(|i| load.speaker.set_route(&class(i), None));
     load.settle();
     step("no routes", &mut load);

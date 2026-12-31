@@ -54,7 +54,7 @@ pub struct Arrival {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Adjacency {
     pub from: IpAddr,
-    /// The neighbor supports TTL security, which counts on links only (RFC 6720 2.1).
+    /// The neighbor supports TTL security. That counts on links only (RFC 6720 2.1).
     pub ttl_security: bool,
     /// The negotiated hold time, and when it ends without another Hello.
     pub hold: Btime,
@@ -71,10 +71,13 @@ struct Sender {
 /// What a Hello says to the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Heard {
+    pub place: Place,
     pub router: u32,
     pub transport: IpAddr,
     pub sequence: Option<u32>,
+    /// The first Hello of the router in this place, and the first one from this address.
     pub is_new: bool,
+    pub is_new_address: bool,
 }
 
 #[derive(Default)]
@@ -123,7 +126,7 @@ impl Discovery {
             None => {
                 self.senders.remove(&place);
                 let lost: Vec<u32> = self.at(place).map(|(router, _)| router).collect();
-                lost.iter().for_each(|router| self.remove(place, *router));
+                self.adjacencies.retain(|(p, _), _| *p != place);
                 lost
             }
         }
@@ -172,19 +175,16 @@ impl Discovery {
             _ => {}
         }
         let hold = negotiate(times.hold, hello.hold, hello.targeted);
-        let adjacency = Adjacency {
-            from: arrival.from,
-            ttl_security: hello.ttl_security && !hello.targeted,
-            hold,
-            expires: now + hold,
-        };
-        self.adjacencies.insert((place, router), adjacency);
+        let adjacency =
+            Adjacency { from: arrival.from, ttl_security: hello.ttl_security, hold, expires: now + hold };
+        let old = self.adjacencies.insert((place, router), adjacency);
+        let is_new_address = old.is_none_or(|old| old.from != arrival.from);
         let interval = self.interval(place, times);
         if let Some(s) = self.senders.get_mut(&place) {
             // The new one should know us before a connection comes.
             s.next = if is_new { now } else { s.next.min(now + interval) };
         }
-        Ok(Heard { router, transport, sequence: hello.sequence, is_new })
+        Ok(Heard { place, router, transport, sequence: hello.sequence, is_new, is_new_address })
     }
 
     /// The most impatient neighbor decides.
@@ -232,18 +232,21 @@ impl Discovery {
             })
             .collect()
     }
-    /// Remove adjacencies without Hellos. Returns their routers.
-    pub fn expire(&mut self, now: Btime) -> Vec<u32> {
+    /// Remove adjacencies without Hellos and return them.
+    pub fn expire(&mut self, now: Btime) -> Vec<(Place, u32)> {
         let is_gone = |a: &Adjacency| a.expires <= now;
         let lost: Vec<_> = self.adjacencies.iter().filter(|(_, a)| is_gone(a)).map(|(k, _)| *k).collect();
-        lost.iter().for_each(|(place, router)| self.remove(*place, *router));
-        lost.into_iter().map(|(_, router)| router).collect()
+        for (place, router) in &lost {
+            self.remove(*place, *router);
+        }
+        lost
     }
-    /// Remove an adjacency, and the Hellos which it has asked for.
-    pub fn remove(&mut self, place: Place, router: u32) {
-        self.adjacencies.remove(&(place, router));
-        if self.senders.get(&place).is_some_and(|s| !s.is_configured) {
+    /// Remove an adjacency, and the Hellos which it has asked for. `false` when there is none.
+    pub fn remove(&mut self, place: Place, router: u32) -> bool {
+        let is_there = self.adjacencies.remove(&(place, router)).is_some();
+        if is_there && self.senders.get(&place).is_some_and(|s| !s.is_configured) {
             self.senders.remove(&place);
         }
+        is_there
     }
 }

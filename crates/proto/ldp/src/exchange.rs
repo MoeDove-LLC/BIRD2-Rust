@@ -8,6 +8,7 @@ use crate::database::Database;
 use bird_lib::bits::Bmap;
 use hashbrown::HashMap;
 use std::collections::btree_map::{BTreeMap, Entry};
+use std::rc::Rc;
 
 /// A label of a neighbor with its hop count.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -19,15 +20,11 @@ const HAS_HOPS: u32 = 1 << 28;
 const HAS_EXTRA: u32 = 1 << 29;
 /// From before a restart of the neighbor.
 const STALE: u32 = 1 << 30;
-const PRESENT: u32 = 1 << 31;
 
 impl Learned {
     pub fn new(label: u32, hops: Option<u8>, has_extra: bool) -> Learned {
         let hops = hops.map_or(0, |h| HAS_HOPS | u32::from(h) << HOPS_SHIFT);
-        Learned(PRESENT | label & LABEL | hops | if has_extra { HAS_EXTRA } else { 0 })
-    }
-    fn is_present(self) -> bool {
-        self.0 & PRESENT != 0
+        Learned(label & LABEL | hops | if has_extra { HAS_EXTRA } else { 0 })
     }
     pub fn label(self) -> u32 {
         self.0 & LABEL
@@ -40,8 +37,8 @@ impl Learned {
     }
 }
 
-/// Parts of a mapping which few have.
-#[derive(Clone, PartialEq, Eq, Default, Debug)]
+/// Parts of a mapping which few have. All classes of one message share them.
+#[derive(PartialEq, Eq, Default, Debug)]
 pub(crate) struct Extra {
     pub path: Vec<u32>,
     /// Unknown TLVs to be passed on.
@@ -50,8 +47,10 @@ pub(crate) struct Extra {
 
 #[derive(Default)]
 pub(crate) struct Exchange {
+    /// Classes for which the neighbor has announced a label, and these labels.
+    is_known: Bmap,
     learned: Vec<Learned>,
-    extra: HashMap<u32, Extra>,
+    extra: HashMap<u32, Rc<Extra>>,
 
     /// The neighbor has a label of ours, unless it has released it.
     pub holds: Bmap,
@@ -74,60 +73,93 @@ pub(crate) struct Exchange {
 
     /// We have given a label back because of a loop, so we have to ask when we need one.
     pub refused: Bmap,
-    /// To be asked for, asked for, and to be asked for later.
+    /// To be asked for, and to be asked for later.
     pub asking: Bmap,
-    asked: Bmap,
     pub deferred: Bmap,
-    /// Classes of our requests without an answer by the identifier of the message.
+    /// Our requests without an answer: identifiers of the messages by the class, and the reverse.
+    asked: HashMap<u32, u32>,
     questions: HashMap<u32, u32>,
 }
 
 impl Exchange {
     pub fn learned(&self, c: u32) -> Option<Learned> {
-        self.learned.get(c as usize).copied().filter(|l| l.is_present())
+        self.learned.get(c as usize).copied().filter(|_| self.is_known.test(c))
     }
-    pub fn all_learned(&self) -> impl Iterator<Item = (u32, Learned)> + '_ {
-        self.learned.iter().enumerate().filter(|(_, l)| l.is_present()).map(|(c, l)| (c as u32, *l))
+    /// Classes with a label of the neighbor.
+    pub fn known(&self) -> impl Iterator<Item = u32> + '_ {
+        self.is_known.iter()
     }
-    pub fn extra(&self, c: u32) -> Option<&Extra> {
+    pub fn stale(&self) -> impl Iterator<Item = u32> + '_ {
+        self.known().filter(|c| self.learned(*c).is_some_and(|l| l.is_stale()))
+    }
+    /// The label which has to be given back when the neighbor announces this one. One from before a restart is
+    /// just forgotten (RFC 3478 3.3).
+    pub fn replaced(&self, c: u32, label: u32) -> Option<u32> {
+        let old = self.learned(c).filter(|old| !old.is_stale())?.label();
+        (old != label).then_some(old)
+    }
+    pub fn extra(&self, c: u32) -> Option<&Rc<Extra>> {
         let l = self.learned(c)?;
         (l.0 & HAS_EXTRA != 0).then(|| self.extra.get(&c))?
     }
     /// Keep a label of the neighbor. `true` when anything is new.
-    pub fn learn(&mut self, db: &mut Database, c: u32, l: Learned, extra: Extra) -> bool {
-        if self.learned.len() <= c as usize {
-            self.learned.resize(db.end() as usize, Learned::default());
+    pub fn learn(&mut self, db: &mut Database, c: u32, l: Learned, extra: Option<&Rc<Extra>>) -> bool {
+        let old = self.learned(c);
+        if old.is_some_and(|old| old.0 & !STALE == l.0) && self.extra(c) == extra {
+            self.learned[c as usize] = l;
+            return false;
         }
-        let Some(place) = self.learned.get_mut(c as usize) else { return false };
-        let old = std::mem::replace(place, l);
-        if !old.is_present() {
+        if old.is_none() {
+            self.is_known.set(c);
             db.hold(c);
+            if self.learned.len() <= c as usize {
+                self.learned.resize(db.end() as usize, Learned::default());
+            }
         }
-        let has_changed = old.0 & !STALE != l.0;
-        let old_extra = match l.0 & HAS_EXTRA != 0 {
-            true => self.extra.insert(c, extra.clone()),
-            false if old.0 & HAS_EXTRA != 0 => self.extra.remove(&c),
-            false => None,
-        };
-        has_changed || old_extra.unwrap_or_default() != extra
+        self.learned[c as usize] = l;
+        match extra {
+            Some(e) => drop(self.extra.insert(c, e.clone())),
+            None => self.forget_extra(c, old),
+        }
+        true
     }
     /// Forget the label of the neighbor, if there is one.
     pub fn forget(&mut self, db: &mut Database, c: u32) {
-        if self.learned(c).is_some() {
-            self.learned[c as usize] = Learned::default();
-            self.extra.remove(&c);
+        let old = self.learned(c);
+        if old.is_some() {
+            self.is_known.clear(c);
+            self.forget_extra(c, old);
             db.unhold(c);
         }
     }
+    fn forget_extra(&mut self, c: u32, old: Option<Learned>) {
+        if old.is_some_and(|old| old.0 & HAS_EXTRA != 0) {
+            self.extra.remove(&c);
+        }
+    }
     pub fn make_stale(&mut self) {
-        self.learned.iter_mut().filter(|l| l.is_present()).for_each(|l| l.0 |= STALE);
+        for c in self.is_known.iter() {
+            if let Some(l) = self.learned.get_mut(c as usize) {
+                l.0 |= STALE;
+            }
+        }
     }
 
     /// Is one of our labels with the neighbor, and can nobody else get it therefore?
     pub fn is_held(&self, c: u32) -> bool {
         self.holds.test(c) || self.waits.test(c)
     }
-    /// The neighbor has got a label of ours by the message with this identifier.
+    /// Classes with a label of ours which the neighbor may release. When it has released everything,
+    /// there is no search however often it says so.
+    pub fn unreleased(&self) -> Vec<u32> {
+        let mut all: Vec<u32> = self.waits.iter().collect();
+        if !self.holds.is_subset(&self.released) {
+            all.extend(self.holds.iter().filter(|c| !self.released.test(*c)));
+        }
+        all
+    }
+    /// The neighbor has got a label of ours by the message with this identifier. When it has released
+    /// one before, it could not mean this one.
     pub fn sent(&mut self, db: &mut Database, c: u32, is_null: bool, id: u32) {
         if !self.is_held(c) {
             db.lend(c);
@@ -136,6 +168,7 @@ impl Exchange {
             self.renewed.insert(c, id);
         }
         self.holds.set(c);
+        self.released.clear(c);
         match is_null {
             true => self.is_null.set(c),
             false => self.is_null.clear(c),
@@ -174,22 +207,21 @@ impl Exchange {
         }
     }
     pub fn is_asked(&self, c: u32) -> bool {
-        self.asking.test(c) || self.asked.test(c) || self.deferred.test(c)
+        self.asking.test(c) || self.asked.contains_key(&c) || self.deferred.test(c)
     }
     pub fn ask(&mut self, c: u32, id: u32) {
-        self.asked.set(c);
+        self.asked.insert(c, id);
         self.questions.insert(id, c);
     }
     /// The class of our request which has got an answer.
     pub fn answered(&mut self, id: u32) -> Option<u32> {
         let c = self.questions.remove(&id)?;
-        self.asked.clear(c);
+        self.asked.remove(&c);
         Some(c)
     }
     fn forget_question(&mut self, c: u32) {
-        if self.asked.test(c) {
-            self.asked.clear(c);
-            self.questions.retain(|_, asked| *asked != c);
+        if let Some(id) = self.asked.remove(&c) {
+            self.questions.remove(&id);
         }
     }
 
@@ -224,12 +256,14 @@ impl Exchange {
         self.holds.iter().chain(self.waits.iter()).for_each(|c| db.get_back(c));
         self.refused.iter().for_each(|c| db.unhold(c));
         self.requests.values().for_each(|c| db.unhold(*c));
-        let Exchange { learned, extra, .. } = std::mem::take(self);
-        *self = Exchange { learned, extra, ..Exchange::default() };
+        let Exchange { is_known, learned, extra, .. } = std::mem::take(self);
+        *self = Exchange { is_known, learned, extra, ..Exchange::default() };
     }
     /// Nothing may remain about a class whose number gets another meaning. As it has no users,
     /// there are no labels and no requests of the neighbor.
     pub fn drop_class(&mut self, c: u32) {
+        debug_assert!(!self.is_known.test(c) && !self.extra.contains_key(&c));
+        debug_assert!(!self.is_held(c) && !self.renewed.contains_key(&c) && !self.refused.test(c));
         for map in
             [&mut self.is_null, &mut self.released, &mut self.pending, &mut self.asking, &mut self.deferred]
         {

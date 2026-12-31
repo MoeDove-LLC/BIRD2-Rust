@@ -3,6 +3,9 @@
 use super::*;
 use bird_lib::bytes::parse_hex;
 
+fn at(iface: u32, from: &str) -> Arrival {
+    Arrival { iface, from: ip(from), is_multicast: true }
+}
 fn view(lab: &Lab, k: u32) -> NeighborView {
     lab.speaker.neighbors().find(|n| n.router == id(k)).unwrap()
 }
@@ -17,15 +20,7 @@ fn hellos() {
     lab.pass(secs(1));
     let (place, link) = lab.hellos[0].clone();
     assert_eq!(place, Place::Link(1));
-    let expected = Hello {
-        hold: 15,
-        targeted: false,
-        request: false,
-        ttl_security: true,
-        transport: Some(transport(OURS).to_ip4()),
-        transport6: None,
-        sequence: Some(1),
-    };
+    let expected = Hello { ttl_security: true, sequence: Some(1000), ..hello(OURS) };
     assert_eq!(link, expected);
     let (place, target) = lab.hellos[1].clone();
     assert_eq!(place, Place::Target(transport(9)));
@@ -33,16 +28,45 @@ fn hellos() {
     lab.pass(secs(58));
     let on_link = lab.hellos.iter().filter(|(p, _)| *p == Place::Link(1)).count();
     assert_eq!((on_link, lab.hellos.len() - on_link), (12, 4));
-    // A neighbor with a short hold time gets three of them in this time, others hear it as well.
+    lab.hello_with(1, |_| {}).unwrap();
+    lab.pass(Btime(0));
+    // When a neighbor wants a short hold time, it gets three of them in this time, others hear it as well.
+    lab.hellos.clear();
     lab.hello_with(1, |h| h.hold = 6).unwrap();
-    lab.hellos.clear();
     lab.pass(secs(5));
+    assert_eq!(lab.hellos.iter().filter(|(p, _)| *p == Place::Link(1)).count(), 2);
+    lab.pass(secs(1));
     assert_eq!(lab.hellos.iter().filter(|(p, _)| *p == Place::Link(1)).count(), 3);
-    // Another configuration has another number.
+    // Another configuration has another number, also when a new instance has it.
     assert!(lab.speaker.reconfigure(lab.now, Lab::options()));
-    lab.hellos.clear();
-    lab.pass(secs(5));
-    assert_eq!(lab.hellos[0].1.sequence, Some(2));
+    assert!(lab.speaker.reconfigure(lab.now, Lab::options()));
+    let number = |speaker: &mut Speaker, now| {
+        speaker.set_interface(now, 1, Some(times));
+        speaker.timeout(now);
+        match speaker.next_action(now, &mut || None) {
+            Some(Action::SendHello { data, .. }) => decode(&data).1.remove(0).body,
+            other => panic!("{other:?}"),
+        }
+    };
+    let is_it = |body: Body, n: u32| matches!(body, Body::Hello(h) if h.sequence == Some(n));
+    assert_eq!(lab.now, secs(1065));
+    assert!(is_it(number(&mut lab.speaker, lab.now), 1066));
+    let mut next = Speaker::new(secs(1070), Lab::options());
+    assert!(is_it(number(&mut next, secs(1070)), 1070));
+}
+
+/// A new neighbor gets a Hello at once, as it may connect to us now.
+#[test]
+fn first_hello() {
+    let mut lab = Lab::new();
+    lab.speaker.set_interface(lab.now, 9, Some(HelloTimes::LINK));
+    lab.pass(secs(1));
+    for expected in [1, 0] {
+        lab.hellos.clear();
+        lab.hello_with(9, |_| {}).unwrap();
+        lab.pass(Btime(0));
+        assert_eq!(lab.hellos.len(), expected);
+    }
 }
 
 /// The smaller proposal is used. Zero is the usual value, 0xffff never ends.
@@ -80,15 +104,7 @@ fn accepted_hellos() {
     assert!(lab.hello_with(1, |_| {}).is_err(), "the interface is not configured");
     lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
     let arrival = Arrival { iface: 1, from: gateway(1), is_multicast: true };
-    let good = Hello {
-        hold: 0,
-        targeted: false,
-        request: false,
-        ttl_security: false,
-        transport: None,
-        transport6: None,
-        sequence: None,
-    };
+    let good = Hello { hold: 0, transport: None, sequence: None, ..hello(1) };
     let mut hear = |sender: LdpId, h: &Hello, arrival: Arrival| {
         lab.speaker.receive_hello(lab.now, &arrival, &datagram(sender, &Body::Hello(h.clone())))
     };
@@ -111,6 +127,16 @@ fn accepted_hellos() {
     }
     // Without the parameter, the source of the packet counts.
     assert_eq!(view(&lab, 1).transport, gateway(1));
+
+    // Everybody on a link can invent routers.
+    let mut lab = Lab::new();
+    lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
+    let mut hear = |k: u32| {
+        let hello = datagram(LdpId::platform(0x0a00_0001 + k), &Body::Hello(hello(1)));
+        lab.speaker.receive_hello(lab.now, &at(1, "10.0.1.2"), &hello).is_ok()
+    };
+    assert_eq!((0..5000).filter(|k| hear(*k)).count(), 4096);
+    assert!(hear(0), "one who is known already");
 }
 
 /// Only routers from the list get answers, as long as they ask (RFC 5036 3.5.2).
@@ -137,6 +163,12 @@ fn answers_to_targeted_hellos() {
     lab.hellos.clear();
     lab.pass(secs(44));
     assert!(lab.hellos.is_empty(), "it does not ask any more");
+    // It is gone without a word.
+    lab.hello_with(1, targeted(true)).unwrap();
+    lab.pass(secs(45));
+    lab.hellos.clear();
+    lab.pass(secs(100));
+    assert!(lab.hellos.is_empty() && lab.speaker.next_time() == Btime::INFINITY);
     // Somebody who is taken from the list is forgotten.
     lab.hello_with(1, targeted(true)).unwrap();
     assert_eq!(lab.speaker.neighbors().count(), 1);
@@ -171,17 +203,6 @@ fn state_machine() {
     let lab = Lab::new();
     let init = Body::Init(lab.init());
     let label = Body::Label(mapping("192.0.2.9/32", 77));
-    let hello = |k| {
-        Body::Hello(Hello {
-            hold: 15,
-            targeted: false,
-            request: false,
-            ttl_security: false,
-            transport: Some(transport(k).to_ip4()),
-            transport6: None,
-            sequence: None,
-        })
-    };
     use State::*;
     // Neighbor 1 is passive, so our states begin with OPENSENT, neighbor 9 is active.
     let paths = [
@@ -199,7 +220,7 @@ fn state_machine() {
             addresses(false, &[gateway(k)]),
             label.clone(),
             Body::Capability(vec![]),
-            hello(k),
+            Body::Hello(hello(k)),
             notification(Status::NO_ROUTE),
             notification(Status::SHUTDOWN),
             notification(Status::BAD_MAX_PDU),
@@ -467,6 +488,36 @@ fn backoff() {
     let conn = lab.up_again(1);
     lab.send(conn, 1, notification(Status::MALFORMED_TLV));
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
+    refuse_after(&mut lab, 15);
+    refuse(&mut lab);
+    assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(30)));
+}
+/// A new way to the neighbor is no reason to try earlier, another password for it is one.
+#[test]
+fn backoff_with_new_adjacency() {
+    let mut lab = Lab::new();
+    lab.hello(1);
+    let refuse = |lab: &mut Lab| {
+        let (conn, _) = lab.connects.pop().unwrap();
+        lab.speaker.connected(lab.now, conn);
+        lab.send(conn, 1, notification(Status::BAD_MAX_PDU));
+        assert_eq!(view(lab, 1).last_end, Some(Cause::Received(Status::BAD_MAX_PDU)));
+    };
+    refuse(&mut lab);
+    lab.speaker.set_target(lab.now, transport(1), Some(HelloTimes::TARGETED));
+    lab.hello_with(1, |h| h.targeted = true).unwrap();
+    lab.pass_with_hellos(14, &[1]);
+    assert!(lab.connects.is_empty());
+    lab.speaker.restart_session(lab.now, id(1));
+    lab.settle();
+    refuse(&mut lab);
+    assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
+    // The same while the connection is being opened: it had the old password.
+    refuse_after(&mut lab, 15);
+    lab.connects.clear();
+    lab.speaker.restart_session(lab.now, id(1));
+    lab.pass_with_hellos(1, &[1]);
+    assert_eq!((lab.connects.len(), view(&lab, 1).last_end), (1, Some(Cause::Stopped)));
 }
 fn refuse_after(lab: &mut Lab, seconds: i64) {
     lab.pass_with_hellos(seconds, &[1]);
@@ -522,12 +573,19 @@ fn keepalives() {
     lab.send(conn, 9, addresses(false, &[]));
     lab.pass_with_hellos(29, &[9]);
     assert_eq!(count(&mut lab), 3);
-    // Something else was sent, so the next one is not needed so soon.
-    lab.route("192.0.2.10/32", Some(Route::Local));
-    lab.pass(Btime::millis(500));
-    lab.pass(Btime::millis(500));
+    lab.pass_with_hellos(1, &[9]);
     assert_eq!(lab.last_status(), Some(Status::KEEPALIVE_EXPIRED));
     assert_eq!(lab.state(9), None);
+    // When something else was sent, the next one is needed 10 seconds later.
+    let mut lab = Lab::new();
+    lab.up_with(9, Init { keepalive: 30, ..lab.init() });
+    lab.pass_with_hellos(8, &[9]);
+    lab.route("192.0.2.10/32", Some(Route::Local));
+    lab.sent.clear();
+    lab.pass_with_hellos(9, &[9]);
+    assert_eq!(count(&mut lab), 0);
+    lab.pass_with_hellos(1, &[9]);
+    assert_eq!(count(&mut lab), 1);
 
     // A neighbor which does not answer during the initialization
     for k in [1, 9] {
@@ -566,25 +624,66 @@ fn keepalives_do_not_pile_up() {
     assert_eq!(lab.take(), [Body::KeepAlive]);
 }
 
+/// What was not sent before the end of the session is not sent any more, only the reason.
+#[test]
+fn last_words() {
+    for status in [None, Some(Status::SHUTDOWN), Some(Status::BAD_MAX_PDU)] {
+        let mut lab = Lab::new();
+        let conn = lab.up(9);
+        lab.blocked.push(conn);
+        lab.send_label(conn, 9, message(LabelKind::Withdraw, "192.0.2.77/32", Some(55)));
+        let expected = match status {
+            None => {
+                lab.speaker.receive(lab.now, conn, &[0, 9]);
+                vec![notification(Status::BAD_VERSION)]
+            }
+            Some(status) => {
+                lab.send(conn, 9, notification(status));
+                [notification(Status::SHUTDOWN)].into_iter().filter(|_| status == Status::SHUTDOWN).collect()
+            }
+        };
+        lab.settle();
+        assert_eq!((lab.take(), lab.closed.clone()), (expected, vec![conn]));
+    }
+}
+
+/// PDUs for a neighbor are not longer than it wants, and TLVs which are too long are not returned.
+#[test]
+fn short_pdus() {
+    let mut lab = Lab::new();
+    let conn = lab.up_with(9, Init { max_pdu: 256, ..lab.init() });
+    (0..50).for_each(|i| lab.speaker.set_route(&NetAddr::ip4(Ip4(0x0b00_0000 + i), 32), Some(&Route::Local)));
+    lab.blocked.push(conn);
+    lab.settle();
+    let data = lab.speaker.transmit(lab.now, conn);
+    let mut rest = &data[..];
+    while let Some((_, len)) = first_pdu(rest, 256).unwrap() {
+        rest = &rest[len..];
+    }
+    assert!(data.len() > 50 * 28 && rest.is_empty());
+    lab.unblock(conn);
+    for (len, is_returned) in [(196, true), (197, false)] {
+        lab.sent.clear();
+        let mut data = datagram(LdpId::platform(id(9)), &Body::KeepAlive);
+        data.extend([0x3e, 0, 0, len]);
+        data.extend(vec![0; len.into()]);
+        data[3] += len + 4;
+        data[13] += len + 4;
+        lab.speaker.receive(lab.now, conn, &data);
+        lab.settle();
+        let Some(Body::Notification(n)) = lab.take().pop() else { panic!("no answer") };
+        assert_eq!((n.event.status, n.tlvs.is_some()), (Status::UNKNOWN_TLV, is_returned));
+    }
+}
+
 /// A session needs one adjacency of several (RFC 5036 2.5.5).
 #[test]
 fn several_adjacencies() {
     let mut lab = Lab::new();
     let conn = lab.up(1);
     lab.speaker.set_interface(lab.now, 7, Some(HelloTimes::LINK));
-    let second = Arrival { iface: 7, from: ip("10.0.7.2"), is_multicast: true };
-    let hello = Hello {
-        hold: 15,
-        targeted: false,
-        request: false,
-        ttl_security: false,
-        transport: Some(transport(1).to_ip4()),
-        transport6: None,
-        sequence: Some(1),
-    };
-    let hello = datagram(LdpId::platform(id(1)), &Body::Hello(hello));
     lab.pass(secs(10));
-    lab.speaker.receive_hello(lab.now, &second, &hello).unwrap();
+    lab.hear(1, hello(1), at(7, "10.0.7.2")).unwrap();
     assert_eq!(view(&lab, 1).links, [1, 7]);
     let all: Vec<_> =
         lab.speaker.adjacencies().map(|(place, r, a)| (place, r, a.expires - lab.now)).collect();
@@ -604,6 +703,37 @@ fn several_adjacencies() {
     lab.settle();
     assert_eq!(lab.last_status(), Some(Status::SHUTDOWN));
     assert_eq!(lab.speaker.neighbors().count(), 0);
+    // There is nobody to say it to when the connection is not open yet.
+    let mut lab = Lab::new();
+    lab.hello(1);
+    let (conn, _) = lab.connects.pop().unwrap();
+    lab.speaker.set_interface(lab.now, 1, None);
+    lab.settle();
+    assert_eq!((lab.sent.len(), lab.closed.clone()), (0, vec![conn]));
+}
+
+/// BFD finds that a neighbor is dead before its hold time is over.
+#[test]
+fn adjacency_fails() {
+    let mut lab = Lab::new();
+    let conn = lab.up(1);
+    let place = Place::Link(1);
+    assert_eq!(lab.outside.adjacencies, [((place, id(1)), gateway(1))].into());
+    lab.speaker.adjacency_failed(lab.now, Place::Link(2), id(1));
+    lab.speaker.adjacency_failed(lab.now, place, id(2));
+    lab.settle();
+    assert_eq!(lab.state(1), Some(State::Operational));
+    lab.speaker.adjacency_failed(lab.now, place, id(1));
+    lab.settle();
+    assert_eq!((lab.last_status(), lab.closed.clone()), (Some(Status::HOLD_EXPIRED), vec![conn]));
+    assert!(lab.outside.adjacencies.is_empty() && lab.outside.neighbors.is_empty());
+    // The router has another address on the link now.
+    lab.hello(1);
+    lab.route("192.0.2.77/32", Some(via(&[1])));
+    assert_eq!(lab.entry("192.0.2.77/32"), None);
+    lab.hear(1, hello(1), at(1, "10.0.1.3")).unwrap();
+    assert_eq!(lab.outside.adjacencies, [((place, id(1)), ip("10.0.1.3"))].into());
+    assert!(lab.entry("192.0.2.77/32").is_some(), "nobody at the old address speaks LDP");
 }
 
 /// Connections of routers whose Hello has not come yet, and of others (RFC 5036 2.5.3, 5.3).
@@ -614,16 +744,29 @@ fn strangers() {
     // The Hello comes in time.
     let conn = lab.speaker.accept(lab.now, transport(9)).unwrap();
     lab.send(conn, 9, init.clone());
-    lab.pass(secs(4));
+    lab.pass(Btime::millis(4999));
     assert!(lab.sent.is_empty() && lab.closed.is_empty());
     lab.hello(9);
+    // Now it has the usual time for its answer.
+    lab.pass(secs(14));
     assert_eq!(lab.state(9), Some(State::OpenRec));
     // It does not come.
     let conn = lab.speaker.accept(lab.now, transport(8)).unwrap();
     lab.send(conn, 8, init.clone());
     lab.pass(secs(5));
     assert_eq!((lab.last_status(), lab.closed.pop()), (Some(Status::NO_HELLO), Some(conn)));
+    let refusal = Report::Refused { from: transport(8), status: Status::NO_HELLO };
+    assert_eq!(lab.outside.reports.last(), Some(&refusal));
+    // Another label space of the neighbor, which has said nothing about that
+    lab.hello(9);
+    let conn = lab.speaker.accept(lab.now, transport(9)).unwrap();
+    let mut data = datagram(LdpId { router: id(9), space: 1 }, &init);
+    data[14..18].copy_from_slice(&[0, 0, 0, 1]);
+    lab.speaker.receive(lab.now, conn, &data);
+    lab.pass(secs(5));
+    assert_eq!((lab.last_status(), lab.closed.pop()), (Some(Status::NO_HELLO), Some(conn)));
     // Somebody else says that it is the neighbor.
+    lab.hello(9);
     let conn = lab.speaker.accept(lab.now, ip("192.0.2.77")).unwrap();
     lab.send(conn, 9, init.clone());
     lab.pass(secs(5));
@@ -646,10 +789,12 @@ fn strangers() {
     }
     lab.settle();
     assert_eq!(lab.closed.len(), 99);
-    let accepted = (0..100).filter(|i| lab.speaker.accept(lab.now, Ip4(0x0a00_0000 + i).into()).is_some());
-    assert_eq!(accepted.count(), 31);
+    lab.hello(9);
+    let accept = |lab: &mut Lab, i: u32| lab.speaker.accept(lab.now, Ip4(0x0a00_0000 + i).into()).is_some();
+    assert_eq!((0..1000).filter(|i| accept(&mut lab, *i)).count(), 255);
+    assert!(lab.speaker.accept(lab.now, transport(9)).is_some(), "a neighbor is no stranger");
     lab.pass(secs(15));
-    assert!(lab.speaker.accept(lab.now, transport(9)).is_some());
+    assert!(accept(&mut lab, 0));
 }
 
 /// A router with another transport address than before, whose connection comes before its Hello
@@ -669,6 +814,10 @@ fn another_transport_address() {
     lab.speaker.closed(lab.now, conn);
     lab.hello_with(9, |h| h.transport = Some(Ip4::new(192, 0, 2, 2))).unwrap();
     assert_eq!(lab.connects.pop().map(|c| c.1), Some(ip("192.0.2.2")));
+    // While we try to reach it there, it moves once more.
+    lab.hello_with(9, |h| h.transport = Some(Ip4::new(192, 0, 2, 3))).unwrap();
+    lab.pass(secs(1));
+    assert_eq!(lab.connects.pop().map(|c| c.1), Some(ip("192.0.2.3")));
 }
 
 /// The neighbor was started again before we know that the old connection is dead.
@@ -710,6 +859,15 @@ fn ttl_security() {
     lab.speaker.set_target(lab.now, transport(1), Some(HelloTimes::TARGETED));
     lab.hello_with(1, |h| (h.targeted, h.ttl_security) = (true, true)).unwrap();
     assert_eq!((lab.connects.len(), lab.protected.len()), (1, 0));
+    // On a link the neighbor wants it, although its targeted Hellos do not say so (RFC 6720 3, case c).
+    let mut lab = Lab::with(options(true));
+    lab.speaker.set_target(lab.now, transport(9), Some(HelloTimes::TARGETED));
+    lab.speaker.set_interface(lab.now, 9, Some(HelloTimes::LINK));
+    lab.hello_with(9, |h| h.targeted = true).unwrap();
+    lab.hello_with(9, |h| h.ttl_security = true).unwrap();
+    let conn = lab.speaker.accept(lab.now, transport(9)).unwrap();
+    lab.send(conn, 9, Body::Init(lab.init()));
+    assert_eq!(lab.protected, [conn]);
 }
 
 /// RFC 5036 2.9.2, as an option

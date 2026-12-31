@@ -178,12 +178,11 @@ impl Speaker {
         } else {
             known().flatten().max().map(|h| h.saturating_add(1))
         };
-        let extras: Vec<Option<&Extra>> =
+        let extras: Vec<Option<&Rc<Extra>>> =
             ways.learned.iter().map(|(n, _)| self.neighbors.get(*n)?.labels.extra(c)).collect();
         let path = if detects_loops {
             let paths = extras.iter().flatten().map(|e| &e.path[..]);
-            // The first one of the longest, so that the result does not change without a reason.
-            let longest = paths.rev().max_by_key(|p| p.len()).unwrap_or(&[]);
+            let longest = paths.max_by_key(|p| p.len()).unwrap_or(&[]);
             [&[self.options.router_id], longest].concat()
         } else {
             vec![]
