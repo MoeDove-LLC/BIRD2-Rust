@@ -1,8 +1,9 @@
 //! Protocol `rsvp`: tunnels with explicit routes (RFC 3209).
 //!
 //! Everything about the signalling for IPv4 is in state machines without sockets, timers and tables: messages
-//! ([`packet`]), the states of LSPs at the ingress, on the way and at the egress, and Hellos. The design is in
-//! `docs/LABELS.md`.
+//! ([`packet`]), the states of LSPs at the ingress, on the way and at the egress, and Hellos. The instance in the
+//! daemon ([`RSVP`]) drives them. Bandwidth is known to the state machines, but not to the configuration yet. The
+//! design is in `docs/LABELS.md`, the document for users is `docs/MPLS.md`.
 //!
 //! # The interface
 //!
@@ -111,21 +112,33 @@
 //! | `state` | what is known of an LSP: inputs, outputs, reservations, labels |
 //! | `neighbor`, `hello` | one ordered queue of times for each neighbor, and whether it is alive |
 //! | `speaker` | connects them |
+//! | `proto` | the instance in the daemon: hooks, actions, tunnels by name, BFD, the log |
+//! | `routes` | answers of the IGP channel, paths and entries in tables |
+//! | `sockets` | interfaces, their sockets, and settings of the kernel |
+//! | `config`, `show`, `trace` | options, commands, messages in the log |
 //!
-//! `cargo run --release -p bird-proto-rsvp --example load` measures time and memory.
+//! `cargo run --release -p bird-proto-rsvp --example load` measures the state machines, `tests/perf/rsvp_lsps.py` the
+//! daemon.
 
+mod config;
 mod follow;
 mod hello;
 mod neighbor;
 mod options;
 pub mod packet;
+mod proto;
 mod random;
+mod routes;
+mod show;
 mod slab;
+mod sockets;
 mod speaker;
 mod state;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 pub use follow::NextHop;
 pub use options::*;
+pub use proto::RSVP;
 pub use speaker::{Arrival, Datagram, LspView, NeighborView, Packet, Speaker, TunnelView};

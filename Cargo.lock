@@ -132,6 +132,7 @@ dependencies = [
  "bird-proto-radv",
  "bird-proto-rip",
  "bird-proto-rpki",
+ "bird-proto-rsvp",
  "bird-proto-static",
  "bird-sys",
  "bird-te",
@@ -395,8 +396,13 @@ dependencies = [
 name = "bird-proto-rsvp"
 version = "2.20.1"
 dependencies = [
+ "bird-core",
  "bird-lib",
+ "bird-proto-ospf",
+ "bird-proto-pipe",
+ "bird-proto-static",
  "bird-sys",
+ "bird-testkit",
  "smallvec",
 ]
 
