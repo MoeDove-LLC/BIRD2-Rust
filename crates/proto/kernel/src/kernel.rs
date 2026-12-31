@@ -8,6 +8,7 @@
 use crate::attrs::{attr_text, ATTRS, EA_KRT_METRIC};
 use crate::convert::{from_kernel, to_kernel};
 use crate::device;
+use crate::indirect::{create_object, refer_to_object};
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
 use crate::mpls::{Labels, LABEL_TABLE};
 use crate::show::SHOW_MPLS_KERNEL;
@@ -282,7 +283,7 @@ struct Kernel {
     last_aliens: LastAliens,
     /// The last installed route seen by the running scan, as the kernel should report it.
     last_expected: Option<(Rc<Rta>, Option<Route>)>,
-    /// Some routes in the kernel table refer to next hop objects.
+    /// Some routes of others in the kernel table refer to next hop objects.
     uses_objects: bool,
     /// Some routes in the kernel table were not learned or not with all next hops, as
     /// these are not reachable now.
@@ -490,13 +491,17 @@ impl Kernel {
         let (mut r, filter) = (best.clone(), c.out_filter.clone());
         (core.f_run(&filter, n, &mut r, true) == FilterResult::Accept).then_some(r)
     }
-    fn encode(&self, n: &NetAddr, r: &Rte) -> Option<Route> {
+    fn encode(&self, core: &Core, n: &NetAddr, r: &Rte) -> Option<Route> {
         let metric = match self.config().metric {
             0 => r.attrs.eattrs.get_int(EA_KRT_METRIC, 0),
             m => m,
         };
         let abilities = self.labels.as_ref().map_or_else(Default::default, Labels::kernel);
-        to_kernel(n, self.table?.1, metric, &r.attrs, abilities)
+        let route = to_kernel(n, self.table?.1, metric, &r.attrs, abilities);
+        if core.egress_is_used() && self.labels.is_none() {
+            return route.map(|route| refer_to_object(core, route, &r.attrs));
+        }
+        route
     }
     /// Metric which the route to a network has in the kernel.
     fn installed_metric(&self, n: &NetAddr) -> u32 {
@@ -512,7 +517,7 @@ impl Kernel {
         let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
         let has_room = self.labels.as_mut().is_none_or(|l| l.has_room(core, n));
         let old_metric = self.installed_metric(n);
-        let route = new.filter(|_| has_room).and_then(|r| self.encode(n, r));
+        let route = new.filter(|_| has_room).and_then(|r| self.encode(core, n, r));
         let replace = old && route.as_ref().is_some_and(|r| may_replace(family, r, old_metric));
         if old && !replace && has_room {
             let old = Route { priority: old_metric, ..Route::new(n.clone(), table) };
@@ -532,10 +537,11 @@ impl Kernel {
         if let Some(l) = &mut self.labels {
             op = l.prepare(core, &mut route, op, |k| to_kernel(n, table, 0, &new.attrs, k));
         }
-        self.request_install(core, n, new.id, &route, op);
+        self.request_install(core, n, new.id, &mut route, op);
     }
-    fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
+    fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &mut Route, op: RouteOp) {
         let Some(channel) = self.main else { return };
+        create_object(core, route);
         self.tried.set(id);
         self.sync.borrow_mut().clear(id);
         let accepted = InstalledRoute { accepted: self.sync.clone(), id, net: n.clone(), channel };
@@ -580,7 +586,7 @@ impl Kernel {
         if !a.nh.iter().all(|h| h.iface.as_ref().is_some_and(is_calm)) {
             return false;
         }
-        let of = |r| self.encode(n, r).map(Route::as_reported);
+        let of = |r| self.encode(core, n, r).map(Route::as_reported);
         // The kernel removes also routes whose source address is gone.
         let is_there = |r: &Route| r.prefsrc.is_none() || self.disturbed.is_empty();
         // Another metric to the next hop changes many routes and no attribute.
@@ -686,6 +692,7 @@ impl Kernel {
         if let Some(l) = &mut self.labels {
             l.check(core);
         }
+        self.table.into_iter().for_each(|t| core.krt_objects_scan(t));
         self.seen.reset();
         self.duplicates.clear();
         self.aliens.start_scan();
@@ -695,6 +702,9 @@ impl Kernel {
     }
     /// `krt_got_route`
     fn scan_route(&mut self, core: &mut Core, r: &Route) {
+        if let Some(id) = r.nh_id {
+            core.krt_object_seen(id, r.protocol == RTPROT_BIRD && !self.is_of_other_daemon(r));
+        }
         let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
             Origin::Bird if self.is_of_other_daemon(&r) => self.skip_other_daemon(core, &r),
@@ -733,7 +743,7 @@ impl Kernel {
         // Only the network is different when the attributes are the same as before.
         let is_same = |(a, _): &(Rc<Rta>, Option<Route>)| Rc::ptr_eq(a, &new.attrs) || **a == *new.attrs;
         if !self.last_expected.as_ref().is_some_and(is_same) {
-            let route = self.encode(&r.net, &new).map(Route::as_reported);
+            let route = self.encode(core, &r.net, &new).map(Route::as_reported);
             self.last_expected = Some((new.attrs.clone(), route));
         }
         let expected = self.last_expected.as_ref().and_then(|(_, r)| r.as_ref());
@@ -790,7 +800,7 @@ impl Kernel {
         let Some((_, table)) = self.table else { return };
         for group in found.chunk_by(|a, b| a.0 == b.0) {
             let (n, metric) = &group[0];
-            let Some((new, route)) = self.exported(core, n).and_then(|r| Some((r.id, self.encode(n, &r)?))) else { continue };
+            let Some((new, mut route)) = self.exported(core, n).and_then(|r| Some((r.id, self.encode(core, n, &r)?))) else { continue };
             self.trace(core, n, "updating");
             let old = Route { priority: *metric, ..Route::new(n.clone(), table) };
             for _ in 0..=group.len() {
@@ -798,7 +808,7 @@ impl Kernel {
             }
             // There may also be one of another program, which has not stopped the installation
             // of the present route before.
-            self.request_install(core, n, new, &route, RouteOp::Prepend);
+            self.request_install(core, n, new, &mut route, RouteOp::Prepend);
         }
     }
 
@@ -825,6 +835,12 @@ impl Kernel {
         }
         self.remove_duplicates(core);
         self.prune(core);
+        if let Some(table) = self.table.filter(|_| result.is_ok() && self.ready) {
+            core.krt_objects_scanned(table);
+        }
+        if let Some(l) = self.labels.as_mut().filter(|_| self.initialized) {
+            l.set_ready(core);
+        }
     }
     /// Install missing routes and announce changes of learned ones
     /// (`krt_prune`).
@@ -889,7 +905,7 @@ impl Kernel {
         if !matches!(r.net.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link) {
             return None;
         }
-        self.uses_objects |= r.nh_id.is_some();
+        self.uses_objects |= r.nh_id.is_some() && r.protocol != RTPROT_BIRD;
         let origin = match r.protocol {
             libc::RTPROT_UNSPEC => return None,
             libc::RTPROT_REDIRECT => Origin::Redirect,
@@ -1031,6 +1047,11 @@ impl Kernel {
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
                 self.scan_soon(core)
             }
+            // The kernel has removed the routes of objects which somebody else has removed.
+            KernelNotice::Event(Event::Nexthop { .. }) if core.krt_objects_are_lost() => {
+                self.is_compared = false;
+                self.scan_soon(core)
+            }
             KernelNotice::Event(Event::Addr { new, addr }) => {
                 if !new {
                     self.note_disturbed(addr.index);
@@ -1135,6 +1156,9 @@ impl Kernel {
         if table == LABEL_TABLE {
             self.serve_labels(core).check(core);
         }
+        if table.0 != Family::Mpls {
+            core.krt_objects_join(table);
+        }
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
@@ -1184,6 +1208,8 @@ fn may_replace(family: Family, new: &Route, old_metric: u32) -> bool {
         Family::Mpls => true,
         _ if new.reported_priority() != old_metric => false,
         Family::Ip4 => true,
+        // Kernels which have objects do it right.
+        Family::Ip6 if new.nh_id.is_some() => true,
         Family::Ip6 => new.nexthops.first().is_some_and(|nh| !nh.gw.is_zero()),
     }
 }
@@ -1254,6 +1280,7 @@ impl Proto for Kernel {
         let labels = self.labels.take().filter(|_| is_end && self.table.is_some());
         if let Some(table) = self.table.take() {
             core.krt_unwatch_routes(table);
+            core.krt_objects_leave(table, has_routes && is_end);
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);

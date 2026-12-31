@@ -16,6 +16,7 @@ pub mod cmds;
 pub mod conf;
 pub mod damping;
 pub mod dump;
+pub mod egress;
 pub mod evloop;
 pub mod fib;
 pub mod filter;
@@ -135,6 +136,7 @@ pub struct Core {
     pub(crate) mpls_setup: mpls::MplsSetup,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
+    pub(crate) egress: egress::Egresses,
     linkstate: linkstate::LinkState,
     /// Running configuration.
     pub config: Option<Rc<conf::Config>>,

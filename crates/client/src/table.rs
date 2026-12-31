@@ -177,6 +177,7 @@ pub const COMMANDS: &[Command] = &[
     real("show rip interfaces", "[<name>] [\"<interface>\"]", "Show information about RIP interfaces"),
     real("show rip neighbors", "[<name>] [\"<interface>\"]", "Show information about RIP neighbors"),
     real("show static", "[<name>]", "Show details of static protocol"),
+    real("show indirect", "", "Show egress routers of routes with 'gateway indirect', their labels and paths").added(),
     group("show ldp", "...", "Show information about LDP protocol").added(),
     real("show ldp neighbors", "[<protocol>]", "Show LDP neighbors and their sessions").added(),
     real("show ldp interfaces", "[<protocol>]", "Show interfaces and addresses where LDP looks for neighbors").added(),

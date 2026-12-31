@@ -26,7 +26,7 @@ impl Chains {
         Chains { w, tables, bgp, ospf }
     }
     fn via(&self, tables: &[usize]) -> Via {
-        Via { tables: tables.iter().map(|i| self.tables[*i]).collect() }
+        Via { tables: tables.iter().map(|i| self.tables[*i]).collect(), indirect: false }
     }
     fn entry(&mut self, i: usize, h: IpAddr, via: &[usize]) -> Rc<HostEntry> {
         let via = self.via(via);

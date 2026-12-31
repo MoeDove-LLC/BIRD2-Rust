@@ -139,7 +139,7 @@ fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
 
 /// Tables used by recursive next hops.
 fn igp_tables(cf: &ProtoConfig) -> Vias {
-    cf.spec::<StaticConfig>().igp_tables.vias()
+    cf.spec::<StaticConfig>().igp_tables.vias(false)
 }
 
 impl Static {
@@ -361,7 +361,8 @@ impl Static {
             }
             Dest::Recursive(r) => {
                 let Recursive { via, labels } = &**r;
-                let (igp, table) = (igp_tables(&self.cf), core.channels[main].table);
+                let cf = self.cf.spec::<StaticConfig>();
+                let (igp, table) = (cf.igp_tables.vias(cf.is_indirect), core.channels[main].table);
                 let he = core.rt_get_hostentry_via(igp.of(*via), *via, IpAddr::NONE, table)?;
                 rta_apply_hostentry(&mut a, &he, labels);
             }
@@ -454,13 +455,18 @@ impl Static {
         self.marked_all = false;
         let old_cf = std::mem::replace(&mut self.cf, new.clone());
         let mut old_state = std::mem::replace(&mut self.routes, initial_state(new));
-        let same_options = old_cf.spec::<StaticConfig>().check_link == new.spec::<StaticConfig>().check_link;
-        let (old, new) = (&old_cf.spec::<StaticConfig>().routes, &new.spec::<StaticConfig>().routes);
+        let (old, new) = (old_cf.spec::<StaticConfig>(), new.spec::<StaticConfig>());
+        let same_options = old.check_link == new.check_link;
+        let same_gateway = old.is_indirect == new.is_indirect;
+        let is_same_route = |o: &StaticRoute, n: &StaticRoute| {
+            o.same(n) && (same_gateway || !matches!(n.dest, Dest::Recursive(_)))
+        };
+        let (old, new) = (&old.routes, &new.routes);
 
         // Lists usually begin with the same routes; these need no sorting.
         let same = old.iter().zip(new).take_while(|(o, n)| o.key() == n.key()).count();
         for i in 0..same {
-            let is_same = old[i].same(&new[i]);
+            let is_same = is_same_route(&old[i], &new[i]);
             if !(is_same && same_options && self.keep(i, &mut old_state[i])) {
                 self.replace(core, i, is_same, &old_state[i]);
             }
@@ -481,7 +487,7 @@ impl Static {
             let o = if order != Ordering::Greater { os.next() } else { None };
             let n = if order != Ordering::Less { ns.next() } else { None };
             match (o, n) {
-                (Some(o), Some(n)) => self.replace(core, n, old[o].same(&new[n]), &old_state[o]),
+                (Some(o), Some(n)) => self.replace(core, n, is_same_route(&old[o], &new[n]), &old_state[o]),
                 (Some(o), None) => {
                     if old_state[o].state != State::Down {
                         self.withdraw(core, &old[o]);

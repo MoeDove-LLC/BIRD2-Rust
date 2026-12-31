@@ -704,6 +704,8 @@ impl Core {
         if tab.hostcache.as_ref().is_some_and(|hc| self.rt_is_hostcache_used(hc)) {
             log_err!("Hostcache is not empty in table {}", tab.name);
         }
+        // Somebody may have waited for its next hops.
+        self.egress_settle();
         if let Some(cf) = &tab.deleted {
             self.config_del_obstacle(cf);
         }

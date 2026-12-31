@@ -33,6 +33,9 @@ thread_local! {
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Via {
     pub tables: SmallVec<[TableId; 2]>,
+    /// Packets get a local label of the address when that is possible, and its label route leads on
+    /// ([`crate::egress`]).
+    pub indirect: bool,
 }
 
 /// The same for next hops of both families
@@ -60,7 +63,8 @@ pub struct HostEntry {
     pub link: IpAddr,
     /// Table with routes using the entry.
     pub dep: TableId,
-    /// Table used for resolution.
+    /// Table used for resolution. `NONE` for an entry in front of the tables, which gives the address a
+    /// local label ([`Via::indirect`]).
     pub owner: TableId,
     /// The same address in the table where it is looked for when there is no way in this one.
     pub next: Option<Rc<HostEntry>>,
@@ -109,7 +113,7 @@ impl HostEntry {
             news: Cell::default(),
         }
     }
-    fn note_change(&self) {
+    pub(crate) fn note_change(&self) {
         self.news.set(News { for_next: true, ..self.news.get() });
     }
     fn begin_walk(&self) {
@@ -129,7 +133,16 @@ impl HostEntry {
         std::iter::successors(Some(self), |he| he.next.as_deref())
     }
     pub fn via(&self) -> Via {
-        Via { tables: self.chain().map(|he| he.owner).collect() }
+        let tables = self.chain().filter(|he| !he.is_indirect()).map(|he| he.owner);
+        Via { tables: tables.collect(), indirect: self.is_indirect() }
+    }
+    /// The same without a label of ours, which leads to the same path.
+    pub(crate) fn usual_via(&self) -> Via {
+        Via { indirect: false, ..self.via() }
+    }
+    #[inline]
+    pub(crate) fn is_indirect(&self) -> bool {
+        self.owner == TableId::NONE
     }
     /// The first entry of the chain which has a way, or the last one.
     #[inline]
@@ -143,6 +156,13 @@ impl HostEntry {
     fn is_final(&self) -> bool {
         self.dest.get() != Rtd::Unreachable || self.is_own.get()
     }
+    /// The same among tables only. A label of ours leads to the way which is found there.
+    fn way(&self) -> &HostEntry {
+        match &self.next {
+            Some(next) if self.is_indirect() => next.resolved(),
+            _ => self.resolved(),
+        }
+    }
 
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
@@ -152,11 +172,11 @@ impl HostEntry {
     /// Does the present way end with a route which has its next hop from its protocol?
     fn is_reached(&self) -> bool {
         const MAX_DEPTH: usize = 32;
-        let mut way = self.resolved().src.borrow().clone();
+        let mut way = self.way().src.borrow().clone();
         for _ in 0..MAX_DEPTH {
             let Some(a) = way.filter(|a| a.dest != Rtd::Unreachable) else { return false };
             let Some(he) = &a.hostentry else { return true };
-            let next = he.resolved().src.borrow().clone();
+            let next = he.way().src.borrow().clone();
             way = next;
         }
         false
@@ -218,6 +238,22 @@ pub struct HostCache {
 const FEW_HOSTS: usize = 1024;
 
 impl HostCache {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &Rc<HostEntry>> {
+        self.entries.iter()
+    }
+    /// The entry in front of others
+    pub(crate) fn find_before(&self, next: &Rc<HostEntry>) -> Option<&Rc<HostEntry>> {
+        self.index.get(&(next.addr, next.link, next.dep, next_key(Some(next))))
+    }
+    pub(crate) fn insert(&mut self, he: &Rc<HostEntry>) {
+        if let Some(next) = &he.next {
+            let mut before = next.before.borrow_mut();
+            before.retain(|x| x.strong_count() > 0);
+            before.push(Rc::downgrade(he));
+        }
+        self.index.insert(he.key(), he.clone());
+        self.entries.push(he.clone());
+    }
     /// A neighbor may announce ever new next hops while the table which resolves them does
     /// not change, so it is not enough to clean the cache after its changes. Doing so
     /// whenever the number of entries has doubled costs little for each of them.
@@ -248,7 +284,7 @@ impl HostCache {
         self.entries.iter().any(Self::is_entry_used)
     }
     /// Returns how many entries were dropped.
-    fn drop_unused(&mut self) -> usize {
+    pub(crate) fn drop_unused(&mut self) -> usize {
         let count = self.entries.len();
         let index = &mut self.index;
         self.entries.retain(|he| {
@@ -306,7 +342,8 @@ impl Core {
     ) -> Option<Rc<HostEntry>> {
         let link = if ll == IpAddr::NONE { a } else { ll };
         let tables = via.tables.iter().rev();
-        tables.fold(None, |next, t| Some(self.rt_find_hostentry(*t, a, link, dep, next)))
+        let he = tables.fold(None, |next, t| Some(self.rt_find_hostentry(*t, a, link, dep, next)))?;
+        Some(if via.indirect { self.egress_hostentry(he) } else { he })
     }
     #[cfg(test)]
     pub(crate) fn rt_get_hostentry(
@@ -316,12 +353,16 @@ impl Core {
         ll: IpAddr,
         dep: TableId,
     ) -> Rc<HostEntry> {
-        self.rt_get_hostentry_via(&Via { tables: [tab].into_iter().collect() }, a, ll, dep).unwrap()
+        let via = Via { tables: [tab].into_iter().collect(), indirect: false };
+        self.rt_get_hostentry_via(&via, a, ll, dep).unwrap()
     }
     /// Entry for the same address in the same tables, for routes in another table.
     pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry> {
         let next = he.next.as_ref().map(|next| self.rt_copy_hostentry(next, dep));
-        self.rt_find_hostentry(he.owner, he.addr, he.link, dep, next)
+        match next {
+            Some(next) if he.is_indirect() => self.egress_hostentry(next),
+            next => self.rt_find_hostentry(he.owner, he.addr, he.link, dep, next),
+        }
     }
     fn rt_find_hostentry(
         &mut self,
@@ -343,13 +384,7 @@ impl Core {
             Some(he) => he.clone(),
             None => {
                 let he = Rc::new(HostEntry::new([a, link], tab, dep, next));
-                if let Some(next) = &he.next {
-                    let mut before = next.before.borrow_mut();
-                    before.retain(|x| x.strong_count() > 0);
-                    before.push(Rc::downgrade(&he));
-                }
-                hc.index.insert(key, he.clone());
-                hc.entries.push(he.clone());
+                hc.insert(&he);
                 self.rt_update_hostentry(&mut hc.trie, &mut hc.may_change, &he);
                 he
             }
@@ -364,6 +399,7 @@ impl Core {
     /// Entries for an address which routes have. Others are just used when the table before has no way.
     pub(crate) fn rt_used_hostentries(&self, a: IpAddr) -> Vec<&Rc<HostEntry>> {
         let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
+        let caches = caches.chain([self.egress.hosts()]);
         caches.flat_map(|hc| &hc.entries).filter(|he| he.addr == a && HostCache::has_routes(he)).collect()
     }
     /// Names of tables as they are written after `igp table`
@@ -375,8 +411,9 @@ impl Core {
     /// of other tables which nobody uses any more.
     pub(crate) fn rt_is_hostcache_used(&mut self, hc: &HostCache) -> bool {
         while hc.is_used() {
+            let in_front = self.egress_clean();
             let others = self.tables.iter_mut().filter_map(|(_, t)| t.hostcache.as_deref_mut());
-            if others.map(HostCache::drop_unused).sum::<usize>() == 0 {
+            if in_front + others.map(HostCache::drop_unused).sum::<usize>() == 0 {
                 return true;
             }
         }
@@ -403,6 +440,7 @@ impl Core {
     /// Recompute all entries after a change of the table.
     pub(crate) fn rt_update_hostcache(&mut self, tab: TableId) {
         self.tables[tab].hcu_scheduled = false;
+        self.egress_clean();
         let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
         (hc.trie, hc.may_change) = (Trie::new(), false);
         hc.drop_unused();
@@ -417,6 +455,7 @@ impl Core {
         }
         self.tables[tab].hostcache = Some(hc);
         if is_changed {
+            self.egress_update();
             // A route left out, here or in another table, may not depend on what has changed any more.
             let may_change = |t: &Table| t.hostcache.as_ref().is_some_and(|hc| hc.may_change);
             let concerned = self.tables.iter().filter(|(_, t)| may_change(t)).map(|(id, _)| id);
@@ -567,7 +606,7 @@ impl Core {
         if is_new {
             tab.begin_next_hop_update();
             let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
-            let entries = caches.flat_map(|hc| &hc.entries);
+            let entries = caches.chain([self.egress.hosts()]).flat_map(|hc| &hc.entries);
             entries.filter(|he| he.dep == t).for_each(|he| he.begin_walk());
         }
 

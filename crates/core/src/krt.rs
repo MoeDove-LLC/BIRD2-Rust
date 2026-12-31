@@ -6,6 +6,8 @@
 //! Messages are translated to [`Event`]; protocols say by
 //! [`Core::krt_watch`] which ones they want to hear about.
 
+mod objects;
+
 use crate::channel::ChannelId;
 use crate::conf::Config;
 use crate::evloop::Owner;
@@ -86,6 +88,8 @@ pub type KernelTable = (Family, u32);
 /// Where to note whether the kernel has accepted a request
 pub enum Accepted {
     Route(InstalledRoute),
+    /// A next hop object with this number is created.
+    Object(u32),
     /// The function gets the results in the order of requests. It must not use anything
     /// borrowed when requests are made.
     Hook(Rc<dyn Fn(bool)>),
@@ -119,6 +123,8 @@ impl Queued {
                 let is_refused = error.is_some_and(|e| e.errno != EEXIST);
                 core.rt_note_installation(&r, is_refused);
             }
+            Some(Accepted::Object(id)) if error.is_some() => core.krt.objects.refused(id),
+            Some(Accepted::Object(_)) => {}
             Some(Accepted::Hook(hook)) => hook(error.is_none()),
             None => {}
         }
@@ -160,6 +166,8 @@ pub struct KernelLink {
     /// Next hop objects seen in routes, updated by notifications. Those which do not exist any
     /// more are forgotten: some programs give a new number to every object.
     nexthops: HashMap<u32, NexthopObject>,
+    /// Those made by this daemon
+    objects: objects::Objects,
 }
 
 impl Default for KernelLink {
@@ -180,6 +188,7 @@ impl Default for KernelLink {
             last_config: Weak::new(),
             error_limit: RateLimit::log_default(),
             nexthops: HashMap::new(),
+            objects: Default::default(),
         }
     }
 }
@@ -187,6 +196,7 @@ impl Default for KernelLink {
 impl KernelLink {
     /// Keep the memory of next hop objects up to date.
     fn update_nexthops(&mut self, e: &Event) {
+        self.objects.note(e);
         match e {
             Event::Nexthop { id, obj: Some(new) } => {
                 if let Some(o) = self.nexthops.get_mut(id) {
@@ -417,6 +427,7 @@ impl Core {
             KernelNotice::Overrun => {
                 log_warn!("Kernel dropped some netlink messages, will resync on next scan.");
                 self.krt.nexthops.clear();
+                self.krt.objects.forget();
                 EventKinds::all()
             }
         };
@@ -549,6 +560,18 @@ impl Core {
     fn krt_dump_messages(
         &mut self,
         req: Request,
+        hook: impl FnMut(&mut Core, &Msg<'_>),
+    ) -> Result<(), DumpError> {
+        let r = self.krt_try_dump(req, hook);
+        if let Err(DumpError::Failed(e)) = &r {
+            self.krt_log_error(e);
+        }
+        r
+    }
+    /// The same when the caller says what a failure means.
+    fn krt_try_dump(
+        &mut self,
+        req: Request,
         mut hook: impl FnMut(&mut Core, &Msg<'_>),
     ) -> Result<(), DumpError> {
         self.krt_flush();
@@ -558,9 +581,6 @@ impl Core {
         let r = sock.dump(req, |m| hook(self, m));
         self.krt.dumps = Some(sock);
         self.krt_log_warnings();
-        if let Err(DumpError::Failed(e)) = &r {
-            self.krt_log_error(e);
-        }
         r
     }
     /// Process a list of objects, asking again when it was changing. The hook gets `None` at

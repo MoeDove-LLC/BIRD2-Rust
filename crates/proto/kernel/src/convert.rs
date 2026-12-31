@@ -266,7 +266,14 @@ mod tests {
     fn net() -> NetAddr {
         NetAddr::ip4(Ip4::new(10, 0, 0, 0), 8)
     }
-    const USUAL: MplsKernel = MplsKernel { present: true, limit: 1000, weights: false, mtu: false };
+    const USUAL: MplsKernel = MplsKernel {
+        present: true,
+        limit: 1000,
+        weights: false,
+        mtu: false,
+        loopback: false,
+        is_ready: true,
+    };
     const ENHANCED: MplsKernel = MplsKernel { weights: true, mtu: true, ..USUAL };
 
     #[test]

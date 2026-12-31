@@ -122,6 +122,7 @@ dependencies = [
  "bird-proto-bridge",
  "bird-proto-direct",
  "bird-proto-evpn",
+ "bird-proto-indirect",
  "bird-proto-kernel",
  "bird-proto-l3vpn",
  "bird-proto-ldp",
@@ -274,12 +275,23 @@ dependencies = [
 [[package]]
 name = "bird-proto-indirect"
 version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-lib",
+ "bird-proto-l3vpn",
+ "bird-proto-pipe",
+ "bird-proto-static",
+ "bird-sys",
+ "bird-testkit",
+ "libc",
+]
 
 [[package]]
 name = "bird-proto-kernel"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-indirect",
  "bird-proto-static",
  "bird-testkit",
  "libc",

@@ -10,7 +10,7 @@ use crate::{log_trace, Core};
 use bird_lib::Btime;
 
 impl Walk {
-    pub(super) fn is_idle(&self) -> bool {
+    pub(crate) fn is_idle(&self) -> bool {
         self.cursor.is_none() && !self.scheduled
     }
     /// Continue, or begin the scheduled walk. The flag tells that it has just
@@ -113,6 +113,7 @@ impl Core {
             self.rt_update_hostcache(t);
         }
         self.rt_next_hop_update(t);
+        self.egress_table_updated(t);
         self.rt_announce_refused(t);
         self.rt_prune_table(t);
         let tab = &self.tables[t];
@@ -191,7 +192,9 @@ impl Core {
 
     fn begin_prune(&mut self, t: TableId) {
         let now = self.now();
-        let is_flushing = |c: &ChannelId| self.channels.get(*c).is_some_and(|c| c.state == ChState::Flushing);
+        let is_flushing = |c: &ChannelId| {
+            self.channels.get(*c).is_some_and(|x| x.state == ChState::Flushing) && !self.egress_keeps(*c)
+        };
         let flushing = self.tables[t].channels.iter().copied().filter(is_flushing).collect();
         let tab = &mut self.tables[t];
         tab.flushing = flushing;
