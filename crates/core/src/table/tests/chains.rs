@@ -122,6 +122,40 @@ fn order_of_tables() {
     assert_eq!(next(&mut s), ["10.0.1.0/24 -"]);
 }
 
+/// Changes in a table do not cost a walk through the routes while the tables before it have ways.
+#[test]
+fn changes_which_nobody_asks_for() {
+    let mut s = Chains::new(3, false);
+    s.resolve(1, &hosts(0, 28), 1, |_| {});
+    s.update(0, &net(1), 0, host(1), &[1, 2]);
+    s.run(false);
+    let is_walked = |s: &mut Chains, i: usize| {
+        s.w.core.run_deferred();
+        assert!(s.w.core.tables[s.tables[i]].hcu_scheduled);
+        s.w.core.rt_event(s.tables[i]);
+        let is_walked = !s.w.core.tables[s.tables[0]].nhu.is_idle();
+        s.run(false);
+        is_walked
+    };
+    for gw in [2, 3] {
+        s.resolve(2, &hosts(0, 28), gw, |_| {});
+        assert!(!is_walked(&mut s, 2));
+    }
+    // They count when there is no way before, and when a route has only this table.
+    s.lose(1, &hosts(0, 28));
+    assert!(is_walked(&mut s, 1));
+    assert_eq!(s.routes(0, &net(1)), ["0 m30 192.0.2.3"]);
+    s.resolve(2, &hosts(0, 28), 4, |_| {});
+    assert!(is_walked(&mut s, 2));
+    assert_eq!(s.routes(0, &net(1)), ["0 m30 192.0.2.4"]);
+    s.resolve(1, &hosts(0, 28), 1, |_| {});
+    assert!(is_walked(&mut s, 1));
+    s.update(0, &net(2), 0, host(1), &[2]);
+    s.resolve(2, &hosts(0, 28), 5, |_| {});
+    assert!(is_walked(&mut s, 2));
+    assert_eq!([1, 2].map(|i| s.routes(0, &net(i))), [["0 m20 192.0.2.1"], ["0 m30 192.0.2.5"]]);
+}
+
 /// Our own address is not looked for in the next table, which may have a default route.
 #[test]
 fn own_address() {

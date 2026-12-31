@@ -120,7 +120,8 @@ places of colors will be entries, too, in the cache of the registry instead of a
 
     colors, the highest first -> first table -> second table -> unreachable
 
-- A change in any table of the list walks through the dependent routes by the present code. A chain
+- A change in a table of the list walks through the dependent routes by the present code, unless tables before
+  it have a way: a new metric of the IGP route does not matter while there is a path. A chain
   of one entry is what we have today and costs one branch for each use.
 - `mpls/fec.rs` resolves the same host again for the MPLS table by `rt_copy_hostentry`.
 - Changing the list restarts the session.
@@ -1225,7 +1226,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
    Measure it with a million routes. A separate table for the IGP avoids it.
-4. **A change of any table in a list walks through all dependent routes,** as today. Paths change more often than IGP routes.
+4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67; older kernels have to be tried.
 
 ## Decided by the owner of the project

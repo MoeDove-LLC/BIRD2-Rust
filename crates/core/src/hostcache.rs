@@ -2,8 +2,8 @@
 //! routes (`nest/rt-table.c`).
 //!
 //! An address can be looked for in several tables (`igp table A, B;`). It has an entry in the cache of
-//! each of them, and these are linked in this order. The first one which has a way is used, so after a
-//! change in any of the tables dependent routes are just examined again as with a single table.
+//! each of them, and these are linked in this order. The first one which has a way is used. After its
+//! change, or when it gets or loses its way, dependent routes are examined as with a single table.
 
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 thread_local! {
     /// Labels come from neighbors, and the messages are repeated for each route after every change
@@ -64,6 +64,8 @@ pub struct HostEntry {
     pub owner: TableId,
     /// The same address in the table where it is looked for when there is no way in this one.
     pub next: Option<Rc<HostEntry>>,
+    /// Entries of which this is the next one
+    before: RefCell<Vec<Weak<HostEntry>>>,
     /// Attributes of the route used for resolution.
     pub src: RefCell<Option<Rc<Rta>>>,
     pub dest: Cell<Rtd>,
@@ -88,6 +90,7 @@ impl HostEntry {
             dep,
             owner,
             next,
+            before: RefCell::default(),
             src: RefCell::new(None),
             dest: Cell::new(Rtd::Unreachable),
             is_own: Cell::new(false),
@@ -203,6 +206,15 @@ impl HostCache {
     fn is_entry_used(he: &Rc<HostEntry>) -> bool {
         Self::count_users(he) > 0
     }
+    /// Do routes have the entry themselves, and not just one before it?
+    fn has_routes(he: &Rc<HostEntry>) -> bool {
+        Self::count_users(he) > he.before.borrow().iter().filter(|x| x.strong_count() > 0).count()
+    }
+    /// Does the way decide about routes now, or do the entries before it have one?
+    fn is_asked(he: &Rc<HostEntry>) -> bool {
+        let is_passing = |x: &Weak<HostEntry>| x.upgrade().is_some_and(|x| !x.is_final());
+        Self::has_routes(he) || he.before.borrow().iter().any(is_passing)
+    }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
@@ -301,6 +313,11 @@ impl Core {
             Some(he) => he.clone(),
             None => {
                 let he = Rc::new(HostEntry::new([a, link], tab, dep, next));
+                if let Some(next) = &he.next {
+                    let mut before = next.before.borrow_mut();
+                    before.retain(|x| x.strong_count() > 0);
+                    before.push(Rc::downgrade(&he));
+                }
                 hc.index.insert(key, he.clone());
                 hc.entries.push(he.clone());
                 self.rt_update_hostentry(&mut hc.trie, &mut hc.may_change, &he);
@@ -317,10 +334,7 @@ impl Core {
     /// Entries for an address which routes have. Others are just used when the table before has no way.
     pub(crate) fn rt_used_hostentries(&self, a: IpAddr) -> Vec<&Rc<HostEntry>> {
         let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
-        let all: Vec<_> = caches.flat_map(|hc| &hc.entries).filter(|he| he.addr == a).collect();
-        let is_next = |he: &Rc<HostEntry>, x: &HostEntry| x.next.as_ref().is_some_and(|n| Rc::ptr_eq(n, he));
-        let chained = |he: &Rc<HostEntry>| all.iter().filter(|x| is_next(he, x)).count();
-        all.iter().filter(|he| HostCache::count_users(he) > chained(he)).copied().collect()
+        caches.flat_map(|hc| &hc.entries).filter(|he| he.addr == a && HostCache::has_routes(he)).collect()
     }
     /// Names of tables as they are written after `igp table`
     pub fn rt_table_names(&self, tables: impl Iterator<Item = TableId>) -> String {
@@ -365,7 +379,9 @@ impl Core {
         let mut is_changed = false;
         for he in &hc.entries {
             if self.rt_update_hostentry(&mut hc.trie, &mut hc.may_change, he) {
-                self.rt_schedule_nhu(he.dep);
+                if HostCache::is_asked(he) {
+                    self.rt_schedule_nhu(he.dep);
+                }
                 is_changed = true;
             }
         }
@@ -450,10 +466,10 @@ impl Core {
         // A copy of a route from another table is not a way when it leads to its own next hop, or
         // when it has none. The copy changes later than the entry, so both have to be reachable.
         let is_copy = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t);
-        let is_reached = |x: &HostEntry| x.is_reached_without(he);
-        let is_way = |r: &&Rte| {
-            !is_copy(r) || r.attrs.dest != Rtd::Unreachable && r.attrs.hostentry.as_deref().is_some_and(is_reached)
+        let is_reached = |a: &Rta| {
+            a.dest != Rtd::Unreachable && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
         };
+        let is_way = |r: &&Rte| !is_copy(r) || is_reached(&r.attrs);
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
         // come and go when it leads to its own next hop: RFC 4271 9.1.2 excludes a route which
         // would be unresolvable if it was installed.
