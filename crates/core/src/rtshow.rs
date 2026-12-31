@@ -334,8 +334,14 @@ impl Show {
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
             (Some(_), _) => Walk::Fib(FibWalk::of_addresses()),
             _ if self.is_plain_count() => Walk::Count(t.fib.cursor_of_slots()),
+            _ if self.reads_attributes() => Walk::Fib(FibWalk::of_attributes()),
             _ => Walk::Fib(FibWalk::default()),
         }
+    }
+    /// Exports get slower with prefetched attributes.
+    fn reads_attributes(&self) -> bool {
+        let RtShow { filter, export_mode, stats, .. } = &self.d;
+        *export_mode == ExportMode::None && (*stats != 2 || !matches!(filter, FilterRef::Accept))
     }
     /// All routes of the table are counted.
     fn is_plain_count(&self) -> bool {

@@ -40,7 +40,8 @@ def enter_namespace():
         subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
         return
     env = dict(os.environ, NETLAB_INSIDE="1")
-    cmd = ["unshare", "-Urnmpf", "--mount-proc", "--kill-child", sys.executable, *sys.argv]
+    # The variable is that of tests in Rust. In a test kernel, we are root without a namespace for users.
+    cmd = ["unshare", os.environ.get("BIRD_TEST_UNSHARE", "-Urnm") + "pf", "--mount-proc", "--kill-child", sys.executable, *sys.argv]
     sys.exit(subprocess.run(cmd, env=env).returncode)
 
 

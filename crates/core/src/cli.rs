@@ -431,7 +431,7 @@ impl Core {
         cli.sock.set(sock);
         cli.restricted.set(restricted);
         cli.set_cont(Box::new(|_, cli| {
-            cli_msg!(cli, 1, "BIRD {} ready.", crate::VERSION);
+            cli_msg!(cli, 1, "BIRD Rust {} ready.", crate::VERSION);
             true
         }));
         self.cli.sessions.push(cli.clone());

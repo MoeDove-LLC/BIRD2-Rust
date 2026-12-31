@@ -12,7 +12,7 @@ use crate::indirect::{create_object, refer_to_object};
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
 use crate::mpls::{Labels, LABEL_TABLE};
 use crate::show::SHOW_MPLS_KERNEL;
-use bird_core::fib::FibWalk;
+use bird_core::fib::{Depth, FibWalk};
 use bird_core::krt::{Accepted, EventKinds, InstalledRoute, KernelNotice, KernelTable};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
@@ -683,7 +683,7 @@ impl Kernel {
     fn prefetch(&self, core: &Core, routes: &[Route]) {
         let nets = |is_own| routes.iter().filter(move |r| (r.protocol == RTPROT_BIRD) == is_own).map(|r| &r.net);
         if let Some(c) = self.main.and_then(|c| core.channels.get(c)) {
-            core.tables[c.table].fib.prefetch_nets(nets(true));
+            core.tables[c.table].fib.prefetch_nets(nets(true), Depth::Routes);
         }
         self.aliens.prefetch(nets(false));
     }
