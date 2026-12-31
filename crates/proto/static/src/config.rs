@@ -15,6 +15,8 @@ pub struct StaticConfig {
     pub check_link: bool,
     /// Tables for recursive next hops.
     pub igp_tables: IgpTables,
+    /// Recursive next hops get local labels from protocol `indirect`.
+    pub is_indirect: bool,
     known_hops: KnownHops,
 }
 
@@ -154,6 +156,11 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.check_link = p.bool()?;
     } else if p.eat_kws(&["igp", "table"])? {
         c.igp_tables.parse(p, "Incompatible IGP table type")?;
+    } else if p.eat_kw("gateway")? {
+        c.is_indirect = match p.one_of(&["recursive", "indirect"])? {
+            Some(i) => i == 1,
+            None => return p.syntax_error(),
+        };
     } else {
         return common_item(p, cf);
     }
@@ -287,6 +294,9 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     let (ip4, ip6) = (igp_table(NetType::Ip4), igp_table(NetType::Ip6));
     let c = cf.spec_mut::<StaticConfig>();
     c.known_hops = KnownHops::default();
+    if c.is_indirect && main.net_type == NetType::Ip6Sadr {
+        return p.err("Indirect gateway mode is not possible for source-specific routes");
+    }
     for (list, default) in [(&mut c.igp_tables.ip4, ip4), (&mut c.igp_tables.ip6, ip6)] {
         if list.is_empty() {
             list.extend(default);

@@ -20,6 +20,7 @@ branch say `5.0.0` already: the [packages](https://github.com/MoeDove-LLC/BIRD2-
 | LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md). Paths through a router are lost while its daemon restarts |
 | Labels in the kernel: weights, MTU, settings, and restarts without lost packets for labels of BGP and L3VPN | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
+| `gateway indirect`: a moved path to another router is one change in the kernel, not one for each of its routes | ready, off by default: each packet goes through the kernel twice, and large TCP transfers become clearly slower. Not measured on a real network card, see [docs/MPLS.md](docs/MPLS.md) |
 | OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
 | SRv6 | BGP knows and reflects VPN routes with SIDs of SRv6, but no packet is sent by them |
 | RSVP-TE, SR-MPLS | the logic is there and tested; the daemon does not offer the protocols yet |
@@ -125,7 +126,7 @@ In addition:
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
-| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, problems and how to find them |
+| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, quick convergence of many routes (`gateway indirect`), problems and how to find them |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |
 | [docs/LABELS.md](docs/LABELS.md) | developers: design and plan of LDP, RSVP-TE, segment routing and SRv6 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | developers: structure of the program, rules for hooks |

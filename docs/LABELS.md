@@ -10,8 +10,8 @@ kernels, with the usual module `mpls_router` and with mpls-router-enhanced 0.2.0
 mode, so their times are good only for comparison with each other. Sizes of pieces are estimates.
 
 Examples are not marked as `bird` yet, because `examples_in_documents` would read them. The piece which
-writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP is written, and
-its options are described there.
+writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP and `gateway indirect`
+are written, and their options are described there.
 
 ## Goals and limits
 
@@ -121,6 +121,8 @@ places of colors will be entries, too, in the cache of the registry instead of a
 
     colors, the highest first -> first table -> second table -> unreachable
 
+- A walk through dependent routes looks only at those whose entry has changed since the last one (`Core::rt_note_way`). A moved
+  next hop of 1 % of 300000 routes takes 18 ms instead of 73 ms before and 31 ms in the original.
 - A change in a table of the list walks through the dependent routes by the present code, unless tables before
   it have a way: a new metric of the IGP route does not matter while there is a path. A chain
   of one entry is what we have today and costs one branch for each use.
@@ -179,15 +181,32 @@ multipath (measured).
   without free labels, it is like `recursive`.
 - Such an entry has fixed attributes, the next hop `lo` with one label. The metric has to be compared
   apart from them, as a new metric changes the choice of BGP.
+- It is in front of the usual entries of an address, in a cache of its own (`core::egress`), and has a way when these have
+  one and there is a label. The label belongs to the address with its list of tables, so routes of several tables share it. Its route
+  is an ordinary recursive one in the MPLS table.
+- The label route is announced before routes which use it. At the end it stays until no table waits for new next hops: a
+  route can have the label from another recursive one. The channel of the protocol is not flushed before that
+  (`egress_keeps`), so nothing is lost when the protocol ends.
+- When a label route is not in the kernel for two looks of 10 s, because of a filter or another program, its router is without a
+  label until it is there. One failure is no reason, as the kernel refuses routes for a moment when a link fails. A label route which a
+  filter of the channel refuses is not used at once.
 - Protocol `kernel` installs these routes by next hop objects on `lo`, one for each stack. IPv6 needs
   that, as Linux makes a reject route of `dev lo`. For IPv4 it is quicker: the kernel keeps all
   next hops through one interface in one chain, so with 5000 stacks a route takes about 100 us, by an
   object 4 us (measured).
 - Objects on other interfaces are never used. The kernel removes them with all their routes when the
   link loses its carrier, and replacing one walks through the whole table (measured).
-- The price: a second pass through the stack for each packet, one more step of TTL,
-  `net.mpls.conf.lo.input=1`, the MTU has to be given to the route, and strict `rp_filter` drops
-  plain IP packets which come back. So it is an option.
+- Routes with several egress routers have a group of objects. The numbers of objects begin with 0x42000000. The kernel
+  removes the routes of an object with it, so one is removed when scans of all tables have not seen it. Those of a previous daemon
+  are known by the range of their labels, or by routes which had them.
+- Linux refuses IPv6 routes with labels and an IPv4 next hop (6PE). With the label route, they work.
+- The price: a second pass through the stack for each packet (0.2 to 0.5 us in the test kernels, about as long as to hand it
+  over to the next link), one more step of TTL, `net.mpls.conf.lo.input=1`, the MTU has to be given to the route, rules of firewalls see `lo`,
+  and strict `rp_filter` drops plain IP packets which come back. `lo` takes no joined packets (GSO) with labels, so the kernel
+  divides those of TCP before it: 220 to 590 MB/s for one connection in the test kernels instead of 450 to 1690. So it is an option.
+- With 500000 routes over 100 routers, a moved path was one change after 0.3 ms, instead of 5000 changes within 1450 ms with
+  `recursive` and 2100 ms with the original (`tests/perf/indirect.py`, test kernel on a busy computer). With a usual kernel, 5000
+  changes take 50 ms with `recursive` and 125 ms with the original, and 62500 changes 210 and 550 ms (`--here`).
 
 It does not help when an egress router dies: its routes move one by one.
 
@@ -615,8 +634,8 @@ pub struct LabelTaken { pub by: Option<ProtoId> }
 /// Where an address is looked for.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Via {
-    pub tables: SmallVec<[TableId; 2]>,
-    pub colors: SmallVec<[Color; 1]>, pub indirect: bool,                   // later, by P1 and G1
+    pub tables: SmallVec<[TableId; 2]>, pub indirect: bool,
+    pub colors: SmallVec<[Color; 1]>,                                       // later, by P1
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Color { pub value: u32, pub co: u8 }
@@ -639,7 +658,7 @@ impl HostEntry {
 pub struct IgpTables { pub ip4: Vec<Rc<TableConfig>>, pub ip6: Vec<Rc<TableConfig>> }
 impl IgpTables {
     pub fn parse(&mut self, p: &mut Parser<'_>, mismatch: &str) -> CfResult;
-    pub fn vias(&self) -> Vias;
+    pub fn vias(&self, indirect: bool) -> Vias;
 }
 impl Parser<'_> {
     /// Warn when a protocol makes paths and none of these tables has them.
@@ -666,16 +685,42 @@ impl Core {
 
 // crates/core/src/egress.rs: labels of `gateway indirect`
 impl Core {
-    pub fn egress_enable(&mut self, ch: ChannelId, range: RangeId);
-    pub fn egress_disable(&mut self);
+    // Protocol `indirect`. `false` while another one is not finished. Repeated when the range or the MTU changes.
+    pub fn egress_open(&mut self, pid: ProtoId, ch: ChannelId, range: RangeId, mtu: u32) -> bool;
+    /// Routes get their usual next hops, and labels stay.
+    pub fn egress_suspend(&mut self, pid: ProtoId);
+    /// In the hook `shutdown`. The channel is flushed when nobody uses its label routes any more.
+    pub fn egress_close(&mut self, pid: ProtoId);
+    pub fn egress_announce(&mut self, pid: ProtoId);
+    /// Every few seconds: unused labels, label routes which are missing in the kernel, new attempts.
+    pub fn egress_tend(&mut self, pid: ProtoId);
+    pub fn egress_routers(&self) -> Vec<EgressView>;
+    // Protocol `kernel`
+    pub fn egress_is_used(&self) -> bool;
+    pub fn egress_leads_to(&self, nh: &Nexthop) -> bool;
+    pub fn egress_mtu(&self) -> Option<u32>;
+}
+
+// crates/core/src/krt/objects.rs: next hop objects on `lo`
+impl Core {
+    pub fn krt_try_objects(&mut self) -> Result<(), NlError>;
+    /// The object for next hops with labels, requested when there is none.
+    pub fn krt_object(&mut self, family: Family, hops: &[RouteNexthop]) -> Option<u32>;
+    pub fn krt_find_object(&self, family: Family, hops: &[RouteNexthop]) -> Option<u32>;
+    // Protocol `kernel` tells which tables it looks after, and what their scans have seen.
+    pub fn krt_objects_join(&mut self, table: KernelTable);
+    pub fn krt_objects_leave(&mut self, table: KernelTable, has_removed_routes: bool);
+    pub fn krt_objects_scan(&mut self, table: KernelTable);
+    pub fn krt_object_seen(&mut self, id: u32, is_ours: bool);
+    pub fn krt_objects_scanned(&mut self, table: KernelTable);
 }
 ```
 
 ```rust
 // crates/core/src/mpls/setup.rs: filled by protocol `kernel`
 /// `limit` is the first label which is too large, or would be so after `mpls setup` has done what it can. Wait while
-/// it is zero.
-pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool }
+/// it is zero. `loopback` says that labels are accepted from `lo`, `is_ready` that label routes are installed at once.
+pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool, pub loopback: bool, pub is_ready: bool }
 impl Core {
     /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
@@ -1231,13 +1276,14 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 ### Convergence
 
-**G1. `gateway indirect`.** 1600 lines. Needs N1, N2, N3.
-- Files: new `core/src/{egress.rs, krt/objects.rs}`; `hostcache.rs`, crate `indirect`, `kernel/src/{kernel,convert}.rs`,
-  `sys/src/netlink/route.rs`, `bgp/src/config*`.
+**G1. `gateway indirect`.** Written, except for the last test.
+- Files: new `core/src/{egress.rs, krt/objects.rs}`; `hostcache.rs`, crate `indirect`, `kernel/src/{kernel,indirect,mpls}.rs`,
+  `sys/src/netlink/{route,sock}.rs`, `bgp/src/config*`, protocol `static`.
 - For users: convergence which does not depend on the number of routes, also with plain OSPF.
 - Tests: 5000 paths change and no service route does; objects without users are removed; both values of
-  `nexthop_compat_mode`; IPv4, IPv6 and VRF in both kernels; packets per second through `lo` against a direct next hop,
-  on a real computer.
+  `nexthop_compat_mode`; IPv4, IPv6 and VRF in all kernels; random changes against recursive next hops
+  (`indirect/tests/ways.rs`). To do: packets per second through `lo` against a direct next hop on a real computer
+  (`tests/perf/indirect.py --here --packets 1000000`, needs the modules for MPLS).
 
 **A1. Loss of neighbors.** 600 lines. Needs S1 or L1.
 - Files: new `core/src/adjacency.rs`; `kernel.rs` (a scan which lets failures through).
@@ -1351,11 +1397,13 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 
 ## 13. Risks
 
-1. **`gateway indirect` is not measured with many packets** or on a real network card. It is not recommended in examples before.
+1. **`gateway indirect` is not measured with many packets** or on a real network card, only in test kernels, where the second pass takes
+   0.2 to 0.5 us. It is not recommended in examples before.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
    With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
-4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
+4. **A change of a way which is used walks through all routes of the table,** as before, but just reads the entry of those whose way is the
+   same. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 
 ## Decided by the owner of the project

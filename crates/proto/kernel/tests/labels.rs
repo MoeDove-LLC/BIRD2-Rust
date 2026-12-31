@@ -80,6 +80,20 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
     }
 
+    /// What `gateway indirect` needs besides label routes
+    fn next_hop_objects_with_labels() {
+        cmd("ip link set lo up");
+        let mut l = lab("mpls setup;");
+        assert!(l.core.krt_try_objects().is_err(), "the daemon does not know lo");
+        l.iface_flags("lo", 1, IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::LOOPBACK, &["127.0.0.1/8"]);
+        let result = l.core.krt_try_objects().map_err(|e| e.errno);
+        // The module for labels in IP routes comes with that for label routes.
+        assert_eq!(result, if has_mpls() { Ok(()) } else { Err(libc::EOPNOTSUPP) });
+        l.core.krt_flush();
+        assert_eq!(cmd("ip nexthop show"), "");
+        assert_eq!(l.log_level(bird_core::log::Level::Warn).len(), usize::from(!has_mpls()), "just one about MPLS");
+    }
+
     /// Another protocol for the same routes waits, and nobody hears from it.
     fn second_protocol() {
         let mut l = lab("mpls setup;");

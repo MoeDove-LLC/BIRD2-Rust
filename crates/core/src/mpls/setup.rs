@@ -25,6 +25,10 @@ pub struct MplsKernel {
     pub weights: bool,
     /// Label routes may have an MTU.
     pub mtu: bool,
+    /// Packets which this router sends to itself with labels are accepted from `lo`.
+    pub loopback: bool,
+    /// The protocol has begun, and installs label routes at once.
+    pub is_ready: bool,
 }
 
 /// What a protocol `kernel` is told by its hook

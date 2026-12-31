@@ -41,6 +41,22 @@ protocol kernel {
 - **Label routes of other programs**
   - Before: When another program had a route for a label which BIRD exported too, the kernel refused that of BIRD. But when this was changed or withdrawn later, the route of the other program was replaced or deleted, because the kernel does not look at the origin of label routes.
   - Now: A label route of another program is never changed. The route of BIRD for the same label waits with the mark `!` and is tried again by every scan.
+- **One local label for each egress router**
+  - Before: Next hops of BGP channels were `direct` or `recursive`. When the path to another router moved, each of its routes was changed in the kernel, one after another.
+  - Now: With `gateway indirect` in a channel of BGP or in protocol `static`, routes get a local label of the other router with the interface `lo`, and only the route for this label changes when the path moves. Protocol `indirect` has the MPLS channel for these labels, which needs the same table as that of protocol `kernel`. Without it, without a free label, or when the kernel cannot do what is needed, routes have their usual next hops and the log says why. `show indirect` shows routers, labels, paths and numbers of routes. Each packet goes through the kernel twice, and large TCP transfers become slower, so the option is off by default.
+
+```bird
+protocol indirect {
+        mpls { table labels; };
+        mtu 1500;                               # the largest packet with labels
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; gateway indirect; import all; export none; };
+}
+```
+
 
 ## Protocol rip
 

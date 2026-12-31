@@ -1,6 +1,7 @@
 //! Netlink sockets: requests, dumps and notifications.
 
 use super::msg::{align, get_u32, Attrs, Msg, Msgs, Request, HEADER};
+use super::route::{RTM_DELNEXTHOP, RTM_NEWNEXTHOP};
 use crate::sock::get_int;
 use smallvec::SmallVec;
 use std::fmt;
@@ -464,8 +465,8 @@ impl EventSocket {
     }
 
     /// Do not receive notifications about changes which were made by this daemon. They would
-    /// only fill the buffer during many changes and wake up the daemon. These are routes
-    /// changed through the socket with the given port, any routes with the given origin
+    /// only fill the buffer during many changes and wake up the daemon. These are routes and next
+    /// hop objects changed through the socket with the given port, any routes with the given origin
     /// (`RTPROT_*`), and entries of forwarding databases which were learned externally.
     /// Neighbors which are not in the database of a bridge are left out too.
     pub fn ignore_own_changes(&self, port: u32, origin: u8) -> io::Result<()> {
@@ -480,8 +481,10 @@ impl EventSocket {
         let is = |ty: u16, jt| op(JUMP_EQ, jt, 0, ty.to_be().into());
         let mut prog = [
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
-            is(libc::RTM_NEWROUTE, 4),
-            is(libc::RTM_DELROUTE, 3),
+            is(libc::RTM_NEWROUTE, 6),
+            is(libc::RTM_DELROUTE, 5),
+            is(RTM_NEWNEXTHOP, 6),
+            is(RTM_DELNEXTHOP, 5),
             is(libc::RTM_NEWNEIGH, 6),
             is(libc::RTM_DELNEIGH, 5),
             op(RETURN, 0, 0, u32::MAX),

@@ -1294,3 +1294,22 @@ before = "Recursive routes which got through pipes to the table where next hops 
 now = "The present metric of the way decides, not the one which the copy still has. More than a million random networks come to rest."
 files = ["crates/core/src/hostcache.rs"]
 tests = ["random_loops_across_tables", "metric_of_an_outdated_copy", "best_of_outdated_copies"]
+
+[["MPLS"]]
+title = "One local label for each egress router"
+rfc = ""
+before = "Next hops of BGP channels were `direct` or `recursive`. When the path to another router moved, each of its routes was changed in the kernel, one after another."
+now = "With `gateway indirect` in a channel of BGP or in protocol `static`, routes get a local label of the other router with the interface `lo`, and only the route for this label changes when the path moves. Protocol `indirect` has the MPLS channel for these labels, which needs the same table as that of protocol `kernel`. Without it, without a free label, or when the kernel cannot do what is needed, routes have their usual next hops and the log says why. `show indirect` shows routers, labels, paths and numbers of routes. Each packet goes through the kernel twice, and large TCP transfers become slower, so the option is off by default."
+example = '''
+protocol indirect {
+        mpls { table labels; };
+        mtu 1500;                               # the largest packet with labels
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; gateway indirect; import all; export none; };
+}
+'''
+files = ["crates/core/src/egress.rs", "crates/core/src/krt/objects.rs", "crates/core/src/hostcache.rs", "crates/proto/indirect/src/lib.rs", "crates/proto/indirect/src/show.rs", "crates/proto/kernel/src/indirect.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/static/src/lib.rs"]
+tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free_labels", "refused_label_routes", "obstacles_in_the_kernel", "narrow_links", "random_networks", "random_loops", "changes_without_rest", "moved_path", "reconfiguration", "one_object_for_each_stack", "objects_without_routes_are_removed", "indirect.moving_paths", "indirect.reconfiguration", "indirect.restart", "indirect.many_paths", "indirect.bgp_over_ldp", "indirect.vpn_for_ipv6", "indirect.mixed_routes", "indirect.transfer", "indirect.price", "labels for egress routers"]

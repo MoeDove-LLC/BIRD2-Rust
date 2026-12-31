@@ -21,7 +21,7 @@ pub const SHOW_MPLS_PATH: CliCommand = CliCommand {
         if p.eat_kw("table")? {
             let mut tables = IgpTables::default();
             tables.parse(p, "Next hops are looked for in tables of the types ipv4 and ipv6")?;
-            let tables = tables.vias().of(a).clone();
+            let tables = tables.vias(false).of(a).clone();
             if tables.tables.is_empty() {
                 return p.err("Address and table of different types");
             }
@@ -57,7 +57,7 @@ impl Core {
         // Lists of tables with those of the routes which have this next hop
         let mut lists: Vec<(Via, Vec<TableId>)> = vec![];
         for he in self.rt_used_hostentries(a) {
-            let via = he.via();
+            let via = he.usual_via();
             match lists.iter_mut().find(|l| l.0 == via) {
                 Some((_, users)) if users.contains(&he.dep) => {}
                 Some((_, users)) => users.push(he.dep),
@@ -71,7 +71,7 @@ impl Core {
         if lists.is_empty() {
             let ty = if a.is_ip4() { NetType::Ip4 } else { NetType::Ip6 };
             let usual = self.config.as_ref().and_then(|c| c.def_tables[ty as usize].as_ref());
-            let via = Via { tables: usual.map(|t| t.table.get()).into_iter().collect() };
+            let via = Via { tables: usual.map(|t| t.table.get()).into_iter().collect(), indirect: false };
             self.mpls_show_path(cli, a, &via, "", &mut vec![], 0);
         }
     }
@@ -103,7 +103,7 @@ impl Core {
             cli_msg!(cli, -CODE_PATH, "{:indent$}  {}", "", s.text);
             let hops = s.route.as_ref().map_or(&[][..], |r| &r.nh);
             hops.iter().for_each(|nh| show_nexthop(cli, -CODE_PATH, nh, hops.len() > 1));
-            let next = s.next.as_ref().map(|he| (he.addr, he.via()));
+            let next = s.next.as_ref().map(|he| (he.addr, he.usual_via()));
             if let Some((a, via)) = next.filter(|n| depth < MAX_DEPTH && !shown.contains(n)) {
                 self.mpls_show_path(cli, a, &via, "", shown, depth + 1);
             }

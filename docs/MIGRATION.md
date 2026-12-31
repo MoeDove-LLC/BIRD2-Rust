@@ -304,17 +304,18 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-124 changes, 39 of them with an option.
+125 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
-| **[MPLS](RFC.md#mpls)**, 6 | | |
+| **[MPLS](RFC.md#mpls)**, 7 | | |
 | Stacks of 16 labels | 3031 3.9, no limit of depth |  |
 | Labels after a restart | 4781 5, 3478 3.2 |  |
 | Weights and MTU of label routes |  |  |
 | Settings of the kernel for labels | 8402 8.1 |  |
 | Label routes which lead nowhere |  |  |
 | Label routes of other programs |  |  |
+| One local label for each egress router |  |  |
 | **[Protocol rip](RFC.md#protocol-rip)**, 9 | | |
 | Dead neighbors on demand circuits | 2091 6.3, 3.1 | `timeout time` |
 | RIPv2 entries without a mask | 2453 4.3 |  |

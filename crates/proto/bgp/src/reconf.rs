@@ -143,7 +143,7 @@ impl BgpProto {
             || new.aigp != old.aigp
             || new.aigp_originate != old.aigp_originate
             || new.prefix_sid != old.prefix_sid;
-        self.channels[i].conf = new.clone();
+        (self.channels[i].conf, self.channels[i].igp) = (new.clone(), new.vias());
         core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
         core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
         // The filter has begun to use RPKI. That is no reason to lose the session: the neighbor
@@ -178,7 +178,7 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.export_table != old.export_table
         // Too complex to be updated.
         || new.next_hop_addr != old.next_hop_addr
-        || new.igp_tables.vias() != old.igp_tables.vias()
+        || new.igp_tables.vias(false) != old.igp_tables.vias(false)
         || table(&new.base_table) != table(&old.base_table)
 }
 /// Have options changed which decide about attributes of received routes?

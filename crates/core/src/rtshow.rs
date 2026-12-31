@@ -626,8 +626,9 @@ impl Show {
             let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
             let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
             let place = a.hostentry.as_ref().map_or(String::new(), |he| {
-                let s = if he.next.is_some() { "s" } else { "" };
-                format!(" in table{s} {}", core.rt_table_names(he.via().tables.into_iter()))
+                let tables = he.via().tables;
+                let s = if tables.len() > 1 { "s" } else { "" };
+                format!(" in table{s} {}", core.rt_table_names(tables.into_iter()))
             });
             cli_msg!(cli, -1007, "\tnot used: next hop {addr}is not reachable{place}");
         }
@@ -654,7 +655,8 @@ fn time_formatter(core: &Core, cli: &CliRef) -> Rc<RefCell<TimeFormatter>> {
     core.cli.formatter(own.as_ref().or(configured).unwrap_or(&default))
 }
 
-pub(crate) fn show_nexthop(cli: &CliRef, code: i32, n: &attrs::Nexthop, multipath: bool) {
+/// A line about a next hop, as in `show route`
+pub fn show_nexthop(cli: &CliRef, code: i32, n: &attrs::Nexthop, multipath: bool) {
     cli.msg_with(code, |out| {
         if n.gw.is_zero() {
             out.push_str("\tdev ");

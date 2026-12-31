@@ -43,9 +43,11 @@ impl IgpTables {
         }
         Ok(())
     }
-    /// The same for the running daemon, whose tables have been made from the configuration.
-    pub fn vias(&self) -> Vias {
-        let via = |list: &[Rc<TableConfig>]| Via { tables: list.iter().map(|t| t.table.get()).collect() };
+    /// The same for the running daemon, whose tables have been made from the configuration. `indirect` is
+    /// the option `gateway indirect`.
+    pub fn vias(&self, indirect: bool) -> Vias {
+        let via =
+            |list: &[Rc<TableConfig>]| Via { tables: list.iter().map(|t| t.table.get()).collect(), indirect };
         Vias { ip4: via(&self.ip4), ip6: via(&self.ip6) }
     }
 }

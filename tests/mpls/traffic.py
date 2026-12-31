@@ -144,13 +144,14 @@ def send_flows(node, sources, targets):
 
 
 class Changes:
-    """Changes of label routes which the kernel tells everybody."""
+    """Changes of label routes, or of routes of another family, which the kernel tells everybody."""
 
-    def __init__(self, node):
-        with open(node.path("changes"), "w") as f:
-            node.popen("ip", "-f", "mpls", "monitor", "route", stdout=f)
+    def __init__(self, node, family="mpls"):
+        path = node.path("changes-" + family)
+        with open(path, "w") as f:
+            node.popen("ip", "-f", family, "monitor", "route", stdout=f)
         # The monitor has another position in the file.
-        self.file = open(node.path("changes"))
+        self.file = open(path)
         time.sleep(0.3)
 
     def read(self):
@@ -162,15 +163,16 @@ class Stream(threading.Thread):
     """Datagrams of some flows all the time, to see whether any of them gets lost."""
 
     def __init__(self, *flows):
-        """A flow is `(from, to, source, target, vrf)`, nodes and addresses."""
+        """A flow is `(from, to, source, target, vrf)`, nodes and addresses. Both ends may be in different VRFs."""
         super().__init__(daemon=True)
         self.is_running, self.sent, self.pairs, self.errors = True, 0, [], Counter()
         self.came = [set() for _ in flows]
         for a, b, source, target, vrf in flows:
             pair = []
-            for node, address in ((a, (source, 0)), (b, (target, PORT))):
+            vrfs = vrf if isinstance(vrf, tuple) else (vrf, vrf)
+            for node, address, vrf in ((a, (source, 0), vrfs[0]), (b, (target, PORT), vrfs[1])):
                 with inside(node):
-                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s = socket.socket(socket.AF_INET6 if ":" in source else socket.AF_INET, socket.SOCK_DGRAM)
                 bind_to_vrf(s, vrf)
                 s.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 22)
                 s.bind(address)

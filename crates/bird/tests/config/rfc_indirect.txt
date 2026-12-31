@@ -1,0 +1,80 @@
+Protocol indirect and the option 'gateway indirect'.
+== labels for egress routers
+mpls domain d { label range routers { start 5000; length 3000; }; }
+mpls table labels;
+ipv4 table lsp4; vpn4 table vpntab; ipv6 table t6;
+protocol device { }
+protocol kernel { mpls { table labels; export all; }; mpls setup on; }
+protocol indirect { mpls { table labels; label range routers; }; mtu 9000; }
+template bgp far { local 192.0.2.1 as 65000; multihop; }
+protocol bgp from far {
+  neighbor 192.0.2.3 as 65000;
+  ipv4 { igp table lsp4, master4; gateway indirect; import all; export none; };
+  ipv6 { table t6; extended next hop; igp table lsp4, master6; gateway indirect; };
+  vpn4 mpls { table vpntab; igp table lsp4; gateway indirect; };
+  mpls { table labels; };
+}
+protocol static { ipv4; igp table lsp4, master4; gateway indirect; route 198.51.100.0/24 recursive 192.0.2.9; }
+protocol static { ipv6; gateway recursive; }
+<< t.conf:5:55 Multiple mpls channels
+>>
+== the option without the protocol
+protocol bgp { local 192.0.2.1 as 65000; neighbor 192.0.2.3 as 65000; ipv4 { gateway indirect; import all; export none; }; }
+<< t.conf:1:86 syntax error, unexpected CF_SYM_UNDEFINED, expecting DIRECT or RECURSIVE
+>>
+== a second protocol for later
+mpls domain d; mpls table labels;
+protocol indirect one { mpls { table labels; }; }
+protocol indirect two { disabled; mpls { table labels; }; }
+template indirect t { mtu 1280; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== two protocols indirect
+mpls domain d; mpls table labels;
+protocol indirect one { mpls { table labels; }; }
+protocol indirect two { mpls { table labels; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:49 There is a protocol indirect already, one
+== protocol indirect without labels
+protocol indirect { mtu 1500; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:31 Protocol indirect needs the channel 'mpls { table <name>; }' for its labels
+== protocol indirect in a VRF
+mpls domain d; mpls table labels;
+protocol indirect { vrf "red"; mpls { table labels; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:56 Protocol indirect works for all VRFs, remove the option 'vrf'
+== protocol indirect with a channel of another type
+protocol indirect { ipv4; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:21 Unsupported channel type
+== protocol indirect with a wrong MTU
+mpls domain d; mpls table labels;
+protocol indirect { mpls { table labels; }; mtu 1000; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:49 MTU must be in range 1280-65520
+== gateway indirect in channels without gateways
+evpn table e; eth table f;
+protocol bgp { local 192.0.2.1 as 65000; neighbor 192.0.2.3 as 65000; evpn { table e; gateway indirect; }; }
+<< t.conf:2:95 syntax error, unexpected CF_SYM_UNDEFINED, expecting DIRECT or RECURSIVE
+>> t.conf:2:108 Indirect gateway mode limited to IP, VPN and labelled channels
+== gateway indirect and a sorted table
+ipv4 table s4 sorted;
+protocol bgp { local 192.0.2.1 as 65000; neighbor 192.0.2.3 as 65000; ipv4 { table s4; gateway indirect; }; }
+<< t.conf:2:96 syntax error, unexpected CF_SYM_UNDEFINED, expecting DIRECT or RECURSIVE
+>> t.conf:2:109 BGP in recursive mode prohibits sorted table
+== wrong gateway of static routes
+protocol static { ipv4; gateway direct; }
+<< t.conf:1:25 syntax error, unexpected GATEWAY
+>> t.conf:1:33 syntax error, unexpected DIRECT
+== gateway indirect of source-specific routes
+ipv6 sadr table s6;
+protocol static { ipv6 sadr { table s6; }; gateway indirect; }
+<< t.conf:2:44 syntax error, unexpected GATEWAY
+>> t.conf:2:62 Indirect gateway mode is not possible for source-specific routes
+== names of the user as before
+define indirect = 5; define mtu = 6;
+ipv4 table gateway;
+protocol static { ipv4 { table gateway; preference indirect; }; route 10.0.0.0/8 via 10.0.0.1 weight mtu; }
+<< t.conf:1:36: Symbol 'mtu' overrides existing keyword
+<< t.conf:2:12: Symbol 'gateway' overrides existing keyword

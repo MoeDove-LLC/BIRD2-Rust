@@ -9,6 +9,7 @@
 mod attrs;
 mod convert;
 mod device;
+mod indirect;
 mod kernel;
 mod learn;
 mod mpls;

@@ -103,8 +103,9 @@ def test_names(sources):
 def has_test(name, sources, names):
     """Is there a scenario `file.name`, or one of these names?"""
     module, dot, function = name.rpartition(".")
-    scenarios = sources.get(f"tests/interop/scenarios/{module}.py") if dot else None
-    if scenarios is not None:
+    places = ("tests/interop/scenarios", "tests/mpls/cases")
+    scenarios = "\n".join(sources.get(f"{place}/{module}.py", "") for place in places) if dot else ""
+    if scenarios.strip():
         return re.search(rf"^def test_{re.escape(function)}\b", scenarios, re.M)
     return name in names
 

@@ -126,9 +126,22 @@ routes which wait for their next hop, as BMP reports what was received.
 The way to a recursive next hop is a `HostEntry`, which belongs to the table where it is looked for
 and knows the table whose routes depend on it. When it is looked for in several tables, there is
 an entry in each of them, linked in this order, and `HostEntry::resolved` is the first one with a
-way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to another and leave out routes which lead to their
-own next hop. Next hops which no protocol watches, such as those set by filters, are marked
-(`WATCHED`), and the table examines them after changes of their interfaces (`table::watched`).
+way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to
+another and leave out routes which lead to their own next hop.
+
+After a change, a walk through the dependent table tells routes about it. It passes over those whose
+entries have not changed since the walk before (`Core::rt_note_way` numbers the changes). Attributes made from
+an entry therefore have to get to the table at once, or later by `rte_updated_attrs`.
+
+For `gateway indirect` (`core::egress`), one more entry in front of these stands for the label of the
+address. Its way is always the interface `lo` with this label, so nothing changes in routes when
+the path moves, except for the metric. The label route is an ordinary recursive route in the MPLS table,
+imported by the channel of protocol `indirect`. It is announced before routes which use it, and a
+label is given up only when no table is waiting for an update of its next hops, as a route can have
+the label from another recursive one.
+
+Next hops which no protocol watches, such as those set by filters, are marked (`WATCHED`), and the
+table examines them after changes of their interfaces (`table::watched`).
 
 A network with its best route takes one line of the processor cache (`Net`). A few other
 routes are linked, many of them are in an array (`table::Routes`). A test of sizes watches it:
@@ -214,6 +227,8 @@ notifications.
   to know their results calls `Core::krt_flush` before.
 - We do not hear about our own changes, as a filter of the socket drops notifications about
   them. Those about routes go only to the protocol of their table.
+- Routes with labels of egress routers refer to next hop objects (`core::krt::objects`). An object must not be
+  removed before its last route, and nobody counts routes, so it is removed when scans of all tables have not seen it.
 - Several notifications are received by one call. When one of them has consequences, the
   others wait until these are handled.
 - What the kernel can do with labels depends on its module and its settings. Protocol `kernel` finds that out before

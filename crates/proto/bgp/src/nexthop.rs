@@ -186,7 +186,7 @@ impl BgpProto {
         set_data(&mut a.eattrs, BA_NEXT_HOP, 0, c.received_next_hop.attr(nh));
         match c.conf.gw_mode {
             GwMode::Direct => self.import_direct(core, c, nh, a).map(|()| None),
-            GwMode::Recursive => self.import_recursive(core, c, nh).map(Some),
+            GwMode::Recursive | GwMode::Indirect => self.import_recursive(core, c, nh).map(Some),
         }
     }
 

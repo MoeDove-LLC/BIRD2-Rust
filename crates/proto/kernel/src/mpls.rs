@@ -27,6 +27,8 @@ pub(crate) struct Labels {
     pid: ProtoId,
     /// Option `mpls setup`
     has_setup: bool,
+    /// The first scan is over, and from now on label routes are installed when they change.
+    is_ready: bool,
     kernel: MplsKernel,
     /// Present limit of labels
     limit: u32,
@@ -74,6 +76,7 @@ impl Labels {
         Labels {
             pid,
             has_setup,
+            is_ready: false,
             kernel: MplsKernel::default(),
             limit: 0,
             extras: Extras::Untried,
@@ -94,6 +97,11 @@ impl Labels {
     pub fn has_setup(&self) -> bool {
         self.has_setup
     }
+    pub fn set_ready(&mut self, core: &mut Core) {
+        if !std::mem::replace(&mut self.is_ready, true) {
+            self.look(core);
+        }
+    }
     pub fn configure(&mut self, core: &mut Core, has_setup: bool) {
         self.has_setup = has_setup;
         self.check(core);
@@ -110,6 +118,8 @@ impl Labels {
             limit: if is_raised { MAX_LABEL_LIMIT } else { self.limit },
             weights: has_extras,
             mtu: has_extras,
+            loopback: mpls::get(&mpls::input(LOOPBACK)).is_some_and(|v| v != 0),
+            is_ready: self.is_ready,
         };
         core.mpls_kernel_changed(self.pid, self.kernel);
     }
@@ -146,6 +156,7 @@ impl Labels {
             self.warn(core, &problem);
             self.problems.insert(problem);
         }
+        self.look(core);
     }
     /// Can the kernel have a route for the label? The limit is raised if possible.
     pub fn has_room(&mut self, core: &mut Core, n: &NetAddr) -> bool {

@@ -1,7 +1,8 @@
 # Label switched paths
 
-The branch `bird5` has protocols which BIRD 2.20 does not have. This document is for users of LDP. The design,
-and what is planned besides it, is in [LABELS.md](LABELS.md).
+The branch `bird5` has protocols which BIRD 2.20 does not have. This document is for users of LDP, and of
+[`gateway indirect`](#many-routes-over-one-path-gateway-indirect), which makes the convergence of many routes quick. The
+design, and what is planned besides it, is in [LABELS.md](LABELS.md).
 
 ## What LDP does
 
@@ -337,3 +338,136 @@ and look at the settings of the kernel above: `net.mpls.conf.IFACE.input` is for
 
 **`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
 them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.
+
+## Many routes over one path: `gateway indirect`
+
+A router with half a million routes of BGP has just a few next hops for them: the other routers at the edge of the
+network. When the path to one of these moves, each of its routes has to be changed in the kernel, one after another, and packets
+go the old way meanwhile. With `gateway indirect` they get a label of the other router instead, and only one route for this
+label knows the path:
+
+    198.51.100.0/24  labels 1007      dev lo                route of BGP
+    203.0.113.0/24   labels 1007/300  dev lo                route of a VPN with its label 300
+    1007 -> 16009    via 10.0.1.2     dev eth1              route of the label
+
+The kernel sends a packet with the label through `lo` to itself, where it finds the route of the label. The other routers
+notice nothing of that: the label never leaves this router.
+
+| 500000 routes over 100 routers, the path to one of them moves (5000 routes) | Changes in the kernel | Until the last one | CPU of the daemon |
+|---|---|---|---|
+| BIRD 2.20.1 | 5000 | 2100 ms | 890 ms |
+| `gateway recursive` | 5000 | 1450 ms | 90 ms |
+| `gateway indirect` | 1 | 0.3 ms | below 10 ms |
+
+This was measured by `tests/perf/indirect.py` in a test kernel, which runs as a program and is much slower than a real one, on a
+computer which did other work, too. The usual kernel of the same computer (Linux 6.18) has no MPLS, so only the first two could be
+measured there, with plain routes:
+
+| 500000 routes, usual kernel | 5000 of them move | 62500 of them move |
+|---|---|---|
+| BIRD 2.20.1 | 125 ms | 550 ms |
+| `gateway recursive` | 50 ms | 210 ms |
+
+When the new path has another metric, the daemon tells that to its 5000 routes afterwards, which takes 70 ms of CPU in the test
+kernel and changes nothing in the routes there. The daemon needs the same memory, 257 instead of 256 octets for each route.
+
+### When to use it
+
+- **Many routes over few routers, and paths which move.** It works over LDP and all other tables of paths, and over plain routes
+  of OSPF as well, for IPv4, IPv6 and VPNs, and for transit of labelled BGP.
+- **VPNs with a label for each network.** Linux needs the longer for such a route the more there are, as it finds all of
+  them in one list: 50000 took 41 s in the test kernel. With `gateway indirect` it was 9 s, and 119 s for 500000.
+- **IPv6 over an IPv4 network with labels** (6PE, `extended next hop`). Linux refuses IPv6 routes with labels and an IPv4 next
+  hop, but not such a route for a label.
+- It does not help when the other router itself dies. Then all of its routes move to other next hops, one by one.
+- With a few thousand routes for each router, the usual way is quick enough, as the second table shows. **It is off by default, as
+  every packet pays for it**, see below.
+- It has not been tried with much traffic on real network cards. Do that before you rely on it. `tests/perf/indirect.py --here`
+  repeats the measurements with the kernel of your computer, and with `--packets 1000000` those of the second pass.
+
+### Example
+
+```bird
+ipv4 table lsp4;                                # paths of ldp
+
+protocol kernel { ipv4 { export all; }; }
+protocol kernel { mpls { table labels; export all; }; mpls setup on; }
+
+protocol indirect {
+        mpls { table labels; };                 # one label for each egress router
+        mtu 1500;                               # the smallest MTU of links to other routers
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; gateway indirect; import all; export none; };
+        vpn4 mpls { table vpntab; igp table lsp4; gateway indirect; import all; export none; };
+        mpls { table labels; };
+}
+```
+
+- The option belongs to channels of BGP and to protocol `static`, whose `recursive` routes use it then.
+- The protocol `kernel` for labels has to export the routes of protocol `indirect`, and labels have to be accepted from `lo`:
+  `mpls setup on;` cares for that, otherwise the log has the command. The module `mpls_iptunnel` is needed, too.
+- A next hop gets one label for each list of tables where it is looked for. The labels come from the range `dynamic`, or that of the
+  option `label range` of the channel.
+- Changes between `recursive` and `indirect` lose no packets. BGP asks its neighbor for all routes again.
+- The option `persist` belongs to all protocols `kernel` or to none: routes which stay need the routes of their labels.
+
+**Without labels, the option is the same as `gateway recursive`:** when there is no protocol `indirect`, when the kernel cannot do what
+is needed, when no label is free, or when the kernel has refused the route of a label for 10 to 20 s. The log says why, once, and `show
+protocols` shows it. Labels are used as soon as that is possible.
+
+### What it costs
+
+| | |
+|---|---|
+| Each packet goes through the kernel twice | In the test kernels, the second pass took 0.2 to 0.5 us, about as long as to hand a packet over to the next link (0.4 us). From the sender to the receiver, that was 12 to 28 % more for each packet, and it is more for the router alone. Nobody has measured it on a real computer yet. `lo` has a queue of its own for each processor (`net.core.netdev_max_backlog`), which can overflow |
+| Large transfers | The kernel joins packets of a TCP connection when they come and hands them over as one, which saves most of its work. It has to divide them before `lo`, as this cannot be done with labels there, and each of them goes through the kernel alone from then on. In the test kernels, one connection over virtual links had 220 to 590 MB/s instead of 450 to 1690 MB/s with a label for the next router, and 170 to 550 instead of 300 to 930 MB/s without one |
+| TTL | Packets lose one more step of TTL in this router. `traceroute` shows it once, and a line without an answer after it |
+| MTU | The label needs 4 octets of the option `mtu`, so packets of customers can have 1496 of 1500 octets, or 1492 with the label of a VPN. The router says so to their senders, as with any other narrow link. A path with more labels than one needs 4 octets more for each of them, and the option has to be lower by that. It must not be larger than the links allow: packets which do not fit are dropped **silently** behind `lo`. The log warns when a link of a path is too narrow |
+| Strict `rp_filter` | Packets which come back as plain IP are dropped, as their way out leads to `lo`. Set `net.ipv4.conf.*.rp_filter` to 0 or 2 on interfaces to other routers |
+| Firewall, NAT | The output interface of packets is `lo` for the rules of nftables and iptables, and rules for `eth1` do not match. The second pass has no such rules at all |
+| Filters | Such routes have no gateway: `gw` is `::` and `ifname` is `lo`. `bgp_next_hop` is as before |
+| Labels | `net.mpls.conf.lo.input=1`: programs of this computer which may send any packets can use all labels. Neighbors decide how many next hops their routes have, and each of these needs a label. When it is not sure that these are few, a `label range` for this protocol alone leaves the others to LDP and VPNs |
+| Memory | One next hop object for each stack of labels. When each network of a VPN has a label of its own, that is one for each route: 360 octets more in the kernel and 50 in the daemon. `label policy vrf` or `aggregate` on the other router avoids that |
+
+`krt_mtu` in the export filter of protocol `kernel` is stronger than the option `mtu`. Another value of the option gets to routes in the kernel
+with the next scan.
+
+### What the kernel has
+
+```
+bird> show indirect
+indirect1: 2 routers
+Router                     Label     Metric    Routes  Looked for in
+192.0.2.9                   1007         20    412306  lsp4, master4
+        via 10.0.1.2 on eth1 mpls 16009
+192.0.2.8                    ---        ---        17  lsp4
+        unreachable
+```
+
+`Routes` counts those of all tables which have this next hop themselves; copies in a VRF are not counted. `show mpls labels 1007`
+and `show mpls path 192.0.2.9` show the same from the other side. In the kernel, look at `ip route`, `ip -f mpls route` and `ip nexthop`:
+
+    198.51.100.0/24 nhid 1107296256  encap mpls  1007 dev lo proto bird metric 32 mtu 1500
+    1007 as to 16009 via inet 10.0.1.2 dev eth1 proto bird
+    id 1107296256  encap mpls  1007 dev lo scope host proto bird
+
+The objects have numbers from 1107296256. BIRD removes those which no route uses after its next scans of the kernel tables (`scan time`),
+and all of them when it ends. Never remove one by hand: the kernel removes all routes with it.
+
+### Problems
+
+| `show protocols` or log | What to do |
+|---|---|
+| `Kernel has no MPLS` | See the messages of protocol `kernel` in the log |
+| `No protocol kernel has the channel mpls` | Nobody would install the routes of labels |
+| `No protocol kernel has the table ... for labels` | The channels `mpls` of protocol `indirect` and of protocol `kernel` need the same table |
+| `Kernel drops packets with labels from lo` | `mpls setup on;`, or set `net.mpls.conf.lo.input` to 1 |
+| `Kernel refuses next hop objects with labels` | `modprobe mpls_iptunnel` |
+| `Route of label ... is not in the kernel` | Another program has this label, or the export filter of protocol `kernel` refuses the route. `show mpls labels` and `show route table labels` show it |
+| `No label is free` | A longer `label range` in the MPLS domain |
+| `Packets of ... octets do not fit into ...` | A lower `mtu` in protocol `indirect`, or a larger one of the interface |
+
+Large transfers stop while `ping` works: the option `mtu` is too large for some link behind the next router, which BIRD cannot see.
