@@ -11,6 +11,7 @@ use crate::options::ConnId;
 use crate::packet::LDP_PORT;
 use crate::proto::{Ldp, Peer};
 use crate::routes::is_in_vrf;
+use crate::session::Cause;
 use crate::show::no_route;
 use crate::trace;
 use bird_core::conf::TcpAuth;
@@ -60,7 +61,24 @@ pub(crate) struct Connection {
     router: Option<u32>,
     /// We wait for the other side to accept it.
     is_opening: bool,
+    /// The TTL of segments was checked from the beginning.
+    by_ttl: bool,
+    test: Test,
 }
+
+/// Does the neighbor answer to another connection? See [`Ldp::check_connections`].
+#[derive(Default)]
+enum Test {
+    #[default]
+    None,
+    Open(SockId),
+    /// It did at that time.
+    Passed(Btime),
+}
+/// TCP has to repeat our data so often before we ask that, which takes 3 s. Before, just some packets may be lost.
+const REPETITIONS: u8 = 4;
+/// Time for an answer to what TCP has repeated after that.
+const ANSWER_TIME: Btime = Btime::secs(1);
 
 /// Listening sockets of all instances.
 #[derive(Default)]
@@ -178,7 +196,11 @@ impl Ldp {
     pub(crate) fn close_sockets(&mut self, core: &mut Core) {
         let links = self.links.values_mut().filter_map(|l| l.sk.take());
         links.chain(self.targeted.take()).for_each(|sk| core.sk_close(sk));
-        self.conns.drain().for_each(|(_, c)| core.sk_close(c.sk));
+        for conn in self.conns.keys().copied().collect::<Vec<_>>() {
+            if let Some(c) = self.forget_connection(core, conn) {
+                core.sk_close(c.sk);
+            }
+        }
         self.keys.clear();
         if std::mem::take(&mut self.is_listening) {
             close_listener(core, self.transport);
@@ -452,22 +474,33 @@ impl Ldp {
         if !self.has_way(core, to) {
             return self.lost(core, conn, no_route(to));
         }
-        let mut par = control_socket(SkType::TcpActive, self.transport);
-        (par.daddr, par.dport) = (to, LDP_PORT);
-        (par.rbsize, par.fast_rx) = (BUFFER, true);
-        par.min_ttl = by_ttl.then_some(MIN_TTL);
-        par.hooks = self.conn_hooks(conn);
-        let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
-        let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));
-        keys::for_connecting(self.conf().auth(router, to), attempt).apply(&mut par);
         trace!(core, self.id, D_EVENTS, "Connecting to {to}");
-        match core.sk_open(Owner::Proto(self.id), par) {
+        match self.open_connection(core, router, to, by_ttl, self.conn_hooks(conn)) {
             Ok(sk) => {
-                let c = Connection { sk, remote: to, router: Some(router), is_opening: true };
+                let router = Some(router);
+                let c = Connection { sk, remote: to, router, is_opening: true, by_ttl, test: Test::None };
                 self.conns.insert(conn, c);
             }
             Err(e) => self.lost(core, conn, e.to_string()),
         }
+    }
+    fn open_connection(
+        &mut self,
+        core: &mut Core,
+        router: u32,
+        to: IpAddr,
+        by_ttl: bool,
+        hooks: SockHooks,
+    ) -> SkResult<SockId> {
+        let mut par = control_socket(SkType::TcpActive, self.transport);
+        (par.daddr, par.dport) = (to, LDP_PORT);
+        (par.rbsize, par.fast_rx) = (BUFFER, true);
+        par.min_ttl = by_ttl.then_some(MIN_TTL);
+        par.hooks = hooks;
+        let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
+        let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));
+        keys::for_connecting(self.conf().auth(router, to), attempt).apply(&mut par);
+        core.sk_open(Owner::Proto(self.id), par)
     }
     /// `None` when the connection has to be closed.
     fn accept(&mut self, core: &mut Core, sk: SockId, remote: IpAddr) -> Option<()> {
@@ -494,7 +527,8 @@ impl Ldp {
         if let Some(s) = core.socks.get_mut(sk) {
             s.par.fast_rx = true;
         }
-        self.conns.insert(conn, Connection { sk, remote, router: None, is_opening: false });
+        let c = Connection { sk, remote, router: None, is_opening: false, by_ttl: false, test: Test::None };
+        self.conns.insert(conn, c);
         self.wake(core);
         Some(())
     }
@@ -551,9 +585,61 @@ impl Ldp {
         }
     }
 
+    /// A neighbor which was restarted, but could not tell us, does not know our connection. Its system says so in vain,
+    /// because of TTL security, and the KeepAlive timer needs minutes. So another connection is tried when nothing answers
+    /// to our data. When there is an answer to it, but still none to what TCP repeats after that, the session has ended.
+    ///
+    /// Otherwise the way is broken in one direction, and the session waits for the IGP, as the labels may be in use on
+    /// other links. Where the neighbor connects, nothing is needed: it does so after a restart.
+    pub(crate) fn check_connections(&mut self, core: &mut Core) {
+        let now = core.now();
+        for conn in self.conns.keys().copied().collect::<Vec<_>>() {
+            let opened_by_us = |c: &&Connection| c.router.is_some() && !c.is_opening;
+            let Some(c) = self.conns.get(&conn).filter(opened_by_us) else { continue };
+            let unanswered = core.sk_unanswered(c.sk).ok().filter(|u| u.repetitions >= REPETITIONS);
+            match (unanswered, &c.test) {
+                (Some(u), Test::Passed(t)) => {
+                    if now - u.age > *t && u.age >= ANSWER_TIME {
+                        self.speaker.stop_because(now, conn, Cause::Silent);
+                    }
+                }
+                (Some(_), _) => self.begin_test(core, conn),
+                (None, _) => self.set_test(core, conn, Test::None),
+            }
+        }
+    }
+    fn begin_test(&mut self, core: &mut Core, conn: ConnId) {
+        let Some((router, remote, by_ttl)) =
+            self.conns.get(&conn).and_then(|c| Some((c.router?, c.remote, c.by_ttl)))
+        else {
+            return;
+        };
+        trace!(core, self.id, D_EVENTS, "No answer from {remote}, trying another connection");
+        let id = self.id;
+        let hooks = SockHooks {
+            tx: proto_tx(id, move |p: &mut Ldp, core, _| p.set_test(core, conn, Test::Passed(core.now()))),
+            err: proto_err(id, move |p: &mut Ldp, core, _, _| p.set_test(core, conn, Test::None)),
+            ..SockHooks::default()
+        };
+        let opened =
+            self.has_way(core, remote).then(|| self.open_connection(core, router, remote, by_ttl, hooks));
+        let test = opened.and_then(Result::ok).map_or(Test::None, Test::Open);
+        self.set_test(core, conn, test);
+    }
+    fn set_test(&mut self, core: &mut Core, conn: ConnId, test: Test) {
+        let old = self.conns.get_mut(&conn).map(|c| std::mem::replace(&mut c.test, test));
+        if let Some(Test::Open(sk)) = old {
+            core.sk_close(sk);
+        }
+    }
+    fn forget_connection(&mut self, core: &mut Core, conn: ConnId) -> Option<Connection> {
+        self.set_test(core, conn, Test::None);
+        self.conns.remove(&conn)
+    }
+
     /// The connection is gone, or there was none.
     pub(crate) fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
-        if let Some(c) = self.conns.remove(&conn) {
+        if let Some(c) = self.forget_connection(core, conn) {
             core.sk_close(c.sk);
         }
         let router = self.speaker.router_of(conn);
@@ -565,7 +651,7 @@ impl Ldp {
     }
     /// Close a connection after the last words.
     pub(crate) fn close(&mut self, core: &mut Core, conn: ConnId, last: &[u8]) {
-        let Some(c) = self.conns.remove(&conn) else { return };
+        let Some(c) = self.forget_connection(core, conn) else { return };
         self.writers.retain(|w| *w != conn);
         if last.is_empty() {
             return core.sk_close(c.sk);

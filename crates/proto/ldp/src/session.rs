@@ -45,6 +45,8 @@ pub enum Cause {
     Lost,
     /// Nobody has answered to our attempt to connect.
     NoAnswer,
+    /// The neighbor is there, but does not answer to what we send over the connection.
+    Silent,
     /// The neighbor has a new connection, so it does not know this one any more.
     Replaced,
 }
@@ -57,6 +59,7 @@ impl fmt::Display for Cause {
             Cause::NoLink => f.write_str("its interface is down or not used any more"),
             Cause::Lost => f.write_str("connection lost"),
             Cause::NoAnswer => f.write_str("no answer from TCP port 646"),
+            Cause::Silent => f.write_str("no answer to what we have sent"),
             Cause::Replaced => f.write_str("replaced by a new connection"),
         }
     }

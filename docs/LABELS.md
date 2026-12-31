@@ -309,8 +309,11 @@ has after a restart, begin a new attempt at once. The passive side sends a Hello
 its address or carrier, its adjacencies remain for 15 s: the end of the session could not be told to the neighbor, and when that
 one connects, it would do nothing for minutes. Only the active side ends sessions when the carrier is lost, as its neighbor
 may have done the same (ldpd does) and waits for a connection. A neighbor which was restarted without being able to tell us
-does not know our session: after a new route to it, and with a new number of its configuration, it gets a KeepAlive, and when TCP has
-repeated something six times without an answer, which takes 13 s, the session ends.
+does not know our session: after a new route to it, and with a new number of its configuration, it gets a KeepAlive. When TCP has
+to repeat something four times, we try another connection. If the neighbor answers to that one, but still not to the old one, the
+session ends, 5 to 20 s after the first attempt. Otherwise the way is broken in one direction, and the session waits for the IGP:
+the labels may be in use on other links. A neighbor which connects itself needs nothing of this, as its new session replaces the old
+one.
 
 **Last words:** often, the failure which ends a session also takes the route to the neighbor, which would keep the session then
 and refuse another one. So the connection stays open in its direction for up to a minute, until it has heard the end, and

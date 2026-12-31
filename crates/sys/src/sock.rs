@@ -6,7 +6,7 @@ use crate::proc::max_files;
 use crate::random::random_upto;
 use crate::tcp_auth::{add_ao_key, set_md5, AoKeySpec};
 use crate::{check, errno, errno_of};
-use bird_lib::{Ip4, Ip6, IpAddr};
+use bird_lib::{Btime, Ip4, Ip6, IpAddr};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ops::RangeInclusive;
@@ -943,19 +943,27 @@ pub fn set_min_ttl(fd: BorrowedFd<'_>, af: Af, ttl: u8) -> SkResult {
     set_int(fd, level, opt, ttl as _, what).map_err(|e| unsupported(e, missing))
 }
 
-/// How often TCP has repeated the oldest data since the last answer of the other side. A neighbor which does not read
-/// still answers.
-pub fn repetitions(fd: BorrowedFd<'_>) -> SkResult<u8> {
+/// Data on a TCP connection which the other side has not acknowledged. One which does not read still does so.
+#[derive(Clone, Copy, Debug)]
+pub struct Unanswered {
+    /// How often TCP has repeated them, zero when there are none
+    pub repetitions: u8,
+    /// Time since it has sent something the last time
+    pub age: Btime,
+}
+pub fn unanswered(fd: BorrowedFd<'_>) -> SkResult<Unanswered> {
     let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
     let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
     // SAFETY: the buffer is a live structure of the given length, for which any value is valid.
-    unsafe {
+    let info = unsafe {
         let p = info.as_mut_ptr().cast();
         if libc::getsockopt(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, p, &mut len) < 0 {
             return Err(SkError::last("TCP_INFO"));
         }
-        Ok(info.assume_init().tcpi_retransmits)
-    }
+        info.assume_init()
+    };
+    let age = Btime::millis(info.tcpi_last_data_sent.into());
+    Ok(Unanswered { repetitions: info.tcpi_retransmits, age })
 }
 
 /// End a stream in our direction, after everything which was written. The other side may still send.

@@ -326,7 +326,7 @@ for it, a router ID or a transport address which is ours, or a targeted Hello wh
 | `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address. With TTL security, there is no answer instead |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
 | `its interface is down or not used any more` | Ours |
-| `no answer to what we have sent` | The neighbor was restarted without telling us, or packets to it are lost |
+| `no answer to what we have sent` | The neighbor does not know the session any more, as it was restarted without telling us |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |

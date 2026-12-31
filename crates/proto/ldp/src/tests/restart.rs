@@ -41,7 +41,7 @@ impl Lab {
 /// What ends a session decides about the labels.
 #[test]
 fn which_ends_are_restarts() {
-    for i in 0..6 {
+    for i in 0..7 {
         let (mut lab, conn) = Lab::with_labels(100);
         let changes = lab.outside.changes;
         match i {
@@ -49,14 +49,16 @@ fn which_ends_are_restarts() {
             // No KeepAlives, and no Hellos
             1 => lab.pass_with_hellos(181, &[1]),
             2 => lab.pass(secs(16)),
+            // It does not answer to TCP.
+            3 => lab.speaker.stop_because(lab.now, conn, Cause::Silent),
             // It says why it ends, it sends rubbish, and we do not want it any more
-            3 => assert!(lab.send(conn, 1, notification(Status::SHUTDOWN)) > 0),
-            4 => assert_eq!(lab.speaker.receive(lab.now, conn, &[0, 9]), 2),
+            4 => assert!(lab.send(conn, 1, notification(Status::SHUTDOWN)) > 0),
+            5 => assert_eq!(lab.speaker.receive(lab.now, conn, &[0, 9]), 2),
             _ => lab.speaker.set_interface(lab.now, 1, None),
         }
         lab.settle();
         assert_ne!(lab.state(1), Some(State::Operational), "{i}");
-        let stays = i < 3;
+        let stays = i < 4;
         assert_eq!(lab.paths(), if stays { 3 } else { 0 }, "{i}");
         assert!(!stays || lab.outside.changes == changes, "entries were not touched");
     }

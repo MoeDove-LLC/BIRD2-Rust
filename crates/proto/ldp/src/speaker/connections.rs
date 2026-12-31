@@ -581,7 +581,7 @@ impl Speaker {
         self.stop_because(now, id, cause);
     }
     /// The neighbor gets the status of a cause, or that of a usual end.
-    fn stop_because(&mut self, now: Btime, id: ConnId, cause: Cause) {
+    pub fn stop_because(&mut self, now: Btime, id: ConnId, cause: Cause) {
         if let Some(c) = self.conns.get_mut(&id) {
             let status = if let Cause::Sent(status) = cause { status } else { Status::SHUTDOWN };
             c.session.end(status.into(), None);
@@ -644,7 +644,7 @@ impl Speaker {
             }
             // Nobody closes a connection during the initialization for no reason.
             Cause::Lost => c.session.state() != State::Connecting && !was_up && !is_early_close,
-            Cause::Stopped | Cause::NoLink | Cause::NoAnswer | Cause::Replaced => false,
+            Cause::Stopped | Cause::NoLink | Cause::NoAnswer | Cause::Silent | Cause::Replaced => false,
         };
         let patience = neighbor.patience();
         let is_unanswered =
@@ -653,7 +653,8 @@ impl Speaker {
         neighbor.is_hurried = false;
         let is_early = cause == Cause::NoAnswer && !was_up && neighbor.unanswered < SILENCE;
         // Its next instance has said Hello before we heard about the end of this one.
-        let is_back = was_up && neighbor.is_renumbered && matches!(cause, Cause::Received(_) | Cause::Lost);
+        let is_end = matches!(cause, Cause::Received(_) | Cause::Lost | Cause::Silent);
+        let is_back = was_up && neighbor.is_renumbered && is_end;
         let delay = if is_refusal {
             neighbor.refusals += 1;
             let factor = 1 << (neighbor.refusals - 1).min(8);
@@ -684,7 +685,7 @@ impl Speaker {
     /// restart, and when this looks like one (RFC 3478 3.3).
     fn session_down(&mut self, now: Btime, n: u32, cause: Cause) {
         let is_failure = match cause {
-            Cause::Lost | Cause::Replaced => true,
+            Cause::Lost | Cause::Silent | Cause::Replaced => true,
             Cause::Sent(s) => s == Status::KEEPALIVE_EXPIRED || s == Status::HOLD_EXPIRED,
             Cause::Received(_) | Cause::Stopped | Cause::NoLink | Cause::NoAnswer => false,
         };

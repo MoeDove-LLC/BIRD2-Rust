@@ -447,10 +447,51 @@ def test_no_route_for_a_while(lab, a, b):
     check(" Up " in n.show("show ldp neighbors"), "we have noticed the end")
     s.reconfigure(config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
     n.reconfigure(routes("10.0.0.2"))
-    time.sleep(5)
-    check(n.log().count("is up") == 1, "the neighbor had no time to find the way back")
     lab.wait(lambda: n.log().count("is up") == 2 and is_up(), 20, "a new session")
     check("no answer to what we have sent" in n.log(), n.log()[-1000:])
+
+
+def test_silent_link(lab, a, b):
+    """One of two links to a neighbor fails, but keeps its carrier, and the IGP needs 40 s to notice that. The session, whose
+    packets go there in one direction, waits for the IGP, as the labels of the neighbor are in use on the other link."""
+    n, s = nodes(lab, THEIRS[1])
+    sw = lab.node("sw")
+    sw.ip("link", "add", "br0", "type", "bridge", "mcast_snooping", "0")
+    sw.ip("link", "set", "br0", "up")
+    for x, name, port, address in ((n, "to-s2", "p1", "10.0.1.1/24"), (s, "to-n2", "p2", "10.0.1.2/24")):
+        lab.link(x, sw, names=(name, port))
+        x.ip("addr", "add", address, "dev", name)
+        sw.ip("link", "set", port, "master", "br0")
+    text = lambda link, *nets: config(THEIRS[1], gateway=f"10.0.{link}.2", routes=" ".join(f"route {x}/32 via 10.0.0.2;" for x in ("198.51.100.7", *nets)))
+    way_back = lambda link: s.ip("route", "replace", f"{OURS}/32", "via", f"10.0.{link}.1", "src", THEIRS[1])
+    n.start(a, text(1))
+    sp = ldp.Speaker(THEIRS[1], s, ["to-n", "to-n2"], addresses=["10.0.0.2", "10.0.1.2"], hold=3, pause=0.2, retry=0.2)
+    session = sp.session(OURS)
+    check(not session.is_active, "the neighbor has connected")
+    session.send(ldp.mapping("198.51.100.7/32", 700))
+    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
+    lab.wait(has_path, 5, "a path")
+    lab.wait(lambda: len(sp.adjacencies) == 2, 5, "Hellos on both links")
+
+    for net, ours, theirs in (("198.51.100.8", 1, 0), ("198.51.100.9", 0, 1)):
+        n.reconfigure(text(ours))
+        way_back(theirs)
+        sw.ip("link", "set", "p1", "down")
+        time.sleep(0.5)
+        n.reconfigure(text(ours, net))
+        for _ in range(20):
+            time.sleep(1)
+            check(has_path() and session.state == ldp.OPERATIONAL, f"the session has ended: {n.log()[-500:]}")
+        # The IGP uses the other link. TCP notices that when it repeats what it has sent the next time.
+        n.reconfigure(text(0, net))
+        way_back(0)
+        sp.wait(lambda: f"{net}/32" in session.labels, "the new label", 30)
+        session.send(ldp.keepalive())
+        sw.ip("link", "set", "p1", "up")
+        lab.wait(lambda: len(sp.adjacencies) == 2, 5, "Hellos on both links")
+        time.sleep(1)
+    check(n.log().count("is up") == 1, f"another session: {n.log()[-500:]}")
+    end(n, sp)
 
 
 def test_end_without_a_route(lab, a, b):

@@ -12,7 +12,7 @@ use crate::iface::Iface;
 use crate::proto::{Proto, ProtoId};
 use crate::Core;
 use bird_lib::{Btime, IpAddr, NetAddr};
-use bird_sys::sock::{self as sys, Endpoint, IfRef, SockKind, SockSpec};
+use bird_sys::sock::{self as sys, Endpoint, IfRef, SockKind, SockSpec, Unanswered};
 use bird_sys::tcp_auth::{self, AoKeyIds, AoKeySpec};
 use bird_sys::{errno_of, is_temporary};
 use std::fmt::Write;
@@ -658,9 +658,9 @@ impl Core {
         let s = self.sk_get(id)?;
         sys::set_min_ttl(s.borrow_fd(), s.af, ttl)
     }
-    /// How often TCP has repeated our data without an answer.
-    pub fn sk_repetitions(&self, id: SockId) -> SkResult<u8> {
-        sys::repetitions(self.sk_get(id)?.borrow_fd())
+    /// What TCP knows about data of ours which the other side has not acknowledged.
+    pub fn sk_unanswered(&self, id: SockId) -> SkResult<Unanswered> {
+        sys::unanswered(self.sk_get(id)?.borrow_fd())
     }
     /// End a stream in our direction. Everything has to be sent before, see [`Core::sk_tx_buffer_empty`].
     pub fn sk_shutdown(&self, id: SockId) -> SkResult {
