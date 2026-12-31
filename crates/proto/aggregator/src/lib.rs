@@ -14,6 +14,7 @@
 
 mod config;
 mod group;
+mod input;
 mod networks;
 mod store;
 
@@ -142,27 +143,6 @@ fn is_atomic(new: &Rta, routes: &Routes) -> bool {
     let lacks_asn = |a| asns(a).any(|n| path.binary_search(&n).is_err());
     let lacks_community = |a| communities(a).any(|c| list.binary_search(&c).is_err());
     routes.iter().map(|r| &*r.attrs).any(|a| is_marked(a) || lacks_asn(a) || lacks_community(a))
-}
-
-/// NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE
-const RESTRICTIONS: [u32; 4] = [0xffff_ff01, 0xffff_ff02, 0xffff_ff03, 0xffff_0006];
-
-/// A community which forbids to announce the route holds for the merged one when a component received
-/// by BGP has it, too (RFC 1997). Otherwise the filter has added it for the neighbor. BGP knows
-/// which of both it is by the mark of the attributes, see [`Rta::is_from_bgp_neighbor`].
-fn mark_communities(new: &mut Rte, routes: &Routes) {
-    let Some(list) = new.attrs.eattrs.get_data(EA_BGP_COMMUNITY) else { return };
-    let present: Vec<u32> = RESTRICTIONS.into_iter().filter(|c| sets::contains(list, *c)).collect();
-    if present.is_empty() {
-        return;
-    }
-    let is_restricted = |a: &Rta| {
-        let list = a.eattrs.get_data(EA_BGP_COMMUNITY).filter(|_| a.is_from_bgp_neighbor());
-        list.is_some_and(|l| present.iter().any(|c| sets::contains(l, *c)))
-    };
-    let is_own = !routes.iter().any(|r| is_restricted(&r.attrs));
-    let attrs = new.attrs_mut().eattrs.iter_mut();
-    attrs.filter(|a| matches!(a.id, EA_BGP_ORIGIN | EA_BGP_COMMUNITY)).for_each(|a| a.originated = is_own);
 }
 
 /// Attributes of an aggregate which follow from those of its components, unless the filter has set or
@@ -404,7 +384,7 @@ impl Aggregator {
         if is_aggregate {
             complete_aggregate(&mut new, routes);
         }
-        mark_communities(&mut new, routes);
+        input::inherit(&mut new, routes);
         Some(new)
     }
 }

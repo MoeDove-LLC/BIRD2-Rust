@@ -1001,6 +1001,19 @@ pub fn set_label_stack(to: &mut EaList, labels: &[u32]) {
     to.set_data(EA_LABEL_STACK, 0, EaType::IntSet, &data)
 }
 
+/// Only the confederation segments identify member AS numbers. An OTC
+/// matching an unrelated AS in the public path is still valid.
+fn member_number(s: &SessionInfo, attrs: &EaList, asn: u32) -> bool {
+    asn == s.local_as
+        || asn == s.remote_as
+        || attrs.get_data(EA_AS_PATH).is_some_and(|path| {
+            aspath::segments(path).any(|(kind, mut numbers)| {
+                matches!(kind, aspath::AS_PATH_CONFED_SEQUENCE | aspath::AS_PATH_CONFED_SET)
+                    && numbers.any(|n| n == asn)
+            })
+        })
+}
+
 /// Checks done when the family of networks and the next hop are known
 /// (`bgp_finish_attrs`). An error means that routes are withdrawn.
 pub fn finish_attrs(
@@ -1029,6 +1042,14 @@ pub fn finish_attrs(
             set_int(attrs, BA_OTC, 0, s.remote_as);
         }
         _ => {}
+    }
+    // Membership may disappear from the path at the first policy rewrite.
+    let confed = s.conf.confederation;
+    if confed != 0
+        && s.is_interior
+        && attrs.bgp_otc().is_some_and(|asn| asn != confed && member_number(s, attrs, asn))
+    {
+        attrs.record_confed_otc(confed);
     }
     Ok(())
 }

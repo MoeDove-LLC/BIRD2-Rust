@@ -276,6 +276,16 @@ pub const EA_MPLS_POLICY: EaCode = ea_code(ProtoClassId::None, 2);
 pub const EA_KRT_MTU: EaCode = ea_code(ProtoClassId::Kernel, 0x22);
 pub const EA_BGP_ORIGIN: EaCode = ea_code(ProtoClassId::Bgp, 1);
 pub const EA_BGP_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 8);
+/// Frozen input session, contributing sessions and the unique reflection path
+/// of an aggregate. Local metadata only, never sent as BGP attributes.
+pub const EA_BGP_INPUT: EaCode = ea_code(ProtoClassId::Aggregator, 1);
+pub const EA_AGG_INPUTS: EaCode = ea_code(ProtoClassId::Aggregator, 2);
+pub const EA_AGG_REFLECTION: EaCode = ea_code(ProtoClassId::Aggregator, 3);
+/// The two low bits of the input flags carry the received ORIGIN.
+pub const INPUT_ORIGIN: u8 = 3;
+pub const INPUT_INTERNAL: u8 = 4;
+pub const INPUT_RR_CLIENT: u8 = 8;
+pub const INPUT_RR_CHANGED: u8 = 16;
 /// Long-lived stale BGP route (RFC 9494).
 pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
 /// Tables choose receivers of VPN routes by it.
@@ -300,6 +310,7 @@ pub(crate) const EA_FLOW_LOCAL: EaCode = ea_code(ProtoClassId::None, 10);
 pub(crate) const EA_FLOW_ORIGINATOR: EaCode = ea_code(ProtoClassId::None, 11);
 const EA_PROPAGATION: EaCode = ea_code(ProtoClassId::None, 12);
 const EA_RECEIVED_OTC: EaCode = ea_code(ProtoClassId::None, 13);
+const EA_OTC_CONFED: EaCode = ea_code(ProtoClassId::None, 14);
 
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
@@ -627,7 +638,7 @@ impl Rta {
     /// protocol such as `l3vpn`. Those which a user has given to an own route are marked as originated.
     pub fn is_from_bgp_neighbor(&self) -> bool {
         let is_received = |id| self.eattrs.find(id).is_some_and(|a| !a.originated);
-        is_received(EA_BGP_ORIGIN) || is_received(EA_BGP_COMMUNITY)
+        is_received(EA_BGP_ORIGIN) || is_received(EA_BGP_COMMUNITY) || self.eattrs.find(EA_AGG_INPUTS).is_some()
     }
     /// Route which only says that packets have to be dropped when there is no more specific
     /// one, see [`Rta::is_discard`].
@@ -1262,7 +1273,7 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
         !matches!(
             e.id,
             EA_BGP_LABEL_STACK | EA_FLOW_FIRST_AS | EA_FLOW_LOCAL | EA_FLOW_ORIGINATOR
-                | EA_PROPAGATION | EA_RECEIVED_OTC
+                | EA_PROPAGATION | EA_RECEIVED_OTC | EA_OTC_CONFED | EA_BGP_INPUT | EA_AGG_INPUTS | EA_AGG_REFLECTION
         )
     };
     let first = list.iter().filter(others).filter(move |e| e.id <= split);

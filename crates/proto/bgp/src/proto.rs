@@ -490,6 +490,8 @@ pub struct BgpProto {
     /// Properties of the session as they are published for routes received from it,
     /// see [`BgpProto::publish_info`].
     pub info: Rc<SessionInfo>,
+    /// Shared by received attribute blocks, including ones retained across a restart.
+    pub(crate) input_peer: Adata,
     /// Projection of the candidate accepted for the next synchronous notification.
     pub(crate) prepared: Option<crate::export::Prepared>,
 
@@ -553,6 +555,7 @@ impl BgpProto {
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {
             info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
+            input_peer: [].into(),
             prepared: None,
             id,
             cf: cf.clone(),
@@ -657,6 +660,7 @@ impl BgpProto {
         core.protos[self.id].own_as = OwnAs { asn: self.info.validation_as(), is_interior: self.is_interior };
         // The option is not for sessions with `multihop`.
         core.proto_set_check_link(self.id, self.conf.check_link || self.conf.multihop.is_some());
+        self.input_peer = self.peer_identity().into();
         core.rt_publish_info(self.id, self.info.clone());
     }
     /// Clusters from which the neighbor should not return routes, RFC 4456 8: that of a

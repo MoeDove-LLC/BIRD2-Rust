@@ -83,10 +83,32 @@ impl EaList {
         self.find(EA_RECEIVED_OTC).map(|a| a.val.int()).or_else(|| self.bgp_otc())
     }
 
+    pub fn otc_changed(&self) -> bool {
+        self.find(EA_RECEIVED_OTC).is_some_and(|a| Some(a.val.int()) != self.bgp_otc())
+    }
+
+    /// Confederation in which this OTC is known to be a member AS number.
+    pub fn otc_confed(&self) -> Option<u32> {
+        self.find(EA_OTC_CONFED).map(|a| a.val.int())
+    }
+
+    pub fn record_confed_otc(&mut self, confed: u32) {
+        self.set_int(EA_OTC_CONFED, 0, EaType::Int, confed);
+    }
+
     /// Save only facts which a policy write could erase. Fresh attributes
     /// come from the current filter, not from its input.
     pub(crate) fn preserve_propagation(&mut self, code: EaCode) {
+        const ORIGINATOR: EaCode = ea_code(ProtoClassId::Bgp, 9);
+        const CLUSTERS: EaCode = ea_code(ProtoClassId::Bgp, 10);
         match code {
+            ORIGINATOR | CLUSTERS => {
+                // A policy-edited reflection path is no proof that the
+                // contributors shared the same originator and clusters.
+                if let Some(peer) = self.iter_mut().find(|a| a.id == EA_BGP_INPUT) {
+                    peer.flags |= INPUT_RR_CHANGED;
+                }
+            }
             EA_BGP_COMMUNITY if self.find(code).is_some_and(|a| !a.fresh) => {
                 let restrictions = self.propagation();
                 if restrictions.0 != 0 {

@@ -20,6 +20,7 @@
 //! | [`compare`] | selection of the best route |
 
 pub mod af;
+mod aggregate;
 pub mod attrs;
 mod auth;
 pub mod caps;

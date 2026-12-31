@@ -291,6 +291,18 @@ fn next_hops() {
 }
 
 #[test]
+fn otc_policy_depends_on_safi() {
+    let mut w = external(
+        "ipv4 { import filter { unset(bgp_otc); accept; }; export none; };
+         ipv4 multicast { import filter { unset(bgp_otc); accept; }; export none; };",
+    );
+    let mp = reach("000102", "0a000003", "180a0102");
+    let message = update("", &format!("{mp} {BASE} c0230400000007"), "180a0102");
+    w.receive("b1", &message).unwrap();
+    assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]"]);
+}
+
+#[test]
 fn otc_and_aigp() {
     let run = |options: &str, attrs: &str| {
         let config =

@@ -156,6 +156,9 @@ impl BgpProto {
     }
 
     fn is_exportable(&self, channel: usize, r: &Rte) -> bool {
+        if !self.aggregate_exportable(r) {
+            return false;
+        }
         // Routes received by this session
         if r.src.proto == self.id || r.flags.contains(RteFlags::FLOW_INVALID) {
             return false;
@@ -216,10 +219,19 @@ impl BgpProto {
         if !self.channels[channel].afi.is_role_applicable() {
             return true;
         }
-        match self.conf.local_role {
-            Some(Role::Customer | Role::Peer | Role::RsClient) => attrs.received_otc().is_none(),
-            _ => true,
+        let Some(asn) = attrs.received_otc() else { return true };
+        if attrs.otc_changed()
+            || matches!(self.conf.local_role, Some(Role::Customer | Role::Peer | Role::RsClient))
+        {
+            return false;
         }
+        // RFC 9234 section 5. If OTC identifies a member, it cannot cross
+        // the border. Replacing the number with the public AS is forbidden.
+        let confed = self.conf.confederation;
+        if let Some(id) = attrs.otc_confed() {
+            return self.is_internal || (self.is_interior && id == confed);
+        }
+        self.is_interior || confed == 0 || asn == confed || asn != self.local_as
     }
 
     /// Policy can give the neighbor a new ordinary first-hop instruction.
@@ -347,6 +359,7 @@ impl BgpProto {
         let src = r.src.info_ref();
         let src = src.as_deref();
         let mut attrs = r.attrs.eattrs.clone();
+        self.export_aggregate(&mut attrs)?;
 
         if attrs.find(bgp_ea(BA_ORIGIN)).is_none() {
             let origin = if src.is_some() { ORIGIN_INCOMPLETE } else { ORIGIN_IGP };
@@ -369,7 +382,7 @@ impl BgpProto {
             self.export_aigp(core, channel, n, r, &mut attrs);
         }
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
-            reflect(s, src, &mut attrs);
+            reflect(s, src.remote_id, src.rr_cluster_id, &mut attrs);
         }
         if src.is_none() && r.attrs.is_from_bgp_neighbor() {
             mark_unknown(&mut attrs);
@@ -467,15 +480,15 @@ pub(crate) fn is_own_attr(r: &Rte, a: &Eattr) -> bool {
 }
 
 /// Attributes of a reflected route, RFC 4456 8.
-fn reflect(to: &SessionInfo, from: &SessionInfo, attrs: &mut EaList) {
+pub(crate) fn reflect(to: &SessionInfo, remote_id: u32, cluster: u32, attrs: &mut EaList) {
     if attrs.find(bgp_ea(BA_ORIGINATOR_ID)).is_none() {
-        set_int(attrs, BA_ORIGINATOR_ID, 0, from.remote_id);
+        set_int(attrs, BA_ORIGINATOR_ID, 0, remote_id);
     }
     let mut list = attrs.get_data(bgp_ea(BA_CLUSTER_LIST)).cloned().unwrap_or_else(|| [].into());
-    if from.rr_cluster_id != 0 {
-        list = sets::prepend(&list, from.rr_cluster_id);
+    if cluster != 0 {
+        list = sets::prepend(&list, cluster);
     }
-    if to.rr_cluster_id != 0 && to.rr_cluster_id != from.rr_cluster_id {
+    if to.rr_cluster_id != 0 && to.rr_cluster_id != cluster {
         list = sets::prepend(&list, to.rr_cluster_id);
     }
     set_data(attrs, BA_CLUSTER_LIST, 0, list);

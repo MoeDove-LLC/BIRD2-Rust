@@ -1,5 +1,7 @@
 //! Exported routes: attributes, next hops and transmission.
 
+mod aggregate;
+
 use super::{update, Wire};
 use bird_core::prelude::*;
 use bird_proto_aggregator::AGGREGATOR;
@@ -167,6 +169,26 @@ fn confederation() {
     for b1 in ["as 65001; confederation 65000;", "as 65001;"] {
         let (a, _) = forwarded(&src, &format!("{b1} {CH}"), path);
         assert_eq!(a[1], "as_path: (65011) 65003", "{b1}");
+    }
+}
+
+#[test]
+fn confederation_otc() {
+    // The path through members 65011 and 65010 is removed by import policy.
+    // Neither member ASN can go outside as OTC. The public origin still can.
+    let path = "40010100 400210 0302 0000fdf3 0000fdf2 0201 0000fdeb 4003040a000003 40050400000032";
+    let src = "as 65011; confederation 65000; confederation member yes;
+               ipv4 { import filter { bgp_path = +empty+; accept; }; export none; }";
+    let outside = format!("as 65002; confederation 65000; local role provider; {CH}");
+    let inside = format!("as 65012; confederation 65000; confederation member yes; {CH}");
+    let send = |dst: &str, asn| forwarded(src, dst, &format!("{path} c02304{asn:08x}")).0;
+    assert!(forwarded(src, &outside, path).0.iter().any(|a| a == "otc: 65000"));
+    for asn in [65001, 65011, 65010] {
+        assert!(send(&outside, asn).is_empty(), "{asn}");
+        assert!(send(&inside, asn).contains(&format!("otc: {asn}")), "{asn}");
+    }
+    for asn in [65000, 65003] {
+        assert!(send(&outside, asn).contains(&format!("otc: {asn}")), "{asn}");
     }
 }
 
@@ -507,8 +529,9 @@ fn origin_of_aggregates() {
         (&[], "origin: IGP"),
     ] {
         assert_eq!(run(to_8, "", origins), expected);
-        assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), "origin: EGP");
-        assert_eq!(run(to_8, "unset(bgp_origin);", origins), "origin: IGP");
+        let changed = if origins.contains(&2) { "origin: Incomplete" } else { "origin: EGP" };
+        assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), changed);
+        assert_eq!(run(to_8, "unset(bgp_origin);", origins), expected);
     }
 }
 
