@@ -121,8 +121,9 @@ the best route and never announced. Just a channel with `ChannelRt::hears_unreso
 routes which wait for their next hop, as BMP reports what was received.
 
 The way to a recursive next hop is a `HostEntry`, which belongs to the table where it is looked for
-and knows the table whose routes depend on it. Pipes keep the entry in copies of routes, so the
-resolver can follow the way from one table to another and leave out routes which lead to their
+and knows the table whose routes depend on it. When it is looked for in several tables, there is
+an entry in each of them, linked in this order, and `HostEntry::resolved` is the first one with a
+way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to another and leave out routes which lead to their
 own next hop. Next hops which no protocol watches, such as those set by filters, are marked
 (`WATCHED`), and the table examines them after changes of their interfaces (`table::watched`).
 

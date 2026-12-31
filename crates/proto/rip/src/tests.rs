@@ -938,11 +938,13 @@ fn changes_visible_somewhere() {
 }
 
 /// Other routers of a WAN may not reach each other, so there are no foreign next hops on a demand
-/// circuit (RFC 2091 5.3), and their changes do not matter there.
+/// circuit (RFC 2091 5.3), and their changes do not matter there. The same is true for gateways which
+/// get labels from us.
 #[test]
-fn next_hops_on_demand_circuits() {
+fn foreign_next_hops() {
     const OTHER: &str = "10.8.0.0/16";
-    for (is_demand, next_hop) in [(false, "10.0.1.9"), (true, "0.0.0.0")] {
+    for (is_demand, labels) in [(false, &[][..]), (true, &[]), (false, &[100])] {
+        let is_used = !is_demand && labels.is_empty();
         let mut r = Router::new("", if is_demand { "demand circuit;" } else { "" });
         r.set_active(1, true);
         let id = r.iface(1);
@@ -955,21 +957,22 @@ fn next_hops_on_demand_circuits() {
             r.with(|p, core| {
                 let mut a = (*route.attrs).clone();
                 let iface = Some(p.ifaces[id].iface.clone());
-                a.nh = nexthops_of([Nexthop { gw: ip(gw), iface, ..Nexthop::default() }]);
+                a.nh = nexthops_of([Nexthop { gw: ip(gw), iface, labels: labels.into(), ..Nexthop::default() }]);
                 let route = Rte { attrs: core.rta_intern(a), ..route.clone() };
                 p.route_notify(core, &net(OTHER), Some(&route));
             });
             r.triggered(1)
         };
         announce("10.0.1.8");
-        assert_eq!(announce("10.0.1.9").is_empty(), is_demand);
+        assert_eq!(announce("10.0.1.9").is_empty(), !is_used);
         let sent = r.with(|p, core| {
             let (mut pkt, slot) = (vec![], p.table.find_slot(&net(OTHER)).unwrap());
             p.put_routes(core, id, &mut pkt, TableWalk::new(&p.table, slot));
             pkt
         });
         let routes: Vec<_> = Block::parse_all(&sent, false).collect();
-        assert_eq!(routes, [Block::route(&net(OTHER), 0, ip(next_hop), 4)]);
+        let next_hop = ip(if is_used { "10.0.1.9" } else { "0.0.0.0" });
+        assert_eq!(routes, [Block::route(&net(OTHER), 0, next_hop, 4)]);
     }
 }
 

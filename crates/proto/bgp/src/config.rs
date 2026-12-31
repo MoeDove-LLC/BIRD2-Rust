@@ -10,6 +10,7 @@ pub use parse::{parse_item, parse_start};
 
 use crate::af::{AfDesc, Afi};
 use bird_core::bfd::BfdOptions;
+use bird_core::conf::IgpTables;
 use bird_core::prelude::*;
 
 /// Well-known port.
@@ -690,8 +691,7 @@ pub struct BgpChannelConfig {
     /// Keep received routes, unless the user has decided when the import filter uses RPKI.
     pub import_table: bool,
     pub export_table: bool,
-    pub igp_table_ip4: Option<Rc<TableConfig>>,
-    pub igp_table_ip6: Option<Rc<TableConfig>>,
+    pub igp_tables: IgpTables,
     pub base_table: Option<Rc<TableConfig>>,
     given: Given,
 }
@@ -759,8 +759,7 @@ impl BgpChannelConfig {
             import_table: false,
             export_table: false,
             adv_interval: Btime::ZERO,
-            igp_table_ip4: None,
-            igp_table_ip6: None,
+            igp_tables: IgpTables::default(),
             base_table: None,
             given: Given::default(),
         }
@@ -790,6 +789,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     for i in 0..cf.channels.len() {
         if channel_conf(&cf.channels[i]).is_some() {
             finish_channel(p, &c, cf, i)?;
+            check_paths(p, cf, i);
         }
     }
     if cf.channel(NetType::Neighbor).is_some() && c.remote_range.is_none() {
@@ -1040,6 +1040,14 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
     Ok(())
 }
 
+/// Routes with labels are of use only with a path to the next hop.
+fn check_paths(p: &mut Parser<'_>, cf: &ProtoConfig, index: usize) {
+    let Some(c) = channel_conf(&cf.channels[index]) else { return };
+    if c.desc.is_labelled() && c.gw_mode == GwMode::Recursive {
+        p.channel_needs_paths(format!("{}.{}", cf.name, c.desc.name), &c.igp_tables);
+    }
+}
+
 impl BgpChannelConfig {
     fn set_defaults(&mut self, c: &BgpConfig) {
         let g = &mut self.given;
@@ -1072,13 +1080,14 @@ impl BgpChannelConfig {
             let (ip4, ip6) = (self.afi.is_ipv4(), self.afi.is_ipv6());
             // The last one by RFC 4659 3.2.1
             let both = self.ext_next_hop || !(ip4 || ip6) || self.afi == Afi::VPN6_MPLS;
-            if self.igp_table_ip4.is_none() && (ip4 || both) {
-                self.igp_table_ip4 = Some(self.default_igp_table(p, cf, ch, NetType::Ip4)?);
+            if self.igp_tables.ip4.is_empty() && (ip4 || both) {
+                self.igp_tables.ip4 = self.default_igp_tables(p, cf, ch, NetType::Ip4)?;
             }
-            if self.igp_table_ip6.is_none() && (ip6 || both) {
-                self.igp_table_ip6 = Some(self.default_igp_table(p, cf, ch, NetType::Ip6)?);
+            if self.igp_tables.ip6.is_empty() && (ip6 || both) {
+                self.igp_tables.ip6 = self.default_igp_tables(p, cf, ch, NetType::Ip6)?;
             }
-            let is_mismatched = (self.igp_table_ip4.is_some() && ip6) || (self.igp_table_ip6.is_some() && ip4);
+            let has = |list: &[_]| !list.is_empty();
+            let is_mismatched = (has(&self.igp_tables.ip4) && ip6) || (has(&self.igp_tables.ip6) && ip4);
             if is_mismatched && !both {
                 return p.err("Mismatched IGP table type");
             }
@@ -1106,27 +1115,29 @@ impl BgpChannelConfig {
             ));
         }
     }
-    fn default_igp_table(
+    fn default_igp_tables(
         &self,
         p: &Parser<'_>,
         cf: &ProtoConfig,
         ch: &ChannelConfig,
         ty: NetType,
-    ) -> CfResult<Rc<TableConfig>> {
+    ) -> CfResult<Vec<Rc<TableConfig>>> {
         if let Some(t) = ch.table.as_ref().filter(|t| t.addr_type == ty) {
-            return Ok(t.clone());
+            return Ok(vec![t.clone()]);
         }
         // Channel with the same SAFI and the other of IPv4 and IPv6.
         let paired = Afi(self.afi.0 ^ 0x30000);
         if let Some((ch2, cc2)) = bgp_channels(cf).find(|c| c.1.afi == paired) {
-            let igp = if ty == NetType::Ip4 { &cc2.igp_table_ip4 } else { &cc2.igp_table_ip6 };
-            let own = ch2.table.as_ref().filter(|t| t.addr_type == ty);
-            if let Some(t) = igp.as_ref().or(own) {
-                return Ok(t.clone());
+            let igp = if ty == NetType::Ip4 { &cc2.igp_tables.ip4 } else { &cc2.igp_tables.ip6 };
+            if !igp.is_empty() {
+                return Ok(igp.clone());
+            }
+            if let Some(t) = ch2.table.as_ref().filter(|t| t.addr_type == ty) {
+                return Ok(vec![t.clone()]);
             }
         }
         match &p.cf.def_tables[ty as usize] {
-            Some(t) => Ok(t.clone()),
+            Some(t) => Ok(vec![t.clone()]),
             None => p.err("Undefined IGP table"),
         }
     }

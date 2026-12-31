@@ -458,7 +458,7 @@ impl Proto for OspfProto {
     fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         // Do not export routes to stub areas
         let is_wanted = r.src.proto != self.id && self.export_kind().is_some();
-        if is_wanted { PreExport::Process } else { PreExport::Reject }
+        if is_wanted { PreExport::of_igp(r) } else { PreExport::Reject }
     }
     fn rt_notify(
         &mut self,

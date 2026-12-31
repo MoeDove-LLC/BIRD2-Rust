@@ -12,7 +12,7 @@
 mod config;
 
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdState, BfdStatus};
-use bird_core::hostcache::rta_apply_hostentry;
+use bird_core::hostcache::{rta_apply_hostentry, Vias};
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
 use config::{Dest, Hop, Recursive, StaticConfig, StaticRoute};
@@ -138,9 +138,8 @@ fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
 }
 
 /// Tables used by recursive next hops.
-fn igp_tables(cf: &ProtoConfig) -> [Option<TableId>; 2] {
-    let c = cf.spec::<StaticConfig>();
-    [&c.igp_table_ip4, &c.igp_table_ip6].map(|t| t.as_ref().map(|t| t.table.get()))
+fn igp_tables(cf: &ProtoConfig) -> Vias {
+    cf.spec::<StaticConfig>().igp_tables.vias()
 }
 
 impl Static {
@@ -362,9 +361,8 @@ impl Static {
             }
             Dest::Recursive(r) => {
                 let Recursive { via, labels } = &**r;
-                let [ip4, ip6] = igp_tables(&self.cf);
-                let igp = if via.is_ip4() { ip4 } else { ip6 }?;
-                let he = core.rt_get_hostentry(igp, *via, IpAddr::NONE, core.channels[main].table);
+                let (igp, table) = (igp_tables(&self.cf), core.channels[main].table);
+                let he = core.rt_get_hostentry_via(igp.of(*via), *via, IpAddr::NONE, table)?;
                 rta_apply_hostentry(&mut a, &he, labels);
             }
             Dest::Special(dest) => a.dest = *dest,
@@ -594,7 +592,7 @@ impl Proto for Static {
     proto_common!();
 
     fn start(&mut self, core: &mut Core) -> PState {
-        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_lock_table(t));
+        igp_tables(&self.cf).tables().for_each(|t| core.rt_lock_table(t));
         self.event = core
             .event_new(Owner::Proto(self.id), proto_hook(self.id, |p: &mut Static, core| p.announce_marked(core)));
         core.proto_setup_mpls_map(self.id, Rts::Static);
@@ -622,7 +620,7 @@ impl Proto for Static {
         PState::Down
     }
     fn cleanup(&mut self, core: &mut Core) {
-        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_unlock_table(t));
+        igp_tables(&self.cf).tables().for_each(|t| core.rt_unlock_table(t));
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let id = self.id;

@@ -178,8 +178,7 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.export_table != old.export_table
         // Too complex to be updated.
         || new.next_hop_addr != old.next_hop_addr
-        || table(&new.igp_table_ip4) != table(&old.igp_table_ip4)
-        || table(&new.igp_table_ip6) != table(&old.igp_table_ip6)
+        || new.igp_tables.vias() != old.igp_tables.vias()
         || table(&new.base_table) != table(&old.base_table)
 }
 /// Have options changed which decide about attributes of received routes?

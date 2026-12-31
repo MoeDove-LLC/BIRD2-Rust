@@ -288,7 +288,7 @@ impl Proto for Babel {
         if r.attrs.dest == Rtd::Unreachable && r.src.proto == self.id {
             PreExport::Reject
         } else {
-            PreExport::Process
+            PreExport::of_igp(r)
         }
     }
     fn rt_notify(

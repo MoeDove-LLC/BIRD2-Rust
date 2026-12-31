@@ -151,9 +151,7 @@ impl BgpProto {
         let c = &mut self.channels[i];
         c.is_prepared = true;
         (c.stale_timer, c.refresh_timer) = (long_lived, refresh);
-        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
-            core.rt_lock_table(t);
-        }
+        c.other_tables().for_each(|t| core.rt_lock_table(t));
         if c.conf.import_table {
             core.channel_setup_in_table(c.id);
         }
@@ -196,9 +194,7 @@ impl BgpProto {
             let table = ch.table;
             core.rt_flowspec_unlink(v.base_table, table);
         }
-        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
-            core.rt_unlock_table(t);
-        }
+        c.other_tables().for_each(|t| core.rt_unlock_table(t));
         *c = BgpChannel::new(c.id, &c.conf);
     }
 

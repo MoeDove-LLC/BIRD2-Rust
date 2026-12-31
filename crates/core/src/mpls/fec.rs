@@ -435,11 +435,11 @@ impl FecMap {
     /// Announce an MPLS route with the given next hops (`mpls_announce_fec`).
     fn announce(&mut self, core: &mut Core, label: u32, attrs: KeyRta) {
         let mut a = attrs.0.clone();
-        if let Some(he) = attrs.0.hostentry.clone() {
+        if let Some(he) = &attrs.0.hostentry {
             // The same host resolved for another table
             let table = core.channels[self.channel].table;
             let labels = attrs.0.nexthop().map_or(vec![], |nh| nh.labels.to_vec());
-            let he = core.rt_get_hostentry(he.owner, he.addr, he.link, table);
+            let he = core.rt_copy_hostentry(he, table);
             rta_apply_hostentry(Rta::make_mut(&mut a), &he, &labels);
         }
         if self.import(core, label, Some(a)) {

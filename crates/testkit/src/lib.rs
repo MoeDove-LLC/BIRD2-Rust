@@ -10,6 +10,7 @@
 //! ```
 
 pub mod net;
+pub mod path;
 pub mod segments;
 
 use bird_core::cli::CliRef;

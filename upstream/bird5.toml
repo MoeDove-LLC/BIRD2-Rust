@@ -48,7 +48,7 @@ rfc = "RFC 2091 5.3"
 before = "Routes via another router of the same link were advertised with its address as the next hop, also on demand circuits."
 now = "The next hop is always zero on demand circuits, which means the sender, and RIPng sends no next hop entry there. A change of just the next hop does not cause an update there."
 files = ["crates/proto/rip/src/iface.rs", "crates/proto/rip/src/send.rs", "crates/proto/rip/src/table.rs"]
-tests = ["next_hops_on_demand_circuits", "rfc_rip.demand_next_hop"]
+tests = ["foreign_next_hops", "rfc_rip.demand_next_hop"]
 
 [["Protocol rip"]]
 title = "Length of RIP authentication data"
@@ -553,7 +553,7 @@ tests = ["constants which no route can have"]
 title = "Routes whose next hop is not resolvable are not used"
 rfc = "RFC 4271 9.1.2, 9.1.2.1"
 before = "A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors."
-now = "The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable` and `show protocols all` shows the number of such routes."
+now = "The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes."
 option = "`allow unresolved next hop on` (channel option of BGP, default off)"
 example = '''
 protocol bgp {
@@ -1235,3 +1235,64 @@ before = "The label field of a VPN or EVPN route whose service has a SID of SRv6
 now = "Such a route is in the table of BGP, and a route reflector passes it on with its SID and label field, but `l3vpn` and `evpn` do not import it and no label is assigned to it. `show route` says `not used as an MPLS route: the service has an SRv6 SID`. A route without a valid SID is treated as withdrawn. A route with a SID is not sent with another next hop, nor to a neighbor for which `prefix sid` is off."
 files = ["crates/proto/bgp/src/prefix_sid.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/evpn.rs", "crates/proto/bgp/src/compare.rs", "crates/proto/l3vpn/src/lib.rs", "crates/proto/evpn/src/lib.rs"]
 tests = ["not_an_mpls_route", "valid_sids", "transposition", "evpn_types", "evpn_routes", "another_next_hop", "imported_routes", "frr_srv6_vpn"]
+
+[["Core: next hops"]]
+title = "Next hops looked for in several tables"
+rfc = "RFC 4364 5"
+before = "`igp table` of BGP channels and of protocol `static` named one table. Traffic with labels from a table of paths had no way without a path, unless the paths were in the main table."
+now = "`igp table` can be a list, such as `igp table lsp4, master4;`. A next hop is looked for in the first table, and in the next one only when that has no way to it. Tables of both families can be in one list. `show mpls path <ip>` shows each step, or why there is no way. An existing configuration works as before."
+option = "`igp table A, B`"
+example = '''
+ipv4 table lsp4;                        # labels which lead to other routers
+
+protocol static {
+        ipv4 { table lsp4; };
+        route 192.0.2.9/32 via 10.0.1.2 mpls 100005;
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export none; };    # with labels, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export none; };          # only with labels
+        mpls { table labels; };
+}
+protocol static services {
+        ipv4;
+        igp table lsp4, master4;
+        route 198.51.100.0/24 recursive 192.0.2.9;
+}
+'''
+files = ["crates/core/src/hostcache.rs", "crates/core/src/conf/igp.rs", "crates/core/src/mpls/path.rs", "crates/core/src/mpls/fec.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/nexthop.rs", "crates/proto/static/src/lib.rs"]
+tests = ["order_of_tables", "random_chains", "own_address", "several_tables", "command_about_lost_ways", "next_hops_in_several_tables", "lists_of_tables", "next hops looked for in several tables", "fallback"]
+
+[["BGP: messages and routes"]]
+title = "Routes over labelled paths are announced with our own address and label"
+rfc = "RFC 8277 3.2.2, RFC 4271 5.1.3"
+before = "A static route whose next hop is reached with labels, for example over a static label route, was sent to interior neighbors with the gateway of the path as its next hop and with the labels of the path. That gateway is not the end of the path and has given the label to us only. In channels without labels, the gateway of a route with a label of its own (`via 10.0.0.9 mpls 77`) was sent as well, so neighbors sent plain packets there."
+now = "Such a route is sent with our own address, and in labelled channels with our own label. In labelled channels, routes over a plain gateway with labels of their own are sent as before. A VPN route over a path for which this router has no label is not sent, and the log says `This router has no MPLS label for the route of a VPN`; a channel `mpls` in the protocol which makes the route gives it one. Routes of protocols which make paths are treated in the same way."
+files = ["crates/proto/bgp/src/nexthop.rs"]
+tests = ["paths_are_not_passed_on", "vpn_routes_without_own_label"]
+
+[["OSPF and RIP: exported routes"]]
+title = "Gateways which get labels are not announced by OSPF and RIP"
+rfc = "RFC 2328 A.4.5, RFC 2453 4.4"
+before = "An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label."
+now = "Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before."
+files = ["crates/proto/ospf/src/topology/external.rs", "crates/proto/rip/src/table.rs"]
+tests = ["forwarding_addresses_and_labels", "foreign_next_hops"]
+
+[["BGP: routes"]]
+title = "Messages about routes without a next hop name the tables"
+rfc = "RFC 4271 9.1.2"
+before = "`show route` said `not used: next hop 10.9.0.1 is not reachable`."
+now = "It says `not used: next hop 10.9.0.1 is not reachable in table master4`, or `in tables lsp4, master4`. Next hops which a filter has set are not looked for in a table, so their message is as before."
+files = ["crates/core/src/rtshow.rs"]
+tests = ["unresolved_next_hop", "next_hops_in_several_tables"]
+
+[["Core: next hops"]]
+title = "Next hops of routes copied by pipes do not change forever"
+rfc = "RFC 4271 9.1.2.1"
+before = "Recursive routes which got through pipes to the table where next hops are looked for could keep an old metric of each other. Then their next hops changed forever and the daemon used the processor all the time. About one of 20000 dense random networks showed it."
+now = "The present metric of the way decides, not the one which the copy still has. More than a million random networks come to rest."
+files = ["crates/core/src/hostcache.rs"]
+tests = ["random_loops_across_tables", "metric_of_an_outdated_copy", "best_of_outdated_copies"]

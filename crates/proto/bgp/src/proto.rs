@@ -12,6 +12,7 @@ use crate::listen::ListenRequest;
 use crate::nexthop::{DirectCache, NextHopCache};
 use crate::txqueue::TxQueue;
 use bird_core::bfd::BfdRequestId;
+use bird_core::hostcache::Vias;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use std::cell::RefCell;
@@ -252,8 +253,7 @@ pub struct BgpChannel {
     pub active: bool,
     /// Tables for recursive next hops and flowspec validation. They are locked
     /// while the channel is not down.
-    pub igp_table_ip4: Option<TableId>,
-    pub igp_table_ip6: Option<TableId>,
+    pub igp: Vias,
     pub base_table: Option<TableId>,
 
     /// Routes to be sent.
@@ -294,17 +294,19 @@ pub struct BgpChannel {
 }
 
 impl BgpChannel {
+    /// Tables which are needed besides that of routes
+    pub(crate) fn other_tables(&self) -> impl Iterator<Item = TableId> + '_ {
+        self.igp.tables().chain(self.base_table)
+    }
     pub(crate) fn new(id: ChannelId, conf: &Rc<BgpChannelConfig>) -> BgpChannel {
-        let table = |t: &Option<Rc<TableConfig>>| t.as_ref().map(|t| t.table.get());
         BgpChannel {
             id,
             afi: conf.afi,
             desc: conf.desc,
             conf: conf.clone(),
             active: false,
-            igp_table_ip4: table(&conf.igp_table_ip4),
-            igp_table_ip6: table(&conf.igp_table_ip6),
-            base_table: table(&conf.base_table),
+            igp: conf.igp_tables.vias(),
+            base_table: conf.base_table.as_ref().map(|t| t.table.get()),
             tx: TxQueue::new(conf.desc.net == NetType::Ip4),
             origins: Origins::default(),
             received_next_hop: NextHopCache::default(),

@@ -61,6 +61,10 @@ pub enum ProtoClassId {
 }
 
 impl ProtoClassId {
+    /// Does it make label switched paths to routers, whose sources are [`Rts::is_path`]?
+    pub fn makes_paths(self) -> bool {
+        matches!(self, ProtoClassId::Ldp | ProtoClassId::Rsvp | ProtoClassId::Sr)
+    }
     /// Which of routes with the same preference from different protocols is better: the
     /// one with the higher number. The original compares addresses of its structures, this
     /// is their order in a usual build.
@@ -183,6 +187,13 @@ pub enum PreExport {
     Reject,
     /// Reject without counting and tracing.
     Drop,
+}
+impl PreExport {
+    /// The verdict of an IGP. A path is for this router only: others would send packets for the
+    /// router at its end to us, although they know the way from the IGP or have paths of their own.
+    pub fn of_igp(r: &Rte) -> PreExport {
+        if r.attrs.source.is_path() { PreExport::Reject } else { PreExport::Process }
+    }
 }
 
 /// Text of an attribute (`GA_*`).

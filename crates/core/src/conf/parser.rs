@@ -42,6 +42,7 @@ pub struct Parser<'a> {
     /// Options made by `parse_start` for the current protocol, when they were
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
+    pub(super) labelled: Vec<super::igp::Labelled>,
     pub(crate) lex: Lexer,
     pub(crate) tok: Tok,
     pub(crate) pos: Pos,
@@ -79,6 +80,7 @@ impl<'a> Parser<'a> {
             cf,
             scope,
             replaced_spec: None,
+            labelled: vec![],
             lex,
             tok: Tok::End,
             pos: Pos::default(),

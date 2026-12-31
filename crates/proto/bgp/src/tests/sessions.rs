@@ -918,7 +918,7 @@ fn ipv6_vpn_over_ipv4() {
     // It is resolved by the table for IPv4 without any option.
     let pid = net.lab.proto("b1").id;
     let channels = &net.lab.core.proto_ref::<crate::proto::BgpProto>(pid).unwrap().channels;
-    let table = channels.iter().find(|c| c.desc.name == "vpn6-mpls").unwrap().igp_table_ip4;
+    let table = channels.iter().find(|c| c.desc.name == "vpn6-mpls").unwrap().igp.ip4.tables.first().copied();
     assert_eq!(net.lab.core.tables[table.unwrap()].name[..], *"master4");
 }
 

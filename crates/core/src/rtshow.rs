@@ -619,7 +619,11 @@ impl Show {
         if r.is_unresolved() {
             let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
             let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
-            cli_msg!(cli, -1007, "\tnot used: next hop {addr}is not reachable");
+            let place = a.hostentry.as_ref().map_or(String::new(), |he| {
+                let s = if he.next.is_some() { "s" } else { "" };
+                format!(" in table{s} {}", core.rt_table_names(he.via().tables.into_iter()))
+            });
+            cli_msg!(cli, -1007, "\tnot used: next hop {addr}is not reachable{place}");
         }
         if self.d.verbose {
             core.rta_show(cli, a);

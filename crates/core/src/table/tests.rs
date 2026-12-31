@@ -1,6 +1,7 @@
 //! Tests of tables with fake protocols.
 
 mod bench;
+mod chains;
 mod damping;
 mod discard;
 mod flow;

@@ -150,7 +150,7 @@ protocol rip {
   - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.
 - **Routes whose next hop is not resolvable are not used** (RFC 4271 9.1.2, 9.1.2.1)
   - Before: A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors.
-  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable` and `show protocols all` shows the number of such routes.
+  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes.
   - Old behaviour: `allow unresolved next hop on` (channel option of BGP, default off)
 
 ```bird
@@ -244,6 +244,9 @@ protocol bgp {
 - **VPN routes with an SRv6 SID have no label** (RFC 9252 3.2.1, 5, 6 and 7)
   - Before: The label field of a VPN or EVPN route whose service has a SID of SRv6 has a part of the SID. It was taken for an MPLS label or a VNI, so packets were sent to a wrong place.
   - Now: Such a route is in the table of BGP, and a route reflector passes it on with its SID and label field, but `l3vpn` and `evpn` do not import it and no label is assigned to it. `show route` says `not used as an MPLS route: the service has an SRv6 SID`. A route without a valid SID is treated as withdrawn. A route with a SID is not sent with another next hop, nor to a neighbor for which `prefix sid` is off.
+- **Routes over labelled paths are announced with our own address and label** (RFC 8277 3.2.2, RFC 4271 5.1.3)
+  - Before: A static route whose next hop is reached with labels, for example over a static label route, was sent to interior neighbors with the gateway of the path as its next hop and with the labels of the path. That gateway is not the end of the path and has given the label to us only. In channels without labels, the gateway of a route with a label of its own (`via 10.0.0.9 mpls 77`) was sent as well, so neighbors sent plain packets there.
+  - Now: Such a route is sent with our own address, and in labelled channels with our own label. In labelled channels, routes over a plain gateway with labels of their own are sent as before. A VPN route over a path for which this router has no label is not sent, and the log says `This router has no MPLS label for the route of a VPN`; a channel `mpls` in the protocol which makes the route gives it one. Routes of protocols which make paths are treated in the same way.
 
 ## Protocol evpn
 
@@ -457,6 +460,35 @@ protocol static {
 }
 ```
 
+- **Next hops looked for in several tables** (RFC 4364 5)
+  - Before: `igp table` of BGP channels and of protocol `static` named one table. Traffic with labels from a table of paths had no way without a path, unless the paths were in the main table.
+  - Now: `igp table` can be a list, such as `igp table lsp4, master4;`. A next hop is looked for in the first table, and in the next one only when that has no way to it. Tables of both families can be in one list. `show mpls path <ip>` shows each step, or why there is no way. An existing configuration works as before.
+  - Old behaviour: `igp table A, B`
+
+```bird
+ipv4 table lsp4;                        # labels which lead to other routers
+
+protocol static {
+        ipv4 { table lsp4; };
+        route 192.0.2.9/32 via 10.0.1.2 mpls 100005;
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export none; };    # with labels, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export none; };          # only with labels
+        mpls { table labels; };
+}
+protocol static services {
+        ipv4;
+        igp table lsp4, master4;
+        route 198.51.100.0/24 recursive 192.0.2.9;
+}
+```
+
+- **Next hops of routes copied by pipes do not change forever** (RFC 4271 9.1.2.1)
+  - Before: Recursive routes which got through pipes to the table where next hops are looked for could keep an old metric of each other. Then their next hops changed forever and the daemon used the processor all the time. About one of 20000 dense random networks showed it.
+  - Now: The present metric of the way decides, not the one which the copy still has. More than a million random networks come to rest.
 
 ## Filters
 
@@ -752,3 +784,15 @@ protocol babel {
 - **Requests on interfaces without a next hop** (RFC 8966 3.8.1.1)
   - Before: A request for an IPv4 network on an interface without an IPv4 address and with `extended next hop no` was not answered.
   - Now: The answer is a retraction.
+
+## OSPF and RIP: exported routes
+
+- **Gateways which get labels are not announced by OSPF and RIP** (RFC 2328 A.4.5, RFC 2453 4.4)
+  - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
+  - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
+
+## BGP: routes
+
+- **Messages about routes without a next hop name the tables** (RFC 4271 9.1.2)
+  - Before: `show route` said `not used: next hop 10.9.0.1 is not reachable`.
+  - Now: It says `not used: next hop 10.9.0.1 is not reachable in table master4`, or `in tables lsp4, master4`. Next hops which a filter has set are not looked for in a table, so their message is as before.
