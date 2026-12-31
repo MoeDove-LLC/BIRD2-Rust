@@ -143,7 +143,7 @@ impl Ldp {
 
     /// Tell the administrator in time that there will be no labels for new networks.
     pub(crate) fn check_labels(&mut self, core: &Core) {
-        if !std::mem::take(&mut self.labels_taken) {
+        if !std::mem::take(&mut self.labels_changed) {
             return;
         }
         let usage = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r));

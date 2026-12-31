@@ -166,3 +166,331 @@ fn bad_links() {
     c.net.restart(1);
     c.wait_for_paths();
 }
+
+/// A path in the table which LDP follows is better than the route below it. When that is withdrawn, the path must
+/// not stay, and the two must not go round in circles.
+#[test]
+fn paths_in_the_main_table() {
+    let text = ldp("table master4;", "");
+    let mut net = Net::new(2);
+    let [a, b, c] = [(); 3].map(|()| net.node(&[LDP, OSPF]));
+    let links = [net.link(&[a, b]), net.link(&[b, c]), net.link(&[a, c])];
+    [a, b, c].iter().for_each(|n| net.configure(*n, &text));
+    let nets = |net: &Net, to: NodeId| {
+        let routes = net.lab(a).routes("master4");
+        routes.into_iter().filter(|r| r.starts_with(&format!("{}/32 ", net.addr(to)))).collect::<Vec<_>>()
+    };
+    let is_there = |net: &Net| nets(net, c).len() == 2 && nets(net, b).len() == 2;
+    net.run_until("paths", secs(60), is_there);
+    net.run(secs(5));
+    let found = nets(&net, c);
+    assert!(found[0].ends_with("10.0.2.3%l2 [l]") && found[1].ends_with("10.0.2.3%l2 [o]"), "{found:?}");
+    // Those to others and to ourselves
+    assert_eq!(net.check_paths("master4"), 3 * 3);
+    let changes = |net: &mut Net| {
+        let text = net.cli(a, "show protocols all l");
+        let updates = text.lines().filter(|l| l.contains("updates:"));
+        updates.flat_map(|l| l.split_whitespace().nth(2).and_then(|n| n.parse::<u32>().ok())).sum::<u32>()
+    };
+    let before = changes(&mut net);
+    // The direct link to c fails, and there is the way through b.
+    net.cut(links[2], true);
+    net.run_until("the other way", secs(60), |net| {
+        nets(net, c).first().is_some_and(|r| r.contains("10.0.0.2%l0 mpls "))
+    });
+    // Then there is none.
+    net.cut(links[1], true);
+    net.run_until("no path", secs(60), |net| nets(net, c).is_empty());
+    net.run(secs(20));
+    assert!(nets(&net, c).is_empty());
+    let count = changes(&mut net) - before;
+    assert!(count < 60, "{count} changes");
+    net.repair();
+    net.run_until("paths again", secs(120), is_there);
+}
+
+/// Pipes bring paths back to the table of the IGP, where nobody follows them.
+#[test]
+fn paths_which_come_back() {
+    let pipe =
+        "protocol pipe p { table lsp4; peer table master4; export all; import none; }";
+    let mut c = Chain::new(3, &format!("{} {pipe}", usual()));
+    let routes = c.routes(0, "master4");
+    let to_c: Vec<_> = routes.iter().filter(|r| r.starts_with("192.0.2.3/32")).collect();
+    assert!(to_c.len() == 2 && to_c[0].contains("mpls") && to_c[0].ends_with("[l]"), "{to_c:?}");
+    c.net.cut(1, true);
+    let nodes = c.nodes.clone();
+    c.net.run_until("no path", secs(60), |net| !has_path(net, nodes[0], nodes[2]));
+    c.net.run(secs(20));
+    assert!(!c.routes(0, "master4").iter().any(|r| r.starts_with("192.0.2.3/32")));
+    c.net.cut(1, false);
+    c.wait_for_paths();
+}
+
+/// The option `export` chooses networks, and what BGP or others with labels have announced is never followed.
+#[test]
+fn chosen_networks() {
+    let statics = "protocol static s { ipv4; route 198.51.100.1/32 via 10.0.0.2; route 198.51.100.0/24 via 10.0.0.2;
+        route 198.51.100.2/32 via 10.0.0.2 mpls 77; route 198.51.100.3/32 blackhole; route 198.51.100.4/32 via \"l0\"; }";
+    let text = |export: &str| format!("{} {statics}", ldp(&format!("table lsp4; {export}"), ""));
+    let mut c = Chain::new(2, &usual());
+    c.configure(0, &text(""));
+    c.net.run(secs(5));
+    let bindings = |c: &mut Chain, net: &str| {
+        let text = c.cli(0, &format!("show ldp bindings {net}"));
+        text.lines().nth(1).unwrap().trim().to_string()
+    };
+    assert!(bindings(&mut c, "198.51.100.1").contains("198.51.100.1/32: label "));
+    let refused = "the export filter refuses its routes in master4";
+    assert_eq!(bindings(&mut c, "198.51.100.0/24"), format!("198.51.100.0/24: {refused}"));
+    assert_eq!(bindings(&mut c, "198.51.100.2"), format!("198.51.100.2/32: {refused}"));
+    // A network of ours has a null label, one which drops packets has none.
+    assert_eq!(bindings(&mut c, "198.51.100.4"), "198.51.100.4/32: implicit null");
+    assert!(bindings(&mut c, "198.51.100.3").starts_with("198.51.100.3/32: "));
+    assert!(!bindings(&mut c, "198.51.100.3").contains("label "));
+    // Other networks have labels for transit, but they are no paths.
+    c.configure(0, &text("export all;"));
+    c.net.run(secs(5));
+    assert!(bindings(&mut c, "198.51.100.0/24").contains("/24: label "));
+    assert!(bindings(&mut c, "10.0.0.0/24").ends_with("implicit null"));
+    // The neighbor speaks LDP and has no label for them, so packets with ours are dropped.
+    assert_eq!(c.routes(0, "mtab").len(), 1);
+    assert!(c.routes(0, "lsp4").iter().all(|r| r.starts_with("192.0.2.2/32")), "{:?}", c.routes(0, "lsp4"));
+    // Our own address has a label whatever the filter says.
+    c.configure(0, &text("export none;"));
+    c.net.run(secs(5));
+    assert_eq!(c.cli(0, "show mpls labels").lines().count(), 2);
+    assert_eq!(bindings(&mut c, "192.0.2.1"), "192.0.2.1/32: implicit null");
+    assert!(has_path(&c.net, c.nodes[1], c.nodes[0]) && !has_path(&c.net, c.nodes[0], c.nodes[1]));
+}
+
+/// Other options apply to a running session where that is possible.
+#[test]
+fn reconfiguration() {
+    let text = |channel: &str, options: &str, range: &str| {
+        format!(
+            "ipv4 table lsp4; mpls domain labels {{ {range} }}; mpls table mtab;
+             {} protocol ldp l {{ ipv4 {{ table lsp4; {channel} }}; mpls {{ table mtab; }}; {options} }}",
+            COMMON.split_once("mtab;").unwrap().1
+        )
+    };
+    let link = "interface \"l*\" { hello 1; hold 3; };";
+    let mut c = Chain::new(3, &text("", link, ""));
+    c.log(1);
+    let kept = [
+        text("", "interface \"l0\" { hello 1; hold 9; }; interface \"l1\" { hello 2; };", ""),
+        text("preference 170;", link, ""),
+        text("import where net.len = 32; export where net.len = 32;", link, ""),
+        text(
+            "",
+            &format!("{link} neighbor 192.0.2.1 {{ }}; accept targeted 192.0.2.0/24; targeted 192.0.2.77;"),
+            "",
+        ),
+        text("", &format!("{link} reconnect time 60; recovery time 60 s;"), ""),
+        text("", link, "label range dynamic { start 1000; length 500; };"),
+    ];
+    for t in &kept {
+        c.configure(1, t);
+        c.net.run(secs(5));
+        let log = c.log(1);
+        assert!(!log.iter().any(|m| m.contains("Session")), "{log:?}\n{t}");
+        assert_eq!(c.net.check_paths("lsp4"), 6);
+    }
+    c.configure(1, &kept[1]);
+    c.net.run(secs(1));
+    assert!(c.cli(1, "show route table lsp4").contains("(170/10)"));
+    // A filter of paths does not concern labels for others.
+    c.configure(1, &text("import none;", link, ""));
+    c.net.run(secs(1));
+    assert!(c.routes(1, "lsp4").is_empty() && c.routes(1, "mtab").len() == 2);
+    assert!(!c.log(1).iter().any(|m| m.contains("Session")));
+    // One neighbor has a new session, or all of them have.
+    c.configure(1, &text("", &format!("{link} neighbor 192.0.2.1 {{ ttl security off; }};"), ""));
+    c.net.run(secs(5));
+    let log = c.log(1);
+    let is_up = |log: &[String], router: &str| log.iter().any(|m| m.contains(&format!("{router} is up")));
+    assert!(is_up(&log, "192.0.2.1") && !is_up(&log, "192.0.2.3"), "{log:?}");
+    for t in [
+        text("", &format!("{link} keepalive time 60;"), ""),
+        text("", &format!("{link} explicit null;"), ""),
+        text("", &format!("{link} transport address 10.0.0.2;"), ""),
+        text("", link, "label range dynamic { start 2000; length 100; };"),
+    ] {
+        c.configure(1, &t);
+        c.net.run(secs(20));
+        let log = c.log(1);
+        assert!(is_up(&log, "192.0.2.1") && is_up(&log, "192.0.2.3"), "{log:?}\n{t}");
+        assert_eq!(c.net.check_paths("lsp4"), 6, "{t}");
+    }
+    // An interface is taken away.
+    c.configure(1, &text("", "interface \"l0\" { hello 1; hold 3; };", ""));
+    c.net.run(secs(10));
+    assert_eq!(sessions(&c.net, c.nodes[1]), "1 of 1 sessions");
+    let text = c.cli(1, "show ldp bindings 192.0.2.3");
+    assert!(text.contains("via 10.0.1.3 on l1: l1 is not an interface of l"), "{text}");
+}
+
+/// Hellos to an address make a session between routers which are not on one link. Such a neighbor is never a next
+/// hop.
+#[test]
+fn targeted_neighbors() {
+    let mut c = Chain::new(4, &usual());
+    let (first, last) = (c.addr(0), c.addr(3));
+    c.configure(0, &ldp("table lsp4;", &format!("targeted {last} {{ hello 1; hold 3; }};")));
+    c.net.run(secs(5));
+    assert!(!c.cli(3, "show ldp neighbors").contains(&first.to_string()));
+    c.configure(3, &ldp("table lsp4;", "accept targeted 192.0.2.0/30;"));
+    c.net.run_until("a session", secs(20), |net| sessions(net, 0) == "2 of 2 sessions");
+    c.net.run(secs(1));
+    let text = c.cli(0, "show ldp interfaces");
+    assert!(text.contains(&format!("{last} from {last}")), "{text}");
+    assert!(c.cli(0, "show ldp bindings 192.0.2.4").contains("from 192.0.2.4: implicit null"));
+    assert_eq!(c.net.check_paths("lsp4"), 12);
+    // Nobody asks any more.
+    c.configure(0, &usual());
+    c.net.run_until("its end", secs(20), |net| sessions(net, 3) == "1 of 1 sessions");
+}
+
+/// The end of our connections is there later than the protocol, is removed, and comes again.
+#[test]
+fn transport_address() {
+    let mut c = Chain::new(2, &usual());
+    let n = c.nodes[0];
+    c.configure(0, &ldp("table lsp4;", "transport address 192.0.2.77;"));
+    assert_eq!(sessions(&c.net, n), "Waiting for address 192.0.2.77");
+    let log = c.log(0);
+    let warnings = log.iter().filter(|m| m.contains("192.0.2.77 is not an address of this router"));
+    assert_eq!(warnings.count(), 1, "{log:?}");
+    assert!(c.cli(0, "show protocols all l").contains("Transport address:  192.0.2.77"));
+    c.net.run(secs(5));
+    let lo = |c: &mut Chain, addrs: &[&str]| {
+        let flags = c.net.lab(n).core.if_find_by_name("lo").unwrap().flags.get();
+        c.net.lab_mut(n).iface_flags("lo", 1, flags, addrs);
+    };
+    let nodes = c.nodes.clone();
+    lo(&mut c, &["192.0.2.1/32", "192.0.2.77/32"]);
+    c.net.run_until("paths", secs(60), |net| all_have_paths(net, &nodes));
+    // Both addresses of the loopback are ends of paths.
+    assert!(c.cli(1, "show ldp bindings 192.0.2.77").contains("from 192.0.2.1: implicit null"));
+    lo(&mut c, &["192.0.2.1/32"]);
+    c.net.run_until("the end", secs(20), |net| sessions(net, n) == "Waiting for address 192.0.2.77");
+    assert!(c.routes(0, "lsp4").is_empty() && c.routes(0, "mtab").is_empty());
+    c.net.run_until("the end at the neighbor", secs(20), |net| sessions(net, 1) != "1 of 1 sessions");
+    lo(&mut c, &["192.0.2.1/32", "192.0.2.77/32"]);
+    c.net.run_until("paths", secs(60), |net| all_have_paths(net, &nodes));
+}
+
+/// Two instances with the same address: each has neighbors of its own, and they share the port for connections.
+#[test]
+fn two_instances() {
+    let two = "ipv4 table lsp4; ipv4 table lsp5; mpls domain labels; mpls table mtab;
+        protocol ospf v2 o { ipv4 { import all; };
+            area 0 { interface \"lo\" { stub; }; interface \"l*\" { type ptp; hello 2; dead 8; }; }; }
+        protocol ldp l { ipv4 { table lsp4; }; mpls { table mtab; }; interface \"l0\" { hello 1; hold 3; }; }
+        protocol ldp l2 { ipv4 { table lsp5; }; mpls { table mtab; }; interface \"l1\" { hello 1; hold 3; }; }";
+    let mut net = Net::new(3);
+    let [a, b, c] = [(); 3].map(|()| net.node(&[LDP, OSPF]));
+    // The one in the middle waits for connections of one neighbor, and connects to the other one.
+    net.link(&[b, a]);
+    net.link(&[b, c]);
+    net.configure(a, &usual());
+    net.configure(b, two);
+    net.configure(c, &usual());
+    let paths = |net: &Net, table: &str| net.lab(b).routes(table).len();
+    net.run_until("paths of both", secs(60), |net| paths(net, "lsp4") == 1 && paths(net, "lsp5") == 1);
+    assert!(net.lab(b).routes("lsp4")[0].starts_with("192.0.2.1/32"));
+    assert!(net.lab(b).routes("lsp5")[0].starts_with("192.0.2.3/32"));
+    // The end of one does not concern the other one.
+    net.lab_mut(b).log();
+    net.lab_mut(b).command("disable l");
+    net.run(secs(10));
+    assert_eq!((paths(&net, "lsp4"), paths(&net, "lsp5")), (0, 1));
+    net.restart(c);
+    net.run_until("the neighbor of the other one", secs(60), |net| {
+        paths(net, "lsp5") == 1 && sessions(net, c) == "1 of 1 sessions"
+    });
+    net.lab_mut(b).command("enable l");
+    net.run_until("paths of both again", secs(60), |net| paths(net, "lsp4") == 1 && paths(net, "lsp5") == 1);
+}
+
+/// Few labels are reported in time, and the ones which come back are used.
+#[test]
+fn shortage_of_labels() {
+    let text = |count: usize| {
+        let routes: String = (0..count).map(|i| format!("route 198.51.100.{i}/32 via 10.0.0.2; ")).collect();
+        format!(
+            "ipv4 table lsp4; mpls domain labels {{ label range dynamic {{ start 1000; length 20; }}; }};
+             mpls table mtab; {} protocol static s {{ ipv4; {routes} }}
+             protocol ldp l {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface \"l*\" {{ hello 1; hold 3; }}; }}",
+            COMMON.split_once("mtab;").unwrap().1
+        )
+    };
+    let mut c = Chain::new(2, &usual());
+    let few = |c: &mut Chain, count| {
+        c.configure(0, &text(count));
+        c.net.run(secs(20));
+        let log = c.log(0);
+        let has = |what: &str| log.iter().any(|m| m.contains(what));
+        (labels_in_use(&mut c.net, 0), has("of 20 labels are used"), has("No free labels"))
+    };
+    assert_eq!(few(&mut c, 10), (11, false, false));
+    assert_eq!(few(&mut c, 17), (18, true, false));
+    assert_eq!(few(&mut c, 18), (19, false, false));
+    assert_eq!(few(&mut c, 25), (20, false, true));
+    assert_eq!(few(&mut c, 5), (6, false, false));
+    assert_eq!(few(&mut c, 19), (20, true, false));
+    assert_eq!(c.net.check_paths("lsp4"), 2);
+}
+
+/// Nothing is left of a protocol which is disabled, and its labels are the last ones to be used again.
+#[test]
+fn end_and_beginning() {
+    let mut c = Chain::new(3, &usual());
+    let labels = |c: &mut Chain| {
+        let text = c.cli(1, "show mpls labels");
+        let of = |l: &str| l.split_whitespace().next()?.trim_start_matches("1030-").parse::<u32>().ok();
+        text.lines().filter(|l| l.contains(" l ")).filter_map(of).collect::<Vec<_>>()
+    };
+    let before = labels(&mut c);
+    assert_eq!(before.len(), 2);
+    let n = c.nodes[1];
+    c.net.lab_mut(n).command("disable l");
+    assert!(c.routes(1, "lsp4").is_empty() && c.routes(1, "mtab").is_empty() && labels(&mut c).is_empty());
+    c.net.run(secs(1));
+    // The neighbors were told.
+    let log = c.log(0);
+    assert!(log.iter().any(|m| m.contains("is down: neighbor says: Shutdown")), "{log:?}");
+    assert!(!has_path(&c.net, 0, 2));
+    c.net.lab_mut(n).command("enable l");
+    c.wait_for_paths();
+    let after = labels(&mut c);
+    assert!(after.len() == 2 && after.iter().all(|l| !before.contains(l)), "{before:?} {after:?}");
+    c.net.lab_mut(n).command("restart l");
+    c.wait_for_paths();
+}
+
+/// `show mpls path` asks the protocol for the reason of a missing path.
+#[test]
+fn reasons() {
+    let mut c = Chain::new(3, &usual());
+    let describe = |c: &Chain, to: IpAddr| {
+        let core = &c.net.lab(c.nodes[0]).core;
+        let p = core.protos[core.find_proto("l").unwrap()].inst.as_ref().unwrap();
+        p.path_describe(core, to).unwrap()
+    };
+    let far = c.addr(2);
+    let text = describe(&c, far);
+    assert!(text.starts_with("192.0.2.3/32: via 10.0.0.2 on l0: label ") && text.ends_with(" of 192.0.2.2"));
+    assert_eq!(describe(&c, c.addr(0)), "192.0.2.1/32: ends at this router");
+    assert_eq!(describe(&c, c.net.addr_on(1, 0)), "10.0.0.2/32: no route in master4");
+    // The next router has no label for it.
+    c.configure(1, &ldp("table lsp4; export none;", ""));
+    c.net.run(secs(5));
+    let text = describe(&c, far);
+    assert!(text.contains("192.0.2.2 has not announced a label (session up 0:00:"), "{text}");
+    // It does not speak LDP there any more.
+    c.configure(1, COMMON);
+    c.net.run(secs(10));
+    let text = describe(&c, far);
+    assert_eq!(text, "192.0.2.3/32: via 10.0.0.2 on l0: no Hellos from this router");
+}

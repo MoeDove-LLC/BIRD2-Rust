@@ -99,7 +99,7 @@ pub(crate) struct Ldp {
 
     /// Tables have changed since protocol `kernel` was told the last time.
     pub tables_changed: bool,
-    pub labels_taken: bool,
+    pub labels_changed: bool,
     /// It was reported that there are few free labels.
     pub is_short: bool,
     /// Limits for messages which neighbors cause.
@@ -159,7 +159,7 @@ impl Ldp {
             adjacencies: BTreeMap::new(),
             bfd_changed: false,
             tables_changed: false,
-            labels_taken: false,
+            labels_changed: false,
             is_short: false,
             // All neighbors may come up at once.
             log_sessions: RateLimit::new(5, 200),
@@ -207,7 +207,7 @@ impl Ldp {
         let now = core.now();
         for i in 1.. {
             let mut new_label = || {
-                self.labels_taken = true;
+                self.labels_changed = true;
                 core.mpls_label_new(self.mpls, self.range?)
             };
             let Some(action) = self.speaker.next_action(now, &mut new_label) else { break };
@@ -243,7 +243,10 @@ impl Ldp {
             Action::Close { conn, last } => self.close(core, conn, &last),
             Action::Path { net, metric, label, hops } => self.put_path(core, net, metric, label, &hops),
             Action::Entry { label, entry, .. } => self.put_entry(core, label, entry),
-            Action::FreeLabel { label, rest } => core.mpls_label_free(self.mpls, label, rest),
+            Action::FreeLabel { label, rest } => {
+                self.labels_changed = true;
+                core.mpls_label_free(self.mpls, label, rest)
+            }
             Action::Report(r) => self.report(core, &r),
         }
     }
