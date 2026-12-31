@@ -423,6 +423,11 @@ impl Lsdb {
         with_body.max_by_key(|x| (!self[*x].is_max_age(), self[*x].inst_time, self[*x].lsa.rt))
     }
 
+    /// All network-LSAs of OSPFv2 with an address of a designated router.
+    pub fn networks(&self, domain: u32, id: u32) -> impl Iterator<Item = LsaId> + '_ {
+        self.in_bucket(LsaKey { domain, ty: LsaType::NET, id, rt: 0 })
+    }
+
     /// LSAs of an area.
     pub fn area_lsas(&self, area: u32) -> Vec<LsaId> {
         let in_area = |e: &LsaEntry| e.ty.scope() == LsaScope::Area && e.domain == area;

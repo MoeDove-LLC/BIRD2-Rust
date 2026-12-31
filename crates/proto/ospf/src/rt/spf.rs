@@ -528,6 +528,7 @@ impl Spf<'_> {
                 self.p.name,
                 e.ty.0
             );
+            self.p.areas[self.oa].rt.has_lost_hops = true;
             return;
         };
         let lb = self.endpoint(en, &back);

@@ -13,7 +13,7 @@ Python anyway, and nothing has to be compiled first.
 | `tools/upstream.py check` | everything in the base version is found in our sources or explained |
 | `tools/upstream.py ledger` | what became of later commits |
 | `tools/upstream.py fixes RANGE` | fixes of a branch, such as 3.x, in code which we have too |
-| `tools/original.py build VERSION` | build the original |
+| `tools/original.py build VERSION` | build the original at a Git revision in the upstream repository, e.g. `v2.20.1` |
 | `tools/original.py record BIRD` | write its behaviour to the data of our tests |
 | `tools/original.py verify BIRD` | run everything which compares us with it |
 | `tools/bird5.py news` | commits of `main` to merge, and what they could break here |
@@ -34,6 +34,19 @@ The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET
 which it needs from an unusual place are given by `--libs DIR`. Building the
 original needs autoconf, m4, flex, bison, make, a C compiler and headers of
 libssh, readline and ncurses.
+
+If the compiler enables `_FORTIFY_SOURCE` by default, as on Ubuntu, the `Completeness`
+tests in `tools/test_upstream.py` report inline wrappers of libc as missing functions.
+A separate build helps (after `tools/upstream.py fetch`):
+
+    (
+        set -eu
+        d=$(mktemp -d)
+        BIRD_GIT="$PWD/target/upstream/bird.git" CARGO_TARGET_DIR="$d" \
+            CFLAGS='-g -O2 -U_FORTIFY_SOURCE' tools/original.py build v2.20.1
+        test -x "$d/upstream/v2.20.1/bird"
+        BIRD_BUILD="$d/upstream/v2.20.1" python3 tools/test_upstream.py Completeness
+    )
 
 ## The branches main and bird5
 
@@ -130,7 +143,7 @@ channel only. An entry looks like this:
    explained, and names in our comments which do not exist any more. Replace them
    or the entries of `upstream/map.toml`. `verify` runs all tests, compares the
    recorded data, runs the interoperability scenarios and randomized comparisons of OSPF
-   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`) with both programs, looks for
+   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`, `ospf_paths.py`) with both programs, looks for
    differences which the original does not have any more, and runs the load tests.
 6. Y becomes the base version. The first command refuses when something is pending:
 
@@ -292,6 +305,9 @@ with these, the quickest one which is sufficient first:
   nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
   knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
   hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
+- **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
+  and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
+  scenarios with other programs, such as `others.frr_ospf_segments`, which is skipped without it.
 - **`_ldp_speaker.py` and `_rsvp_speaker.py`** in `tests/interop/scenarios` are neighbors for scenarios. They
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
@@ -304,8 +320,14 @@ with these, the quickest one which is sufficient first:
   mpls-router-enhanced, `linux-enhanced`. Linux 6.12 is supported too: `stock-6.12` and `enhanced-6.12` as
   arguments build it. Each version takes some minutes, 2 GB and the network. Versions and checksums of the
   sources are in `build.sh`. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in one of
-  them. The step `mpls` of `tools/ci.sh` is skipped when no kernel was built, and `ci.yml` does not have it, so
-  run it before a release.
+  them. The step `mpls` of `tools/ci.sh` also runs tests in Rust there which need such a kernel. It is skipped
+  when no kernel was built, and `ci.yml` does not have it, so run it before a release.
+- **Scenarios with the original which need TCP-AO or MPLS** (`ao_real`, `mpls_real`) are skipped when the kernel of the computer
+  has neither, and count as passed. They run in a test kernel as well. Programs, their libraries and `tcpdump` must not be below
+  `/tmp`, which is another one there:
+
+      LIMIT=170 MEM=1536M tools/testkernel/run.sh linux-stock env BIRD_TEST_UNSHARE=-nm \
+          tests/interop/run.py -j 3 --new target/debug/bird --ref PATH/TO/ORIGINAL/bird mpls_real ao_real.rotation
 
 ## CI
 

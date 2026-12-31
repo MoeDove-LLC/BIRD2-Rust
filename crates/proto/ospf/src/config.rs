@@ -6,6 +6,7 @@ use bird_core::damping::DampingConfig;
 use bird_core::password::Password;
 use bird_core::prelude::*;
 use bird_core::lib::ip::IP_PREC_INTERNET_CONTROL;
+use bird_core::linkstate::Groups;
 
 pub use grammar::{parse_item, parse_start, postconfig};
 
@@ -28,6 +29,10 @@ pub struct OspfConfig {
     pub rfc1583: bool,
     pub stub_router: bool,
     pub merge_external: bool,
+    /// Install discard routes for active ranges of areas (RFC 2328 11.1).
+    pub discard_routes: bool,
+    /// Areas without working interfaces make a border router, too.
+    pub count_inactive_areas: bool,
     pub instance_id: Option<u8>,
     pub abr: bool,
     pub asbr: bool,
@@ -40,6 +45,8 @@ pub struct OspfConfig {
     pub ecmp: u32,
     /// Originate router information LSAs (RFC 7770).
     pub router_information: bool,
+    /// Originate LSAs for traffic engineering (RFC 3630).
+    pub traffic_engineering: bool,
     pub spf_delay: Option<SpfDelayConfig>,
     pub areas: Vec<Rc<AreaConfig>>,
     pub vlinks: Vec<Rc<OspfIfaceConfig>>,
@@ -53,9 +60,13 @@ impl OspfConfig {
             tick: 1,
             af_ext: !ospf2,
             af_mc: false,
-            rfc1583: false,
+            // RFC 2328 C.1. All routers of a network need the same value. RFC 5340 4.8.5: there is
+            // no such parameter in OSPFv3, which works as if it was disabled.
+            rfc1583: ospf2,
             stub_router: false,
             merge_external: false,
+            discard_routes: true,
+            count_inactive_areas: false,
             instance_id: None,
             abr: false,
             asbr: false,
@@ -65,6 +76,7 @@ impl OspfConfig {
             gr_max_time: MAX_GR_TIME,
             ecmp: DEFAULT_ECMP_LIMIT,
             router_information: false,
+            traffic_engineering: false,
             spf_delay: None,
             areas: vec![],
             vlinks: vec![],
@@ -137,12 +149,19 @@ pub struct AreaConfig {
     /// Import summaries to this stub or NSSA area.
     pub summary: bool,
     pub default_nssa: bool,
+    /// Both options as they were given. Their default values depend on the type.
+    summary_set: Option<bool>,
+    default_nssa_set: Option<bool>,
+    /// As a border router, announce exported routes with next hops in this NSSA there, too.
+    pub import_external: bool,
     pub translator: bool,
     /// Translator stability interval in seconds.
     pub transint: u32,
     pub ifaces: Vec<Rc<OspfIfaceConfig>>,
     pub networks: Vec<AreaNetConfig>,
     pub external: Vec<AreaNetConfig>,
+    /// Ranges of `external` are used also for a single network which is the same.
+    pub aggregate_equal: bool,
     pub stubnets: Vec<StubnetConfig>,
 }
 
@@ -155,11 +174,15 @@ impl AreaConfig {
             default_cost: 1000,
             summary: false,
             default_nssa: false,
+            summary_set: None,
+            default_nssa_set: None,
+            import_external: true,
             translator: false,
             transint: 40,
             ifaces: vec![],
             networks: vec![],
             external: vec![],
+            aggregate_equal: false,
             stubnets: vec![],
         }
     }
@@ -257,6 +280,8 @@ pub struct OspfIfaceConfig {
     pub real_bcast: bool,
     pub ptp_netmask: Option<bool>,
     pub ptp_address: Option<bool>,
+    /// Announce the address of the other end.
+    pub ptp_peer: bool,
     pub ttl_security: TtlSecurity,
     pub bfd: bool,
     /// Use also secondary addresses.
@@ -264,6 +289,12 @@ pub struct OspfIfaceConfig {
     /// Suppression of a flapping link and of flapping neighbors.
     pub link_damping: Option<Rc<DampingConfig>>,
     pub neighbor_damping: Option<Rc<DampingConfig>>,
+    /// Attributes of the link for traffic engineering. The metric is that of the interface unless there is
+    /// another one.
+    pub te_metric: Option<u32>,
+    pub admin_groups: Groups,
+    /// Shared risk link groups.
+    pub srlg: Vec<u32>,
     pub passwords: Rc<Vec<Password>>,
     /// It comes from a template, or it is a part of a finished configuration. Own
     /// interfaces of a protocol precede those of its template.
@@ -301,11 +332,15 @@ impl OspfIfaceConfig {
             real_bcast: false,
             ptp_netmask: None,
             ptp_address: None,
+            ptp_peer: true,
             ttl_security: TtlSecurity::Off,
             bfd: false,
             secondary: false,
             link_damping: None,
             neighbor_damping: None,
+            te_metric: None,
+            admin_groups: Groups::default(),
+            srlg: vec![],
             passwords: Rc::new(vec![]),
             inherited: false,
         }

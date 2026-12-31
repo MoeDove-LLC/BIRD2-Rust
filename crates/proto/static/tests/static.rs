@@ -91,7 +91,7 @@ fn types_of_networks() {
 
 #[test]
 fn next_hops_follow_interfaces() {
-    let mut l = lab(&v4("
+    let mut l = lab(&v4("check link off;
         route 10.1.0.0/16 via 10.0.0.2;
         route 10.2.0.0/16 via 10.0.0.2 via 10.0.1.2 weight 3;
         route 10.3.0.0/16 via \"eth1\";
@@ -146,11 +146,13 @@ fn check_link() {
     assert_eq!(l.routes("master4").len(), 1);
     l.iface_flags("eth0", 1, UP - IfFlags::LINK_UP, addr);
     assert!(l.routes("master4").is_empty());
-    // The option alone may change the set of usable next hops.
-    l.configure(&v4(route));
-    assert_eq!(l.routes("master4").len(), 1);
-    l.configure(&v4(&format!("check link yes; {route}")));
-    assert!(l.routes("master4").is_empty());
+    // The option alone may change the set of usable next hops. RFC 1812 5.3.12.3 wants the check.
+    for option in ["check link yes;", ""] {
+        l.configure(&v4(&format!("check link off; {route}")));
+        assert_eq!(l.routes("master4").len(), 1);
+        l.configure(&v4(&format!("{option} {route}")));
+        assert!(l.routes("master4").is_empty());
+    }
 }
 
 #[test]
@@ -456,7 +458,7 @@ fn unchanged_routes_follow_neighbors() {
         )
     };
     let added = "route 10.1.0.0/16 via 10.0.0.2;";
-    for (options, first, last) in [("", "", ""), ("", "", added), ("", added, ""), ("check link;", "", "")] {
+    for (options, first, last) in [("", "", ""), ("", "", added), ("", added, ""), ("check link off;", "", "")] {
         let mut l = Lab::new(&[&STATIC]);
         l.iface("eth0", 1, &["10.0.0.1/24"]);
         l.iface("eth1", 2, &["10.0.1.1/24"]);
@@ -469,7 +471,7 @@ fn unchanged_routes_follow_neighbors() {
         assert_eq!(l.routes("master4").len(), 2 + extra);
         let flags = IfFlags::ADMIN_UP | IfFlags::MULTICAST;
         l.iface_flags("eth0", 1, flags, &["10.0.0.1/24"]);
-        let checks_link = !options.is_empty();
+        let checks_link = options.is_empty();
         assert_eq!(l.routes("master4").len(), if checks_link { 1 } else { 2 + extra }, "{options}");
         l.iface_delete("eth0");
         assert_eq!(l.routes("master4"), ["10.3.0.0/16 unicast 10.0.1.2%eth1 [s]"]);

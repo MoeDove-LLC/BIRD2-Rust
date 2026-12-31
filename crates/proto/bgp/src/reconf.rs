@@ -138,10 +138,22 @@ impl BgpProto {
         }
         *export_changed |= new.next_hop_self != old.next_hop_self
             || new.next_hop_keep != old.next_hop_keep
+            || new.allow_uninstalled != old.allow_uninstalled
             || new.llnh_format != old.llnh_format
             || new.aigp != old.aigp
-            || new.aigp_originate != old.aigp_originate;
+            || new.aigp_originate != old.aigp_originate
+            || new.prefix_sid != old.prefix_sid;
         self.channels[i].conf = new.clone();
+        core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
+        core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
+        // The filter has begun to use RPKI. That is no reason to lose the session: the neighbor
+        // can send its routes again. If it cannot, they are kept from the next session.
+        let c = &self.channels[i];
+        let is_missing = c.is_prepared && new.import_table && core.channels[c.id].in_table.is_none();
+        if is_missing && (self.conn.is_none() || self.route_refresh) && core.channel_begin_in_table(c.id) {
+            self.request_refresh(core, i);
+            *import_changed = true;
+        }
         if new.adv_interval != old.adv_interval {
             // What waits now does not know the new time.
             self.reset_advertising(core, i);
@@ -160,12 +172,13 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.llgr_time != old.llgr_time
         || new.ext_next_hop != old.ext_next_hop
         || new.add_path != old.add_path
+        || new.multiple_labels != old.multiple_labels
         || new.import_table != old.import_table
+            && !(new.has_automatic_import_table() && old.has_automatic_import_table())
         || new.export_table != old.export_table
         // Too complex to be updated.
         || new.next_hop_addr != old.next_hop_addr
-        || table(&new.igp_table_ip4) != table(&old.igp_table_ip4)
-        || table(&new.igp_table_ip6) != table(&old.igp_table_ip6)
+        || new.igp_tables.vias() != old.igp_tables.vias()
         || table(&new.base_table) != table(&old.base_table)
 }
 /// Have options changed which decide about attributes of received routes?
@@ -174,5 +187,6 @@ fn has_other_attributes(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool 
         || new.next_hop_prefer != old.next_hop_prefer
         || new.ignore_otc != old.ignore_otc
         || new.aigp != old.aigp
+        || new.prefix_sid != old.prefix_sid
         || new.cost != old.cost
 }

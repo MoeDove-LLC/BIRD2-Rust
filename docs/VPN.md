@@ -45,6 +45,10 @@ those whose neighbor is not down (the community LLGR_STALE), then rules of BGP d
 Packets between routers of the network have MPLS labels. Encapsulation of MPLS in IP or
 GRE (RFC 4023), mentioned as future work in the original, is not supported.
 
+Routes whose service has a SID of SRv6 instead of a label (RFC 9252) are distributed by BGP, for example
+by a route reflector, but not imported to a VRF. `show route` tells it: `not used as an MPLS route: the
+service has an SRv6 SID`. The same is true for `evpn`.
+
 ## Aggregator
 
 - `merge by filter <name>;` uses a filter defined elsewhere. The routes to be merged

@@ -523,6 +523,95 @@ def test_defects(lab, a, b):
     kernel([], "removal at exit")
 
 
+def test_refused(lab, a, b):
+    """BGP announces only what the kernel has accepted, RFC 4271 9.1.3."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    # The kernel refuses a route with a foreign source address.
+    conf = lambda option="", kernel="scan time 1;": BASE + f"""
+protocol kernel {{ {kernel} ipv4 {{ export filter {{ if net = 10.5.0.0/16 then krt_prefsrc = 10.9.9.9; accept; }}; }}; }}
+protocol static {{ ipv4; route 10.5.0.0/16 via 10.0.0.2; route 10.6.0.0/16 via 10.0.0.2; }}
+protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; connect delay time 1;
+  ipv4 {{ import none; export all; next hop self; {option} }}; }}
+"""
+    n1.start(a, conf())
+    n2.start(b, BASE + """
+protocol bgp b1 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; connect delay time 1; ipv4 { import all; export none; }; }
+""")
+    heard = lambda: set(n2.routes("protocol b1"))
+    good, both = {"10.6.0.0/16"}, {"10.5.0.0/16", "10.6.0.0/16"}
+    lab.wait(lambda: heard() == good, 15, "the installed route")
+    check(" ! " in n1.show("show route 10.5.0.0/16"), "the route should be refused")
+    check(set(n1.routes("export b1")) == good, "the refused route should not be shown as exported")
+    # It is installed by the next scan and lost with the address.
+    n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == both, 10, "the route accepted later")
+    n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
+    # A new address may be what was missing, so there is no wait for the regular scan.
+    n1.reconfigure(conf(kernel="scan time 600;"))
+    n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == both, 10, "the route accepted after a new address")
+    n1.reconfigure(conf())
+    n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
+    # A new session, and the old behaviour
+    n1.cli("restart b1")
+    lab.wait(lambda: n1.proto_state("b1")[1] == "Established" and heard() == good, 15, "a new session")
+    n1.reconfigure(conf("allow uninstalled routes;"))
+    lab.wait(lambda: heard() == both, 10, "the refused route with the option")
+    n1.reconfigure(conf())
+    lab.wait(lambda: heard() == good, 10, "withdrawal without the option")
+    n1.reconfigure(conf(kernel="disabled;"))
+    lab.wait(lambda: heard() == both, 10, "routes which are not for the kernel")
+
+
+test_refused.new_only = True
+
+
+def test_unresolved(lab, a, b):
+    """A route is neither installed nor announced while its next hop is not resolvable, RFC 4271 9.1.2,
+    also when it leads to its own next hop through a pipe."""
+    n1, n2, n3 = (lab.node(f"n{i}") for i in (1, 2, 3))
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    lab.link(n1, n3, ("10.0.1.1/24", "10.0.1.3/24"))
+    n1.start(a, BASE + """
+ipv4 table bgp4;
+protocol kernel { scan time 1; ipv4 { export where source != RTS_DEVICE; }; }
+protocol direct { ipv4; }
+protocol static igp1 { ipv4; route 10.9.0.0/24 via 10.0.0.2; }
+protocol pipe p1 { table master4; peer table bgp4; import all; export none; }
+protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; connect delay time 1;
+  ipv4 { table bgp4; igp table master4; import all; export none; }; }
+protocol bgp b3 { local 10.0.1.1 as 65001; neighbor 10.0.1.3 as 65003; connect delay time 1;
+  ipv4 { table bgp4; import none; export all; }; }
+""")
+    n2.start(b, BASE.replace("1.1.1.1", "2.2.2.2") + """
+protocol static { ipv4; route 10.9.0.0/16 blackhole; route 10.5.0.0/16 blackhole; }
+protocol bgp b1 { local 10.0.0.2 as 65001; neighbor 10.0.0.1 as 65001; connect delay time 1;
+  ipv4 { import none; export filter { bgp_next_hop = 10.9.0.1; accept; }; }; }
+""")
+    n3.start(b, BASE.replace("1.1.1.1", "3.3.3.3") + """
+protocol bgp b1 { local 10.0.1.3 as 65003; neighbor 10.0.1.1 as 65001; connect delay time 1; ipv4 { import all; export none; }; }
+""")
+    nets = {"10.5.0.0/16", "10.9.0.0/16"}
+    is_used = lambda: (
+        set(n3.routes("protocol b1")) == nets and all(f"{n} via 10.0.0.2 " in n1.kernel_routes() for n in nets)
+    )
+    is_unused = lambda: not n3.routes("protocol b1") and not any(n in n1.kernel_routes() for n in nets)
+    lab.wait(is_used, 15, "resolved routes")
+    for _ in range(2):
+        n1.cli("disable igp1")
+        lab.wait(is_unused, 10, "withdrawal of routes without a next hop")
+        text = n1.show("show route table bgp4 10.5.0.0/16")
+        check("not used: next hop 10.9.0.1 is not reachable" in text, text)
+        n1.cli("enable igp1")
+        lab.wait(is_used, 10, "routes resolved again")
+
+
+test_unresolved.new_only = True
+
+
 def test_learn_defects(lab, a, b):
     """Learned routes where the original is wrong."""
     n = lab.node("n1")

@@ -15,6 +15,33 @@ Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
 - **Stacks of 16 labels** (RFC 3031 3.9, no limit of depth)
   - Before: At most 8 labels in configuration, filters, received routes and next hops.
   - Now: At most 16, as repair paths, policies and services together need more than 8.
+- **Labels after a restart** (RFC 4781 5, RFC 3478 3.2)
+  - Before: After a restart with `-R`, labels were given from the lowest one again, and label routes of the previous daemon were replaced or removed at the first scan. A neighbor could use a label which already led elsewhere. With `graceful restart` of protocol `kernel`, new label routes waited for the end of the recovery.
+  - Now: Label routes which the previous daemon has left in the kernel stay as they are until 60 s after the recovery, and nobody gets their labels before that, except who asks for that very label. New label routes are installed at once, also with `graceful restart` of protocol `kernel`. So labels of BGP and `l3vpn` are others than before the restart, and a range should have twice as many labels as are used. When it has no others, the old ones are used again, with a warning.
+- **Weights and MTU of label routes**
+  - Before: Weights of next hops and `krt_mtu` of label routes were ignored, so packets were divided equally.
+  - Now: Packets are divided by the weights. For the usual module of the kernel, next hops are repeated, at most 16 in sum, so 1 : 256 becomes 1 : 15. The module mpls-router-enhanced is recognized and gets the weights and the MTU of `krt_mtu`, which includes the labels.
+- **Settings of the kernel for labels** (RFC 8402 8.1)
+  - Before: When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only.
+  - Now: Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
+  - Old behaviour: mpls setup
+
+```bird
+protocol kernel {
+        mpls {
+                table labels;
+                export filter { krt_mtu = 9000; accept; };      # MTU of label routes
+        };
+        mpls setup on;                          # change settings of the kernel, off by default
+}
+```
+
+- **Label routes which lead nowhere**
+  - Before: A label route with the destination `unreachable`, `blackhole` or `prohibit` was exported to protocol `kernel`, marked by `!` and counted as refused by the kernel, so every interface which came up caused a scan.
+  - Now: Protocol `kernel` rejects such routes, as the kernel drops packets with unknown labels anyway. They are not counted as exported, have no mark and cause no work.
+- **Label routes of other programs**
+  - Before: When another program had a route for a label which BIRD exported too, the kernel refused that of BIRD. But when this was changed or withdrawn later, the route of the other program was replaced or deleted, because the kernel does not look at the origin of label routes.
+  - Now: A label route of another program is never changed. The route of BIRD for the same label waits with the mark `!` and is tried again by every scan.
 
 ## Protocol rip
 
@@ -121,6 +148,105 @@ protocol rip {
 - **Invalid EVPN IP prefix routes** (RFC 9136 3.1, 3.2)
   - Before: EVPN routes of type 5 were accepted and passed on with any combination of fields.
   - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.
+- **Routes whose next hop is not resolvable are not used** (RFC 4271 9.1.2, 9.1.2.1)
+  - Before: A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors.
+  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes.
+  - Old behaviour: `allow unresolved next hop on` (channel option of BGP, default off)
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.7 as 65001;
+        ipv4 { import all; export all; allow unresolved next hop; };
+}
+```
+
+- **Routes refused by the kernel are not announced** (RFC 4271 9.1.3)
+  - Before: A route which the kernel had refused had only the mark `!` in `show route` and was announced, so neighbors sent packets to a router which dropped them.
+  - Now: The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. The kernel protocol tries again at every scan, when an interface comes up and when an address is added.
+  - Old behaviour: `allow uninstalled routes on` (channel option of BGP, default off)
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.7 as 65001;
+        ipv4 { import all; export all; allow uninstalled routes; };
+}
+```
+
+- **The right route with deterministic MED after a loss of several next hops** (RFC 4271 9.1.2.2 c)
+  - Before: With `deterministic med`, when several routes from one neighboring AS changed their next hops at once, marks of suppressed routes were taken from the state before the first change. The remaining good route could stay suppressed and lose against a worse one from another AS.
+  - Now: Each change works with the present marks, as in the original.
+- **AS 0 in AS_PATH and AGGREGATOR** (RFC 7607 2, RFC 7606 7.2 and 7.7, RFC 6793 6)
+  - Before: Routes with AS 0 in AS_PATH, AS4_PATH, AGGREGATOR or AS4_AGGREGATOR were accepted and passed on, and filters could send them.
+  - Now: A received route with AS 0 in its path is treated as withdrawn. AGGREGATOR, AS4_PATH and AS4_AGGREGATOR with AS 0 are discarded. A path to which a filter has added AS 0 is not sent (`Malformed AS_PATH attribute - reserved AS number (0)`), and such an AGGREGATOR is left out with a warning.
+- **Capability for multiple labels** (RFC 8277 2)
+  - Before: Labels of a network were read up to the bottom-of-stack bit and any number of them was sent, without asking whether the neighbor can handle it. There was no capability.
+  - Now: Without the capability (code 8) of both neighbors, a network has one label whatever its bottom-of-stack bit is, and a network with more labels is not sent. The new channel option `multiple labels` announces the capability. It is on by default with 8 labels for `ipv4 mpls`, `ipv6 mpls`, `vpn4 mpls` and `vpn6 mpls`. Networks with more labels than the neighbor announces are not sent, and a message with more labels than we announce is treated as a withdrawal.
+  - Old behaviour: `multiple labels always` in the channel: stacks are sent and expected without the capability, as BIRD 2.20 does. It is needed for a neighbor with BIRD 2.20 which announces networks with more than one label.
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65000; neighbor 192.0.2.2 as 65000;
+        mpls { label policy prefix; };
+        vpn4 mpls {
+                table vpntab; import all; export all;
+                multiple labels 4;      # receive up to 4 labels; or a switch, or `always`
+        };
+}
+```
+
+- **Own cluster ID in routes from neighbors which are not clients** (RFC 4456 8)
+  - Before: A route with our cluster ID in CLUSTER_LIST was ignored only when it came from a client.
+  - Now: It is ignored from all internal neighbors. For a session which is not with a client, our cluster IDs are those of all client sessions with the same local AS and router ID. Two reflectors with the same cluster ID do not use each other's routes from their common clients any more.
+  - Old behaviour: `allow local cluster id`
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65000; neighbor 192.0.2.2 as 65000;
+        allow local cluster id;         # use also routes which have been in our cluster
+        ipv4 { import all; export all; };
+}
+```
+
+- **prefer older inside a confederation** (RFC 5004 3)
+  - Before: With `prefer older`, the older of two equal routes from other members of the confederation was preferred.
+  - Now: The option applies only to routes from outside of the confederation. Among members, the router ID decides.
+- **Repeated large communities** (RFC 8092 3)
+  - Before: Repeated values of a large community were kept in the route and sent.
+  - Now: They are removed on receipt, where the first one stays, and never sent, whatever a filter has done.
+- **Deterministic comparison of MED** (RFC 4271 9.1.2.2 c)
+  - Before: MED was compared between pairs of routes, so the best route could depend on the order in which routes came. The right selection was behind `deterministic med`, which compared all routes of a network for each change.
+  - Now: The deterministic selection is the default. It is done only when a network has routes of more neighboring ASs and different values of MED in one of them, and when the changed route has been or gets better than others of its group. `show route` marks suppressed routes (`100-`) in such networks only; a mark may stay for a while when the difference is gone. Sorted tables do not use it and are still accepted when the option is not given.
+  - Old behaviour: `deterministic med off`
+- **Validation of flow specifications from external neighbors** (RFC 8955 6, RFC 9117 4)
+  - Before: Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others.
+  - Now: `validate` is on by default for external neighbors. Rules which are not valid are unreachable and are not announced. When the base table has no trie, it gets one, also in a running daemon without losing its routes. When a session which imports flow specifications has no channel for unicast routes, there is a warning, because rules are valid only when the unicast routes come from the same neighbor by another session. Sessions inside of the AS and the confederation stay without validation by default.
+  - Old behaviour: `validate off` in the channel
+- **Communities on a route server** (RFC 7947 2.2, 2.2.4)
+  - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
+  - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.
+  - Old behaviour: `interpret communities on`
+- **The attribute Prefix-SID stays inside of the network** (RFC 8669 4, 5.1, 6 and 8, RFC 9252 7)
+  - Before: The attribute (code 40) was unknown, so it was accepted from everybody and sent to everybody, whatever its contents were.
+  - Now: It is known (`BGP.prefix_sid` in `show route all`, `bgp_prefix_sid` in filters) and checked. Neighbors in the same AS or confederation get it as it was received, without repeated TLVs of known kinds. From other neighbors it is discarded with a message, and it is not sent to them. A malformed one is discarded, or the routes are treated as withdrawn when they belong to a service over SRv6, a VPN or EVPN. `attribute bgp 40 bytestring <name>` works as before.
+  - Old behaviour: `prefix sid on` in the channel, for a neighbor in another AS of the same operator
+
+```bird
+ipv4 table labelled;
+protocol bgp {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.9 as 65009;            # another AS of the same operator
+        ipv4 mpls { table labelled; import all; export all; prefix sid on; };
+}
+```
+
+- **VPN routes with an SRv6 SID have no label** (RFC 9252 3.2.1, 5, 6 and 7)
+  - Before: The label field of a VPN or EVPN route whose service has a SID of SRv6 has a part of the SID. It was taken for an MPLS label or a VNI, so packets were sent to a wrong place.
+  - Now: Such a route is in the table of BGP, and a route reflector passes it on with its SID and label field, but `l3vpn` and `evpn` do not import it and no label is assigned to it. `show route` says `not used as an MPLS route: the service has an SRv6 SID`. A route without a valid SID is treated as withdrawn. A route with a SID is not sent with another next hop, nor to a neighbor for which `prefix sid` is off.
+- **Routes over labelled paths are announced with our own address and label** (RFC 8277 3.2.2, RFC 4271 5.1.3)
+  - Before: A static route whose next hop is reached with labels, for example over a static label route, was sent to interior neighbors with the gateway of the path as its next hop and with the labels of the path. That gateway is not the end of the path and has given the label to us only. In channels without labels, the gateway of a route with a label of its own (`via 10.0.0.9 mpls 77`) was sent as well, so neighbors sent plain packets there.
+  - Now: Such a route is sent with our own address, and in labelled channels with our own label. In labelled channels, routes over a plain gateway with labels of their own are sent as before. A VPN route over a path for which this router has no label is not sent, and the log says `This router has no MPLS label for the route of a VPN`; a channel `mpls` in the protocol which makes the route gives it one. Routes of protocols which make paths are treated in the same way.
 
 ## Protocol evpn
 
@@ -260,6 +386,10 @@ protocol bgp a4 {
 }
 ```
 
+- **Changes of RPKI data are applied to received routes** (RFC 6811 4, RFC 9324 4 and 5)
+  - Before: When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning.
+  - Now: A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change.
+  - Old behaviour: `import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before
 
 ## BFD: sessions
 
@@ -311,3 +441,358 @@ protocol bgp a4 {
 - **Cache Reset of a backup server** (RFC 8210 8.3)
   - Before: After Cache Reset, all data were requested from the same backup server.
   - Now: The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed.
+
+## Core: next hops
+
+- **A route which comes through pipes does not resolve its own next hop** (RFC 4271 9.1.2.1)
+  - Before: A BGP route in a table of its own which got through a pipe into the IGP table lost the trace of its next hop there. A route covering its own next hop supported itself after the IGP route was gone, and was announced forever.
+  - Now: Copies made by pipes keep the entry of their next hop, and the resolver follows it through any chain of pipes. It leaves out routes which lead to the address it looks for, or which are not resolved themselves, and takes another route to the network or a shorter prefix; when there is none, the next hop is unreachable and a message is logged.
+- **Next hops set by filters are lost with their interface** (RFC 1812 5.3.12.3)
+  - Before: A route whose `gw` or `ifname` was set by a filter stayed valid and announced when the interface went down, although the kernel had removed it. The same was true for next hops of BGP with `gateway direct` on another interface than that of the session.
+  - Now: Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. The link does not matter when the protocol of the route has `check link off`.
+  - Old behaviour: `check link off` of the protocol, for the state of the link only
+
+```bird
+protocol static {
+        ipv4 { import filter { gw = 192.0.2.7; accept; }; };
+        check link off;
+        route 198.51.100.0/24 blackhole;
+}
+```
+
+- **Next hops looked for in several tables** (RFC 4364 5)
+  - Before: `igp table` of BGP channels and of protocol `static` named one table. Traffic with labels from a table of paths had no way without a path, unless the paths were in the main table.
+  - Now: `igp table` can be a list, such as `igp table lsp4, master4;`. A next hop is looked for in the first table, and in the next one only when that has no way to it. Tables of both families can be in one list. `show mpls path <ip>` shows each step, or why there is no way. An existing configuration works as before.
+  - Old behaviour: `igp table A, B`
+
+```bird
+ipv4 table lsp4;                        # labels which lead to other routers
+
+protocol static {
+        ipv4 { table lsp4; };
+        route 192.0.2.9/32 via 10.0.1.2 mpls 100005;
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export none; };    # with labels, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export none; };          # only with labels
+        mpls { table labels; };
+}
+protocol static services {
+        ipv4;
+        igp table lsp4, master4;
+        route 198.51.100.0/24 recursive 192.0.2.9;
+}
+```
+
+- **Next hops of routes copied by pipes do not change forever** (RFC 4271 9.1.2.1)
+  - Before: Recursive routes which got through pipes to the table where next hops are looked for could keep an old metric of each other. Then their next hops changed forever and the daemon used the processor all the time. About one of 20000 dense random networks showed it.
+  - Now: The present metric of the way decides, not the one which the copy still has. More than a million random networks come to rest.
+
+## Filters
+
+- **Our own AS is the origin of routes whose path does not leave it** (RFC 6811 2, RFC 8481 4)
+  - Before: `roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error.
+  - Now: The AS of the session from which the route was received is the origin, or that of the session to which it is exported when it comes from another protocol. In a confederation it is the number of the confederation.
+- **Warning about constants which no route can have**
+  - Before: `preference = 65536;` or a wrong constant for `weight`, `gw_mpls` or `dest` ended the filter with an error for each route, and `bird -p` said nothing.
+  - Now: There is a warning when the configuration is read, such as `Setting preference value out of bounds, so the filter ends with an error here`. The behaviour of the filter is the same.
+- **ATOMIC_AGGREGATE can be set** (RFC 4271 5.1.6, 9.1.4)
+  - Before: The attribute could be received, passed on and removed, but nothing could create it: `bgp_atomic_aggr` had an opaque type without values.
+  - Now: `bgp_atomic_aggr` is a bool: `= true` sets it and `= false` removes it, in filters, in `merge by` of the aggregator and in attributes of static routes. In a route without the attribute it is undefined, so `defined()` and `unset()` work as before.
+
+```bird
+protocol aggregator {
+        table master4; peer table aggregates; export all;
+        aggregate on net;
+        merge by { bgp_path.empty; bgp_atomic_aggr = true; accept; };   # false removes it
+}
+```
+
+
+## Protocols static and direct
+
+- **Static and direct routes need a link by default** (RFC 1812 5.3.12.3)
+  - Before: The option `check link` was off by default, so routes through an interface without a carrier stayed and were announced.
+  - Now: It is on by default. A bridge without ports has no carrier but counts as having a link, as nothing has failed; loopbacks, dummy interfaces and tunnels have a carrier in Linux.
+  - Old behaviour: `check link off`
+
+```bird
+protocol static {
+        ipv4;
+        check link off;
+        route 198.51.100.0/24 via 192.0.2.7;
+}
+
+protocol direct {
+        ipv4;
+        check link off;
+}
+```
+
+
+## Protocol ospf: database and routes
+
+- **Addresses of the other ends of point-to-point links are announced** (RFC 2328 12.4.1.1)
+  - Before: With an address such as `10.9.0.1 peer 10.9.0.2/32`, the other end was used as a forwarding address of exported routes, but nobody announced it. Other routers ignored the LSA, so routes through tunnels were missing there.
+  - Now: While the interface is in the state Point-to-Point, the address of the other end is announced as that of a host with the cost of the interface (option 1 of the RFC), in OSPFv3 without the LA-bit. As the RFC says, the state of the neighbor does not matter, so an address which is also the loopback address of a neighbor is announced over a dead tunnel, too, as long as the interface is up.
+  - Old behaviour: `ptp peer no` of an interface
+
+```bird
+protocol ospf v2 {
+        area 0 {
+                interface "wg*" {
+                        type ptp;
+                        ptp peer no;            # do not announce the address of the other end
+                };
+        };
+}
+```
+
+- **Forwarding addresses are only those which others can reach** (RFC 2328 16.4, RFC 3101 2.5 (3))
+  - Before: Any next hop in a network of an OSPF interface (in OSPFv3 any on the device) was the forwarding address, also when the network was not announced (a hidden stubnet, a point-to-multipoint interface, a gateway outside of all prefixes) or was in a stub area.
+  - Now: The forwarding address is used only when the network is in an announced LSA and not in a stub area. Otherwise it is zero and packets go to this router; in an NSSA with the P-bit, an address of this router is used.
+- **External LSAs with a forwarding address in a stub area or an NSSA** (RFC 3101 2.5 (3))
+  - Before: A border router used an external LSA also when its forwarding address was reached through one of its stub areas or NSSAs. Routers there do not know the external route, so packets could return and loop.
+  - Now: Such an LSA is ignored, as the RFC asks for a path through an area with external LSAs. In an NSSA, the NSSA-LSA of the same route is used instead.
+- **Border router without its backbone** (RFC 2328 12.4.1, 16.2)
+  - Before: A router with more areas in the configuration was always a border router. With a dead link to the backbone it used no summaries and external routes of the other area, and went on attracting traffic by its own summaries and default routes.
+  - Now: Only areas with an interface which is up, or with an announced stubnet, count. A router attached to one area uses its summaries and external LSAs, clears the B-bit, withdraws its own summaries and default routes and stops translating; it is a border router again when the backbone returns.
+  - Old behaviour: `count inactive areas yes`
+
+```bird
+protocol ospf v2 {
+        count inactive areas;                   # a border router also when eth0 is down
+        area 0 { interface "eth0"; };
+        area 1 { stub; interface "eth1"; };
+}
+```
+
+- **Discard routes for address ranges** (RFC 2328 11.1)
+  - Before: Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other.
+  - Now: Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
+  - Old behaviour: `discard routes no`
+
+```bird
+protocol ospf v2 {
+        discard routes no;                      # as before: only the ranges are announced
+        area 0 { interface "eth0"; };
+        area 1 {
+                networks { 10.1.0.0/16; };
+                interface "eth1";
+        };
+}
+```
+
+- **RFC 1583 compatibility is on by default** (RFC 2328 C.1)
+  - Before: `rfc1583compat` was off by default.
+  - Now: It is on by default in OSPFv2. OSPFv3 has no such parameter and works as if it was off (RFC 5340 4.8.5), so nothing changes there.
+  - Old behaviour: `rfc1583compat no`
+- **Default route of an NSSA with summaries** (RFC 3101 2.4, 2.7)
+  - Before: With `summary yes`, a border router announced no default route to an NSSA unless `default nssa yes` was given.
+  - Now: It announces a type 7 default route without the P-bit; `default nssa` is on whenever summaries are imported. With `summary no`, the default route is a type 3 LSA as before.
+  - Old behaviour: `default nssa no`
+- **Default route from inside of an NSSA** (RFC 3101 2.5 (3))
+  - Before: With summaries, a border router used and translated a default route with the P-bit from a router inside of the NSSA always, although routers inside may prefer the default route of a border router and return the packets.
+  - Now: It uses such a route only when it is better than its own default route there and those of other border routers, so everybody in the area chooses the same. With default metrics, that of a border router (type 1, cost 1000) is better than an exported one (type 2, metric 10000).
+  - Old behaviour: `default nssa no` on border routers, or a larger `default cost2`, when the default route comes from inside
+
+```bird
+protocol ospf v2 {
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                default cost2 20000;            # the exported default route inside, 10000, is better
+                interface "eth1";
+        };
+}
+```
+
+- **Summaries are imported into an NSSA** (RFC 3101 2.7)
+  - Before: Border routers announced just a default route to an NSSA unless `summary yes` was given.
+  - Now: Summaries are imported by default. Nothing changes for stub areas, where the RFC leaves the choice open.
+  - Old behaviour: `summary no` of the area
+- **P-bit of routes exported to an NSSA** (RFC 3101 2.3, 2.4, appendix D)
+  - Before: The P-bit was always set and could not be cleared, and a route without a usable forwarding address was not announced at all.
+  - Now: The attribute `ospf_propagate` (bool) in the export filter clears or sets it. Routes without the P-bit stay inside of the NSSA and may have the forwarding address 0.0.0.0; those with it must have one, as before.
+
+```bird
+filter to_nssa {
+        # Routes to our branch offices stay inside of the NSSA
+        if net ~ [ 10.64.0.0/10+ ] then ospf_propagate = false;
+        accept;
+}
+protocol ospf v2 {
+        ipv4 { export filter to_nssa; };
+        area 1 { nssa; interface "eth0"; };
+}
+```
+
+- **NSSA-LSAs of border routers for exported routes** (RFC 3101 2.4)
+  - Before: A border router announced exported routes only by type 5 LSAs, which do not get into the NSSA, also when the next hop was there.
+  - Now: When the forwarding address is in an NSSA of the router, it originates a type 7 LSA there, too, without the P-bit, so that nobody translates it. An exported default route has no forwarding address then, because our own default route is in the NSSA already.
+  - Old behaviour: `import external no` of the area
+
+```bird
+protocol ospf v2 {
+        ipv4 { export where source = RTS_BGP; };
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                import external no;             # just the default route, no exported routes
+                interface "eth1";
+        };
+}
+```
+
+- **Translation of NSSA-LSAs** (RFC 3101 3.1, 3.2)
+  - Before: A range of `external` was used also when the only network inside was the same, which raised its metric and removed its forwarding address. LSAs without a forwarding address counted for ranges, and all translators originated equal LSAs.
+  - Now: A network which is alone in an equal range is translated unchanged, with its own tag. Only translatable LSAs count for ranges, and of equal translations just that of the translator with the highest router ID is originated; others take over when it is lost. Rivals in the election are border routers seen as boundary routers outside of the NSSA (E-bit).
+  - Old behaviour: `aggregate equal networks` of the area, for equal ranges
+
+```bird
+protocol ospf v2 {
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                external { 172.16.0.0/16 tag 8; };
+                aggregate equal networks;       # also when the only network is 172.16.0.0/16
+                interface "eth1";
+        };
+}
+```
+
+- **Range of external routes after an exported route** (RFC 3101 3.2 (3))
+  - Before: A border router which exports a route to the same network as a range of `external` announces the route and not the range. When another protocol withdrew the route, the range was not announced before the next change of topology.
+  - Now: The range is announced at once.
+- **LSAs of an old router ID are flushed** (RFC 2328 5, C.1, RFC 5340 C.1)
+  - Before: After a reconfiguration with another router ID, LSAs of the old one stayed in databases of others for up to an hour.
+  - Now: They are flushed before the restart. It waits until neighbors acknowledge that, 5 seconds at most, usually below one second.
+- **Routes return after a short failure of a link**
+  - Before: When a link or an adjacency failed and returned within MinLSInterval (5 s) and routes were calculated in between, routes over it stayed lost until the next change of topology.
+  - Now: Routes are calculated again when the interface or the neighbor is back, although the router-LSA is the same.
+- **LSAs of extended prefixes and links with a broken structure** (RFC 7684 5)
+  - Before: Opaque LSAs of the types 7 and 8 were stored, acknowledged and flooded whatever was in them.
+  - Now: They are refused and logged when a TLV or sub-TLV goes beyond the end of what contains it. Wrong lengths of known TLVs, which fit, are still flooded, but segment routing does not use such an LSA. A refused LSA which is not used for routes, also router information and Grace-LSAs in both versions, is not requested again, so the adjacency with a neighbor who has it comes up. Before, it stayed in the state Loading.
+- **Opaque LSAs in words** (RFC 3630, RFC 7684, RFC 7770, RFC 8665)
+  - Before: `show ospf lsadb` showed only headers of opaque LSAs in OSPFv2, and `show ospf state` did not mention them.
+  - Now: Lines of `show ospf lsadb` end with what a known opaque LSA says, and `show ospf state` has the same as lines of the router, also for reachable routers of other areas. Known are traffic engineering, router information, extended prefixes and extended links.
+- **Options in the header of router information LSAs** (RFC 2328 12.1.2)
+  - Before: With `router information`, the options in the header of the LSA were zero in OSPFv2.
+  - Now: The E-bit is set outside of stub areas and NSSAs. With `traffic engineering`, the LSA also tells this capability.
+
+## Protocol ospf: configuration, interfaces and neighbors
+
+- **Wait time follows the dead interval** (RFC 2328 9)
+  - Before: The default of `wait` was `dead count` times the hello interval, also when `dead` gave another interval.
+  - Now: It is the dead interval, however that is configured.
+  - Old behaviour: `wait <seconds>`
+
+## Protocol babel
+
+- **Cost of a link is never zero** (RFC 8966 3.4.3)
+  - Before: A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic.
+  - Now: The cost of a link is at least 1, for all types of interfaces.
+- **A refused TLV does not affect others in the packet** (RFC 8966 4.3, 4.6)
+  - Before: The first TLV with an error ended the processing of its packet, so all updates behind it were lost, again and again when the neighbor sent it regularly.
+  - Now: Only that TLV is left out and the fault is logged as before. Just a TLV longer than the rest of the packet ends the reading. TLVs with an unknown encoding of addresses are ignored silently.
+- **State established by ignored updates** (RFC 8966 4.5, 4.6.9)
+  - Before: An update without a usable next hop, or one for link-local networks, did not set the default prefix and the router ID for following updates. Bits behind the length of a prefix got into the router ID.
+  - Now: The state is updated by every such TLV, also when it is ignored for any reason. When it cannot be read, that part of the state is unknown, and routes which need it are ignored until the next one.
+- **Router IDs of zeros or ones** (RFC 8966 4.1.3, 4.6.7, 4.6.11)
+  - Before: Routes and requests with a router ID of eight zero octets, or of eight octets 255, were accepted.
+  - Now: Such an ID is reported as a wrong TLV and is not used, so routes with a finite metric which would have it are ignored.
+- **Timestamps which are short or in a wrong TLV** (RFC 9616 6.1, 6.2; RFC 8966 4.4)
+  - Before: A timestamp sub-TLV which was too short, or in a TLV where it does not belong, was an error of the whole TLV and packet.
+  - Now: Only the sub-TLV is ignored, the rest of the TLV is used.
+- **Requests for link-local prefixes are answered** (RFC 8966 3.8.1.1, 4.1.4)
+  - Before: A route request with the encoding for link-local addresses (AE 3) was an error.
+  - Now: It is read, and answered by a retraction when there is no such route. Updates for such networks are still ignored.
+- **Sequence number in requests for lost routes** (RFC 8966 3.8.2.1)
+  - Before: The request asked for the number of the lost route plus 1. When a newer route was lost before it was advertised, the source was asked for a higher number than needed.
+  - Now: It is the number in the table of sources, that is the advertised one, plus 1. When nothing was advertised for the source, the present number is asked for, and the source does not have to change it.
+- **Requests when neighbors have unfeasible routes only** (RFC 8966 3.8.2.1, B)
+  - Before: After a loss, a newer route was asked for only when the lost one was exported back to the protocol. The request was repeated four times, also when another route was found meanwhile.
+  - Now: The request is always sent when a neighbor has a route which is not feasible, unless the network is our own. It is repeated three times at most, and not when there is a route again.
+- **Requests for a newer route go to a router which can answer** (RFC 8966 3.8.1.2)
+  - Before: A forwarded request went to the neighbor with the lowest metric. When two sources had the same metric, that could be a neighbor with a route from another source, whose answer was of no use, so the router which asked used a worse route forever.
+  - Now: Neighbors with a route from the wanted source go first, then those with the lowest metric.
+- **Hysteresis of the route selection** (RFC 8966 3.6, A.3)
+  - Before: A better route was used at once, so routes with metrics around one value alternated. The option `metric smoothing` was off.
+  - Now: Metrics are smoothed by default with the time constant of A.3, three hello intervals of the interface. A lost or much worse route is replaced at once, and a new better route is used at once. Only a route which was worse or lost a while ago has to wait, with default intervals mostly 10 to 40 s.
+  - Old behaviour: `metric smoothing 0`
+- **Split horizon** (RFC 8966 3.7.4, 3.8.1; RFC 9229 5)
+  - Before: Every route was advertised to all interfaces, also to the one from which it had come.
+  - Now: It is not sent back on interfaces of the type `wired`, nor on point-to-point tunnels. When the used route moves to a link where neighbors have our old one, it is retracted there with an acknowledgment. A neighbor which asks for a hidden route gets it by unicast. An IPv4 route with an IPv6 next hop is not hidden when we have an IPv4 address there, since some routers can use only that.
+  - Old behaviour: `split horizon no` in the interface
+
+```bird
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "vpn*" { split horizon no; };        # its spokes do not hear each other
+}
+```
+
+- **Distances of hidden routes are remembered** (RFC 8966 2.4, 3.7.3, 3.8.2.3)
+  - Before: In main every route is advertised regularly, so this case comes with the split horizon: an answer about a hidden route is valid for more than half an hour, but its feasibility distance was forgotten after 5 minutes.
+  - Now: The distance is remembered as long as the neighbor may use the answer. Without that, we could use the neighbor which uses us after a loss of our route.
+- **Random delays and gaps between packets** (RFC 8966 3.1)
+  - Before: Hellos and regular updates had an exact period, answers were sent at once, and all packets of a table were sent without gaps, so slow neighbors lost some of them.
+  - Now: Regular messages are sent up to a tenth of their interval sooner, and never later than promised, also when they wait in the queue. Triggered updates follow after 50 to 110 ms, others after up to 10 ms. There is 1 ms between packets; a long queue goes in larger portions, about 50 ms for the whole.
+- **Urgent updates in 200 ms** (RFC 8966 3.1, 3.7.2, 3.8.1.2)
+  - Before: A change of the source of a route could wait for a second behind another triggered update. When the route was withdrawn just before, the change was not recognized as important.
+  - Now: Changes of the source, lost routes and answers to passed requests are sent in 200 ms. A route which changes all the time gets two such updates in a second, after a burst of 20.
+- **Wired links need 2 of the last 3 hellos** (RFC 8966 A.2.1, B)
+  - Before: A wired link worked when 12 of the last 16 hellos were received. A dead link was found in 22 seconds, and after 20 seconds without hellos it was used again only after five of them.
+  - Now: 2 of the last 3 hellos are needed, so a dead link is found in 10 seconds and a repaired one is used after two hellos. The first hello of a new neighbor is enough, as before.
+  - Old behaviour: `limit 12` in the interface
+
+```bird
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "radio*" { limit 12; };       # 12 of the last 16 hellos, for a link which loses some
+}
+```
+
+- **Unreachable routes end with acknowledgments** (RFC 8966 3.5.4)
+  - Before: A lost route was replaced by an unreachable one for four update intervals, 64 seconds by default, also when a less specific route could be used.
+  - Now: The unreachable route ends when all neighbors on all links have acknowledged the retraction, usually in a second. The whole time is used when somebody does not answer the first time, does not hear us, or may remember something from before the start of a link.
+- **Retractions do not change feasibility distances** (RFC 8966 3.7.3)
+  - Before: A sent retraction updated the table of sources as an advertised route did. Safe routes with an older number could become unfeasible, and the distance was remembered longer.
+  - Now: Only updates with a finite metric change the distance and its time.
+- **One hello in a packet** (RFC 8966 4.6.5; RFC 9616 3.2)
+  - Before: Several hellos could be in one packet, for example when new neighbors were greeted.
+  - Now: No other hello is made while one is waiting for transmission. An IHU for a new neighbor goes directly behind the waiting hello, as its timestamps are useful only in the same packet.
+- **IHU with each hello after losses or a longer interval** (RFC 8966 3.4.2, B)
+  - Before: An IHU was sent with every third hello. After a configured longer hello interval, the next one could come later than it was promised, and the link was lost.
+  - Now: There is one with each hello when some of the last 16 hellos of the neighbor were lost, and at once when the interval gets longer.
+- **Lengths of packets and the MTU** (RFC 8966 4)
+  - Before: `tx length` higher than the MTU gave packets which had to be fragmented, and with a low `rx buffer`, packets allowed by the MTU could not be received.
+  - Now: Packets have at most the length of the MTU, and all up to it can be received. The options are accepted as before.
+- **Longest update interval** (RFC 8966 4.6.9)
+  - Before: `update interval` of 655.35 s was sent as the value which means that updates are not repeated.
+  - Now: 655.34 s is used instead.
+- **New sequence number of our own networks** (RFC 8966 3.7.2, 3.8.1.2)
+  - Before: A request for a new number of one of our networks caused updates of all our networks.
+  - Now: Only the wanted network is sent at once. Others have the new number in the next regular update.
+- **Encoding of link-local next hops** (RFC 8966 4.6.8, 4.1.4)
+  - Before: A configured link-local next hop was sent as a whole IPv6 address. The address in an IHU was cut to its last 8 octets even when it was not in fe80::/64.
+  - Now: The recommended shorter encoding is used for next hops in fe80::/64, and whole addresses for all others.
+- **Requests on interfaces without a next hop** (RFC 8966 3.8.1.1)
+  - Before: A request for an IPv4 network on an interface without an IPv4 address and with `extended next hop no` was not answered.
+  - Now: The answer is a retraction.
+
+## OSPF and RIP: exported routes
+
+- **Gateways which get labels are not announced by OSPF and RIP** (RFC 2328 A.4.5, RFC 2453 4.4)
+  - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
+  - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
+
+## BGP: routes
+
+- **Messages about routes without a next hop name the tables** (RFC 4271 9.1.2)
+  - Before: `show route` said `not used: next hop 10.9.0.1 is not reachable`.
+  - Now: It says `not used: next hop 10.9.0.1 is not reachable in table master4`, or `in tables lsp4, master4`. Next hops which a filter has set are not looked for in a table, so their message is as before.

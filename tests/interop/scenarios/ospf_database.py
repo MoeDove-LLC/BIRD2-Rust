@@ -3,6 +3,9 @@ this implementation, whose routes, own LSAs and outputs of commands have to be e
 database need not make sense: there are links to nowhere, wrong prefixes and routers with
 contradictory flags.
 
+Opaque LSAs of OSPFv2 are among them, many of them damaged. Only we refuse those which cannot be read
+(RFC 7684 5) and tell in words what is in them, so just their headers are compared.
+
 The seed is in BIRD_SEED, the number of changes in BIRD_PROGRAMS."""
 
 import difflib
@@ -15,6 +18,7 @@ import struct
 import time
 
 from netlab import Failure
+from scenarios._ospf_original import as_original
 from scenarios._ospf_speaker import EXT, LINK, MAX_AGE, NET, NSSA, PREFIX, RT, SUM_NET, SUM_RT, Peer, Speaker, ip, lsa
 from scenarios._raw import inside
 from scenarios.ospf_networks import normalize, sort_runs
@@ -24,6 +28,9 @@ HEAD = """
 router id 10.255.0.1;
 protocol device { scan time 1; }
 """
+OPAQUE_AREA, OPAQUE_AS = 10, 11
+# Added to IDs of LSAs which only the original takes
+REFUSED = 0x100
 FAST = "hello 1; dead 12; wait 2; retransmit 2;"
 COMMANDS = (
     "show ospf",
@@ -67,6 +74,25 @@ def to_ip6(text):
         return ("2001:db8:%s:%s::%s" % (b, c, d) if a == "10" else f"2001:db9:0:{c}::{d}").replace("::0", "::") + length
 
     return re.sub(r"(?<![\d.])((?:10\.(?!255\.|0\.0\.)|172\.16\.|0\.0\.)[\d.]+)(/\d+)?", one, text)
+
+
+def is_readable(kind, body):
+    """Do TLVs of an opaque LSA fit into it, and those of prefixes and links into others?"""
+
+    def walk(b, heads):
+        while b:
+            ty, size = struct.unpack_from("!HH", b) if len(b) >= 4 else (0, len(b))
+            value = b[4 : 4 + size]
+            if len(b) < 4 + size:
+                return False
+            # Nothing is known about other address families.
+            is_known = ty in heads and (kind == 8 or value[3 - ty : 4 - ty] == b"\0")
+            if is_known and len(value) >= heads[ty] and not walk(value[heads[ty] :], {}):
+                return False
+            b = b[4 + (size + 3) // 4 * 4 :]
+        return True
+
+    return kind not in (4, 7, 8) or walk(body, {4: {}, 7: {1: 8, 2: 12}, 8: {1: 12}}[kind])
 
 
 def split(net):
@@ -123,8 +149,9 @@ class Model:
                 text += "translator stability 1;" + maybe(0.4, "translator;") + maybe(0.7, f"external {{ {ext_nets[a]} {rnd.choice(('', 'hidden', 'tag 7'))}; }};")
                 text += maybe(0.4, "summary; default nssa;" + maybe(0.5, "default cost2 5;"))
             self.area_options[a] = text
+        vias = ["blackhole"] + [f"via 10.{a}.1.77" for a in self.areas if not any(self.kinds.values())]
         self.statics = "".join(
-            f"route {n} {rnd.choice(('blackhole', 'via 10.%d.1.77' % rnd.choice(self.areas)))} {{ {rnd.choice(('', 'ospf_metric1 = 3;', 'ospf_metric2 = 5; ospf_tag = 6;'))} }};"
+            f"route {n} {rnd.choice(vias)} {{ {rnd.choice(('', 'ospf_metric1 = 3;', 'ospf_metric2 = 5; ospf_tag = 6;'))} }};"
             for n in rnd.sample(EXT_NETS, rnd.randrange(4))
         )
 
@@ -180,11 +207,15 @@ class Model:
         self.rnd.shuffle(members)
         return self.options_of(a), struct.pack("!I", mask(24)) + b"".join(struct.pack("!I", ip(rid(r))) for r in members)
 
-    def external(self, is_nssa):
+    def external(self, area=None):
+        """Content of an external LSA, or of that of an NSSA. Unlike the original, we do not use forwarding
+        addresses in stub areas and NSSAs, except for those of the same NSSA (RFC 3101 2.5)."""
         rnd = self.rnd
-        a = rnd.choice(self.areas)
+        is_nssa = area is not None
+        a = area if is_nssa else rnd.choice(self.areas)
         addrs = ("0.0.0.0", "0.0.0.0", "10.50.4.9", "10.50.5.9", f"10.{a}.1.77", f"10.{a}.2.77", f"10.{a}.111.77", "10.99.0.1")
-        fwaddr = rnd.choice(addrs)
+        # Any address may be reached by a default route of a stub area.
+        fwaddr = rnd.choice(addrs) if is_nssa or not any(self.kinds.values()) else "0.0.0.0"
         metric = rnd.choice((1, 2, 3, 4, 0, 0xFFFFFF)) | rnd.choice((0, 1 << 31))
         # The original overflows when such networks are aggregated.
         metric = rnd.choice((metric, metric, 0xFFFF00 | 1 << 31))
@@ -192,12 +223,41 @@ class Model:
         options |= OPT_DN if rnd.random() < 0.1 else 0
         return options, metric, ip(fwaddr), rnd.choice((0, 0, 5))
 
+    def opaque(self):
+        """Body of TLVs, such as those of RFC 3630, 7684, 7770 and 8665, half of them damaged. The structure
+        of LSAs with prefixes and links has to be right, others are taken as they are."""
+        rnd = self.rnd
+        tlv = lambda ty, value: struct.pack("!HH", ty, len(value)) + value + bytes(-len(value) % 4)
+        word = lambda: struct.pack("!I", rnd.choice((0, 1, 32, 16000, ip(rid(ME)), 0xFFFFFFFF)))
+        kind = rnd.choice((1, 4, 7, 8, 77))
+        if kind == 1:
+            subs = (tlv(1, b"\1"), tlv(2, word()), tlv(3, word()), tlv(5, word()), tlv(8, word() * 8), tlv(16, word() * 3))
+            body = rnd.choice((tlv(1, word()), tlv(2, b"".join(x for x in subs if rnd.random() < 0.8))))
+        elif kind == 4:
+            block = word()[1:] + b"\0" + tlv(1, word()[1:])
+            body = b"".join(x for x in (tlv(1, word()), tlv(8, b"\0\1"), tlv(9, block), tlv(14, block), tlv(12, b"\1\5")) if rnd.random() < 0.8)
+        elif kind == 7:
+            sid = tlv(2, bytes((rnd.choice((0, 0x60, 0x0C)), 0, 0, 0)) + word())
+            body = tlv(1, bytes((1, rnd.choice((24, 32, 33)), 0, 0x40)) + word() + sid) + tlv(2, bytes((32, 0, 0, 5, 0, 0, 0, 0)) + word() + sid)
+        elif kind == 8:
+            body = tlv(1, b"\1\0\0\0" + word() * 2 + tlv(2, b"\x60\0\0\0" + word()[1:]) + tlv(3, b"\x60\0\0\0" + word() * 2))
+        else:
+            body = word() * rnd.randrange(1, 5)
+        body = bytearray(body or word())
+        if rnd.random() < 0.5:
+            body[rnd.randrange(len(body))] = rnd.choice((0, 1, 3, 4, 9, 0xFF))
+        if rnd.random() < 0.1:
+            body = body[: rnd.randrange(4, len(body) + 1, 4)]
+        # Those which we refuse have their own IDs.
+        id = kind << 24 | rnd.randrange(3) + (0 if is_readable(kind, bytes(body)) else REFUSED)
+        return id, bytes(body)
+
     def change(self):
         rnd = self.rnd
         a = rnd.choice(self.areas)
         r = rnd.choice(ROUTERS)
         rt = ip(rid(r))
-        kind = rnd.randrange(12)
+        kind = rnd.randrange(14)
         if kind < 3:
             key, new = (a, RT, rt, rt), self.router(a, r)
         elif kind < 5:
@@ -212,6 +272,11 @@ class Model:
         elif kind < 9:
             key = (a, SUM_RT, ip(rid(rnd.randrange(1, 11))), rt)
             new = (self.options_of(a), struct.pack("!II", 0, rnd.choice((self.metric(), 0xFFFFFF))))
+        elif kind >= 12:
+            id, body = self.opaque()
+            is_everywhere = rnd.random() < 0.3 and not all(self.kinds.values())
+            key = (0, OPAQUE_AS, id, rt) if is_everywhere else (a, OPAQUE_AREA, id, rt)
+            new = (self.options_of(a), body)
         else:
             is_nssa = self.kinds[a] == "nssa;"
             if not is_nssa and all(self.kinds.values()):
@@ -221,7 +286,7 @@ class Model:
                 r = rnd.choice([r for r in ROUTERS if r % 3 == a % 3])
             addr, length = split(rnd.choice(EXT_NETS))
             bits = (32 - length) if length < 32 else 0
-            options, metric, fwaddr, tag = self.external(is_nssa)
+            options, metric, fwaddr, tag = self.external(a if is_nssa else None)
             key = (a, NSSA, addr + bits, ip(rid(r))) if is_nssa else (0, EXT, addr + bits, ip(rid(r)))
             new = (options, struct.pack("!IIII", mask(length), metric, fwaddr, tag))
         if kind >= 5 and rnd.random() < 0.35:
@@ -328,7 +393,7 @@ class Model3(Model):
             net = rnd.choice(EXT_NETS)
             self.drop(area, ty, r, id := EXT_NETS.index(net))
             if rnd.random() < 0.65:
-                options, metric, fwaddr, tag = self.external(is_nssa)
+                options, metric, fwaddr, tag = self.external(a if is_nssa else None)
                 px = (8 if options & OPT_P and is_nssa else 0) | (16 if options & OPT_DN else 0) | rnd.choice((0,) * 9 + (1,))
                 metric = metric & 0xFFFFFF | (1 << 26 if metric >> 31 else 0) | (1 << 25 if fwaddr else 0) | (1 << 24 if tag else 0)
                 body = struct.pack("!I", metric) + self.prefix(net, px)
@@ -391,9 +456,12 @@ class Side:
             peers.append(Peer("n1", addrs[0], rid(DR), 0, model.options_of(0), unicast=addrs[1], iface_id=900))
         with inside(self.node):
             model.ifaces = {p.iface: socket.if_nametoindex(p.iface) for p in peers}
-        self.node.start(impl, model.config())
+        self.node.start(impl, self.config())
         self.speaker = Speaker(self.other, peers)
         self.count = 2 * len(model.areas)
+
+    def config(self):
+        return as_original(self.model.config()) if self.impl == "new" else self.model.config()
 
     def wait(self, lab):
         full = lambda: self.node.show("show ospf neighbors o2").count("Full/") >= self.count
@@ -408,6 +476,10 @@ class Side:
             text = re.sub(r"(Number of LSAs in DB:\t)\d+", r"\1", text)
             # A virtual link which ends by a point-to-point one is always down in the original.
             text = re.sub(r"(Number of neighbors:	)\d+", r"", text)
+            # Words about opaque LSAs, and those which only the original has
+            text = re.sub(r"^\t\t(te|capabilities|sr|prefix|adjacency|link|unusable)[ ,].*\n", "", text + "\n", flags=re.M)[:-1]
+            text = re.sub(r"^( 000[ab]  .{51}[0-9a-f]{4}).*$", r"\1", text, flags=re.M)
+            text = re.sub(rf"^ 000[ab]  \d+\.0\.{REFUSED >> 8}\.\d .*\n", "", text + "\n", flags=re.M)[:-1]
             # Ages, and also sequence numbers of own LSAs
             text = re.sub(r"^( [0-9a-f]{4}  .{16}10\.255\.0\.1 .*?)[0-9a-f]{8} +\d+    [0-9a-f]{4}$", r"\1", text, flags=re.M)
             text = re.sub(r"^( [0-9a-f]{4}  .*  [0-9a-f]{8}) +\d+ ", r"\1", text, flags=re.M)
@@ -473,14 +545,14 @@ def run(lab, a, b, kind):
                 seqs[key] = seqs.get(key, 0x80000000) + 1
                 options, body = new or old
                 x = lsa(ty, id, rt, options, body, seqs[key], 1 if new else MAX_AGE)
-                by_area[area if ty != EXT else next(k for k in model.areas if not model.kinds[k])].append(x)
+                by_area[area if ty not in (EXT, OPAQUE_AS) else next(k for k in model.areas if not model.kinds[k])].append(x)
             sent = dict(model.lsas)
             for s in sides:
                 for area, lsas in by_area.items():
                     s.speaker.update(s.main[area], sorted(lsas))
             if step % 7 == 6:
                 model.new_options()
-                [s.node.reconfigure(model.config()) for s in sides]
+                [s.node.reconfigure(s.config()) for s in sides]
             # MinLSArrival and the period of calculations
             time.sleep(1.5)
             end, reloaded = time.monotonic() + 30, time.monotonic()

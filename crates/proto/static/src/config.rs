@@ -1,5 +1,6 @@
 //! Configuration of static routes and its grammar.
 
+use bird_core::conf::IgpTables;
 use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -13,9 +14,16 @@ pub struct StaticConfig {
     /// A next hop is usable only when the link of its interface is up.
     pub check_link: bool,
     /// Tables for recursive next hops.
-    pub igp_table_ip4: Option<Rc<TableConfig>>,
-    pub igp_table_ip6: Option<Rc<TableConfig>>,
+    pub igp_tables: IgpTables,
     known_hops: KnownHops,
+}
+
+impl StaticConfig {
+    /// Default values of options. The original does not check the link, but RFC 1812 5.3.12.3
+    /// wants it.
+    pub fn new() -> StaticConfig {
+        StaticConfig { check_link: true, ..StaticConfig::default() }
+    }
 }
 
 /// Lists of next hops of routes read so far. Most routes go to a few neighbors.
@@ -145,12 +153,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     } else if p.eat_kws(&["check", "link"])? {
         c.check_link = p.bool()?;
     } else if p.eat_kws(&["igp", "table"])? {
-        let t = p.rtable()?;
-        match t.addr_type {
-            NetType::Ip4 => c.igp_table_ip4 = Some(t),
-            NetType::Ip6 => c.igp_table_ip6 = Some(t),
-            _ => return p.err("Incompatible IGP table type"),
-        }
+        c.igp_tables.parse(p, "Incompatible IGP table type")?;
     } else {
         return common_item(p, cf);
     }
@@ -284,8 +287,11 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     let (ip4, ip6) = (igp_table(NetType::Ip4), igp_table(NetType::Ip6));
     let c = cf.spec_mut::<StaticConfig>();
     c.known_hops = KnownHops::default();
-    c.igp_table_ip4 = c.igp_table_ip4.take().or(ip4);
-    c.igp_table_ip6 = c.igp_table_ip6.take().or(ip6);
+    for (list, default) in [(&mut c.igp_tables.ip4, ip4), (&mut c.igp_tables.ip6, ip6)] {
+        if list.is_empty() {
+            list.extend(default);
+        }
+    }
 
     for r in &c.routes {
         if r.net.net_type() != main.net_type {

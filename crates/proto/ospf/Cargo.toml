@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bird-core.workspace = true
+bird-te = { path = "../te" }
 hashbrown.workspace = true
 smallvec.workspace = true
 bitflags.workspace = true

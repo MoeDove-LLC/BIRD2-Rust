@@ -13,7 +13,7 @@
 //! | `graceful` | graceful restart of the neighbor and route refresh |
 //! | `dynamic` | instances spawned for neighbors of dynamic BGP |
 //! | `reconf`, `show` | reconfiguration, output of commands |
-//! | [`attrs`], [`nlri`], [`nexthop`] | parts of UPDATE messages |
+//! | [`attrs`], [`prefix_sid`], [`nlri`], [`nexthop`] | parts of UPDATE messages |
 //! | [`update`] | received and sent UPDATE messages |
 //! | [`write`] | their bodies, also for MRT and BMP |
 //! | [`export`], [`txqueue`] | exported routes and their queues |
@@ -37,6 +37,7 @@ mod listen;
 pub mod nexthop;
 pub mod nlri;
 mod open;
+pub mod prefix_sid;
 pub mod proto;
 mod reconf;
 mod session;
@@ -76,7 +77,7 @@ pub static BGP: ProtoClass = ProtoClass {
     rte: RteHooks {
         better: Some(compare::better),
         mergable: Some(compare::mergable),
-        recalculate: Some(Recalculate { concerns: compare::is_in_group, select: compare::recalculate }),
+        recalculate: Some(Recalculate { is_needed: compare::is_group_needed, select: compare::recalculate }),
         modify: Some(compare::modify),
         igp_metric: Some(compare::igp_metric),
         route_info: Some(compare::route_info),

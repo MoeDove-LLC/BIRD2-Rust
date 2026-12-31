@@ -1,7 +1,9 @@
 //! Tests of tables with fake protocols.
 
 mod bench;
+mod chains;
 mod damping;
+mod discard;
 mod flow;
 mod lookups;
 mod model;
@@ -213,6 +215,15 @@ impl World {
         self.finish_feed(&l);
         l
     }
+    /// The same for all routes received, even those without a next hop.
+    fn monitor(&mut self, t: TableId) -> Listener {
+        let (p, record) = self.proto(&FAKE, "monitor");
+        let l = Listener { ch: add_channel(&mut self.core, p, t, RaMode::Any), record };
+        self.core.channels[l.ch].rt.hears_unresolved = true;
+        self.start_export(&l);
+        self.finish_feed(&l);
+        l
+    }
     fn start_export(&mut self, l: &Listener) {
         self.core.channel_set_export_state(l.ch, ExportState::Feeding);
         self.core.rt_export_started(l.ch);
@@ -264,7 +275,7 @@ impl World {
         self.core.run_deferred();
         for _ in 0..100_000 {
             let tab = &self.core.tables[t];
-            if !tab.hcu_scheduled && tab.nhu.is_idle() && tab.prune.is_idle() {
+            if !tab.hcu_scheduled && tab.nhu.is_idle() && tab.prune.is_idle() && tab.refused.is_settled() {
                 return;
             }
             self.core.rt_event(t);

@@ -16,7 +16,7 @@ mod sync;
 
 use crate::config::AreaConfig;
 use crate::iface::IfaceId;
-use crate::lsa::{LsaBody, LsaType};
+use crate::lsa::{LsaBody, LsaType, LSINFINITY};
 use crate::lsdb::{LsaId, LsaMode};
 use crate::proto::{AreaId, CalcRt, OspfProto};
 use crate::topology::{Export, Subnet};
@@ -28,7 +28,7 @@ use hashbrown::HashMap;
 use std::collections::BTreeMap;
 
 pub use aggregates::Aggregates;
-pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG, RTE_HOOKS};
+pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_PROPAGATE, OSPF_TAG, RTE_HOOKS};
 #[cfg(test)]
 pub use compare::OSPF_ROUTER_ID;
 pub use hops::{Hop, Hops, Via};
@@ -87,10 +87,28 @@ struct ExtInfo {
     is_nssa: bool,
     /// The P-bit of an NSSA-LSA was set.
     is_propagated: bool,
+    /// It has a forwarding address.
+    has_fwaddr: bool,
     en: LsaId,
 }
 
 impl OspfRoute {
+    /// Packets for a range which this router announces must not follow a less specific route. Nobody
+    /// else hears about such a route, because it is unreachable.
+    fn discard(kind: RouteKind, oa: AreaId, rid: u32) -> OspfRoute {
+        OspfRoute {
+            kind,
+            options: 0,
+            metric1: LSINFINITY,
+            metric2: LSINFINITY,
+            tag: 0,
+            rid,
+            oa,
+            voa: None,
+            via: Via::Discard,
+            ext: None,
+        }
+    }
     pub fn is_nssa(&self) -> bool {
         self.ext.is_some_and(|e| e.is_nssa)
     }
@@ -113,7 +131,7 @@ pub struct Ort {
     pub lsa_id: Option<u32>,
     pub export: Option<Export>,
     /// An aggregate is announced to other areas, or the default route.
-    is_aggregate: bool,
+    pub is_aggregate: bool,
     /// The network of a configured stub network, which has no route.
     is_stubnet: bool,
 }
@@ -157,7 +175,7 @@ pub struct RtTable {
     /// Where next hops of exported routes may be used as forwarding addresses, in the order
     /// of devices.
     pub subnets: Vec<Subnet>,
-    /// Some interface was added or removed since they were found.
+    /// Some interface or address was added or removed since they were found.
     pub has_new_ifaces: bool,
     /// MinLSInterval, a variable for tests.
     pub min_ls_interval: Btime,
@@ -232,6 +250,8 @@ pub struct AreaRt {
     pub ext_nets: Aggregates,
     /// Transit capability: some virtual link uses the area.
     pub is_transit: bool,
+    /// The last calculation has not found the way to a neighbor in our router-LSA.
+    pub has_lost_hops: bool,
     pub translation: Translation,
     translator_timer: Option<TimerId>,
     /// Interfaces of links in the own router-LSA and of prefixes in its prefix-LSA.
@@ -271,6 +291,10 @@ impl Positions {
         list.push((new, owners));
         Positions(list)
     }
+    /// Are these owners known for an LSA?
+    pub fn has(&self, body: &LsaBody, owners: &[Option<IfaceId>]) -> bool {
+        self.0.iter().any(|(b, o)| b == body && o == owners)
+    }
     fn owner(&self, body: &LsaBody, pos: usize) -> Option<IfaceId> {
         let (_, owners) = self.0.iter().find(|(b, _)| b == body)?;
         *owners.get(pos)?
@@ -300,6 +324,11 @@ impl OspfProto {
         }
     }
 
+    /// Is there a path to a boundary router with this ID? (RFC 5250 5)
+    pub fn has_boundary_router(&self, rid: u32) -> bool {
+        self.areas.iter().any(|(_, a)| a.rt.routers.get(&rid).is_some_and(OspfRoute::is_boundary_router))
+    }
+
     /// Reset results of the last calculation (`ospf_rt_reset`) and prepare lists of
     /// LSAs for the new one.
     fn rt_reset(&mut self) -> SpfInput {
@@ -311,6 +340,7 @@ impl OspfProto {
         for (_, area) in self.areas.iter_mut() {
             area.rt.routers.clear();
             area.rt.is_transit = false;
+            area.rt.has_lost_hops = false;
             area.rt.nets.reset();
             area.rt.ext_nets.reset();
         }
@@ -361,12 +391,18 @@ impl OspfProto {
         }
         if self.is_abr() {
             self.update_border_networks(core);
+        } else {
+            // One of them may attach us to the backbone.
+            self.check_vlinks(core);
         }
         self.calc_externals(core, &input.externals);
         if self.is_abr() {
             self.update_border_translation(core);
+        } else {
+            self.stop_translation(core);
         }
         self.sync_routes(core, request == CalcRt::Reload);
+        self.ls_calculated(core);
         // Next hops are not needed any more.
         for id in input.nodes {
             if let Some(node) = self.lsdb.get_quietly(id).and_then(|e| e.node.as_mut()) {

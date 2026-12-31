@@ -299,6 +299,9 @@ impl Proto for Rip {
     fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {
         self.neighbor_notify(core, n);
     }
+    fn preexport(&mut self, _: &mut Core, _: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
+        PreExport::of_igp(r)
+    }
     fn rt_notify(
         &mut self,
         core: &mut Core,

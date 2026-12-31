@@ -42,8 +42,8 @@ pub mod trie;
 pub use bird_lib as lib;
 pub use bird_sys as sys;
 
-/// Version shown to users. It may be changed by the environment variable
-/// `BIRD_VERSION` when the program is built.
+/// Version shown to users. Without the environment variable `BIRD_VERSION` when the program is
+/// built, it is just the one of the original; `tools/version.sh` tells the whole one.
 pub const VERSION: &str = match option_env!("BIRD_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
@@ -132,6 +132,7 @@ pub struct Core {
     pub mpls_domains: Arena<mpls::MplsDomain>,
     /// MPLS domains in the order of configuration.
     pub(crate) mpls_order: Vec<mpls::DomainId>,
+    pub(crate) mpls_setup: mpls::MplsSetup,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
     linkstate: linkstate::LinkState,

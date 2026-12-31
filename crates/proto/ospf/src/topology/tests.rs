@@ -390,6 +390,15 @@ fn forwarding_addresses_of_exported_routes() {
     );
 }
 
+/// Packets of others would come to the gateway without the labels which we put on them.
+#[test]
+fn forwarding_addresses_and_labels() {
+    let mut n = exporting(AREA0, "route 172.16.0.0/16 via 10.1.1.9 mpls 100;");
+    n.iface(1, Ptp);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2"]);
+}
+
 /// A route exported right after a change of interfaces has the right address at once, as
 /// another instance of its LSA would have to wait.
 #[test]
@@ -824,5 +833,85 @@ fn changes_with_influence_on_routes() {
                 n.tick();
             }
         }
+    }
+}
+
+/// A link or an adjacency fails and returns before our router-LSA could be changed. Routes over it,
+/// lost in a calculation meanwhile, come back, although no LSA has changed.
+#[test]
+fn short_failure_of_a_link() {
+    for is_v2 in [true, false] {
+        let items = r#"area 0 { interface "eth1" { type ptp; }; };"#;
+        let mut n = if is_v2 { TestNet::v2(items) } else { TestNet::v3(items) };
+        let up = |n: &mut TestNet| {
+            let eth = n.iface(1, Ptp);
+            n.neighbor(eth, r(2), if is_v2 { "10.1.1.2" } else { "fe80::2" }, 7);
+        };
+        up(&mut n);
+        if is_v2 {
+            n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), stub("10.20.0.0/16", 1)]);
+        } else {
+            n.rt_lsa(0, r(2), 0, &[ptp3(r(1), 7, 1, 10)]);
+            n.prefixes(0, r(2), &[px("2001:db8:20::/48", 1)]);
+        }
+        let route = if is_v2 { "10.20.0.0/16" } else { "2001:db8:20::/48" };
+        n.converge();
+        let through = n.route(route);
+        assert!(through.starts_with("Intra 11 via"), "{through}");
+        // A new instance has just been originated.
+        let key = LsaKey { id: if is_v2 { r(1) } else { 0 }, ..RT };
+        n.with(|p, core| {
+            let id = p.lsdb.find(key).unwrap();
+            p.lsdb[id].inst_time = core.now();
+        });
+        n.lab.iface_delete("eth1");
+        n.with(|p, core| p.schedule_rtcalc(core));
+        n.tick();
+        assert_eq!(n.route(route), "none");
+        up(&mut n);
+        n.tick();
+        n.converge();
+        assert_eq!(n.route(route), through);
+
+        // The same for the adjacency only
+        let set = |n: &mut TestNet, state| {
+            n.with(|p, core| {
+                let x = p.neighbors.ids()[0];
+                p.neighbors[x].state = state;
+                p.notify_adjacency(p.neighbors[x].ifa);
+                p.schedule_rtcalc(core);
+                p.rt_spf(core);
+            })
+        };
+        n.with(|p, core| {
+            let id = p.lsdb.find(key).unwrap();
+            p.lsdb[id].inst_time = core.now();
+        });
+        set(&mut n, NeighState::ExStart);
+        assert_eq!(n.route(route), "none");
+        n.with(|p, _| p.neighbors.iter_mut().for_each(|(_, x)| x.state = NeighState::Full));
+        n.tick();
+        n.converge();
+        assert_eq!(n.route(route), through);
+    }
+}
+
+/// A network moves to another interface at once. The LSA with it is the same, but not the route.
+#[test]
+fn network_on_another_interface() {
+    for (addr, network) in [("10.5.0.1/24", "10.5.0.0/24"), ("2001:db8:5::1/64", "2001:db8:5::/64")] {
+        let items = r#"area 0 { interface "eth*" { type ptp; }; };"#;
+        let is_v2 = !addr.contains(':');
+        let mut n = if is_v2 { TestNet::v2(items) } else { TestNet::v3(items) };
+        let addrs = [addr, "fe80::1/64"];
+        let addrs = &addrs[..if is_v2 { 1 } else { 2 }];
+        n.iface_with(1, Ptp, addrs);
+        n.converge();
+        assert_eq!(n.route(network), "Intra 10 dev eth1");
+        n.lab.iface_delete("eth1");
+        n.iface_with(2, Ptp, addrs);
+        n.tick();
+        n.converge();
+        assert_eq!(n.route(network), "Intra 10 dev eth2");
     }
 }

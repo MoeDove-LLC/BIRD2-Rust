@@ -11,9 +11,8 @@ use std::hash::BuildHasher;
 /// Item of a [`Fib`].
 pub trait FibNode {
     fn addr(&self) -> &NetAddr;
-    /// Load data of the node to the cache of the processor: at first what the node
-    /// refers to, and with `deeper` also what that refers to.
-    fn prefetch(&self, _deeper: bool) {}
+    /// Load data of the node to the cache of the processor. Each step needs the previous one.
+    fn prefetch(&self, _step: u32) {}
 }
 
 /// Hash table of networks which allows modification during asynchronous
@@ -109,6 +108,20 @@ impl FibCursor {
 
 const BATCH: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Depth {
+    /// Routes and the beginning of their attributes
+    #[default]
+    Routes,
+    /// Also all attributes of the best route
+    Attributes,
+}
+impl Depth {
+    fn steps(self) -> std::ops::Range<u32> {
+        0..if self == Depth::Attributes { 4 } else { 2 }
+    }
+}
+
 /// Slots of several nodes of a walk.
 #[derive(Default)]
 pub struct FibBatch {
@@ -132,11 +145,15 @@ pub struct FibWalk {
     /// Number of insertions to the table before the batch.
     inserted: u32,
     just_addresses: bool,
+    depth: Depth,
 }
 impl FibWalk {
     /// Walk which needs nothing but the address of most nodes.
     pub fn of_addresses() -> FibWalk {
         FibWalk { just_addresses: true, ..FibWalk::default() }
+    }
+    pub fn of_attributes() -> FibWalk {
+        FibWalk { depth: Depth::Attributes, ..FibWalk::default() }
     }
 }
 
@@ -349,11 +366,11 @@ impl<T: FibNode> Fib<T> {
     /// Advance the cursor over several nodes and load them to the cache of the
     /// processor. It is for walks which do some work with every node. When that
     /// changes the table, a slot may be empty or used by a new node at its turn.
-    pub fn next_batch(&self, c: &mut FibCursor) -> FibBatch {
+    pub fn next_batch(&self, c: &mut FibCursor, depth: Depth) -> FibBatch {
         let b = self.next_places(c);
         self.prefetch(&b);
-        for deeper in [false, true] {
-            b.iter().for_each(|i| self.node(*i).prefetch(deeper));
+        for step in depth.steps() {
+            b.iter().for_each(|i| self.node(*i).prefetch(step));
         }
         b
     }
@@ -391,7 +408,7 @@ impl<T: FibNode> Fib<T> {
         prefetch(node.wrapping_add(1).cast::<u8>().wrapping_sub(1));
     }
     /// Load networks to the cache of the processor before they are searched.
-    pub fn prefetch_nets<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
+    pub fn prefetch_nets<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>, depth: Depth) {
         /// Smaller tables are there anyway.
         const MIN: usize = 4096;
         let Index::Sorted(s) = &self.index else { return };
@@ -415,8 +432,8 @@ impl<T: FibNode> Fib<T> {
                 false
             });
         }
-        for deeper in [false, true] {
-            slots[..found].iter().for_each(|i| self.node(*i).prefetch(deeper));
+        for step in depth.steps() {
+            slots[..found].iter().for_each(|i| self.node(*i).prefetch(step));
         }
     }
     /// The next node of a walk with its slot.
@@ -429,7 +446,7 @@ impl<T: FibNode> Fib<T> {
                     self.prefetch(&b);
                     b
                 } else {
-                    self.next_batch(&mut w.cursor)
+                    self.next_batch(&mut w.cursor, w.depth)
                 };
             }
             let slot = *w.batch.get(w.done)?;

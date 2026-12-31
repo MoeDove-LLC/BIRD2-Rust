@@ -11,6 +11,7 @@ import time
 import zlib
 
 from netlab import Failure, check
+from scenarios import _bgp_messages as msgs
 
 SPEAKER = os.path.join(os.path.dirname(__file__), "../tools/bgp_live.py")
 IP4, IP6, VPN4, FLOW4, EVPN = "1/1", "2/1", "1/128", "1/133", "25/70"
@@ -84,8 +85,8 @@ ROUTER = Setup(
     [
         (65002, "", "import filter from_ebgp;", []),
         (65003, "", "import all; add paths;", ["add_path"]),
-        (65001, "rr client;", "import all; gateway recursive;", []),
-        (65001, "", "import filter from_ibgp; gateway recursive; add paths rx;", ["add_path"]),
+        (65001, "rr client;", "import all; gateway recursive; /*new allow unresolved next hop;*/", []),
+        (65001, "", "import filter from_ibgp; gateway recursive; /*new allow unresolved next hop;*/ add paths rx;", ["add_path"]),
         (65002, "enable as4 off;", "import all; import table;", ["no_as4"]),
         (65004, "enable extended messages;", "import filter from_ebgp; import keep filtered; import table;", ["ext_messages"]),
         (65001, "rr client; rr cluster id 10.0.0.77;", "import all; gateway direct;", []),
@@ -136,7 +137,7 @@ LARGE = Setup(
     [
         (65002, "enable extended messages;", "import all;", ["ext_messages"]),
         (65003, "", "import filter from_ebgp; add paths; import limit 2000 action warn;", ["add_path"]),
-        (65001, "rr client;", "import all; gateway recursive;", ["restarts"]),
+        (65001, "rr client;", "import all; gateway recursive; /*new allow unresolved next hop;*/", ["restarts"]),
         (65004, "enable as4 off;", "import all; import table;", ["no_as4"]),
     ],
     [
@@ -155,7 +156,7 @@ OPTIONS = Setup(
     "",
     [
         (65002, "allow as sets; allow local as 1;", "import all; extended next hop; next hop prefer local;", ["ext_next_hop", "paths"]),
-        (65001, "rr client; allow local as;", "import all; gateway recursive; aigp;", ["paths"]),
+        (65001, "rr client; allow local as;", "import all; gateway recursive; /*new allow unresolved next hop;*/ aigp;", ["paths"]),
         (65003, "enforce first as off;", "import filter from_ebgp; next hop prefer global; cost 7;", ["paths"]),
         (65001, "allow as sets; default bgp_local_pref 150;", "import all; gateway direct; aigp; extended next hop;", ["ext_next_hop", "paths"]),
         (65004, "allow bgp_local_pref; enable as4 off;", "import all; extended next hop; next hop prefer global;", ["no_as4", "ext_next_hop", "paths"]),
@@ -219,7 +220,7 @@ FILTERS = Setup(
     [
         (65002, "", "import random;", ["paths"]),
         (65003, "", "import random; import table;", []),
-        (65001, "rr client;", "import random; gateway recursive; aigp;", ["paths"]),
+        (65001, "rr client;", "import random; gateway recursive; /*new allow unresolved next hop;*/ aigp;", ["paths"]),
         # Of equal paths of one neighbor, the order of messages would decide.
         (65001, "", "import random;", []),
         (65004, "enable as4 off;", "import random; import keep filtered;", ["no_as4"]),
@@ -317,7 +318,7 @@ template bgp common {{ local 10.1.0.1 as 65001; passive; direct; error wait time
             options = options.replace("import random", f"import {own}").replace("export random", f"export {own}")
             conf += f"  {CHANNELS[f]} {{ table t_{t}; {rest} {options} }};\n"
         conf += "}\n"
-    return conf
+    return msgs.as_original(impl, conf)
 
 
 def attribute(flags, code, value):

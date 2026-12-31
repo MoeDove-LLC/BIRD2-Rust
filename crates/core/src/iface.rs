@@ -1,7 +1,7 @@
 //! Interfaces and their addresses (`nest/iface.c`) and interface patterns.
 
 use crate::dump::Dump;
-use crate::attrs::Rta;
+use crate::attrs::{Rta, EA_IFACE_TYPE, IF_TYPE_BRIDGE};
 use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
 use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
@@ -179,6 +179,8 @@ pub struct IfaceTable {
     pub(crate) preferred: Rc<Vec<Rc<PreferredAddrs>>>,
     /// Some reference to a master interface may be out of date.
     masters_changed: bool,
+    /// Indices of interfaces which have got the first slave or lost the last one.
+    slaves_changed: Vec<u32>,
     /// Number of changes of interfaces and addresses.
     changes: u64,
 }
@@ -286,11 +288,21 @@ impl IfaceTable {
             *count -= 1;
             if *count == 0 {
                 self.slaves.remove(&old);
+                self.slaves_changed.push(old);
             }
         }
         if index != 0 {
-            *self.slaves.entry(index).or_default() += 1;
+            let count = self.slaves.entry(index).or_default();
+            *count += 1;
+            if *count == 1 {
+                self.slaves_changed.push(index);
+            }
         }
+    }
+    fn is_empty_bridge(&self, i: &Iface) -> bool {
+        let attrs = i.attrs.borrow();
+        let is_bridge = attrs.as_ref().is_some_and(|a| a.eattrs.get_int(EA_IFACE_TYPE, 0) == IF_TYPE_BRIDGE);
+        is_bridge && !self.slaves.contains_key(&i.index.get())
     }
     fn move_to_end(&mut self, i: &Rc<Iface>) {
         self.list.retain(|x| !Rc::ptr_eq(x, i));
@@ -412,6 +424,20 @@ impl Core {
     pub fn if_find_by_name(&self, name: &str) -> Option<Rc<Iface>> {
         self.ifaces.by_name.get(name).filter(|i| !i.has(IfFlags::SHUTDOWN)).cloned()
     }
+    /// Has the link of an interface not failed? A bridge without ports has no carrier, but it has no
+    /// link either. It is used instead of a loopback, or for virtual hosts which may be stopped.
+    pub fn if_has_link(&self, i: &Iface) -> bool {
+        i.has(IfFlags::LINK_UP) || self.ifaces.is_empty_bridge(i)
+    }
+    /// Tell protocols about bridges for which [`Core::if_has_link`] has changed with their ports.
+    fn if_notify_slaves(&mut self) {
+        for index in std::mem::take(&mut self.ifaces.slaves_changed) {
+            let master = self.if_find_by_index(index).filter(|i| i.is_up() && !i.has(IfFlags::LINK_UP));
+            if let Some(i) = master.filter(|i| i.attrs.borrow().is_some()) {
+                self.if_notify_change(IfChange::LINK, &i);
+            }
+        }
+    }
     /// Find or create a placeholder with zero index (`if_get_by_name`). It turns
     /// into a real interface when that appears.
     pub fn if_get_by_name(&mut self, name: &str) -> Rc<Iface> {
@@ -473,6 +499,9 @@ impl Core {
     /// `if_notify_change`. For an interface going down, neighbors hear first,
     /// then addresses, then the interface; the reverse when it comes up.
     fn if_notify_change(&mut self, c: IfChange, i: &Rc<Iface>) {
+        if c.intersects(IfChange::UPDOWN | IfChange::LINK) {
+            self.rt_iface_changed(i);
+        }
         let addrs = i.addrs.borrow().clone();
         if c.contains(IfChange::DOWN) {
             self.neigh_if_down(i);
@@ -592,6 +621,7 @@ impl Core {
         self.ifaces.set_master_index(i, 0);
         *i.master.borrow_mut() = None;
         *i.attrs.borrow_mut() = None;
+        self.if_notify_slaves();
     }
 
     /// `ifa_update`
@@ -626,6 +656,7 @@ impl Core {
         self.ifaces.nets.add(i, &a);
         i.flags.set(i.flags.get() | IfFlags::NEEDS_RECALC);
         if i.is_up() {
+            self.rt_iface_changed(i);
             self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
             self.neigh_ifa_up(i, &a);
         }
@@ -650,6 +681,7 @@ impl Core {
                 i.flags.set(i.flags.get() | lost | IfFlags::NEEDS_RECALC);
             }
         }
+        self.rt_iface_changed(i);
         // Own addresses are neighbors even when the interface is down.
         self.neigh_ifa_down(i, &a);
         if i.is_up() {
@@ -669,6 +701,7 @@ impl Core {
     pub fn if_end_partial_update(&mut self, i: &Rc<Iface>) {
         self.if_resolve_masters();
         self.if_settle(i);
+        self.if_notify_slaves();
     }
     fn if_settle(&mut self, i: &Rc<Iface>) {
         if i.has(IfFlags::NEEDS_RECALC) {
@@ -692,6 +725,7 @@ impl Core {
             stale.iter().for_each(|a| self.ifa_delete(&i, &a.prefix, a.ip));
             self.if_settle(&i);
         }
+        self.if_notify_slaves();
         self.ifaces.drop_unused();
     }
     /// Update references to master interfaces, which may be reported later than

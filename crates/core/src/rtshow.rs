@@ -334,8 +334,14 @@ impl Show {
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
             (Some(_), _) => Walk::Fib(FibWalk::of_addresses()),
             _ if self.is_plain_count() => Walk::Count(t.fib.cursor_of_slots()),
+            _ if self.reads_attributes() => Walk::Fib(FibWalk::of_attributes()),
             _ => Walk::Fib(FibWalk::default()),
         }
+    }
+    /// Exports get slower with prefetched attributes.
+    fn reads_attributes(&self) -> bool {
+        let RtShow { filter, export_mode, stats, .. } = &self.d;
+        *export_mode == ExportMode::None && (*stats != 2 || !matches!(filter, FilterRef::Accept))
     }
     /// All routes of the table are counted.
     fn is_plain_count(&self) -> bool {
@@ -442,7 +448,9 @@ impl Show {
         } else if self.d.damped {
             r.is_damped() && !r.is_filtered()
         } else {
-            r.is_valid()
+            // Those without a next hop are not used, but this is where people look for them.
+            let has_waiting = self.d.export_mode == ExportMode::None && !self.d.primary_only;
+            r.is_valid() || has_waiting && r.is_unresolved()
         }
     }
 
@@ -479,8 +487,8 @@ impl Show {
                     _ => Some(r.clone()),
                 };
                 if copy.as_mut().is_none_or(|r| self.is_accepted(core, &net.addr, r)) {
-                    // A suppressed route may be the first one, but it is not used.
-                    let is_primary = i == 0 && !r.is_damped();
+                    // A suppressed or unresolved route may be the first one, but it is not used.
+                    let is_primary = i == 0 && !r.is_damped() && !r.is_unresolved();
                     self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), is_primary, &mut counted);
                 }
             }
@@ -550,8 +558,10 @@ impl Show {
             *r = m.into_owned();
             return true;
         }
-        let verdict =
-            core.with_inst(pid, |p, core| p.preexport(core, ch, net, r)).unwrap_or(PreExport::Reject);
+        let verdict = match core.is_kept_from(ch, net) {
+            true => PreExport::Reject,
+            false => core.with_inst(pid, |p, core| core.ask_preexport(p, ch, net, r)).unwrap_or(PreExport::Reject),
+        };
         *pass |= matches!(ra_mode, RaMode::Optimal | RaMode::Merged);
         if matches!(verdict, PreExport::Reject | PreExport::Drop) {
             return false;
@@ -562,7 +572,7 @@ impl Show {
         // This is what should be exported by the present filter. It may differ
         // from what was exported, which is shown by `exported`.
         let accepted = verdict == PreExport::Accept
-            || core.f_run(&out_filter, net, r, true) == FilterResult::Accept;
+            || core.f_with_export(ch, |core| core.f_run(&out_filter, net, r, true)) == FilterResult::Accept;
         *pass |= accepted && mode == ExportMode::Export && ra_mode == RaMode::Accepted;
         accepted == (mode == ExportMode::Export)
     }
@@ -611,6 +621,15 @@ impl Show {
         });
         if a.is_reachable() {
             a.nh.iter().for_each(|n| show_nexthop(cli, -1007, n, a.nh.len() > 1));
+        }
+        if r.is_unresolved() {
+            let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
+            let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
+            let place = a.hostentry.as_ref().map_or(String::new(), |he| {
+                let s = if he.next.is_some() { "s" } else { "" };
+                format!(" in table{s} {}", core.rt_table_names(he.via().tables.into_iter()))
+            });
+            cli_msg!(cli, -1007, "\tnot used: next hop {addr}is not reachable{place}");
         }
         if self.d.verbose {
             core.rta_show(cli, a);

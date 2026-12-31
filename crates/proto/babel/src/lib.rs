@@ -11,7 +11,8 @@
 //!
 //! Messages are collected in queues of interfaces and one packet has as many of
 //! them as possible. Updates are sent regularly and also after important changes.
-//! Retractions and changes of the source have to be acknowledged by neighbors.
+//! Retractions and changes of the source have to be acknowledged by neighbors. A route is
+//! not advertised to the link from which it has come if all routers there hear each other.
 //!
 //! Supported standards:
 //!  - RFC 8966: The Babel Routing Protocol
@@ -47,6 +48,7 @@ use config::{channel4, channel6, BabelConfig};
 use iface::{BabelIface, IfaceId};
 use neighbor::BabelNeighbor;
 use packet::{Seqno, INFINITY};
+use send::Changes;
 use std::fmt::{Arguments, Write};
 use table::{RouteKey, Tables};
 
@@ -136,6 +138,7 @@ struct Babel {
     next_check: Btime,
     last_check: Btime,
 
+    changes: Changes,
     log_pkt: RateLimit,
     /// Buffer for packets being created.
     buf: Vec<u8>,
@@ -170,6 +173,7 @@ impl Babel {
             timer: TimerId::NONE,
             next_check: Btime::INFINITY,
             last_check: Btime::ZERO,
+            changes: Changes::default(),
             log_pkt: RateLimit::log_default(),
             buf: vec![],
             updates: vec![],
@@ -203,6 +207,7 @@ impl Babel {
     fn main_timer(&mut self, core: &mut Core) {
         let now = core.now();
         (self.last_check, self.next_check) = (now, Btime::INFINITY);
+        self.changes = Changes::default();
         let next = self.expire_entries(core, now);
         self.check_at(core, next);
         let next = self.expire_neighbors(core, now);
@@ -269,7 +274,7 @@ impl Proto for Babel {
         }
         self.cf = new.clone();
         self.reconfigure_ifaces(core);
-        self.trigger_update(core);
+        self.trigger_update(core, false);
         self.check_at(core, core.now() + KICK);
         true
     }
@@ -283,7 +288,7 @@ impl Proto for Babel {
         if r.attrs.dest == Rtd::Unreachable && r.src.proto == self.id {
             PreExport::Reject
         } else {
-            PreExport::Process
+            PreExport::of_igp(r)
         }
     }
     fn rt_notify(

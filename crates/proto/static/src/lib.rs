@@ -1,7 +1,7 @@
 //! Protocol `static`: routes given by the configuration (`proto/static`).
 //!
 //! A unicast route is announced with those of its next hops which are active: the
-//! neighbor is reachable, its link is up (when `check link` is set) and its BFD
+//! neighbor is reachable, its link is up (unless `check link` is off) and its BFD
 //! session is up (with the option `bfd`). When something of that changes, the
 //! route is marked as dirty and announced or withdrawn from an event. Routes with
 //! another destination are announced all the time.
@@ -12,7 +12,7 @@
 mod config;
 
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdState, BfdStatus};
-use bird_core::hostcache::rta_apply_hostentry;
+use bird_core::hostcache::{rta_apply_hostentry, Vias};
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
 use config::{Dest, Hop, Recursive, StaticConfig, StaticRoute};
@@ -30,7 +30,7 @@ pub static STATIC: ProtoClass = ProtoClass {
     start_keywords: &["static"],
     attrs: &[],
     parse_start: |_, cf, _| {
-        cf.spec = Box::new(StaticConfig::default());
+        cf.spec = Box::new(StaticConfig::new());
         Ok(())
     },
     parse_item: config::parse_item,
@@ -138,9 +138,8 @@ fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
 }
 
 /// Tables used by recursive next hops.
-fn igp_tables(cf: &ProtoConfig) -> [Option<TableId>; 2] {
-    let c = cf.spec::<StaticConfig>();
-    [&c.igp_table_ip4, &c.igp_table_ip6].map(|t| t.as_ref().map(|t| t.table.get()))
+fn igp_tables(cf: &ProtoConfig) -> Vias {
+    cf.spec::<StaticConfig>().igp_tables.vias()
 }
 
 impl Static {
@@ -201,7 +200,7 @@ impl Static {
         let check_link = self.cf.spec::<StaticConfig>().check_link;
         let h = &mut self.routes[i].hops[j];
         let is_reachable = h.neigh.as_ref().is_some_and(|n| {
-            n.is_reachable() && (!check_link || n.iface().is_some_and(|i| i.has(IfFlags::LINK_UP)))
+            n.is_reachable() && (!check_link || n.iface().is_some_and(|i| core.if_has_link(&i)))
         });
         let is_alive = h
             .bfd
@@ -362,9 +361,8 @@ impl Static {
             }
             Dest::Recursive(r) => {
                 let Recursive { via, labels } = &**r;
-                let [ip4, ip6] = igp_tables(&self.cf);
-                let igp = if via.is_ip4() { ip4 } else { ip6 }?;
-                let he = core.rt_get_hostentry(igp, *via, IpAddr::NONE, core.channels[main].table);
+                let (igp, table) = (igp_tables(&self.cf), core.channels[main].table);
+                let he = core.rt_get_hostentry_via(igp.of(*via), *via, IpAddr::NONE, table)?;
                 rta_apply_hostentry(&mut a, &he, labels);
             }
             Dest::Special(dest) => a.dest = *dest,
@@ -594,10 +592,11 @@ impl Proto for Static {
     proto_common!();
 
     fn start(&mut self, core: &mut Core) -> PState {
-        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_lock_table(t));
+        igp_tables(&self.cf).tables().for_each(|t| core.rt_lock_table(t));
         self.event = core
             .event_new(Owner::Proto(self.id), proto_hook(self.id, |p: &mut Static, core| p.announce_marked(core)));
         core.proto_setup_mpls_map(self.id, Rts::Static);
+        core.proto_set_check_link(self.id, self.cf.spec::<StaticConfig>().check_link);
         // Routes may be imported only when the protocol is up.
         core.proto_notify_state(self.id, PState::Up);
         for i in 0..self.routes.len() {
@@ -621,7 +620,7 @@ impl Proto for Static {
         PState::Down
     }
     fn cleanup(&mut self, core: &mut Core) {
-        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_unlock_table(t));
+        igp_tables(&self.cf).tables().for_each(|t| core.rt_unlock_table(t));
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let id = self.id;
@@ -629,6 +628,7 @@ impl Proto for Static {
             return false;
         }
         core.proto_setup_mpls_map(id, Rts::Static);
+        core.proto_set_check_link(id, new.spec::<StaticConfig>().check_link);
         self.switch_routes(core, new);
         true
     }

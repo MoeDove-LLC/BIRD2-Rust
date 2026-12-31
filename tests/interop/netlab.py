@@ -40,7 +40,8 @@ def enter_namespace():
         subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
         return
     env = dict(os.environ, NETLAB_INSIDE="1")
-    cmd = ["unshare", "-Urnmpf", "--mount-proc", "--kill-child", sys.executable, *sys.argv]
+    # The variable is that of tests in Rust. In a test kernel, we are root without a namespace for users.
+    cmd = ["unshare", os.environ.get("BIRD_TEST_UNSHARE", "-Urnm") + "pf", "--mount-proc", "--kill-child", sys.executable, *sys.argv]
     sys.exit(subprocess.run(cmd, env=env).returncode)
 
 
@@ -81,8 +82,12 @@ class Node:
         return os.path.join(self.dir, name)
 
     def write(self, name, text):
+        """In configurations, `/*new text*/` is only for our implementation. The original ignores it
+        as a comment."""
         if self.impl == "new":
             text = text.replace(AS_ORIGINAL, BGP_AS_ORIGINAL)
+        if self.impl == "new" and name.endswith(".conf"):
+            text = re.sub(r"/\*new (.*?)\*/", r"\1", text, flags=re.DOTALL)
         with open(self.path(name), "w") as f:
             f.write(text)
         return self.path(name)

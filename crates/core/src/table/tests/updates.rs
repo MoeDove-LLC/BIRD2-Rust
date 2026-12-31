@@ -4,7 +4,9 @@
 use super::model::{pipe, Random};
 use super::*;
 use crate::channel::{Limit, LimitAction};
+use crate::krt::{Accepted, InstalledRoute};
 use crate::log::{log_capture, Level};
+use bird_sys::netlink::{Route, RouteOp};
 
 /// Traces of routes logged by the function.
 fn traces(w: &mut World, ch: ChannelId, f: impl FnOnce(&mut World)) -> Vec<String> {
@@ -1494,4 +1496,87 @@ fn replaced_by_another_source() {
         // A withdrawal is not lost among other changes for those who know just the best route.
         assert_eq!(best.log().iter().filter(|x| x.starts_with("10.0.0.0/24")).count(), 3);
     }
+}
+
+/// RFC 4271 9.1.3: routes which the kernel has refused are kept from channels which do not want
+/// them, until they are installed.
+#[test]
+fn routes_refused_by_the_kernel() {
+    for mode in [RaMode::Optimal, RaMode::Any, RaMode::Accepted, RaMode::Merged] {
+        let mut w = World::new();
+        let t = w.table("master4", NetType::Ip4, |o| o.sorted = mode == RaMode::Accepted);
+        let a = w.source(t, "a");
+        let [k1, k2] = ["k1", "k2"].map(|name| w.proto(&FAKE, name).0);
+        let (kernel, bgp) = (w.listener(t, RaMode::Optimal), w.listener(t, mode));
+        w.core.channels[bgp.ch].rt.needs_installed = true;
+        let n = net(1);
+        let count = if mode == RaMode::Any { 2 } else { 1 };
+        let known = |l: &Listener| l.record.borrow().known.len();
+        w.update(a, &n, 0, 1);
+        w.update(a, &n, 1, 3);
+        assert_eq!((known(&kernel), known(&bgp)), (1, count));
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.run_table(t);
+        assert_eq!((known(&kernel), known(&bgp)), (1, 0), "{mode:?}");
+        // A new version may be refused as well.
+        w.update(a, &n, 0, 2);
+        assert_eq!((known(&kernel), known(&bgp)), (1, 0));
+        assert_eq!(w.stats(bgp.ch).exp_routes, 0);
+        // One of two kernel tables is not enough.
+        w.core.rt_set_refused(t, &n, k2, true);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!(known(&bgp), 0);
+        bgp.log();
+        w.core.rt_forget_refused(t, k2);
+        w.run_table(t);
+        assert_eq!((known(&bgp), bgp.log().len()), (count, count), "{mode:?}");
+        // Nobody hears about something which has changed for a moment.
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!(bgp.log(), [""; 0]);
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.withdraw(a, &n, 0);
+        w.withdraw(a, &n, 1);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!((known(&bgp), w.stats(bgp.ch).exp_routes), (0, 0));
+        assert!(!w.core.rt_has_refused(t));
+    }
+}
+
+/// The answer of the kernel comes after other changes made in the same step.
+#[test]
+fn late_refusal() {
+    let mut w = World::new();
+    let t = w.table("master4", NetType::Ip4, |_| {});
+    let a = w.source(t, "a");
+    let kernel = w.listener(t, RaMode::Optimal);
+    // There is no connection to the kernel, so all requests fail.
+    let install = |w: &mut World, n: &NetAddr| {
+        let id = w.core.tables[t].fib.find(n).unwrap().routes[0].id;
+        let route = Route::new(n.clone(), 254);
+        let request = route.install_request(RouteOp::Add);
+        let r = InstalledRoute { accepted: Default::default(), id, net: n.clone(), channel: kernel.ch };
+        w.core.krt_request_later(request, Some(Accepted::Route(r)), false);
+        id
+    };
+    let is_refused = |w: &World, n: &NetAddr| w.core.tables[t].refused.contains(n);
+    w.update(a, &net(1), 0, 1);
+    install(&mut w, &net(1));
+    log_capture(|| w.core.krt_flush());
+    assert!(is_refused(&w, &net(1)));
+    w.core.rt_set_refused(t, &net(1), w.core.channels[kernel.ch].proto, false);
+
+    // The route is gone before the answer. Another one gets its identifier.
+    let id = install(&mut w, &net(1));
+    w.withdraw(a, &net(1), 0);
+    w.update(a, &net(2), 0, 1);
+    assert_eq!(install(&mut w, &net(2)), id);
+    log_capture(|| w.core.krt_flush());
+    assert_eq!([1, 2].map(|i| is_refused(&w, &net(i))), [false, true]);
+    // Nothing is remembered when the last one is gone.
+    w.core.rt_set_refused(t, &net(2), w.core.channels[kernel.ch].proto, false);
+    assert!(!w.core.rt_has_refused(t));
 }

@@ -6,6 +6,7 @@
 //! Messages are translated to [`Event`]; protocols say by
 //! [`Core::krt_watch`] which ones they want to hear about.
 
+use crate::channel::ChannelId;
 use crate::conf::Config;
 use crate::evloop::Owner;
 use crate::log::RateLimit;
@@ -17,8 +18,9 @@ use bird_sys::netlink::{
     Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket, Request, Route,
     RouteError,
 };
-use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
+use libc::{EEXIST, ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use bird_lib::bits::Bmap;
+use bird_lib::NetAddr;
 use hashbrown::HashMap;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -83,11 +85,20 @@ pub type KernelTable = (Family, u32);
 
 /// Where to note whether the kernel has accepted a request
 pub enum Accepted {
-    /// The bit with the given number
-    Bit(Rc<RefCell<Bmap>>, u32),
+    Route(InstalledRoute),
     /// The function gets the results in the order of requests. It must not use anything
     /// borrowed when requests are made.
     Hook(Rc<dyn Fn(bool)>),
+}
+
+/// Route which is being installed.
+pub struct InstalledRoute {
+    /// The bit with the number `id` is set when the route is accepted.
+    pub accepted: Rc<RefCell<Bmap>>,
+    pub id: u32,
+    pub net: NetAddr,
+    /// Channel by which the protocol has got it
+    pub channel: ChannelId,
 }
 
 /// Request which waits for others to be sent together.
@@ -96,11 +107,19 @@ struct Queued {
     ignore_missing: bool,
 }
 impl Queued {
-    fn finish(self, is_done: bool) {
+    /// Note the result, `None` for success.
+    fn finish(self, core: &mut Core, error: Option<&NlError>) {
         match self.accepted {
-            Some(Accepted::Bit(map, n)) if is_done => map.borrow_mut().set(n),
-            Some(Accepted::Bit(map, n)) => map.borrow_mut().clear(n),
-            Some(Accepted::Hook(hook)) => hook(is_done),
+            Some(Accepted::Route(r)) => {
+                match error {
+                    None => r.accepted.borrow_mut().set(r.id),
+                    Some(_) => r.accepted.borrow_mut().clear(r.id),
+                }
+                // There is a route of another program with the same metric. Packets have a way.
+                let is_refused = error.is_some_and(|e| e.errno != EEXIST);
+                core.rt_note_installation(&r, is_refused);
+            }
+            Some(Accepted::Hook(hook)) => hook(error.is_none()),
             None => {}
         }
     }
@@ -425,13 +444,7 @@ impl Core {
     /// logged (`nl_exchange`). A missing object is not an error for
     /// `ignore_missing`; it is reported as ESRCH for routes and ENOENT for bridges.
     pub fn krt_request(&mut self, req: Request, ignore_missing: bool) -> Result<(), NlError> {
-        self.krt_flush();
-        let r = match &mut self.krt.requests {
-            Some(s) => s.request(req),
-            None => return Err(NlError::new(ENOTCONN)),
-        };
-        self.krt_log_warnings();
-        match r {
+        match self.krt_try_request(req) {
             Err(e) if ignore_missing && matches!(e.errno, ESRCH | ENOENT) => Ok(()),
             Err(e) => {
                 self.krt_log_error(&e);
@@ -439,6 +452,17 @@ impl Core {
             }
             Ok(()) => Ok(()),
         }
+    }
+    /// The same when it is not known whether the kernel can do it. The caller says what a failure
+    /// means.
+    pub fn krt_try_request(&mut self, req: Request) -> Result<(), NlError> {
+        self.krt_flush();
+        let r = match &mut self.krt.requests {
+            Some(s) => s.request(req),
+            None => return Err(NlError::new(ENOTCONN)),
+        };
+        self.krt_log_warnings();
+        r
     }
 
     /// Send a request together with following ones, at the latest at the end of this step
@@ -451,7 +475,7 @@ impl Core {
         if let Err(e) = self.krt.batch.push(req) {
             self.krt_flush();
             self.krt_log_error(&e);
-            return new.finish(false);
+            return new.finish(self, Some(&e));
         }
         self.krt.queued.push(new);
         if self.krt.batch.len() >= BATCH_MAX || self.krt.batch.size() >= BATCH_SIZE_MAX {
@@ -481,7 +505,7 @@ impl Core {
             if let Some(e) = &error {
                 self.krt_log_error(e);
             }
-            q.finish(error.is_none());
+            q.finish(self, error.as_ref());
         }
         true
     }

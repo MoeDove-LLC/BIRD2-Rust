@@ -4,7 +4,7 @@ use super::{table_trace, RteFlags, SubscriptionId, TableId, Walk};
 use crate::arena::ShortId;
 use crate::channel::{ChState, ChannelId};
 use crate::evloop::{Hook, Owner};
-use crate::fib::FibCursor;
+use crate::fib::{Depth, FibCursor};
 use crate::proto::D_EVENTS;
 use crate::{log_trace, Core};
 use bird_lib::Btime;
@@ -113,9 +113,10 @@ impl Core {
             self.rt_update_hostcache(t);
         }
         self.rt_next_hop_update(t);
+        self.rt_announce_refused(t);
         self.rt_prune_table(t);
         let tab = &self.tables[t];
-        if tab.hcu_scheduled || !tab.nhu.is_idle() || !tab.prune.is_idle() {
+        if !tab.refused.is_settled() || tab.hcu_scheduled || !tab.nhu.is_idle() || !tab.prune.is_idle() {
             let ev = tab.rt_event;
             self.event_schedule(ev);
         }
@@ -136,7 +137,7 @@ impl Core {
 
         let (mut visited, mut changed) = (0, 0);
         while visited < NETS_PER_RUN && changed < ROUTES_PER_RUN {
-            let batch = self.tables[t].fib.next_batch(&mut cursor);
+            let batch = self.tables[t].fib.next_batch(&mut cursor, Depth::Routes);
             if batch.is_empty() {
                 self.tables[t].prune.changed += changed;
                 return self.finish_prune(t);
@@ -149,7 +150,7 @@ impl Core {
                 // Most routes may be from other channels, as in a table connected by a
                 // pipe to a common one.
                 while count < CHANGES_TOGETHER && visited < NETS_PER_RUN {
-                    let batch = self.tables[t].fib.next_batch(&mut cursor);
+                    let batch = self.tables[t].fib.next_batch(&mut cursor, Depth::Routes);
                     if batch.is_empty() {
                         break;
                     }

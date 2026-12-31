@@ -7,6 +7,23 @@ cd "$(dirname "$0")/.."
 build() { cargo build --workspace --all-targets --locked; }
 lint() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 tests() { cargo test --workspace --locked --no-fail-fast; }
+# cargo test succeeds even when the filter matches nothing.
+miri_tests() {
+    status=0
+    output=$(cargo "+$MIRI_TOOLCHAIN" miri test --locked "$@") || status=$?
+    printf '%s\n' "$output"
+    if [ "$status" -ne 0 ]; then return "$status"; fi
+    if ! printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'; then
+        echo "No passing Miri tests for $*" >&2
+        return 1
+    fi
+}
+miri() {
+    : "${MIRI_TOOLCHAIN:=nightly-2026-12-26}"
+    cargo "+$MIRI_TOOLCHAIN" miri setup
+    miri_tests -p bird-lib --lib -- list::
+    miri_tests -p bird-lib --test list_capacity
+}
 # The original: correspondence, ledger, tests of the tools
 upstream() {
     tools/upstream.py fetch
@@ -28,6 +45,11 @@ mpls() {
     fi
     cargo build -p bird --locked
     python3 tests/mpls/run.py --new "${CARGO_TARGET_DIR:-target}/debug/bird"
+    # The same for tests in Rust. The user is root there, so they need no other user namespace.
+    for k in $(tools/testkernel/run.sh); do
+        runner="$PWD/tools/testkernel/run.sh $k env BIRD_TEST_UNSHARE=-nm"
+        cargo test --config "target.'cfg(unix)'.runner = '$runner'" -p bird-proto-kernel --locked --test labels --test label_restarts
+    done
 }
 # Comparison with a build of the base version; needs the tools to build it. The step
 # `repaired` is for upgrades: some defects of the original do not show every time.
@@ -40,7 +62,7 @@ news() { tools/upstream.py news; }
 
 for step in ${*:-build lint tests upstream bird5 mpls}; do
     case $step in
-    build | lint | tests | upstream | bird5 | mpls | original | news) ;;
+    build | lint | tests | miri | upstream | bird5 | mpls | original | news) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
     esac
     echo "== $step" >&2

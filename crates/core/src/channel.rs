@@ -164,6 +164,8 @@ pub struct ChannelStats {
     pub filt_routes: u32,
     /// Routes in the table suppressed by damping.
     pub damp_routes: u32,
+    /// Imported routes which wait for their next hop, a part of `imp_routes`.
+    pub unresolved_routes: u32,
     pub pref_routes: u32,
     pub imp_updates_received: u32,
     pub imp_updates_invalid: u32,
@@ -225,6 +227,8 @@ pub struct Channel {
     pub in_table: Option<TableId>,
     /// Some routes are missing in the import table because of the receive limit.
     pub(crate) in_table_lacks: bool,
+    /// Others may be missing there, as they were received before the table was made.
+    pub(crate) in_table_is_late: bool,
     pub out_table: Option<TableId>,
     pub reload_pending: bool,
     pub refeed_pending: bool,

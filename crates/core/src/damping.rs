@@ -1452,16 +1452,7 @@ mod tests {
         use crate::table::TableId;
         let entry = |addr: &str| {
             let addr = IpAddr::parse(addr).unwrap();
-            Rc::new(HostEntry {
-                addr,
-                link: addr,
-                dep: TableId::NONE,
-                owner: TableId::NONE,
-                src: Default::default(),
-                dest: Default::default(),
-                nexthop_linkable: Default::default(),
-                igp_metric: Default::default(),
-            })
+            Rc::new(HostEntry::new([addr, addr], TableId::NONE, TableId::NONE, None))
         };
         let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
         a.hostentry = Some(entry("192.0.2.1"));

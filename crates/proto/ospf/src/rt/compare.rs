@@ -12,12 +12,15 @@ pub const OSPF_METRIC1: EaCode = ea_code(ProtoClassId::Ospf, 0);
 pub const OSPF_METRIC2: EaCode = ea_code(ProtoClassId::Ospf, 1);
 pub const OSPF_TAG: EaCode = ea_code(ProtoClassId::Ospf, 2);
 pub const OSPF_ROUTER_ID: EaCode = ea_code(ProtoClassId::Ospf, 3);
+/// Whether an exported route may leave an NSSA (the P-bit). It may when this is not set.
+pub const OSPF_PROPAGATE: EaCode = ea_code(ProtoClassId::Ospf, 4);
 
 pub const ATTRS: &[AttrDef] = &[
     AttrDef::new("ospf_metric1", EaType::Int, Ty::Int, OSPF_METRIC1),
     AttrDef::new("ospf_metric2", EaType::Int, Ty::Int, OSPF_METRIC2),
     AttrDef::new("ospf_tag", EaType::Int, Ty::Int, OSPF_TAG),
     AttrDef::new("ospf_router_id", EaType::RouterId, Ty::Quad, OSPF_ROUTER_ID),
+    AttrDef::new("ospf_propagate", EaType::Bitfield, Ty::Bool, OSPF_PROPAGATE).bit(0),
 ];
 
 /// Hooks for routes, called without the instance.
@@ -83,6 +86,7 @@ fn attr_text(_: &Core, a: &Eattr) -> AttrText {
         OSPF_METRIC2 => AttrText::Name("metric2".into()),
         OSPF_TAG => AttrText::Full(format!("tag: 0x{:08x}", a.val.int())),
         OSPF_ROUTER_ID => AttrText::Name("router_id".into()),
+        OSPF_PROPAGATE => AttrText::Full(format!("propagate: {}", a.val.int() & 1)),
         _ => AttrText::Unknown,
     }
 }

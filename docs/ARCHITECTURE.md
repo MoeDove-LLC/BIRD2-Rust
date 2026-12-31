@@ -10,7 +10,7 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | Crate | Content | Origin in BIRD |
 |---|---|---|
 | `crates/lib` (`bird-lib`) | addresses, networks, time, checksums, MACs | `lib/` |
-| `crates/sys` (`bird-sys`) | wrappers of system calls, all `unsafe` code for the OS | `sysdep/` |
+| `crates/sys` (`bird-sys`) | system call wrappers and low-level OS interfaces | `sysdep/` |
 | `crates/core` (`bird-core`) | event loop, configuration, filters, tables, channels, CLI | `nest/`, `conf/`, `filter/`, `sysdep/unix/{io,log}.c` |
 | `crates/proto/*` | one crate for each protocol, and libraries used by several of them (`vpn`, `te`) | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
@@ -24,8 +24,8 @@ sources: it tells the allocator not to look for its options in the environment.
 Protocols depend on `bird-core` only. When one protocol needs another, it goes
 through an interface in the core: the BFD request registry (`core::bfd`), the
 message bus (`core::bus`), the database of link states (`core::linkstate`) or route
-attributes. BMP and MRT are an exception: they depend on the BGP crate, whose encoders they
-use. BGP does not know them and reports sessions, messages and states by functions of
+attributes. BMP, MRT, EVPN and L3VPN are an exception: they depend on the BGP crate, whose encoders
+and decoders they use. BGP does not know them and reports sessions, messages and states by functions of
 `core::bgpwatch`, which also writes the file of the option `mrtdump`.
 
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
@@ -119,8 +119,16 @@ Attribute blocks in tables are interned, so equality is pointer equality.
 Extended attributes are a sorted vector; a modification copies the block
 (`Rte::attrs_mut`).
 
-Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
-the best route and never announced.
+Invalid routes (`FILTERED`, `DAMPED`, `UNRESOLVED`) are kept behind valid ones. They are never
+the best route and never announced. Just a channel with `ChannelRt::hears_unresolved` is told about
+routes which wait for their next hop, as BMP reports what was received.
+
+The way to a recursive next hop is a `HostEntry`, which belongs to the table where it is looked for
+and knows the table whose routes depend on it. When it is looked for in several tables, there is
+an entry in each of them, linked in this order, and `HostEntry::resolved` is the first one with a
+way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to another and leave out routes which lead to their
+own next hop. Next hops which no protocol watches, such as those set by filters, are marked
+(`WATCHED`), and the table examines them after changes of their interfaces (`table::watched`).
 
 A network with its best route takes one line of the processor cache (`Net`). A few other
 routes are linked, many of them are in an array (`table::Routes`). A test of sizes watches it:
@@ -140,6 +148,9 @@ arrays add to the peak.
   change before the start of the export is stored by `rt_export_started`.
 - A network is fed only when no announcement of its table is waiting. The feed
   drains the queue itself when its own consequences change the table.
+- A kernel protocol reports networks whose routes the kernel has refused to the table
+  (`table::refused`). Channels with `ChannelRt::needs_installed`, those of BGP, do not get
+  them until they are installed.
 - The export map holds identifiers of routes. An identifier of a removed
   route is reused only after all announcements of the table were processed.
 - Hooks `start`, `shutdown` and `reconfigure` of a protocol should run with an empty
@@ -155,7 +166,10 @@ arrays add to the peak.
 - A change of a route which was not the best one of its network needs one comparison with
   the best one (`store_beside_best`), and a new version of a route gets the place of the old
   one. A class which selects the best route in groups (`Recalculate`) is
-  asked for its routes only.
+  asked whether the change needs them. BGP does so for MED when a network has routes of
+  more neighboring ASs and different values in one of them, which it knows from flags of
+  the network kept in its first route (`Rte::NET_FLAGS`), and when the changed route has been
+  or gets better than others of its group.
 
 - A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
   wants a few routes. A protocol which imports by route targets passes them to
@@ -202,6 +216,8 @@ notifications.
   them. Those about routes go only to the protocol of their table.
 - Several notifications are received by one call. When one of them has consequences, the
   others wait until these are handled.
+- What the kernel can do with labels depends on its module and its settings. Protocol `kernel` finds that out before
+  any protocol starts (`core::mpls::setup`), and makes just such label routes.
 
 ## Configuration
 
@@ -235,7 +251,9 @@ hook. `Core::resolve_hostname` is built on it. Threads with their own sockets us
   comparison. `tools/upstream.py check` uses these names.
 - Received data are parsed only through bounds-checked readers. A malformed
   packet must never panic.
-- `unsafe` is allowed in `bird-sys` and for the few libc calls in `bird-lib`.
+- The daemon, clients, core, testkit and protocol crates forbid `unsafe` code.
+  `bird-sys` uses `unsafe` for OS interfaces. `bird-lib` uses it for list storage,
+  packed values, x86-64 prefetching and libc time functions.
 - Differences from the original are recorded in `docs/DIFFERENCES.md`.
 
 ## Known gaps which stay as in C

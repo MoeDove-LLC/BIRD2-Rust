@@ -73,7 +73,8 @@ impl ListenerList {
         }
         index.by_target.sort_unstable();
         let needs_routes = items.iter().any(|l| l.mode.needs_routes());
-        ListenerList { items, needs_routes, index }
+        let needs_unresolved = items.iter().any(|l| l.hears_unresolved);
+        ListenerList { items, needs_routes, needs_unresolved, index }
     }
     /// Channels in the given places or all of them
     #[inline]

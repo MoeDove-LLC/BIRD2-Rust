@@ -413,6 +413,24 @@ def shape_recursive(b):
     b.step("withdrawn", (s, b.withdraw(nets)))
 
 
+def shape_lost_next_hops(b):
+    """Routes with a few next hops, which are lost all at once and come back"""
+    s, r = [*b.peers(1, asn=DUT_AS), *b.peers(1)]
+    igp = "protocol static igp { ipv4; route 172.16.0.0/24 via 10.0.0.2; }\n"
+    b.start(igp + b.protocol(s, "import all; export none;", asn=DUT_AS) + b.protocol(r, "import none; export all;"))
+    nets = b.nets(100_000)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    messages = [
+        b.family.announce(b.some_attributes(s, i, local_pref=100), bytes([172, 16, 0, 1 + i % 4]), b"".join(g))
+        for i, g in enumerate(groups)
+    ]
+    b.step("announced", (s, b"".join(messages)))
+    b.expect(len(nets), "protocol n1")
+    b.step("next hops lost", action=lambda: b.dut.cli("disable igp"))
+    b.step("next hops found", action=lambda: b.dut.cli("enable igp"))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
 SHAPES = {name[6:]: f for name, f in list(globals().items()) if name.startswith("shape_")}
 
 

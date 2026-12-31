@@ -14,6 +14,8 @@ use bird_core::prelude::*;
 /// The longest delay between two repetitions of a packet, unless `retransmit
 /// time` is longer.
 const MAX_RETRY_DELAY: Btime = Btime::secs(60);
+/// Lost neighbors asked at once.
+pub(crate) const MAX_LOST_ASKED: usize = 64;
 /// After so many attempts, a neighbor on a demand circuit does not block others.
 const MAX_TRIES: u32 = 5;
 /// The same for one which has not acknowledged anything yet. Anybody can send packets from new
@@ -60,7 +62,7 @@ impl Session {
         self.to.only.is_none()
     }
     /// Were all neighbors lost for which a packet is repeated? A new one needs the whole table instead.
-    fn is_abandoned(&self) -> bool {
+    pub fn is_abandoned(&self) -> bool {
         let is_waiting = |d: &Demand| d.retry.is_some() && !d.is_acked && d.waiting.is_empty();
         !self.is_unheard() && self.demand.as_ref().is_some_and(is_waiting)
     }
@@ -262,9 +264,22 @@ impl Rip {
         let all = i.neighbors.iter().filter_map(|n| self.neighbors.get(*n));
         all.filter(|n| !n.has_sent_table).map(|n| n.addr).chain(i.lost.iter().copied()).collect()
     }
+    /// Lost neighbors take turns.
+    pub(crate) fn neighbors_to_ask(&mut self, id: IfaceId) -> Vec<IpAddr> {
+        let mut list = self.unheard_neighbors(id);
+        let i = &mut self.ifaces[id];
+        // Lost ones are at the end of the list.
+        let asked = i.lost.len().min(MAX_LOST_ASKED);
+        list.truncate(list.len() - i.lost.len() + asked);
+        i.lost.rotate_left(asked);
+        if i.neighbors.is_empty() {
+            list = vec![i.addr];
+        }
+        list
+    }
     /// Somebody has not answered the request.
     fn repeat_request(&mut self, core: &mut Core, id: IfaceId) {
-        let mut list = self.unheard_neighbors(id);
+        let list = self.neighbors_to_ask(id);
         let i = &mut self.ifaces[id];
         for n in &i.neighbors {
             // The original does not answer when it has nothing to send.
@@ -272,9 +287,6 @@ impl Rip {
             if let Some(n) = self.neighbors.get_mut(*n).filter(is_missing) {
                 n.unanswered_since.get_or_insert(core.now());
             }
-        }
-        if i.neighbors.is_empty() {
-            list = vec![i.addr];
         }
         let tries = i.request.map_or(0, |r| r.tries + 1);
         i.request = (!list.is_empty()).then(|| Retry::after(core.now(), i.cf.retransmit_time, tries));

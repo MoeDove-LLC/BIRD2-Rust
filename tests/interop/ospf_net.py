@@ -9,6 +9,9 @@ priorities, router IDs, passwords, types of areas and routes change, some LSAs a
 the MTU. When everything works again, all adjacencies have to be
 established, routers on a network must agree on designated ones, and databases have to be equal.
 
+Defaults of both programs differ, but the choice of external routes (`rfc1583compat`) has to be
+the same everywhere.
+
 Defects of the original are ignored: after a restart of the protocol during an exchange of the
 database it keeps flushed LSAs forever, routes exported to an NSSA before its interfaces are
 known are lost, and so may be those exported during its graceful restart.
@@ -114,7 +117,7 @@ class Router(frozen.Daemon):
         areas[first].insert(0, " ".join(sn(k) for k in range(self.big)))
         body = " ".join(f"area {a} {{ {at[a]} {' '.join(i)} }};" for a, i in sorted(areas.items()))
         exp = "none" if set(areas) == {1} and "stub" in s.area1 else "all"
-        gr = "graceful restart yes; graceful restart time 60;"
+        gr = f"rfc1583compat {s.rfc1583}; graceful restart yes; graceful restart time 60;"
         return (
             f'log "{self.node.path("bird.log")}" all;\nrouter id {self.rid};\nwatchdog warning 100000 s;\n'
             "debug protocols { states, events };\n"
@@ -136,6 +139,7 @@ class Sim:
         self.lab, self.verbose = lab, verbose
         self.clock = frozen.Clock(lab)
         self.ver = r.choice([2, 2, 3])
+        self.rfc1583 = "yes" if seed % 2 else "no"
         self.auth = r.choice(AUTHS)
         self.area1 = r.choice(["", "", "nssa;", "stub;"])
         self.vauth = self.auth if self.ver == 2 else ""

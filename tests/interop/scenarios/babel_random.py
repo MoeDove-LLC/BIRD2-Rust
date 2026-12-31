@@ -9,7 +9,7 @@ import struct
 
 from netlab import check
 
-from .babel import GROUP, SLOW, alone, config, hello, ihu, next_hop, packet, parse, router_id, tlv
+from .babel import GROUP, SLOW, alone, common_part, config, hello, ihu, next_hop, packet, parse, router_id, tlv
 
 NETS = ("10.7.0.0/16", "10.7.1.0/24", "10.0.0.0/8", "0.0.0.0/0", "10.7.1.1/32", "2001:db8:7::/48", "2001:db8:7:1::/64", "2001:db8::/32", "::/0", "2001:db8:7:1::5/128")
 IDS = tuple(bytes(7) + bytes([k]) for k in (5, 6, 7))
@@ -17,7 +17,8 @@ IDS = tuple(bytes(7) + bytes([k]) for k in (5, 6, 7))
 
 class Tlvs:
     """Generator of TLVs. What is different on purpose is left out: the flag with a router
-    ID of an IPv4 network, unicast hellos and bits behind the length of a prefix."""
+    ID of an IPv4 network, unicast hellos and bits behind the length of a prefix. The original
+    does not read behind a TLV which it refuses."""
 
     def __init__(self, seed):
         self.r = random.Random(seed)
@@ -96,15 +97,16 @@ class Tlvs:
     def packet(self):
         n = self.r.randrange(1, 14)
         start = [router_id(self.r.choice(IDS)), next_hop("192.0.2.2")] if self.r.random() < 0.8 else []
-        return packet(*start, *(self.one() for _ in range(n)))
+        return common_part(packet(*start, *(self.one() for _ in range(n))))
 
 
 def test_packets(lab, a, b):
     """Nothing is exported, otherwise the results would depend on times of updates, which
-    change feasibility."""
-    ends = [alone(lab, impl, i, iface=SLOW + "send timestamps off;") for i, impl in enumerate((a, b), 1)]
+    change feasibility. The number of necessary hellos is the default one of the original."""
+    options = SLOW + "send timestamps off; limit 12;"
+    ends = [alone(lab, impl, i, iface=options) for i, impl in enumerate((a, b), 1)]
     for n, _ in ends:
-        n.reconfigure(re.sub("export where .*?;", "export none;", config(1, iface=SLOW + "send timestamps off;")))
+        n.reconfigure(re.sub("export where .*?;", "export none;", config(1, iface=options)))
     for _, u in ends:
         u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
         u.send(packet(hello(1, 65000), ihu(96, 65000)), GROUP)

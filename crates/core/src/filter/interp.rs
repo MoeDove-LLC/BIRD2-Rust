@@ -4,6 +4,7 @@ use super::code::{argument_error, ec_construct, path_mask, Code, Op, Place};
 use super::methods::Call;
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Line, Ty, Val};
+use crate::aspath::Origin;
 use crate::attrs::Adata;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
@@ -515,8 +516,15 @@ impl<'a> Run<'a, '_> {
                         }
                     } else {
                         let (n, r) = self.route()?;
-                        let path = r.attrs.eattrs.find(EA_BGP_PATH).ok_or("Missing AS_PATH attribute")?;
-                        let asn = aspath::last(path.val.data()).unwrap_or(0);
+                        let path = r.attrs.eattrs.find(EA_BGP_PATH).map(|p| aspath::origin(p.val.data()));
+                        let asn = match path {
+                            Some(Origin::As(asn)) => asn,
+                            // No AS is valid.
+                            Some(Origin::Unknown) => 0,
+                            Some(Origin::Own) => self.core.own_origin_as(r).unwrap_or(0),
+                            // A route of another protocol going to BGP, RFC 8481 4
+                            None => self.core.own_origin_as(r).ok_or("Missing AS_PATH attribute")?,
+                        };
                         self.roa_check(table, n, asn)?
                     };
                     put(&mut slot!(inst.to), Val::Enum(Ty::EnumRoa, res));

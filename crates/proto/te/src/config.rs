@@ -47,14 +47,15 @@ impl PathOptions {
     }
 }
 
-fn parse_groups(p: &mut Parser<'_>, groups: &mut Groups) -> CfResult {
+/// Add administrative groups to a set.
+pub fn parse_groups(p: &mut Parser<'_>, groups: &mut Groups) -> CfResult {
     let error = format!("Group must be in range 0-{}", Groups::MAX);
     let list = parse_numbers(p, |p| p.expr_range(0, Groups::MAX, &error))?;
     list.into_iter().for_each(|g| groups.insert(g));
     Ok(())
 }
 /// Numbers separated by commas.
-fn parse_numbers(
+pub fn parse_numbers(
     p: &mut Parser<'_>,
     number: impl Fn(&mut Parser<'_>) -> CfResult<u32>,
 ) -> CfResult<Vec<u32>> {

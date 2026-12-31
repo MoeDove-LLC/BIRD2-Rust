@@ -16,6 +16,12 @@ fn standard(bmp_opts: &str, channel_a: &str, list: &str) -> String {
     pair("", channel_a, "", "") + &bmp(&format!("monitoring protocols \"a\"; {bmp_opts}")) + &routes(list)
 }
 
+/// The same with a way to next hops, so that routes are used.
+fn resolved(bmp_opts: &str, channel_a: &str, list: &str) -> String {
+    let igp = "ipv4 table ti; protocol static st { ipv4 { table ti; }; route 192.0.2.0/24 blackhole; }";
+    format!("{igp} {}", standard(bmp_opts, &format!("igp table ti; {channel_a}"), list))
+}
+
 #[test]
 fn received_routes() {
     let mut d = Daemon::new();
@@ -352,7 +358,7 @@ fn statistics() {
     let filter = "import keep filtered; import where net != 10.2.0.0/16; import damping;";
     let opts = "monitoring rib in post_policy; monitoring rib out pre_policy; monitoring rib local;";
     let list = format!("{R1} {R2}");
-    let config = |interval: u32| standard(&format!("{opts} statistics interval {interval};"), filter, &list);
+    let config = |interval: u32| resolved(&format!("{opts} statistics interval {interval};"), filter, &list);
     d.configure(&config(0));
     let mut c = d.accept();
     c.until(&mut d.lab, "route 127.0.0.2 2 post: +10.1");
@@ -386,7 +392,7 @@ fn statistics_of_import_table() {
     let mut d = Daemon::new();
     let opts = "monitoring rib in pre_policy; statistics interval 1;";
     let filter = "import table; import where net != 10.2.0.0/16;";
-    d.configure(&standard(opts, filter, &format!("{R1} {R2}")));
+    d.configure(&resolved(opts, filter, &format!("{R1} {R2}")));
     let mut c = d.accept();
     c.until(&mut d.lab, "route 127.0.0.2 2 : +10.2");
     let list = c.until(&mut d.lab, "stats 127");

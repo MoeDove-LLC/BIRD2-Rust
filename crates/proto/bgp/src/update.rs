@@ -10,6 +10,7 @@ use crate::error::{BgpError, ERR_HEADER, ERR_UPDATE};
 use crate::evpn::check_ip_prefix;
 use crate::nexthop::{apply_labels, check_reserved_labels, NextHop};
 use crate::nlri::{write_nlri, Nlri, NlriError, NlriReader, OwnAttrs, ERR_MALFORMED};
+use crate::prefix_sid::ServiceSids;
 use crate::proto::{BgpProto, SessionInfo, HEADER_LENGTH};
 use crate::txqueue::{Next, TxQueue};
 pub use crate::write::create_end_mark;
@@ -155,20 +156,32 @@ impl BgpProto {
         // changed copy.
         let is_changed = channel.in_table.is_none() && channel.in_filter.changes_routes();
         let base = match base {
-            Some(Base { rta, entry: None }) if !is_changed && !c.desc.mpls => {
-                Some(Base { rta: core.rta_lookup(rta), entry: None })
+            Some(b) if b.entry.is_none() && !is_changed && !c.desc.mpls => {
+                Some(Base { rta: core.rta_lookup(b.rta), ..b })
             }
             b => b,
         };
+        // The session ends with its interface, but nobody would tell us about another one.
+        let session_iface = self.neigh.as_ref().and_then(|n| n.iface());
+        let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
+        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
+        let flags = if is_watched { RteFlags::WATCHED } else { RteFlags::empty() };
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
-        for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true) {
+        for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;
+            let labels = n.own.as_ref().and_then(|own| own.labels.as_ref()).map_or(0, |l| l.len());
+            if labels > c.labels.rx && c.desc.is_labelled() && routes.base.is_some() {
+                self.info.report(Level::Remote, format_args!("Too many MPLS labels ({labels})"));
+                // All networks of the message are withdrawn, RFC 8277 2.1.
+                *err_withdraw = true;
+                return self.rx_announced(core, af, nlri, None, err_withdraw);
+            }
             let attrs = if validates { routes.validated(core, c.id, &n) } else { routes.attrs(core, &n) };
             if attrs.is_none() && *err_withdraw {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
             let src = sources.get(core, n.path_id);
-            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte::new(a, &src)), src);
+            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte { flags, ..Rte::new(a, &src) }), src);
         }
         Ok(())
     }
@@ -194,7 +207,7 @@ impl BgpProto {
             result = self.import_next_hop(core, c, nh, &mut a);
         }
         let entry = result.and_then(|entry| {
-            finish_attrs(&self.info, c.afi, c.conf.aigp, c.conf.ignore_otc, &mut a.eattrs)?;
+            finish_attrs(&self.info, c.afi, &c.conf, &mut a.eattrs)?;
             Ok(entry)
         });
         let entry = match entry {
@@ -205,12 +218,15 @@ impl BgpProto {
                 return Ok(None);
             }
         };
-        if let Some(mc) = core.protos[self.id].mpls_channel.filter(|_| c.desc.mpls) {
+        let sids = ServiceSids::read(c.afi, &a.eattrs);
+        // Without a label from the neighbor there is nothing which a label of ours could lead to.
+        let has_labels = c.desc.mpls && sids.is_none();
+        if let Some(mc) = core.protos[self.id].mpls_channel.filter(|_| has_labels) {
             if let Some(m) = &core.channels[mc].mpls {
                 a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, m.label_policy as u32);
             }
         }
-        Ok(Some(Base { rta: Rc::new(a), entry }))
+        Ok(Some(Base { rta: Rc::new(a), entry, sids }))
     }
 }
 
@@ -240,6 +256,8 @@ struct Base {
     rta: Rc<Rta>,
     /// Entry for a recursive next hop, not applied yet.
     entry: Option<Rc<HostEntry>>,
+    /// The networks belong to a service over SRv6, so their label fields have parts of these.
+    sids: Option<ServiceSids>,
 }
 
 /// What makes attributes of a network different from others in the message: those from
@@ -257,13 +275,24 @@ struct Received<'a> {
 
 impl Received<'_> {
     fn attrs(&mut self, core: &mut Core, n: &Nlri) -> Option<Rc<Rta>> {
-        if let (NetAddr::Evpn(net), Some(base)) = (&n.net, &self.base) {
-            if let Err(e) = check_ip_prefix(net, n.own.as_deref(), &base.rta.eattrs) {
-                self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn - {e}", n.net));
-                return None;
-            }
+        if let Err(e) = self.check(n) {
+            self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn - {e}", n.net));
+            return None;
         }
         self.variant(core, n, None)
+    }
+    /// Checks which need both the network and attributes.
+    fn check(&self, n: &Nlri) -> Result<(), String> {
+        let Some(base) = &self.base else { return Ok(()) };
+        let attrs = &base.rta.eattrs;
+        if let Some(sids) = &base.sids {
+            let labels = n.own.as_ref().and_then(|own| own.labels.as_deref()).unwrap_or(&[]);
+            sids.check(&n.net, labels, attrs)?;
+        }
+        match &n.net {
+            NetAddr::Evpn(net) => check_ip_prefix(net, n.own.as_deref(), base.sids.is_some(), attrs),
+            _ => Ok(()),
+        }
     }
     /// The same for a flowspec route in a channel which validates them, RFC 8955 6.
     fn validated(&mut self, core: &mut Core, ch: ChannelId, n: &Nlri) -> Option<Rc<Rta>> {
@@ -286,13 +315,13 @@ impl Received<'_> {
         }
         let mut a = (*base.rta).clone();
         a.dest = dest;
-        self.finish(&mut a, base.entry.as_ref(), n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
+        self.finish(&mut a, base, n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
         let a = core.rta_lookup(Rc::new(a));
         self.last = Some(((n.own.clone(), dest), a.clone()));
         Some(a)
     }
 
-    fn finish(&self, a: &mut Rta, entry: Option<&Rc<HostEntry>>, v: &OwnAttrs) {
+    fn finish(&self, a: &mut Rta, base: &Base, v: &OwnAttrs) {
         if !v.esi.is_zero() {
             a.eattrs.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &v.esi.0);
         }
@@ -306,9 +335,12 @@ impl Received<'_> {
         // A single implicit null label means an empty stack. Low values have no such
         // meaning in EVPN, where they may be a VNI.
         let is_vni = self.af.afi == Afi::EVPN;
-        let applied = if labels == [MPLS_NULL] && !is_vni { &[] } else { labels };
+        let is_srv6 = base.sids.is_some();
+        let is_empty = labels == [MPLS_NULL] && !is_vni || is_srv6;
+        let applied = if is_empty { &[] } else { labels };
+        let entry = base.entry.as_ref();
         if entry.is_some() || v.labels.is_some() {
-            let checked = if is_vni { Ok(()) } else { check_reserved_labels(a, labels) };
+            let checked = if is_vni || is_srv6 { Ok(()) } else { check_reserved_labels(a, labels) };
             if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
                 self.info.report(Level::Remote, format_args!("{e}"));
             }

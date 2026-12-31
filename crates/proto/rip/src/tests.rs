@@ -3,9 +3,10 @@
 
 use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
+use crate::neighbor::MAX_NEIGHBORS;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::receive::REORDERING_TIME;
-use crate::send::Changed;
+use crate::send::{Changed, Destination, MAX_LOST_ASKED};
 use crate::table::Validity;
 use crate::{Rip, EA_METRIC, EA_TAG, RIP};
 use bird_core::prelude::*;
@@ -240,6 +241,19 @@ fn routes_expire() {
     assert_eq!(r.routes().len(), 1);
     r.lab.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none()));
     assert_eq!(r.advert(N), Some((16, vec![])));
+}
+
+/// With a shorter timeout, a neighbor may be lost sooner than its routes would expire. They go with it.
+#[test]
+fn routes_of_an_expired_neighbor() {
+    let mut r = Router::new("", "timeout time 180;");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.pass(50);
+    let shorter = r#"protocol rip r { ipv4 { export all; }; interface "eth*" { timeout time 40; }; }"#;
+    r.lab.configure(shorter);
+    r.pass(2);
+    assert_eq!(r.with(|p, _| p.neighbors.iter().count()), 0);
+    assert_eq!(r.routes(), [""; 0]);
 }
 
 /// Neighbors on demand circuits do not repeat routes, so none is forgotten.
@@ -840,6 +854,65 @@ fn requests_on_demand_circuits() {
     assert_eq!(missing(&mut r), (false, vec![]));
 }
 
+#[test]
+fn many_lost_neighbors() {
+    let mut r = Router::with_config(
+        "protocol rip ng r { debug { packets }; ipv6 { export all; }; interface \"eth*\" { demand circuit; bfd; }; }",
+    );
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let down = bird_core::bfd::BfdStatus { down: true, ..Default::default() };
+    let addr = |i: usize| format!("fe80::5:{i:x}");
+    let lose = |r: &mut Router, numbers: std::ops::Range<usize>| {
+        for i in numbers {
+            r.response(1, &addr(i), Some(UpdateHeader { flush: true, seq: 1 }), &[]);
+            r.with(|p, core| {
+                let n = p.find_neighbor(id, ip(&addr(i))).unwrap();
+                p.bfd_notify(core, n, down);
+            });
+        }
+    };
+    let ask = |r: &mut Router| r.with(|p, _| p.neighbors_to_ask(id));
+    let is_lost = |r: &mut Router, i| r.with(|p, _| p.ifaces[id].lost.contains(&ip(&addr(i))));
+    // With no neighbor left, a single packet would ask everybody.
+    r.response(1, "fe80::2", Some(UpdateHeader { flush: true, seq: 1 }), &[]);
+    lose(&mut r, 0..MAX_LOST_ASKED);
+    for _ in 0..2 {
+        assert_eq!(ask(&mut r).len(), MAX_LOST_ASKED);
+    }
+    lose(&mut r, MAX_LOST_ASKED..3 * MAX_LOST_ASKED);
+    let mut asked = vec![];
+    for _ in 0..3 {
+        let list = ask(&mut r);
+        assert_eq!(list.len(), MAX_LOST_ASKED);
+        asked.extend(list);
+    }
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked.len(), 3 * MAX_LOST_ASKED);
+
+    r.response(1, "fe80::3", Some(UpdateHeader { flush: false, seq: 1 }), &[]);
+    for _ in 0..2 {
+        r.with(|p, _| p.ifaces[id].request.as_mut().unwrap().at = Btime::ZERO);
+        r.lab.log();
+        r.with(|p, core| p.retry_timer(core, id));
+        let sent = r.lab.log().iter().filter(|l| l.contains("Sending request via eth1")).count();
+        assert_eq!(sent, 1 + MAX_LOST_ASKED);
+    }
+    r.response(1, "fe80::3", Some(UpdateHeader { flush: true, seq: 2 }), &[]);
+
+    lose(&mut r, 3 * MAX_LOST_ASKED..MAX_NEIGHBORS);
+    let last = ask(&mut r).pop().unwrap();
+    lose(&mut r, MAX_NEIGHBORS..MAX_NEIGHBORS + 1);
+    r.with(|p, _| assert_eq!((p.ifaces[id].lost.len(), p.ifaces[id].lost.contains(&last)), (MAX_NEIGHBORS, false)));
+    assert_eq!(ask(&mut r)[0], ip(&addr(MAX_NEIGHBORS)));
+    r.response(1, &addr(MAX_NEIGHBORS), Some(UpdateHeader { flush: true, seq: 2 }), &[]);
+    assert!(!is_lost(&mut r, MAX_NEIGHBORS));
+    lose(&mut r, MAX_NEIGHBORS + 1..MAX_NEIGHBORS + 2);
+    assert!(is_lost(&mut r, MAX_NEIGHBORS + 1));
+    r.with(|p, _| assert_eq!(p.ifaces[id].lost.len(), MAX_NEIGHBORS));
+}
+
 /// Somebody may have been here before this router was restarted. It has old routes, and all of
 /// new ones when they were not just being offered to everybody.
 #[test]
@@ -925,11 +998,13 @@ fn changes_visible_somewhere() {
 }
 
 /// Other routers of a WAN may not reach each other, so there are no foreign next hops on a demand
-/// circuit (RFC 2091 5.3), and their changes do not matter there.
+/// circuit (RFC 2091 5.3), and their changes do not matter there. The same is true for gateways which
+/// get labels from us.
 #[test]
-fn next_hops_on_demand_circuits() {
+fn foreign_next_hops() {
     const OTHER: &str = "10.8.0.0/16";
-    for (is_demand, next_hop) in [(false, "10.0.1.9"), (true, "0.0.0.0")] {
+    for (is_demand, labels) in [(false, &[][..]), (true, &[]), (false, &[100])] {
+        let is_used = !is_demand && labels.is_empty();
         let mut r = Router::new("", if is_demand { "demand circuit;" } else { "" });
         r.set_active(1, true);
         let id = r.iface(1);
@@ -942,21 +1017,22 @@ fn next_hops_on_demand_circuits() {
             r.with(|p, core| {
                 let mut a = (*route.attrs).clone();
                 let iface = Some(p.ifaces[id].iface.clone());
-                a.nh = nexthops_of([Nexthop { gw: ip(gw), iface, ..Nexthop::default() }]);
+                a.nh = nexthops_of([Nexthop { gw: ip(gw), iface, labels: labels.into(), ..Nexthop::default() }]);
                 let route = Rte { attrs: core.rta_intern(a), ..route.clone() };
                 p.route_notify(core, &net(OTHER), Some(&route));
             });
             r.triggered(1)
         };
         announce("10.0.1.8");
-        assert_eq!(announce("10.0.1.9").is_empty(), is_demand);
+        assert_eq!(announce("10.0.1.9").is_empty(), !is_used);
         let sent = r.with(|p, core| {
             let (mut pkt, slot) = (vec![], p.table.find_slot(&net(OTHER)).unwrap());
             p.put_routes(core, id, &mut pkt, TableWalk::new(&p.table, slot));
             pkt
         });
         let routes: Vec<_> = Block::parse_all(&sent, false).collect();
-        assert_eq!(routes, [Block::route(&net(OTHER), 0, ip(next_hop), 4)]);
+        let next_hop = ip(if is_used { "10.0.1.9" } else { "0.0.0.0" });
+        assert_eq!(routes, [Block::route(&net(OTHER), 0, next_hop, 4)]);
     }
 }
 
@@ -1254,6 +1330,45 @@ fn returning_neighbor_gets_changes_and_the_table() {
         }
     }
     panic!("the table was not sent");
+}
+
+/// The first sign of life of a returning neighbor may be a late acknowledgement. The rest of the table
+/// or changes sent after it, for which nobody waited any more, are not forgotten.
+#[test]
+fn late_acknowledgement_of_a_returning_neighbor() {
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    let down = bird_core::bfd::BfdStatus { down: true, ..Default::default() };
+    // Packets have one route each here. The table has more of them, or just one.
+    for (count, has_more) in [(1, false), (3, true)] {
+        let mut r = Router::new("", "demand circuit;");
+        r.set_active(1, true);
+        let id = r.iface(1);
+        r.response(1, "10.0.1.2", update(true, 1), &[]);
+        r.acknowledge(1, "10.0.1.2");
+        let routes: Vec<_> = (0..count).map(|i| format!("10.7.{i}.0/24")).collect();
+        let routes: Vec<_> = routes.iter().map(|n| (n.as_str(), 3)).collect();
+        r.response(2, "10.0.2.2", update(true, 1), &routes);
+        let first = r.with(|p, core| {
+            p.ifaces[id].want_triggered = None;
+            let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            let to = Destination { addr: ip("10.0.1.2"), port: 520, only: Some(n) };
+            p.send_table(core, id, to, None);
+            let first = p.ifaces[id].seq;
+            if !has_more {
+                p.receive_ack(core, id, n, first);
+                assert!(p.ifaces[id].session.is_none());
+                let everybody = p.ifaces[id].everybody();
+                p.send_table(core, id, everybody, Some(Changed { number: 1, at: core.now() }));
+            }
+            assert!(p.ifaces[id].session.is_some());
+            p.bfd_notify(core, n, down);
+            first
+        });
+        let mut pkt = vec![];
+        Header { command: cmd::UPDATE_ACK, version: 2, update: update(true, first) }.write(&mut pkt);
+        r.receive_packet(1, "10.0.1.2", &pkt);
+        r.with(|p, _| assert!(p.ifaces[id].session.is_some(), "{count} routes"));
+    }
 }
 
 /// What a neighbor did not acknowledge before it was restarted does not matter.

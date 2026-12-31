@@ -99,6 +99,13 @@ pub struct AfDesc {
     pub name: &'static str,
 }
 
+impl AfDesc {
+    /// Networks begin with labels as described in RFC 8277. EVPN has fields of its own.
+    pub fn is_labelled(&self) -> bool {
+        self.mpls && self.afi != Afi::EVPN
+    }
+}
+
 const fn af(afi: Afi, net: NetType, mpls: bool, name: &'static str) -> AfDesc {
     AfDesc { afi, net, mpls, no_igp: afi.is_flow(), name }
 }

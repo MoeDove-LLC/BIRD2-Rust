@@ -1,6 +1,6 @@
 //! Labels which protocols take directly, and the command which shows them.
 
-use bird_core::mpls::{LabelTaken, RangeId};
+use bird_core::mpls::{LabelTaken, MplsKernel, MplsNotice, RangeId};
 use bird_core::prelude::*;
 use bird_testkit::{Lab, DUMMY};
 use std::collections::HashMap;
@@ -132,7 +132,16 @@ static OLD_KERNEL: ProtoClass = ProtoClass {
         for c in &cf.channels {
             core.proto_add_channel(id, c);
         }
-        cf.spec::<Vec<u32>>().iter().for_each(|l| core.mpls_label_found(*l));
+        let labels = cf.spec::<Vec<u32>>();
+        labels.iter().for_each(|l| core.mpls_label_found(*l));
+        // Routes are removed while nobody can get their labels.
+        let hook = |core: &mut Core, n: &MplsNotice| {
+            assert!(matches!(n, MplsNotice::Relabelled) && !core.mpls_recovers());
+            let text = core.cli_run("show mpls labels 1000");
+            assert!(text.contains("in the kernel since before the restart"), "{text}");
+            log_info!("Old routes are removed");
+        };
+        core.mpls_serve(id, MplsKernel::default(), Rc::new(hook));
         Box::new(OldKernel { id })
     },
     ..DUMMY
@@ -414,7 +423,7 @@ fn labels_from_before_a_restart() {
     assert_eq!((l.core.mpls_recovers(), new_label(&mut l, "sr", r)), (true, Some(1006)));
     Lab::skip_time(Btime::secs(61));
     l.wait(Btime::millis(5));
-    assert!(!l.core.mpls_recovers());
+    assert!(!l.core.mpls_recovers() && l.log().contains(&"Old routes are removed".into()));
     assert!(l.cli("show mpls labels 1000").contains("---              free\n"));
     assert_eq!([new_label(&mut l, "sr", r), new_label(&mut l, "sr", r)], [Some(1000), Some(1003)]);
     // It is too late now.

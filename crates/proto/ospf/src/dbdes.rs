@@ -24,7 +24,6 @@ pub const IMMS: u8 = I | M | MS;
 /// authentication may have been changed.
 #[derive(Clone, Debug)]
 pub struct Dbdes {
-    mtu: u16,
     options: u32,
     imms: u8,
     ddseq: u32,
@@ -98,13 +97,13 @@ impl OspfProto {
                 }
             }
         }
-        let (mtu, options) = (self.dbdes_mtu(ifa), self.areas[self.ifaces[ifa].oa].options);
+        let options = self.areas[self.ifaces[ifa].oa].options;
         let x = &mut self.neighbors[n];
         x.db_cursor = cursor;
         if !more {
             x.myimms &= !M;
         }
-        x.last_dbdes = Some(Dbdes { mtu, options, imms: x.myimms, ddseq: x.dds, lsas });
+        x.last_dbdes = Some(Dbdes { options, imms: x.myimms, ddseq: x.dds, lsas });
     }
 
     /// Whether the neighbor should get an LSA at all.
@@ -118,13 +117,16 @@ impl OspfProto {
         let x = &self.neighbors[n];
         let Some(d) = &x.last_dbdes else { return };
         let mut b = self.pkt_new(x.ifa, PacketType::Dbdes);
+        // It may have changed since the packet was sent for the first time. The neighbor would refuse
+        // the old one again and again.
+        let mtu = self.dbdes_mtu(x.ifa);
         if self.ospf2 {
-            push_u16(&mut b, d.mtu);
+            push_u16(&mut b, mtu);
             b.extend_from_slice(&[(d.options & OPTIONS2) as u8, d.imms]);
         } else {
             let auth = if self.ifaces[x.ifa].autype == AuthType::Crypt { OPT_AT } else { 0 };
             push_u32(&mut b, (d.options | auth) & OPTIONS3);
-            push_u16(&mut b, d.mtu);
+            push_u16(&mut b, mtu);
             b.extend_from_slice(&[0, d.imms]);
         }
         push_u32(&mut b, d.ddseq);

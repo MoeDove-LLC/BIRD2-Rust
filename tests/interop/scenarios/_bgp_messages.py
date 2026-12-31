@@ -1,5 +1,6 @@
 """UPDATE messages of all families and random changes of them."""
 
+import re
 import struct
 
 IP4, IP6, VPN4, VPN6 = "1/1", "2/1", "1/128", "2/128"
@@ -43,6 +44,7 @@ ORIGIN = (0x40, 1, "00")
 PATH4 = (0x40, 2, "02030000fdea0001000000000007")
 PATH2 = (0x40, 2, "0203fdea5ba00007")
 LOCAL_PREF = (0x40, 5, "000000c8")
+PREFIX_SID = 40
 # Attributes which may be added to any message
 OTHERS = [
     (0x80, 4, "00000007"),
@@ -154,9 +156,27 @@ def damaged(rnd, m):
         elif what == 3:
             m.attrs[i] = (rnd.choice([0x40, 0x80, 0xC0, 0xE0, 0x00, 0x60]), c, v)
         elif what == 4:
-            m.attrs[i] = (f, rnd.randrange(130), v)
+            # The original does not know Prefix-SID, so it does not check it.
+            code = rnd.randrange(130)
+            m.attrs[i] = (f, 41 if code == PREFIX_SID else code, v)
         elif what == 5:
             rnd.shuffle(m.attrs)
         else:
             m.attrs[i] = (f, c, change(rnd, v))
     return m
+
+
+# Options with which the new implementation does what the original does, where an RFC wants
+# something else (docs/RFC.md). Those after them in the same block are stronger.
+AS_ORIGINAL = [
+    (r"\b(?:template|protocol) bgp(?: \w+)? \{", "deterministic med off; interpret communities; allow local cluster id;"),
+    (r"\bflow[46] \{", "validate off;"),
+    (r"\b(?:ipv4|ipv6|vpn4|vpn6) mpls \{", "multiple labels always;"),
+]
+
+
+def as_original(impl, conf):
+    """The same configuration for comparisons of both implementations."""
+    for start, options in AS_ORIGINAL if impl == "new" else []:
+        conf = re.sub(start, lambda m: f"{m[0]} {options}", conf)
+    return conf

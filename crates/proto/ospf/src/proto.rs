@@ -4,7 +4,8 @@ mod reconfigure;
 
 use crate::config::{AreaConfig, AreaType, GrMode, OspfConfig};
 use crate::gr::Goodbye;
-use crate::iface::{IfaceId, OspfIface};
+use crate::iface::{IfaceId, IfaceState, OspfIface};
+use crate::ls::LinkStates;
 use crate::lsa::{LsaScope, LsaType};
 use crate::lsdb::{LsaId, Lsdb};
 use crate::neighbor::{NeighId, NeighState, OspfNeighbor};
@@ -59,6 +60,8 @@ pub struct OspfProto {
     pub neighbors: Arena<OspfNeighbor>,
     /// Routing table and other state of `rt.rs` and `topology.rs`.
     pub rt: RtTable,
+    /// Link states for other protocols.
+    pub ls: LinkStates,
 
     pub calcrt: CalcRt,
     pub spf_delay: SpfDelay,
@@ -73,7 +76,7 @@ pub struct OspfProto {
     pub gr_recovery: bool,
     pub gr_cleanup: bool,
     pub gr_timeout: Btime,
-    /// We are about to restart gracefully.
+    /// We are about to restart gracefully or with another router ID.
     pub goodbye: Option<Goodbye>,
     /// The last cryptographic sequence number of OSPFv2, shared by interfaces.
     pub last_csn: u32,
@@ -98,6 +101,8 @@ pub struct OspfArea {
     pub rt_lsa: Option<LsaId>,
     /// Origination of the router-LSA is wanted.
     pub update_rt_lsa: bool,
+    /// We are actively attached to it, see [`OspfProto::update_attached_areas`].
+    is_attached: bool,
     pub marked: bool,
     /// State of the calculation of routes.
     pub rt: AreaRt,
@@ -148,6 +153,7 @@ impl OspfProto {
             flood_list: vec![],
             neighbors: Arena::new(),
             rt: RtTable::new(),
+            ls: LinkStates::new(),
             calcrt: CalcRt::No,
             spf_delay: SpfDelay::default(),
             refreshed_lsa: None,
@@ -191,15 +197,49 @@ impl OspfProto {
     pub fn backbone(&self) -> Option<AreaId> {
         self.find_area(0)
     }
-    /// The only area or the backbone (`ospf_main_area`).
-    pub fn main_area(&self) -> Option<AreaId> {
+    /// The only configured area or the backbone.
+    pub fn first_area(&self) -> Option<AreaId> {
         match self.area_list[..] {
             [a] => Some(a),
             _ => self.backbone(),
         }
     }
+    /// The area whose summary LSAs are used (RFC 2328 16.2): the backbone in a border router, the
+    /// only attached one in others (`ospf_main_area`).
+    pub fn main_area(&self) -> Option<AreaId> {
+        let mut attached = self.attached_areas();
+        match (attached.next(), attached.next()) {
+            (Some(oa), None) => Some(oa),
+            _ => self.first_area(),
+        }
+    }
+    /// We are attached to more areas (RFC 2328 12.4.1), with or without the backbone.
     pub fn is_abr(&self) -> bool {
-        self.area_list.len() > 1
+        self.attached_areas().nth(1).is_some()
+    }
+    fn attached_areas(&self) -> impl Iterator<Item = AreaId> + '_ {
+        self.area_list.iter().copied().filter(|oa| self.areas[*oa].is_attached)
+    }
+    /// Find areas with a working interface or an announced host. The original counts all of them,
+    /// so a border router which has lost the backbone uses no summaries at all.
+    pub fn update_attached_areas(&mut self, core: &mut Core) {
+        let role = |p: &OspfProto| (p.is_abr(), p.main_area());
+        let old = role(self);
+        let has_all = self.config().count_inactive_areas;
+        for (_, area) in self.areas.iter_mut() {
+            area.is_attached = has_all || area.cf.stubnets.iter().any(|sn| !sn.hidden);
+        }
+        for i in self.iface_list.iter().map(|ifa| &self.ifaces[*ifa]) {
+            if i.state > IfaceState::Loop {
+                self.areas[i.oa].is_attached = true;
+            }
+        }
+        if role(self) != old {
+            let role = if self.is_abr() { "an area border router" } else { "an internal router" };
+            ptrace!(self, core, D_EVENTS, "This is {role} now");
+            self.area_list.clone().into_iter().for_each(|oa| self.notify_rt_lsa(oa));
+            self.schedule_rtcalc(core);
+        }
     }
 
     /// `ospf_schedule_rtcalc`
@@ -262,6 +302,7 @@ impl OspfProto {
             options: self.area_options(cf),
             rt_lsa: None,
             update_rt_lsa: true,
+            is_attached: self.config().count_inactive_areas,
             marked: false,
             rt: AreaRt::new(cf),
         });
@@ -280,6 +321,7 @@ impl OspfProto {
         let id = self.areas[oa].id;
         ptrace!(self, core, D_EVENTS, "Removing area {}", RouterId(id));
         self.flush_area(core, id);
+        self.ls_remove_area(core, oa);
         self.area_remove_rt(core, oa);
         self.area_list.retain(|x| *x != oa);
         self.areas.remove(oa);
@@ -345,6 +387,7 @@ impl Proto for OspfProto {
         for vlink in &c.vlinks {
             self.vlink_new(core, vlink);
         }
+        self.ls_start(core);
         PState::Up
     }
 
@@ -358,6 +401,10 @@ impl Proto for OspfProto {
         core.timer_stop(self.spf_timer);
         if core.protos[self.id].down_code == DownCode::CmdGrDown && self.gr_mode == GrMode::Able {
             return self.gr_shutdown(core);
+        }
+        let new = core.protos[self.id].cf_new.clone();
+        if new.is_some_and(|cf| core.proto_router_id(&cf) != self.router_id) {
+            return self.flush_shutdown(core);
         }
         for ifa in self.iface_list.clone() {
             self.iface_shutdown(core, ifa);
@@ -411,7 +458,7 @@ impl Proto for OspfProto {
     fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         // Do not export routes to stub areas
         let is_wanted = r.src.proto != self.id && self.export_kind().is_some();
-        if is_wanted { PreExport::Process } else { PreExport::Reject }
+        if is_wanted { PreExport::of_igp(r) } else { PreExport::Reject }
     }
     fn rt_notify(
         &mut self,

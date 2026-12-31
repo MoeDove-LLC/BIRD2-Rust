@@ -2,6 +2,7 @@
 
 use bird_core::prelude::*;
 use super::{hex, update, Wire};
+use bird_proto_static::STATIC;
 
 const BASE: &str = "40010100 40020602010000fdea 4003040a000002";
 const TABLES: &str = "ipv4 table master4 { trie; }; ipv6 table master6; vpn4 table v4; flow4 table f4; evpn table ev; mpls domain md; mpls table mt;";
@@ -224,7 +225,7 @@ fn labels() {
     let nets = format!("20 000641 0d {nine} 20 000031 0b 38 000640 000c81 0c 20 000071 0e 20 000001 0f");
     let msg = update("", &format!("{path}{}", reach("0001 04", "0a000002", &nets)), "");
     let mut w =
-        external("ipv4 mpls { table master4; import all; export none; }; mpls { label policy prefix; };");
+        external("ipv4 mpls { table master4; import all; export none; multiple labels always; }; mpls { label policy prefix; };");
     assert_eq!(w.receive("b1", &msg), Ok(()));
     assert_eq!(
         w.lab.routes("master4"),
@@ -432,4 +433,225 @@ fn attributes_in_filters() {
     assert_eq!(attrs[2..], ["evpn_gateway: 10.0.0.77"]);
     let error = w.lab.config_error(&config.replace("evpn_gateway =", "bgp_pmsi_endpoint ="));
     assert!(error.contains("This attribute is read-only."), "{error}");
+}
+
+/// RFC 4271 9.1.2: a route is not used and not announced until its next hop is resolvable.
+#[test]
+fn unresolved_next_hop() {
+    let config = |option: &str| {
+        format!(
+            "ipv4 table master4; ipv4 table ti;
+             protocol static s1 {{ ipv4 {{ table ti; }}; route 10.9.0.0/24 via 10.0.0.9; }}
+             protocol static s2 {{ ipv4 {{ preference 50; }}; route 10.1.3.0/24 blackhole; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+                ipv4 {{ gateway recursive; igp table ti; import all; export none; {option} }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+                ipv4 {{ import none; export all; }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[&STATIC], &config(""));
+    w.lab.command("disable s1");
+    w.sent("b2");
+    let lines = |w: &mut Wire| {
+        let lines = w.show("where proto = \"b1\"");
+        let mut routes: Vec<String> = lines.chunks(2).map(|l| l.join("\n")).collect();
+        routes.sort();
+        routes
+    };
+    let msg = update("", &BASE.replace("0a000002", "0a090001"), "180a0102 180a0103");
+    w.receive("b1", &msg).unwrap();
+    let reason = "[b1 from 10.0.0.2] (100) [AS65002i]\n\tnot used: next hop 10.9.0.1 is not reachable in table ti";
+    assert_eq!(
+        lines(&mut w),
+        [
+            format!("10.1.2.0/24          unreachable {reason}"),
+            format!("10.1.3.0/24          unreachable {reason}")
+        ]
+    );
+    assert_eq!(w.show("primary"), ["10.1.3.0/24          blackhole [s2] * (50)"]);
+    let info = w.lab.cli("show protocols all b1");
+    assert!(info.contains("2 imported, 0 exported, 0 preferred"), "{info}");
+    assert!(info.contains("Not used:       2 without a reachable next hop"), "{info}");
+    assert_eq!(w.sent("b2"), [[0u8; 0]; 0]);
+
+    // The way appears and disappears.
+    w.lab.command("enable s1");
+    let used = ["10.1.2.0/24 unicast 10.0.0.9%eth0 [b1]", "10.1.3.0/24 unicast 10.0.0.9%eth0 [b1]"];
+    assert_eq!(w.lab.routes("master4")[..2], used);
+    assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1 from 10.0.0.2] *")).count(), 2);
+    assert!(!w.lab.cli("show protocols all b1").contains("Not used"));
+    assert_eq!(w.sent("b2").len(), 1);
+    w.lab.command("disable s1");
+    // 10.1.3.0/24 has another route.
+    let sent = w.sent("b2");
+    assert!(sent.contains(&update("180a0102", "", "")) && sent.len() == 2, "{sent:02x?}");
+
+    // The old behaviour
+    w.lab.configure(&config("allow unresolved next hop;"));
+    w.lab.command("disable s1");
+    let mut primary = w.show("primary");
+    primary.sort();
+    assert!(primary[0].starts_with("10.1.2.0/24          unreachable [b1 from 10.0.0.2] *"), "{primary:?}");
+    assert_eq!(primary.len(), 2);
+    assert!(!w.sent("b2").is_empty());
+    w.lab.configure(&config(""));
+    w.lab.command("disable s1");
+    assert_eq!(w.show("primary").len(), 1);
+}
+
+/// RFC 1812 5.3.12.3: a next hop on another interface than that of the session is lost with
+/// it.
+#[test]
+fn next_hop_on_another_interface() {
+    for option in ["", "import table;"] {
+        next_hop_elsewhere(option);
+    }
+}
+fn next_hop_elsewhere(option: &str) {
+    let mut w = Wire::new(
+        &[],
+        &format!("protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 {{ import all; export none; {option} }}; }}"),
+    );
+    // Routes from the import table are the same as if they were received now.
+    let reload = |w: &mut Wire| {
+        if !option.is_empty() {
+            let reply = w.lab.command("reload in b1");
+            assert!(reply.contains("reloading"), "{reply}");
+        }
+    };
+    w.receive("b1", &update("", &BASE.replace("0a000002", "0a000105"), "180a0102")).unwrap();
+    w.receive("b1", &update("", BASE, "180a0103")).unwrap();
+    let used = |w: &mut Wire| w.show("primary").iter().filter(|l| l.contains("[b1")).count();
+    assert_eq!(used(&mut w), 2);
+    reload(&mut w);
+    w.lab.iface_delete("eth1");
+    assert_eq!(used(&mut w), 1);
+    let text = w.show("10.1.2.0/24").join("\n");
+    assert!(text.ends_with("via 10.0.1.5 on eth1\n\tnot used: next hop 10.0.1.5 is not reachable"), "{text}");
+    reload(&mut w);
+    assert_eq!(used(&mut w), 1);
+    w.lab.iface("eth1", 2, &["10.0.1.1/24"]);
+    assert_eq!(used(&mut w), 2);
+    // This is another interface now, although it has the same name.
+    reload(&mut w);
+    assert_eq!(used(&mut w), 2);
+    // The interface stays, but the address is not connected.
+    w.lab.iface("eth1", 2, &["10.0.7.1/24"]);
+    assert_eq!(used(&mut w), 1);
+    reload(&mut w);
+    assert_eq!(used(&mut w), 1);
+    w.lab.iface("eth2", 3, &["10.0.1.1/24"]);
+    reload(&mut w);
+    assert_eq!(used(&mut w), 2);
+    assert!(w.lab.routes("master4")[0].contains("10.0.1.5%eth2"), "{:?}", w.lab.routes("master4"));
+}
+
+/// The option `check link` concerns the link of any next hop. It is not for sessions with `multihop`.
+#[test]
+fn link_of_next_hops() {
+    let direct = "gateway direct; import all;";
+    let filter = "import filter { gw = bgp_next_hop; accept; };";
+    for (option, channel, expected) in [
+        ("", direct, 1),
+        ("check link off;", direct, 2),
+        ("check link off;", filter, 2),
+        ("multihop;", filter, 1),
+    ] {
+        let mut w = Wire::new(
+            &[],
+            &format!(
+                "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {option}
+                   ipv4 {{ {channel} export none; }}; }}"
+            ),
+        );
+        w.receive("b1", &update("", &BASE.replace("0a000002", "0a000105"), "180a0102")).unwrap();
+        w.receive("b1", &update("", BASE, "180a0103")).unwrap();
+        assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1")).count(), 2);
+        w.lab.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
+        assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1")).count(), expected, "{option}");
+    }
+}
+
+/// RFC 6811 2, RFC 8481 4: our AS is the origin of routes whose path does not leave it.
+#[test]
+fn validation_of_own_routes() {
+    let config = |session: &str, asn: u32| {
+        format!(
+            "ipv4 table master4; roa4 table r4;
+             protocol static roas {{ roa4 {{ table r4; }}; route 10.1.0.0/16 max 24 as {asn}; }}
+             protocol static own {{ ipv4 {{ export none; }}; route 10.1.9.0/24 blackhole; }}
+             filter mark {{
+                case roa_check(r4) {{ ROA_VALID: preference = 110; ROA_INVALID: preference = 120; }}
+                accept;
+             }}
+             protocol bgp b1 {{ {session} allow as sets;
+                ipv4 {{ import filter mark; export none; allow unresolved next hop; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+                ipv4 {{ import none; export where source = RTS_STATIC && roa_check(r4) = ROA_VALID; }}; }}"
+        )
+    };
+    let internal = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;";
+    let external = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;";
+    let member = "local 10.0.0.1 as 65011; neighbor 10.0.0.2 as 65012; confederation 65001; confederation member yes;";
+    let same_member = member.replace("65012", "65011");
+    // 65007, a set with it, and AS_CONFED_SEQUENCE with 65012
+    let (empty, sequence, set) = ("400200", "40020602010000fdef", "40020c02010000000701010000fdef");
+    let confed = "40020603010000fdf4";
+    // The option `enforce first as` is off, so an external neighbor may send an empty path.
+    for (session, path, asn, preference) in [
+        (internal, empty, 65001, 110),
+        (internal, empty, 65002, 120),
+        (internal, sequence, 65007, 110),
+        (internal, set, 65007, 120),
+        (external, empty, 65001, 120),
+        (external, sequence, 65007, 110),
+        (&same_member, empty, 65001, 110),
+        (member, confed, 65001, 110),
+        (member, confed, 65012, 120),
+    ] {
+        let mut w = Wire::new(&[&STATIC], &config(session, asn));
+        let local_pref = if session == external { "" } else { "40050400000064" };
+        w.receive("b1", &update("", &format!("40010100 {path} 4003040a000002 {local_pref}"), "180a0102")).unwrap();
+        let text = w.show("10.1.2.0/24").join("\n");
+        assert!(text.contains(&format!("({preference}")), "{session} {path} {asn}: {text} {:?}", w.lab.log());
+        // Routes of other protocols, which have no path
+        assert_eq!(w.sent("b2").len(), (asn == 65001) as usize, "{:?}", w.lab.log());
+        let exported = w.show("export b2").len();
+        assert_eq!(exported, (asn == 65001) as usize);
+    }
+}
+
+/// A label stays while the next hop of its route is not resolvable, so neighbors get the same one
+/// when it is again.
+#[test]
+fn labels_of_unresolved_routes() {
+    let config = format!(
+        "{TABLES} protocol static igp1 {{ ipv4 {{ table master4; }}; route 10.9.0.0/16 via 10.0.0.7; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
+           vpn4 mpls {{ table v4; import all; export none; igp table master4; }};
+           mpls {{ table mt; label policy prefix; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    w.lab.command("disable igp1");
+    // 65000:1 10.1.2.0/24 with the label 100
+    let net = "70000641 0000fde800000001 0a0102";
+    let path = "40010100 400200 40050400000064";
+    let msg = update("", &format!("{path}{}", reach("0001 80", "00000000000000000a090001", net)), "");
+    w.receive("b1", &msg).unwrap();
+    let label = |w: &Wire| {
+        let route = w.lab.table("v4").fib.iter().next()?.routes.first()?.clone();
+        Some((route.attrs.eattrs.find(EA_MPLS_LABEL)?.val.int(), route.is_valid()))
+    };
+    let (first, is_valid) = label(&w).unwrap();
+    assert!(!is_valid && w.lab.table("v4").rt_count == 1);
+    for _ in 0..2 {
+        w.lab.command("enable igp1");
+        assert_eq!(label(&w), Some((first, true)));
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 100 [b1]")]);
+        w.lab.command("disable igp1");
+        assert_eq!(label(&w), Some((first, false)));
+    }
+    let gone = update("", &format!("800f{:02x}0001 80{net}", 3 + 15).replace(' ', ""), "");
+    w.receive("b1", &gone).unwrap();
+    assert_eq!((w.lab.routes("v4").len(), w.lab.routes("mt").len()), (0, 0), "{:?}", w.lab.log());
 }

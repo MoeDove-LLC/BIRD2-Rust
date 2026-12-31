@@ -452,6 +452,14 @@ impl EaList {
         v.reserve_exact(count);
         EaList(v)
     }
+    #[inline]
+    pub(crate) fn prefetch(&self) {
+        self.0.prefetch();
+    }
+    #[inline]
+    pub(crate) fn prefetch_values(&self) {
+        self.iter().filter_map(|a| a.val.adata()).for_each(|d| d.prefetch());
+    }
     /// Defined attribute (`ea_find`).
     #[inline]
     pub fn find(&self, id: EaCode) -> Option<&Eattr> {
@@ -586,6 +594,16 @@ impl Rta {
     pub fn is_from_bgp_neighbor(&self) -> bool {
         let is_received = |id| self.eattrs.find(id).is_some_and(|a| !a.originated);
         is_received(EA_BGP_ORIGIN) || is_received(EA_BGP_COMMUNITY)
+    }
+    /// Route which only says that packets have to be dropped when there is no more specific
+    /// one, see [`Rta::is_discard`].
+    pub fn new_discard(source: Rts) -> Rta {
+        Rta::new(source, Scope::Host, Rtd::Unreachable)
+    }
+    /// It is a rule for forwarding on this host and not a path to the network, so it is exported
+    /// just to other tables and to the kernel.
+    pub fn is_discard(&self) -> bool {
+        self.dest == Rtd::Unreachable && self.scope == Scope::Host
     }
     pub fn is_reachable(&self) -> bool {
         self.dest == Rtd::Unicast

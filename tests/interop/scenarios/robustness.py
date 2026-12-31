@@ -606,9 +606,10 @@ def test_same_babel_routes(lab, a, b):
         return babel.packet(babel.router_id(), babel.next_hop("192.0.2.2"), *tlvs)
 
     def start(lab, impl, i):
-        """Nothing is exported: which routes are feasible depends on the time when they were sent."""
-        n, u = babel.alone(lab, impl, i, iface=babel.SLOW)
-        n.reconfigure(re.sub("export where source ~ .*?;", "export none;", babel.config(1, iface=babel.SLOW)))
+        """Nothing is exported: which routes are feasible depends on the time when they were sent. The
+        number of necessary hellos is the default one of the original."""
+        n, u = babel.alone(lab, impl, i, iface=babel.SLOW + "limit 12;")
+        n.reconfigure(re.sub("export where source ~ .*?;", "export none;", babel.config(1, iface=babel.SLOW + "limit 12;")))
         return n, u
 
     # Hellos decide whether the link works, by rules which differ on purpose.
@@ -621,6 +622,6 @@ def test_same_babel_routes(lab, a, b):
         p = make(rnd, i)
         q = maybe_changed(rnd, p, head)
         types = tlv_types(q)
-        return p if 3 in types or types.count(4) > 1 else q
+        return p if 3 in types or types.count(4) > 1 else babel.common_part(q)
 
     return same_reactions(lab, a, b, start, ("bb",), make_other)

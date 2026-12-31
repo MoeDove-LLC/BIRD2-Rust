@@ -144,7 +144,10 @@ fn changed_messages() {
     };
     let channels = |copy: &str, options: &str| {
         let table = |f: &str| format!("{copy}_{}", f.split(' ').next().unwrap_or(""));
-        families.map(|f| format!("{f} {{ table {}; import all; export all; {options} }};", table(f))).concat()
+        let validate = |f: &str| if f.starts_with("flow") { "validate off;" } else { "" };
+        let channel =
+            |f| format!("{f} {{ table {}; import all; export all; {options} {} }};", table(f), validate(f));
+        families.map(channel).concat()
     };
     // The first one receives changed messages, others send its routes to copies of
     // tables.

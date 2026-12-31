@@ -63,6 +63,118 @@ protocol bgp clients {
 
 ## MPLS
 
+```bird
+protocol kernel {
+        mpls {
+                table labels;
+                export filter { krt_mtu = 9000; accept; };      # MTU of label routes, see below
+        };
+        mpls setup on;                          # change settings of the kernel, off by default
+}
+```
+
+**Settings of the kernel.** Linux accepts no labels before it is told to. Protocol `kernel` with a channel
+`mpls` logs each missing setting once, with the command:
+
+    kernel2: Kernel has no MPLS, run: modprobe mpls_router
+    kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
+    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
+
+It looks again at every scan (`scan time`) and after `reload kernel2`, and installs waiting routes then. With
+`mpls setup on;` it changes settings itself, but does not load the module:
+
+- `platform_labels` is raised to the end of each range of labels in use, and above labels of static
+  routes.
+- `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
+  one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
+  Never do it for interfaces of customers, who could send packets to any VPN then.
+- Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
+  graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
+  off, as packets would be lost. The limit stays when other programs have label routes above the old one.
+
+**Weights and MTU.** With the usual module `mpls_router`, next hops of a label route are repeated to respect
+their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module
+[mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced) has weights and an MTU for label
+routes. It is recognized by its version, gets weights as they are, and the MTU from the attribute
+`krt_mtu`, which the usual module does not know. Labels are a part of this MTU. The kernel chooses the next hop by labels and
+addresses, by ports only with `multipath_hash_policy` of the enhanced module.
+
+**Other programs.** A label route of another program is never changed. Ours for the same label waits with the mark
+`!` in `show route` and is tried again by every scan.
+
+**Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
+until 60 s after the recovery, and other labels are given to routes (RFC 4781 5). A range should have twice as
+many labels as are used. `graceful restart` of protocol `kernel` does not delay label routes.
+
+`show mpls kernel` shows what the kernel can do, and the interfaces from which it accepts labels, with
+the protocols which want that. `---` means that nobody does. The reply code is 1039.
+
+```
+bird> show mpls kernel
+Protocol:        kernel2
+Module:          mpls_router
+Labels:          below 10000
+Weights:         by repeated next hops, 16 at most
+MTU of routes:   no
+Settings by:     BIRD
+Interface        Labels     Used by
+lo               accepted   ---
+eth0             accepted   ldp1
+```
+
+The option `igp table` of BGP channels and of protocol `static` can be a list. A next hop is looked for in
+the first table, and in the next one only when that has no way to it. With a table of label switched
+paths, traffic uses paths as long as there are some:
+
+```bird
+ipv4 table lsp4;                        # labels which lead to other routers
+
+protocol static {
+        ipv4 { table lsp4; };
+        route 192.0.2.9/32 via 10.0.1.2 mpls 100005;
+}
+protocol bgp pe9 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.9 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export none; };    # with labels, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export none; };          # only with labels
+        mpls { table labels; };
+}
+protocol static services {
+        ipv4;
+        igp table lsp4, master4;
+        route 198.51.100.0/24 recursive 192.0.2.9;
+}
+```
+
+- Tables for IPv4 and IPv6 can be in one list, and each next hop is looked for in those of its family. A second `igp
+  table` replaces only the tables of the families which it names.
+- A route `unreachable` is no way, so the next table is asked. A route `blackhole` or `prohibit` is one.
+- A VPN needs a path: with a plain route its packets would come to the next router with just the label of the VPN, which
+  it does not know (RFC 4364 5). When a protocol makes paths (`ldp`, `rsvp`, `sr`) and the channel of a labelled family does
+  not name its table, there is a warning.
+- Another list restarts the session or the protocol.
+
+`show mpls path <ip> [table <t>[, <t>]]` shows how a next hop is resolved, with the result of each table. It is the first
+thing to look at when a VPN does not work. When the way leads over another next hop, this one follows further
+to the right, also when it has no way and is the reason. Protocols which make paths say what they know about the address.
+Without `table`, the address is looked for in the same way as for routes which have this next hop now. The reply code is 1031.
+
+```
+bird> show mpls path 192.0.2.9
+192.0.2.9 for routes in vpntab, labels: path in table lsp4
+  lsp4: 192.0.2.9/32 [pe5], next hop 192.0.2.5, metric 20
+        via 10.0.1.2 on eth1 mpls 100005/300
+    192.0.2.5: path in table lsp4
+      lsp4: 192.0.2.5/32 [ldp1], metric 20
+        via 10.0.1.2 on eth1 mpls 100005
+bird> show mpls path 192.0.2.7 table lsp4, master4
+192.0.2.7: path without labels in table master4
+  lsp4: no route
+  master4: 192.0.2.7/32 [ospf1], metric 10
+        via 10.0.1.7 on eth1
+```
+
 `show mpls labels [<label>]` shows labels in use: their protocol, what they are for, and the next
 hops of their routes in the MPLS table. `no route` means that packets with the label are dropped,
 `not in the kernel` that a protocol `kernel` could not install the route. Asked for a label which
@@ -81,6 +193,52 @@ Label   Protocol         Meaning
 1001    red              VRF red, 120 routes
         dev red
 ```
+
+### The attribute Prefix-SID of BGP
+
+It has an index from which every router makes its label for a network (RFC 8669), or the SIDs of a
+service over SRv6, such as a VPN (RFC 9252). Interior neighbors get it as it was received. Others do
+not belong to the same domain of segment routing, unless the channel says so:
+
+```bird
+ipv4 table labelled;
+
+protocol static {
+        ipv4 { table labelled; };
+        route 192.0.2.1/32 via "lo" { bgp_prefix_sid_index = 1; };
+}
+
+protocol bgp pe9 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.9 as 65009;            # another AS of the same operator
+        ipv4 mpls {
+                table labelled;
+                import all;
+                export all;
+                prefix sid on;                  # accept and send the attribute
+        };
+}
+```
+
+Without the option, the attribute is removed from routes of an exterior neighbor and not sent to it,
+and routes of VPN and EVPN with a SID are neither accepted nor sent, because the neighbor would take
+parts of the SID for a label. `prefix sid off` does the same for an interior neighbor.
+
+Routes of VPN and EVPN with a SID are not sent with another next hop, because packets would come to us,
+and we have no SID for them. So a neighbor in another AS needs `next hop keep` as well.
+
+`show route all` shows the contents:
+
+```
+BGP.prefix_sid: index 20, srgb 16000-23999
+BGP.prefix_sid: l3 2001:db8:a2:: End.DT4 structure 32/16/16/0 bits 48-63 in label
+```
+
+Filters know the whole attribute, `bgp_prefix_sid`, only for `defined` and `unset`. Its parts are
+`bgp_prefix_sid_index`, which can be set, also for an own route, and `bgp_srv6_l3_sid` and
+`bgp_srv6_l2_sid`, which can be read. Bits of a SID which are in the label are zero there. To keep routes of
+VPNs with a SID away, use `prefix sid off` and not `unset(bgp_prefix_sid)`: without the attribute, the rest of the
+SID in their label field is a wrong label.
 
 ## LDP
 
@@ -119,7 +277,8 @@ protocol bfd {
 
 ```bird
 protocol ospf v2 {
-        router information;                     # RFC 7770
+        router information;                     # RFC 7770; segment routing announces it in any case
+        traffic engineering;                    # RFC 3630, OSPFv2 only
         graceful restart aware;
         graceful restart max time 600;          # as a helper
         spf delay { initial 50 ms; short 200 ms; long 5 s; learn 500 ms; holddown 10 s; };
@@ -128,6 +287,9 @@ protocol ospf v2 {
                         secondary;              # secondary addresses too
                         link damping { half life 10; suppress 2000; reuse 750; max suppress time 60; };
                         neighbor damping;
+                        te metric 20;           # for paths with constraints, default: the cost
+                        admin group 3, 40;      # colors of the link, 0 to 1023
+                        srlg 100, 200;          # links which fail together
                 };
         };
         area 1 {
@@ -139,6 +301,31 @@ protocol ospf v2 {
 
 `link damping` and `neighbor damping` have the parameters `half life`, `suppress`, `reuse` and
 `max suppress time` with the meaning they have in `import damping`. `spf delay` is RFC 8405.
+
+`traffic engineering` announces an address of the router and all links to neighbors in opaque LSAs, with
+the attributes given for their interfaces. This does not change any route. They are for programs and
+protocols which compute paths, here and in other routers. The address is the router ID when an interface
+of the protocol has it, otherwise that of a loopback. Bandwidth is announced when a protocol which
+reserves it says how much there is. When the free bandwidth changes by less than a tenth, this is
+announced after 30 seconds, larger changes at once.
+
+`show ospf state` and `show ospf lsadb` tell what LSAs about traffic engineering, segment routing and
+router information say:
+
+```
+bird> show ospf state
+...
+        router 192.0.2.2
+                distance 10
+                router 192.0.2.1 metric 10
+                stubnet 192.0.2.2/32 metric 0
+                te address 192.0.2.2
+                te link router 192.0.2.1 local 10.0.0.2 remote 10.0.0.1, te metric 20, groups 3 40
+                capabilities help with graceful restart, stub router, traffic engineering
+                sr algorithms 0, global labels 16000-23999, local labels 15000-15999
+                prefix 192.0.2.2/32 index 2 node
+                adjacency router 192.0.2.1 label 15001
+```
 
 ## Babel, RIP
 

@@ -212,14 +212,12 @@ impl Proto for Pipe {
         old: Option<&Rte>,
     ) {
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return };
+        // Next hops are copied as resolved now. A change of the hostentry causes an update of the
+        // original route. The copy keeps the entry, so that it does not resolve itself. A next hop
+        // chosen by the filter of the pipe is known only there.
         let copy = new.map(|r| {
-            // Next hops are copied as resolved now. A change of the hostentry causes
-            // an update of the original route.
-            let mut a = r.attrs.clone();
-            if a.hostentry.is_some() {
-                Rta::make_mut(&mut a).hostentry = None;
-            }
-            Rte::new(a, &src)
+            let flags = r.flags & RteFlags::WATCHED;
+            Rte { flags, ..Rte::new(r.attrs.clone(), &src) }
         });
         core.rte_update_later(self.other(ch), n.clone(), copy, src);
     }

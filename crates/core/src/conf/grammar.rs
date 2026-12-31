@@ -74,6 +74,7 @@ pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
         p.last = super::lexer::Pos { line: 1, ..Default::default() };
         return p.err("No protocol is specified in the config file");
     }
+    p.check_labelled();
     Ok(())
 }
 
@@ -353,6 +354,7 @@ impl Parser<'_> {
                 sorted: false,
                 internal: false,
                 trie_used: false,
+                trie_needed: false,
                 min_settle_time: Btime::secs(1),
                 max_settle_time: Btime::secs(20),
             }),

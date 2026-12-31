@@ -7,11 +7,10 @@ use bird_core::prelude::*;
 
 const PORT: u16 = 6696;
 const HELLO_INTERVAL: Btime = Btime::secs(4);
-const HELLO_LIMIT: u32 = 12;
 const UPDATE_INTERVAL_FACTOR: i64 = 4;
 pub const IHU_INTERVAL_FACTOR: i64 = 3;
 /// How long an unreachable route is kept, relatively to the update interval.
-const HOLD_TIME_FACTOR: i64 = 4;
+pub const HOLD_TIME_FACTOR: i64 = 4;
 const RXCOST_WIRED: u16 = 96;
 const RXCOST_WIRELESS: u16 = 256;
 const RTT_COST_TUNNEL: u16 = 96;
@@ -29,19 +28,35 @@ pub struct BabelConfig {
     /// How long unreachable routes and retracted entries are kept.
     pub hold_time: Btime,
     pub randomize_router_id: bool,
-    /// Half-life of the difference between a metric and its smoothed value, zero
-    /// when metrics are not smoothed.
-    pub smoothing: Btime,
+    /// Configured half-life of the difference between a metric and its smoothed value,
+    /// zero when metrics are not smoothed.
+    pub smoothing: Option<Btime>,
+}
+
+/// How smoothed metrics follow the real ones (RFC 8966, section A.3).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Smoothing {
+    /// In this time, the difference is halved. Zero when metrics are not smoothed.
+    pub half_life: Btime,
+    /// A new route has to wait until it was good for some time, too. That is not the default,
+    /// as everybody would use bad routes for a while after a start.
+    pub is_strict: bool,
+}
+
+impl BabelConfig {
+    pub fn smoothing(&self, hello_interval: Btime) -> Smoothing {
+        // The recommended time constant is three intervals of hellos. This is the time for 1/e.
+        let default = || hello_interval * (3 * 693) / 1000;
+        Smoothing { half_life: self.smoothing.unwrap_or_else(default), is_strict: self.smoothing.is_some() }
+    }
+    pub fn is_smoothed(&self) -> bool {
+        self.smoothing != Some(Btime::ZERO)
+    }
 }
 
 impl Default for BabelConfig {
     fn default() -> BabelConfig {
-        BabelConfig {
-            ifaces: vec![],
-            hold_time: Btime::secs(1),
-            randomize_router_id: false,
-            smoothing: Btime::ZERO,
-        }
+        BabelConfig { ifaces: vec![], hold_time: Btime::secs(1), randomize_router_id: false, smoothing: None }
     }
 }
 
@@ -77,9 +92,11 @@ pub struct IfaceConfig {
     pub patt: IfacePatt,
     pub rxcost: u16,
     pub ty: IfaceType,
-    /// The link works if so many hellos of 16 are received.
-    pub limit: u32,
+    /// The link works if so many hellos of 16 are received. `None` for 2 of the last 3.
+    pub limit: Option<u32>,
     pub check_link: bool,
+    /// `None` when it follows from the type.
+    pub split_horizon: Option<bool>,
     pub port: u16,
     pub hello_interval: Btime,
     pub ihu_interval: Btime,
@@ -118,8 +135,9 @@ impl IfaceConfig {
             patt,
             rxcost: 0,
             ty: IfaceType::Wired,
-            limit: HELLO_LIMIT,
+            limit: None,
             check_link: true,
+            split_horizon: None,
             port: PORT,
             hello_interval: Btime::ZERO,
             ihu_interval: Btime::ZERO,
@@ -171,7 +189,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     } else if p.eat_kws(&["randomize", "router", "id"])? {
         c.randomize_router_id = p.bool()?;
     } else if p.eat_kws(&["metric", "smoothing"])? {
-        c.smoothing = p.expr_s_or_us()?;
+        c.smoothing = Some(p.expr_s_or_us()?);
     } else {
         return Ok(false);
     }
@@ -225,7 +243,7 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
     } else if p.eat_kw("rxcost")? {
         c.rxcost = p.expr_range(1, 65535, "Invalid rxcost")? as u16;
     } else if p.eat_kw("limit")? {
-        c.limit = p.expr_range(1, 16, "Limit must be in range 1-16")?;
+        c.limit = Some(p.expr_range(1, 16, "Limit must be in range 1-16")?);
     } else if p.eat_kw("type")? {
         c.ty = match p.one_of(&["wired", "wireless", "tunnel"])? {
             Some(0) => IfaceType::Wired,
@@ -237,6 +255,8 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
         c.hello_interval = parse_interval(p, "Hello interval must be in range 10 ms - 655 s")?;
     } else if p.eat_kws(&["update", "interval"])? {
         c.update_interval = parse_interval(p, "Update interval must be in range 10 ms - 655 s")?;
+    } else if p.eat_kws(&["split", "horizon"])? {
+        c.split_horizon = Some(p.bool()?);
     } else if p.eat_kws(&["rx", "buffer"])? {
         let size = p.expr_range(256, 65535, "RX buffer must be in range 256-65535")?;
         c.rx_buffer = at_least_min_mtu(p, "RX buffer", size as usize);
@@ -336,6 +356,8 @@ fn finish_iface(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: Option<u16>) 
     if c.update_interval.is_zero() {
         c.update_interval = (c.hello_interval * UPDATE_INTERVAL_FACTOR).min(MAX_INTERVAL);
     }
+    // The longest one would mean that updates are not repeated (RFC 8966, section 4.6.9).
+    c.update_interval = c.update_interval.min(MAX_INTERVAL - MIN_INTERVAL);
     c.ihu_interval = (c.hello_interval * IHU_INTERVAL_FACTOR).min(MAX_INTERVAL);
 
     if c.has_auth() == c.passwords.is_empty() {

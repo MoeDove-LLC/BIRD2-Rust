@@ -61,6 +61,10 @@ pub enum ProtoClassId {
 }
 
 impl ProtoClassId {
+    /// Does it make label switched paths to routers, whose sources are [`Rts::is_path`]?
+    pub fn makes_paths(self) -> bool {
+        matches!(self, ProtoClassId::Ldp | ProtoClassId::Rsvp | ProtoClassId::Sr)
+    }
     /// Which of routes with the same preference from different protocols is better: the
     /// one with the higher number. The original compares addresses of its structures, this
     /// is their order in a usual build.
@@ -183,6 +187,13 @@ pub enum PreExport {
     Reject,
     /// Reject without counting and tracing.
     Drop,
+}
+impl PreExport {
+    /// The verdict of an IGP. A path is for this router only: others would send packets for the
+    /// router at its end to us, although they know the way from the IGP or have paths of their own.
+    pub fn of_igp(r: &Rte) -> PreExport {
+        if r.attrs.source.is_path() { PreExport::Reject } else { PreExport::Process }
+    }
 }
 
 /// Text of an attribute (`GA_*`).
@@ -348,7 +359,7 @@ pub struct RteHooks {
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
     pub igp_metric: Option<fn(&Rte) -> u32>,
     /// Append the text at the end of the route line of `show route`
-    /// (`get_route_info`).
+    /// (`get_route_info`). More lines may follow, which begin with a tabulator.
     pub route_info: Option<fn(&Core, &Rte, &mut String)>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
@@ -357,16 +368,19 @@ pub struct RteHooks {
 /// best ones of groups, as for deterministic MED.
 #[derive(Clone, Copy)]
 pub struct Recalculate {
-    /// Is the route in some group? Changes of others need nothing.
-    pub concerns: fn(&Rte) -> bool,
+    /// Are groups needed after a change of one route? Otherwise its comparison with the best
+    /// one is enough, as for others. Gets routes of the network before the change, the index
+    /// of the old version and the new one. It is called for every change, except for
+    /// networks with a single route, so it has to be quick. It uses [`Rte::pflags`], which
+    /// are zero in a new route, and [`Rte::NET_FLAGS`] of the first one.
+    pub is_needed: fn(&mut Routes, Option<usize>, Option<&mut Rte>) -> bool,
     pub select: SelectInGroups,
 }
-/// Prepare the selection (`rte_recalculate`). Gets routes of the net (after insertion of
-/// `new` and removal of `old`), the index of `new`, `old` and the previous best route. The
-/// new one may be anywhere among other routes, even behind invalid ones. Returns whether
-/// the best route must be selected from scratch. It is not called for a network with a
-/// single route.
-pub type SelectInGroups = fn(&Core, &mut Routes, Option<usize>, Option<&Rte>, Option<&Rte>) -> bool;
+/// Prepare the selection when it is needed (`rte_recalculate`). Gets routes of the net after
+/// the change and the index of the new one, which may be anywhere among other routes, even
+/// behind invalid ones. Sets [`Rte::NET_FLAGS`] of all routes, as any of them may be the first
+/// one then. Returns whether the best route must be selected from scratch.
+pub type SelectInGroups = fn(&mut Routes, Option<usize>) -> bool;
 
 /// Class of protocols (`struct protocol`).
 pub struct ProtoClass {
@@ -424,6 +438,16 @@ impl ProtoSlot {
     }
 }
 
+/// Our AS in a BGP session, which is the origin of routes whose path does not leave it. It is the
+/// one which other autonomous systems see.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct OwnAs {
+    /// Zero for other protocols.
+    pub asn: u32,
+    /// The neighbor belongs to it, too. Another one has to add its own AS to the path.
+    pub is_interior: bool,
+}
+
 /// Shared state of a protocol instance (`struct proto`).
 pub struct ProtoSlot {
     pub id: ProtoId,
@@ -448,6 +472,10 @@ pub struct ProtoSlot {
     pub mpls_map: Option<Box<crate::mpls::FecMap>>,
     pub debug: u32,
     pub mrtdump: u32,
+    /// Set by BGP.
+    pub own_as: OwnAs,
+    /// See [`Core::proto_set_check_link`].
+    pub(crate) checks_link: bool,
     pub active_channels: u32,
     pub net_type: Option<NetType>,
     pub wants: Wants,

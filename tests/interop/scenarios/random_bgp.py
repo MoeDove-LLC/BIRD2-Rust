@@ -390,7 +390,7 @@ class Side:
         for f in ("ctl", "bird.log"):
             if os.path.exists(self.dut.path(f)):
                 os.unlink(self.dut.path(f))
-        self.dut.start(self.impl, conf, *opts)
+        self.dut.start(self.impl, msgs.as_original(self.impl, conf), *opts)
         # The socket exists before the configuration is read.
         self.lab.wait(lambda: "up and running" in str(self.dut.cli("show status")), 10, "the daemon")
 
@@ -402,7 +402,7 @@ class Side:
 
     def configure(self, conf):
         """The reply without the name of the file."""
-        return re.sub(r"/\S*/", "", str(self.dut.reconfigure(conf)[1:]))
+        return re.sub(r"/\S*/", "", str(self.dut.reconfigure(msgs.as_original(self.impl, conf))[1:]))
 
     def listen(self, on):
         if self.listener:

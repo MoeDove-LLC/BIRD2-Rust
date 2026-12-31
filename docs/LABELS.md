@@ -64,8 +64,8 @@ arrives at the router whose address is the network. Therefore:
 - `igp_metric` (`EA_GEN_IGP_METRIC`) is the metric of the IGP route below, so BGP compares as before.
 - `mpls_label` (`EA_MPLS_LABEL`) is our own label for the path, which BGP announces when it exports the route
   as labelled unicast with next hop self.
-- It is never recursive, as `resolve_host` refuses recursion through a recursive route
-  (`hostcache.rs:204`).
+- Its protocol gives it the next hops themselves, never a recursive one. Only copies made by pipes are recursive
+  (option C below), and the way is followed through them.
 
 The table has to be named; there is no default. **Choice:** a table made silently by the first
 protocol was considered. It saves two lines, but an existing VPN would be resolved in another way as
@@ -84,16 +84,16 @@ soon as somebody adds `protocol ldp`, and BIRD does not create tables anywhere e
 | VPN over labelled BGP over LDP (option C) | a pipe from the table of labelled unicast to `lsp4` | unreachable |
 | VPN with a next hop on the same link (option B) | `protocol direct { ipv4 { table lsp4; }; }` | |
 
-- The pipe for option C needs no code: it copies resolved next hops and drops the entry which
-  resolved them (`pipe/src/lib.rs:215`).
+- The pipe for option C needs no code: it copies resolved next hops. It keeps the entry which resolved them, so a
+  route which leads to its own next hop is found.
 - A VPN route resolved by a plain IGP route is sent with just the VPN label. That is right only when
   the next hop of BGP is the next router (RFC 4364 5). We cannot see that: the gateway of an adjacent router is its
   address on the link and the next hop its loopback. So the behaviour stays, and `configure` warns
-  when a path protocol exists and a labelled family does not name its table.
+  when a path protocol exists and a labelled family does not name its table (`conf/igp.rs`).
 - Traffic to the egress router itself uses labels only when its paths are in the main table:
   `ipv4 { table master4; }` in `ldp`, `sr` or `rsvp`. That works too, see "Loops", but then filters
   with `source = RTS_OSPF` do not match these networks any more, and a VPN route without a path falls
-  back to the IGP route.
+  back to the IGP route. A route of another protocol which is hidden by a path is not exported to an IGP either.
 
 ### Preference, metric, equal cost paths
 
@@ -114,16 +114,22 @@ are one route with weights by their bandwidth.
 
 ### How next hops are resolved
 
-`rt_get_hostentry` gets a sibling with a list of places. Each place is an entry in the cache of its own
-table, as now, and points to the next one. Applying an entry uses the first of the chain which has a
-way.
+`rt_get_hostentry_via` takes a list of places. Each place is an entry in the cache of its own
+table and points to the next one. Applying an entry uses the first of the chain which has a
+way. The key of an entry in its cache has the address of the next one, so chains with the same end share it. The
+places of colors will be entries, too, in the cache of the registry instead of a table.
 
     colors, the highest first -> first table -> second table -> unreachable
 
-- A change in any table of the list walks through the dependent routes by the present code. A chain
+- A change in a table of the list walks through the dependent routes by the present code, unless tables before
+  it have a way: a new metric of the IGP route does not matter while there is a path. A chain
   of one entry is what we have today and costs one branch for each use.
-- `mpls/fec.rs:420` resolves the same host again for the MPLS table and has to copy the chain.
-- Changing the list restarts the session, as another `igp table` does now (`bgp/src/reconf.rs:157`).
+- `mpls/fec.rs` resolves the same host again for the MPLS table by `rt_copy_hostentry`.
+- Changing the list restarts the session.
+- An address of our own ends the search: a later table may have a default route.
+- A route is no way to its own next hop, also when it gets back through pipes. For this, all tables of a chain count,
+  also those behind the one which is used now. Otherwise two hosts could begin to depend on each other in the
+  second table at the moment when both lose their ways in the first one.
 
 **Also considered:** a pipe from `master4` to `lsp4` with a low preference works without any change, but
 VPN routes would use it too, and it copies the IGP routes. An option `lsp table` beside `igp table`
@@ -136,9 +142,10 @@ says the same in more words.
 | A path hides the IGP route on which it depends, is withdrawn because of that, and so on (`announce.rs:373`) | Protocols follow the IGP by a channel of the mode `Any`, refuse sources for which `Rts::is_path` is true, and take the best of the routes exported to them, not the best of the table |
 | LDP follows a route of SR and SR one of LDP, and both stay when the IGP route is gone | The same rule. It also works when a pipe brings paths back, as pipes keep the source |
 | LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only |
-| `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` |
+| `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |
-| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor (`bgp/src/nexthop.rs:333`) | `gateway()` gives none for sources of paths, so our own address and label are sent |
+| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose gateway needs labels which the neighbor would not get, so our own address and label are sent (RFC 8277 3.2.2). A VPN route over a path for which we have no label is not sent |
+| An IGP announces a route over a path with the first router of the path as its next hop, and others send plain packets there | OSPF (forwarding address, RFC 2328 A.4.5) and RIP (RFC 2453 4.4) announce no gateway which gets labels from us |
 
 ### Colors
 
@@ -218,7 +225,9 @@ import MPLS routes by `rte_update_later`.
 `sr` takes the ranges `srgb` and `srlb` of its domain. When they are not defined, it adds them with the
 usual values, 16000-23999 and 15000-15999, which FRR has too. `global block` and `local block` name
 others. Overlap of these two with any other range is an error, not a warning
-(`conf/grammar.rs:488`). A changed global block restarts the protocol, with a message.
+(`conf/grammar.rs:488`). A changed global block does not restart the protocol: old labels
+stay beside the new ones for 30 s, and when a label would get another meaning, no global block is announced for these
+30 s, with a message. Configured labels of adjacencies stay. A restart would have to wait as long, without any labels.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 
@@ -234,6 +243,9 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
 
 - `mpls_recovers` ends 60 s after the recovery of routes. BGP has waited for it with its own
   announcements, so neighbors use the old labels until then (RFC 4781 5: until End-of-RIB was sent).
+  At its end, protocol `kernel` removes unknown routes before anybody can get their labels.
+- Who asks for an old label gets its route replaced at once. Only routes with the origin `bird` are old
+  ones, not those of other programs.
 - When a range has no other labels, the old ones are used again, with a warning. Refused routes would
   not be tried again after the recovery.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
@@ -246,8 +258,10 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
 | Weights | equal next hops are repeated, at most 16 in sum (accepted by both, measured) | `rtnh_hops` |
 | MTU of a label route | not sent | `RTAX_MTU` from `krt_mtu` |
 
-The enhanced module is there when `/sys/module/mpls_router/version` exists. When it refuses a weight
-nevertheless, weights are repeated from then on, with one warning.
+The enhanced module is there when `/sys/module/mpls_router/version` exists. The first route with weights or
+an MTU is a test: when the module refuses it, but not the same one for the usual module, there is one warning
+and all others are made for the usual module. Weights are divided by numbers with the smallest error, so
+1 : 256 becomes 1 : 15, and more than 16 next hops are not repeated.
 
 Settings of the kernel: protocol `kernel` with an MPLS channel looks at `net.mpls.platform_labels` and
 at `net.mpls.conf.IF.input` of interfaces used by `ldp`, `rsvp` and `sr`, and says which command is missing.
@@ -255,8 +269,20 @@ With `mpls setup on;` it sets them itself, only for these interfaces and for `lo
 it has set. Labels must never be accepted from other interfaces (RFC 8402 8.1). **Choice:** checking is
 the default, as BIRD never changes settings of the system.
 
+- The limit of labels is that of ranges in use, or above a label route out of all ranges. It is not the
+  highest possible one, as the kernel looks at all numbers below it for each list of routes and each failed link.
+- What was set is taken back when the routes are removed: not with `persist` or before a graceful restart, whose
+  successor does not know the old values. A successor in the next configuration gets the list of
+  changes. When the option is switched off, the settings stay, as packets would be lost.
+- A label route above the limit, or without a module, is not sent and counts as refused by the kernel. The
+  protocol looks at the settings at each scan.
+- A label may have a route of another program, which a request to delete or to replace it would hit too, as the kernel
+  does not look at the origin. So only a route which the kernel has accepted is deleted, and at the end those which a list shows
+  to be ours.
+
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
-state `start` with the message `Kernel has no MPLS`. A router which cannot forward must not announce
+state `start` with the message `Kernel has no MPLS`: there is no module, or `platform_labels` is zero, as at the
+beginning, and nobody raises it. A router which cannot forward must not announce
 labels. Without such a protocol `kernel` there is only a warning, so tests need no MPLS.
 
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
@@ -359,8 +385,15 @@ area which has not begun, and areas are dropped with the last reader.
 - Readers and wishes name the IGP by the name of the protocol. A changed configuration may replace
   its instance, and the new one has another `ProtoId`. `LsArea` belongs to an instance.
 - A changed LSA marks its router. Marked routers are published after the calculation of routes, or
-  after 50 ms when no calculation is needed.
+  after 50 ms when no calculation is needed. OSPFv3 publishes nothing before O1.
+- A record is made of LSAs only, also that of our own router, so all routers have the same ones. Virtual links are
+  not in it, as no packet can be sent through one: `reachable` may be true for a router to which the graph has
+  no path. The metric of a stub router is 65535 like in its LSA. For links without addresses of their own, the numbers
+  of interfaces come from the router-LSA or the LSA for traffic engineering. An LSA which calls such a link by an
+  address which is not in the router-LSA belongs to the next one to the same neighbor.
 - Only prefixes with a SID are in the record.
+- LSAs for the whole network belong to the record of their router in every area which is not a stub. When it is
+  elsewhere, it has a record without links there, reachable when there is a route to it as a boundary router.
 - Records say whether the router is reachable, since opaque LSAs of others must not be used
   (RFC 5250 5).
 - Neighbors are published too: interface and address to router ID. SR needs it, and OSPFv3 has just
@@ -378,13 +411,19 @@ read the registry when it comes.
 - New LSA types: traffic engineering (opaque type 1, RFC 3630, inside 0xA00A as in RFC 5329),
   extended prefix and link (types 7 and 8, RFC 7684, OSPFv2 only, inside 0xBFF7 and 0xBFF8).
 - One router information LSA, instance 0, area scope, with everything of SR in it. FRR forgets
-  a router whose other router information LSA has no block of labels.
-- Identifiers of opaque LSAs are given to a network or link once and stay with it.
+  a router whose other router information LSA has no block of labels. It begins with the capabilities, also without the
+  option `router information` (RFC 7770 2.1).
+- Identifiers of opaque LSAs are given to a network or link once and stay with it, until an hour after its last LSA.
+  Links between the same routers without addresses of their own have the order of the router-LSA, as nothing else
+  tells others which one is meant. After a graceful restart, identifiers are given anew.
 - Border routers pass SIDs on together with their summaries (RFC 8665 7.2).
 - LSAs without influence on routes do not start the calculation of routes. Today every changed one does
   (`topology.rs:74`), which would be a full calculation for each change of bandwidth. This goes to
   `main`.
-- Metric, groups and SRLG of links are options in OSPF, bandwidth in RSVP, which has the reservations.
+- Metric, groups and SRLG of links are options in OSPF, bandwidth in RSVP, which has the reservations. Changes of the free
+  bandwidth by less than a tenth are announced after 30 s, others at once (RFC 3630 3).
+- `prefix sid` for a network which the router does not announce in an area is ignored there. Area border routers
+  announce those of other areas from S2 on.
 
 There is no option `segment routing` in OSPF: it announces what the protocol `sr` with `igp ospf1;` asks
 for. `traffic engineering;` switches on LSAs about links, also without RSVP.
@@ -438,6 +477,32 @@ For a network P with the index I and the next hop router N (RFC 8665 5, RFC 8660
 Conflicts of SIDs are decided by one function over all candidates in the order of RFC 8660 2.5.1, so
 the order of arrival does not matter. The loser stays plain IP. `show sr conflicts` lists them.
 
+- The RFCs do not say what happens when routers announce different SIDs for one prefix. The lowest router ID wins, as
+  this is the same for all routers. The nearest router would not be: the next router would drop our label.
+- P belongs to N in rule 2 when the route of the IGP says so: OSPF gives each route the attribute `ospf_router_id`.
+  Records have only prefixes with SIDs, and a router ID need not be an address of its router.
+- SIDs for algorithms which we do not have take part in conflicts, since they do so at our neighbors. SIDs without a
+  route do, too.
+- Our own SIDs count and are announced when their networks are on this router, as only then there is an entry.
+- Each adjacency has one SID. It is dynamic, or configured from the local block. The label of an interface with
+  several neighbors goes to one of them by RFC 8660 2.5.1.
+- A SID outside of our block, a contradiction or a lost index are in the log once for all networks which
+  changed together.
+
+Measured by `cargo run --release -p bird-proto-sr --example load` with 5000 routers, 20000 SIDs and 4 equal next hops, on
+the same computer as above:
+
+| | Time | Changed entries and paths |
+|---|---|---|
+| first calculation | 13 to 26 ms | 40000 |
+| one next hop of a quarter of the networks is lost, comes back | 1 to 3 ms | 10000 |
+| another block of this neighbor | 1 to 2 ms | 10000 |
+| another SID of a router | 1 to 14 us | 3 |
+| another attribute of a router | 1 to 3 us | 0 |
+| 65536 SIDs with one index from an evil router | 35 to 65 ms | 0 |
+
+They take 11 MB besides the records of the database, which are 550 octets for each SID.
+
 ### SR policies
 
 A part of `sr`. Candidate paths come from the configuration, later from BGP (SAFI 73). The best valid one
@@ -453,6 +518,8 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
 - One unbound raw socket for each VRF. Path messages carry the address of the ingress as their source and
   the router alert option, and go to a next hop which we choose, so we write the IP header ourselves.
 - The route is in the kernel before Resv is sent. Then a change over to a new path loses nothing.
+- A router on the path follows a changed IGP route after 2 s, but keeps the old way until the new one has a label, and
+  returns to it when that fails. When the next router fails, it does not search for another way: the ingress does.
 - Bandwidth is accounting only, nothing polices traffic. The document for users says so at the option.
 - Messages are accepted only on configured interfaces, and there is a limit of LSPs.
 - At the start it checks `net.ipv4.ip_forward=1` and that `rp_filter` is not strict, as Path messages
@@ -506,8 +573,15 @@ Plain IP routes which are not in a table of paths have no backup, unless they us
 - Services (RFC 9252): `srv6 locator main;` in `l3vpn` takes a SID for the VRF instead of a label. BGP sends and
   receives it in the attribute Prefix-SID, with a part of it in the label field. A received route is
   resolved by the address of its SID with a zero function, one entry for each router.
-- A VPN route with a service SID must not be used as an MPLS route. Today its bits are taken for a
-  label. This is repaired before the rest.
+- A VPN route with a service SID is not an MPLS route: the label field has bits of the SID. BGP gives it
+  neither the labels nor one of ours, and `l3vpn` and `evpn` refuse it, until they can use the SID. It is
+  reflected as it was received. A route without a valid SID is treated as withdrawn: RFC 9252 7 says that it must
+  not be selected, which is the same for others.
+- The function begins at the highest bit of the label field (RFC 9252 3.2.1 with erratum 7652).
+- Whether a channel accepts and sends the attribute is its option `prefix sid`, on for interior neighbors and
+  those in the confederation. Without the attribute, VPN routes with a SID are not sent either. With another
+  next hop they need a SID of ours, so they are refused then.
+- Plain IPv4 and IPv6 routes with a SID (RFC 9252 5.3, 5.4) are used without it until V1.
 
 ## 7. Interfaces
 
@@ -522,6 +596,7 @@ pub const MAX_LABEL_STACK: usize = 16;
 // ProtoClassId and Rts: Ldp = 64, Rsvp = 65, Sr = 66, Srv6 = 67, Indirect = 68
 // Attributes of the core: EA_SEG6 = 64, EA_SEG6_LOCAL = 65
 impl Rts { pub fn is_path(self) -> bool }                 // Ldp, Rsvp, Sr
+impl ProtoClassId { pub fn makes_paths(self) -> bool }    // the same
 
 // Hooks of `trait Proto`, with empty defaults
 fn label_describe(&self, core: &Core, label: u32) -> Option<String> { None }
@@ -559,19 +634,37 @@ pub struct LabelTaken { pub by: Option<ProtoId> }
 ```rust
 // crates/core/src/hostcache.rs
 /// Where an address is looked for.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Via { pub colors: SmallVec<[Color; 1]>, pub tables: SmallVec<[TableId; 2]>, pub indirect: bool }
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Via {
+    pub tables: SmallVec<[TableId; 2]>,
+    pub colors: SmallVec<[Color; 1]>, pub indirect: bool,                   // later, by P1 and G1
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Color { pub value: u32, pub co: u8 }
+/// The same for next hops of both families: `of(address)`, and all `tables()`, which a protocol has to lock.
+pub struct Vias { pub ip4: Via, pub ip6: Via }
 impl Core {
-    pub fn rt_get_hostentry_via(&mut self, via: &Via, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry>;
+    /// `None` when there is no table.
+    pub fn rt_get_hostentry_via(&mut self, via: &Via, a: IpAddr, ll: IpAddr, dep: TableId) -> Option<Rc<HostEntry>>;
     /// The same way for routes of another table.
-    pub fn rt_copy_hostentry(&mut self, he: &Rc<HostEntry>, dep: TableId) -> Rc<HostEntry>;
-    // rt_get_hostentry(tab, a, ll, dep) stays
+    pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry>;
 }
 impl HostEntry {
     /// The first entry of the chain which has a way, or the last one.
     pub fn resolved(&self) -> &HostEntry;
+    pub fn chain(&self) -> impl Iterator<Item = &HostEntry>;
+    pub fn via(&self) -> Via;
+}
+
+// crates/core/src/conf/igp.rs: the option `igp table`
+pub struct IgpTables { pub ip4: Vec<Rc<TableConfig>>, pub ip6: Vec<Rc<TableConfig>> }
+impl IgpTables {
+    pub fn parse(&mut self, p: &mut Parser<'_>, mismatch: &str) -> CfResult;
+    pub fn vias(&self) -> Vias;
+}
+impl Parser<'_> {
+    /// Warn when a protocol makes paths and none of these tables has them.
+    pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables);
 }
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
@@ -601,12 +694,18 @@ impl Core {
 
 ```rust
 // crates/core/src/mpls/setup.rs: filled by protocol `kernel`
+/// `limit` is the first label which is too large, or would be so after `mpls setup` has done what it can. Wait while
+/// it is zero.
 pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool }
 impl Core {
-    /// `None` when no protocol `kernel` has an MPLS channel.
+    /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
-    /// A protocol needs labels to be accepted on an interface.
+    /// The hook is called when that has changed, until the protocol goes down.
+    pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
+    /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
+    /// with the protocol. When the interface is deleted, one stays for another interface of the same name.
     pub fn mpls_use_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, on: bool);
+    pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])>;
 }
 
 // crates/core/src/adjacency.rs
@@ -643,7 +742,7 @@ pub struct TeAttrs {
 }
 /// Bandwidth is in octets per second, as in LSAs.
 pub struct Bandwidth { pub maximum: f32, pub reservable: f32, pub unreserved: [f32; 8] }
-/// Sets with `from_words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
+/// Sets with `from_words` and `words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
 pub struct Groups(..);
 pub struct SrCaps {
     pub algorithms: SmallVec<[u8; 4]>, pub global: LabelBlocks, pub local: LabelBlocks,
@@ -685,7 +784,7 @@ impl Core {
     pub fn ls_iface(&self, i: &Rc<Iface>) -> IfaceState;
     // Readers. Everything of a protocol is withdrawn when it goes down.
     pub fn ls_subscribe(&mut self, pid: ProtoId, igp: &Rc<str>, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
-    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes()
+    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes(), neighbors()
     pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)>;
     pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
     pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, w: Option<Rc<SrWish>>);
@@ -731,6 +830,9 @@ pub enum Segment { Node(NodeIx), Adjacency(LinkIx, NodeIx) }
 /// configurations of `rsvp` and `sr` and in `show te path`.
 pub struct PathOptions { pub metric: Metric, pub groups: GroupRules, pub srlg: Vec<u32>, pub max_hops: u8 }
 pub fn parse_rate(p: &mut Parser<'_>) -> CfResult<f64>;                           // `500 mbit`
+pub fn parse_groups(p: &mut Parser<'_>, groups: &mut Groups) -> CfResult;          // `1, 40`
+/// Texts for commands, also `describe_blocks`, `describe_te` and `describe_bandwidth`.
+pub fn describe_prefix(p: &LsPrefix) -> String;
 ```
 
 ```rust
@@ -908,6 +1010,8 @@ VRF (not supported at first).
 | `show srv6 locators`, `sids` | |
 | `show indirect` | egress routers, labels, users |
 
+`color <n>` of `show mpls path` comes with P1. Without `table` it takes the tables of routes which have this next hop.
+
 ```
 bird> show mpls path 192.0.2.9 table lsp4
 192.0.2.9: no path
@@ -1019,8 +1123,9 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: rest, round, taking of a resting label; two protocols ask for one label; restart with old labels.
 
 **N2. Resolution through several tables.** 900 lines. Needs N0.
-- Files: `core/src/hostcache.rs`, `core/src/paths.rs` (channels of path protocols are there already), `mpls/fec.rs:420`; `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`;
-  `static/src/{config,lib}.rs`; one condition each in `preexport` of `ospf`, `rip` and `babel`.
+- Files: `core/src/hostcache.rs`, new `core/src/{conf/igp,mpls/path}.rs` and `core/src/paths.rs`, `mpls/fec.rs`;
+  `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`; `static/src/{config,lib}.rs`; one condition each in
+  `preexport` of `ospf`, `rip` and `babel`; `testkit/src/path.rs`, a protocol of paths for tests of those who use them.
 - Content: chains, `igp table A, B`, `show mpls path`, rules against loops, channel of path protocols, the
   warning for VPN families.
 - For users: VPN over static label routes in a table of their own, plain IP with fallback.
@@ -1030,7 +1135,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` and `mpls_label_found` of N1.
 - Files: `sys/src/netlink/route.rs` (249, 433, 655), new `sys/src/mpls.rs`; `kernel/src/{kernel,convert}.rs`, new
-  `kernel/src/mpls.rs`; new `core/src/mpls/setup.rs`.
+  `kernel/src/{mpls,show}.rs`; new `core/src/mpls/setup.rs`.
 - Content: detection of the module, weights, MTU, `mpls setup`, `show mpls kernel`, behaviour during a recovery.
 - Fulfils: RFC 3478 3.2; RFC 8402 8.1 (labels only from named interfaces).
 - Tests: in both test kernels: weights by counting, no refused request, scans which change nothing, labelled BGP over a
@@ -1069,13 +1174,16 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 
 ### Link state and segment routing
 
-**T1. Link state and OSPFv2.** 2800 lines. Needs N0, M2. The file `linkstate.rs` comes first, as T2 and S1 need its types.
-- Files: new `core/src/linkstate.rs`; in OSPF new `ls/{mod,publish,te,sr,tlv}.rs`, small changes in `lsa.rs`, `body.rs:558`,
-  `topology/own.rs:363`, `config*`, `proto.rs`.
-- Fulfils: RFC 3630 2 and 3; RFC 4203 1; RFC 7308; RFC 5250 3.1 and 5; RFC 7684 2, 3 and 5; RFC 7770 2 and 3; RFC 8665 2, 3, 5, 6, 7.1, 7.4, 9;
-  RFC 8476 2 to 4.
+**T1. Link state and OSPFv2.** 2800 lines. Needs N0, M2. Written.
+- Files: `core/src/linkstate.rs`; in OSPF `ls.rs` and `ls/{publish,own,te,sr,tlv,show}.rs`; for tests the protocol
+  `segments` in `testkit/src/segments.rs`, which reads link states and asks for segments, and the daemon with it,
+  `testkit/examples/segments.rs`.
+- Fulfils: RFC 3630 2 and 3; RFC 4203 1 and 3; RFC 7308; RFC 7471 4.1 (only read); RFC 5250 3.1 and 5; RFC 7684 2, 3 and 5;
+  RFC 7770 2 and 3; RFC 8665 2 to 7.1, 7.4, 9; RFC 8476 2 to 4. Not RFC 4203 2 (no bandwidth after a restart until the
+  reservations are known), which belongs to the restart of RSVP.
 - Tests: octets; damaged LSAs in `ospf_database`; stable identifiers over a reconfiguration; FRR accepts our LSAs; no new LSA
-  and no published record without a reader.
+  and no published record without a reader; networks with random failures, where all routers have the same records
+  as somebody who begins to read just then.
 
 **T2. Library bird-te.** 1600 lines. Needs only the types of T1.
 - Files: crate `te`; commands `show te`. Repair paths belong to A2.
@@ -1084,6 +1192,9 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 
 **S1. SR-MPLS in one area.** 2500 lines. Needs N1, N2, T1.
 - Files: crate `sr`.
+- Written: SIDs, conflicts, our own SIDs, entries and paths, as a state machine without tables, with its tests. The head
+  of `sr/src/lib.rs` describes how to connect it. To do: channels, configuration, commands, the kernel, tests with
+  others.
 - Fulfils: RFC 8402 3.1, 3.3, 3.4, 5, 9; RFC 8660 2.3 to 2.6, 2.10, 2.11; RFC 8665 5 and 6; RFC 8661 6.1.
 - Tests: the examples of RFC 8660 2.4; all orders of a conflict; routers with different blocks; FRR as neighbor;
   chain and equal paths in both kernels.
@@ -1114,6 +1225,9 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R1. Signalling.** 5500 lines. Needs N1, N2; the codec and states need nothing.
 - Files: crate `rsvp`; `sys/src/sock.rs`, `core/src/sock.rs`.
+- Written: messages, states of LSPs, Hellos and tunnels as state machines without sockets and tables, with their tests.
+  The head of `rsvp/src/lib.rs` describes how to connect them, and what happens to LSPs while routes change. To do:
+  sockets, channels, configuration, commands, the kernel, tests with others.
 - Content: Path, Resv, tears and errors, refresh and timeout, explicit routes and routes by the IGP, labels, record route, answers to
   Hello, limits.
 - For users: tunnels with given hops, transit for others.
@@ -1123,7 +1237,8 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R2. Traffic engineering.** 3000 lines. Needs R1, T1, T2.
 - Files: `rsvp`; `ospf/src/ls/te.rs` for bandwidth.
-- Content: computed paths, reservations, priorities, make-before-break, new attempts, reoptimization.
+- Content: computed paths, reservations, priorities, make-before-break, new attempts, reoptimization. The MTU of a path
+  (RFC 3209 2.6) needs an ADSPEC in our own Path messages (RFC 2210 2.3.2); routers and egress handle one already.
 - Fulfils: RFC 3209 2.5, 4.6.4, 4.7.3, 4.7.4; RFC 3630 2.5 and 3; RFC 5710 2; RFC 5711 2; RFC 3473 4.4.
 - Tests: a larger tunnel on a full link; preemption; a change of the path under traffic without loss.
 
@@ -1158,12 +1273,15 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 ### SRv6
 
-**V0. The attribute Prefix-SID.** 400 lines. Needs N2 (the same crate).
-- Files: new `bgp/src/prefix_sid.rs`; `bgp/src/{attrs,update}.rs`.
+**V0. The attribute Prefix-SID.** Written.
+- Files: new `bgp/src/prefix_sid.rs`; `bgp/src/{attrs,update,export}.rs`; one condition in `l3vpn` and `evpn`.
 - Content: VPN routes with a service SID are not used as MPLS; the attribute from an exterior neighbor is discarded unless an
   option allows it.
-- Fulfils: RFC 9252 7; RFC 8669 4 and 6.
-- Tests: every malformed form; the attribute is passed on unchanged between interior neighbors.
+- Fulfils: RFC 9252 2 without SIDs of ours, 3, 7; RFC 8669 3, 4 without 4.1, 5, 6, 8.
+- For V1: `service_sid(net, attributes, Service::Ip)` is the whole SID of a route, `ServiceSid::locator` what it is resolved by,
+  and `encode` makes the attribute and the label field. BGP sends an own route with a SID, but `update_next_hop` still writes
+  implicit null to its label field, so V1 has to keep the field there. For B1: `label_index`, `set_label_index`, `originator_srgb`.
+- Tests: every malformed form; the attribute is passed on unchanged between interior neighbors; bgpd as both ends of a VPN.
 
 **V1. Locators and VPN.** 2800 lines. Needs V0, N3.
 - Files: new `core/src/srv6.rs`, crate `srv6`, new `sys/src/netlink/seg6.rs`; `sys/src/netlink/{route,link}.rs`, `kernel/src/convert.rs`,
@@ -1193,7 +1311,10 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - Label routes: main table and unicast only; no metrics, priority or next hop objects; any other attribute is an error. No blackhole:
   an unknown label is dropped. Labels below 16 cannot be installed; 0 and 2 are there by themselves. Label 3 is refused in stacks, it means "no
   label".
-- `platform_labels` is 0 at the beginning. Raising it keeps installed routes (measured).
+- `platform_labels` is 0 at the beginning. Raising it keeps installed routes (measured), lowering it removes those
+  above. A request to delete a label route does not look at its origin, so it removes also one of another program.
+- The next hop of a label route is chosen by labels, addresses and the protocol, not by ports.
+- Without a module for MPLS, a request to list label routes gets the tables of all other families.
 - Pop to ourselves is `dev lo`. When more labels follow, `net.mpls.conf.lo.input=1` is needed.
 - Next hops with a dead link are left out of a route with several ones by the kernel itself (measured).
 - The traffic class is lost by a swap with the usual module, and packets which are too large are dropped silently.
@@ -1228,16 +1349,25 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - ldpd 10.3 was tried with the state machines of crate `ldp` behind simple sockets, in namespaces without MPLS: both roles, targeted Hellos,
   a connection before the Hello, withdrawals, null and real labels, requests, 3000 labels, restarts of both. It needs zebra, `--ctl_socket` with an
   existing directory and libraries of the packages libyang3, liblua5.3-0, libunwind8, libprotobuf-c1.
+- ospfd sends its stack limit with the type 0 instead of 1 (RFC 8476 2, RFC 8491 5), so it is not known here. It sends two SIDs for
+  each adjacency, one of them protected, and two in a network with a designated router, all for the router itself.
+- ospfd calls an unnumbered link by the address of the router in LSAs for traffic engineering and extended links, but by
+  the number of the interface in its router-LSA. It keeps just one of several such links with the same address.
+- mgmtd gives the options of interfaces to zebra (`link-params`), only by its socket and `/run/frr`.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
-- bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252
-  3.2.1 says "greater", but its own example is equal: accept that.
+- bgpd puts the function of a SID left-aligned into the label field, as RFC 9252 wants (erratum 7652). A second SID sub-TLV is an error for it.
+- bgpd 10.3 announces VPN over SRv6 also when the kernel has no SRv6 (`CONFIG_IPV6_SEG6_LWTUNNEL`), so
+  `others.frr_srv6_vpn` runs in the usual namespaces. It sends an IPv6 next hop for IPv4 only with `capability extended-nexthop`.
+  A session which begins before bgpd knows its interfaces from zebra withdraws all routes with link-local next hops, so start our side later.
 
 ### Texts which contradict each other
 
+- RFC 9252 3.2.1: the sum of the parts of a SID may be equal to the end of the transposed bits (erratum 7817).
 - RFC 5918: the length in the typed wildcard has one octet (erratum 2474). RFC 5036: labels are right-aligned in 4 octets.
 - RFC 3209 and RFC 4090 have the masks of groups in different orders.
 - RFC 7684 5 refuses a malformed LSA, RFC 8665 9 only ignores it: a broken structure is refused, a wrong length inside of a TLV ignored for SR.
+  A refused one is not requested again, as an adjacency would stay in the state Loading otherwise.
 - SID/Label is sub-TLV 1 in OSPFv2 and 7 in extended LSAs of OSPFv3. The SID structure is 10 in locator LSAs and 30 in extended LSAs.
 
 ## 13. Risks
@@ -1246,8 +1376,8 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
    With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
-4. **A change of any table in a list walks through all dependent routes,** as today. Paths change more often than IGP routes.
-5. **Repeated next hops as weights** are accepted by 6.18.67; older kernels have to be tried.
+4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
+5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 
 ## Decided by the owner of the project
 

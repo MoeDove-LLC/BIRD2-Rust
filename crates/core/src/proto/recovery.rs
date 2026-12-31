@@ -99,6 +99,8 @@ impl Core {
             self.timer_free(timer);
         }
         self.pstate.recovery = Recovery::Done;
+        // The kernel has to forget the labels before somebody gets them.
+        self.mpls_tell_relabelled();
         self.mpls_recovery_done();
     }
     /// Neighbors use labels of the previous daemon, whose routes are still in the kernel.

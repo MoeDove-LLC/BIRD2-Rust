@@ -96,7 +96,7 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     "down", "", "Shut the daemon down", |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, false)));
     "graceful restart", "", "Shut the daemon down for graceful restart",
         |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, true)));
-    use crate::mpls::SHOW_MPLS_RANGES, crate::mpls::SHOW_MPLS_LABELS
+    use crate::mpls::SHOW_MPLS_RANGES, crate::mpls::SHOW_MPLS_LABELS, crate::mpls::SHOW_MPLS_PATH
 };
 
 /// Tree of keywords of all commands
@@ -561,6 +561,7 @@ impl Core {
     }
 
     fn cmd_show_status(&mut self, cli: &CliRef) {
+        // Programs such as birdwatcher expect a number behind the name.
         cli_msg!(cli, -1000, "BIRD {}", crate::VERSION);
         if let Some(cf) = &self.config {
             let time = |t| self.cli_time(cli, |c| &c.tf_base, t);

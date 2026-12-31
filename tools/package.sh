@@ -4,27 +4,19 @@
 #   tools/package.sh [DIRECTORY]
 # There is another one with information for debuggers, and the file SHA256SUMS.
 #
-# The version is the one of the original and our number from the last tag: v2.20.1-3 makes
-# 2.20.1-3, five commits later it is 2.20.1-3+5.g0123abc.
+# tools/version.sh tells the version, which the programs show as well.
 set -eu
 cd "$(dirname "$0")/.."
 out=$(mkdir -p "${1:-target/dist}" && cd "${1:-target/dist}" && pwd)
 build=target/package
 
+version=$(tools/version.sh)
 # Paths of the package bird2. They are compiled in, so this build has its own directory.
+export BIRD_VERSION="$version"
 export BIRD_CONFIG_FILE=/etc/bird/bird.conf BIRD_CONTROL_SOCKET=/run/bird/bird.ctl
 # Not the whole workspace, or the programs would have the movable clock of tests.
 cargo build --release --locked -p bird -p bird-client --target-dir $build
 
-base=$($build/release/bird --version 2>&1 | sed 's/.* //')
-commit=$(git rev-parse --short=7 HEAD)
-if tag=$(git describe --tags --abbrev=0 --match "v$base-*" 2>/dev/null); then
-    version=${tag#v} count=$(git rev-list --count "$tag..HEAD")
-else
-    version=$base-0 count=$(git rev-list --count HEAD)
-fi
-[ "$count" = 0 ] || version=$version+$count.g$commit
-[ -z "$(git status --porcelain)" ] || version=$version+dirty
 arch=$(dpkg --print-architecture)
 
 work=$(mktemp -d)

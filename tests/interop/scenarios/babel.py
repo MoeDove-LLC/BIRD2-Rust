@@ -653,6 +653,76 @@ def parse(data):
     return out
 
 
+def common_part(data):
+    """The packet up to a TLV which the original refuses, as it does not read what is behind it, or
+    which has another meaning for it: a router ID of zeros or in an IPv4 prefix, or bits behind the
+    length of a prefix."""
+    pos, state = 4, {"hop": False, "id": False}
+    end = 4 + struct.unpack("!H", data[2:4])[0]
+    while pos < end <= len(data):
+        size = 1 if data[pos] == 0 else 2 + int.from_bytes(data[pos + 1 : pos + 2])
+        if pos + max(size, 2) > end and data[pos]:
+            break
+        if data[pos] and is_refused(data[pos], data[pos + 2 : pos + size], state):
+            return packet(data[4:pos])
+        pos += size
+    return data
+
+
+def is_refused(kind, d, state):
+    """Does the original refuse a TLV? It updates the state of the packet."""
+    least = {2: 6, 4: 6, 5: 6, 6: 10, 7: 2, 8: 10, 9: 2, 10: 14}.get(kind, 0)
+    if not least:
+        return False
+    if len(d) < least:
+        return True
+    bad_ids = bytes(8), b"\xff" * 8
+    ae, size, rest = d[0], 0, d[least:]
+    if kind == 6:
+        state["id"] = True
+        return d[2:10] in bad_ids
+    if kind in (5, 7):
+        size = {0: 0, 1: 4, 2: 16, 3: 8}.get(ae)
+        if ae == 4 or size and size > len(rest) or kind == 7 and ae == 0:
+            return True
+        if kind == 7 and ae == 1:
+            state["hop"] = any(rest[:4])
+        if kind == 7 or size is None:
+            return False
+    if kind in (8, 9, 10):
+        flags, plen, omitted = (d[1], d[2], d[3]) if kind == 8 else (0, d[1], 0)
+        is_finite, longest = kind == 8 and d[8:10] != b"\xff\xff", {0: 0, 1: 32, 2: 128, 4: 32}.get(ae)
+        if kind == 10 and (d[4] == 0 or ae == 0 or d[6:14] in bad_ids) or flags & 0x40 and ae != 2:
+            return True
+        size = (plen + 7) // 8 - omitted
+        if longest is None and not (kind == 8 and not 0 <= size <= len(rest)):
+            return kind > 8 and ae == 3
+        if longest is None or plen > longest or not 0 <= size <= len(rest) or omitted and ae not in state:
+            return True
+        octets = state.get(ae, b"")[:omitted] + rest[:size]
+        if plen % 8 and octets[-1] & 0xFF >> plen % 8 or is_finite and (ae == 0 or ae == 1 and not state["hop"]):
+            return True
+        if flags & 0x80:
+            state[ae] = octets.ljust(16, b"\0")
+        if flags & 0x40:
+            state["id"] = True
+            if octets.ljust(16, b"\0")[8:] in bad_ids:
+                return True
+        if is_finite and not state["id"]:
+            return True
+    while size < len(rest):
+        sub, value = rest[size], rest[size + 2 :][: int.from_bytes(rest[size + 1 : size + 2])]
+        if sub and len(value) != int.from_bytes(rest[size + 1 : size + 2]) or sub and size + 2 > len(rest):
+            return True
+        if sub == 3 and len(value) < {4: 4, 5: 8}.get(kind, 256):
+            return True
+        if sub >= 128:
+            is_source = sub == 128 and value and 1 <= value[0] <= 128 and len(value) > (value[0] + 7) // 8
+            return sub == 128 and not (is_source and kind >= 8)
+        size += 2 + len(value) if sub else 1
+    return False
+
+
 def alone(lab, impl, i=1, conf=None, **kw):
     """A daemon and a socket of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")
@@ -664,6 +734,12 @@ def alone(lab, impl, i=1, conf=None, **kw):
     u = Udp(peer, "to-n", 6696, GROUP)
     n.start(impl, conf or config(1, **kw))
     return n, u
+
+
+def to_all_links(impl):
+    """Option of an interface for scenarios where neighbors look at their own routes. Without it,
+    we do not send them back, and the original always does."""
+    return "split horizon no;" if impl == "new" else ""
 
 
 def expect_tlv(u, cond, what, timeout=10):
@@ -678,7 +754,7 @@ def test_sent_packets(lab, a, b):
     """Both implementations send the same first packet and the same answers."""
     seen = []
     for i, impl in enumerate((a, b), 1):
-        n, u = alone(lab, impl, i, iface=SLOW + "send timestamps off;", more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;")
+        n, u = alone(lab, impl, i, iface=SLOW + "send timestamps off;" + to_all_links(impl), more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;")
         u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
         u.drain()
         u.send(packet(hello(1), ihu()), GROUP)
@@ -693,7 +769,7 @@ def test_sent_packets(lab, a, b):
             return u.expect(lambda d, _: len(parse(d)) >= 7 and (len(d), sorted(map(str, parse(d)))), "the table", 70)
 
         # The original answers with the next hello, unless it has another reason.
-        n.reconfigure(config(1, iface="hello interval 1 s; update interval 60 s; send timestamps off;", more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;"))
+        n.reconfigure(config(1, iface="hello interval 1 s; update interval 60 s; send timestamps off;" + to_all_links(impl), more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;"))
         answers.append([t for t in whole_table()[1] if "hello" not in t and "ihu" not in t])
         u.send(packet(tlv(2, struct.pack("!HHH", 0, 77, 20))), GROUP)
         answers.append(expect_tlv(u, lambda t: t[0] == "ack", "an acknowledgement"))
@@ -766,6 +842,7 @@ def test_acknowledgements(lab, a, b):
     u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
     u.send(packet(hello(1, 6000), ihu(96, 18000)), GROUP)
     lab.wait(lambda: column(n, "show babel neighbors", "to-peer", 2) == "96", 5, "the neighbor")
+    expect_tlv(u, lambda t: t[0] == "update" and t[2] == "10.1.1.0/24" and t[5] == 0, "the route")
 
     def retraction(d, _):
         """Regular updates, which are not acknowledged, may come at any time."""
@@ -836,7 +913,7 @@ def test_older_routes(lab, a, b):
     peers = lab.node("p1"), lab.node("p2")
     lan(lab, [n, *peers], [("192.0.2.1/24", "fe80::1/64"), ("192.0.2.2/24", "fe80::2/64"), ("192.0.2.3/24", "fe80::3/64")])
     u1, u2 = (Udp(p, "eth-lan", 6696, GROUP) for p in peers)
-    n.start(a, config(1, ifs="eth-lan", iface="hello interval 60 s; update interval 1 s;"))
+    n.start(a, config(1, ifs="eth-lan", iface="hello interval 60 s; update interval 1 s;" + to_all_links(a)))
     u1.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
 
     def announce(u, addr, metric):

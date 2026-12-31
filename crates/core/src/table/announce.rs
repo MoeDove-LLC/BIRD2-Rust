@@ -10,7 +10,7 @@ use super::{
 use crate::arena::ShortId;
 use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
-use crate::fib::FibCursor;
+use crate::fib::{Depth, FibCursor};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
@@ -41,6 +41,11 @@ impl<'a> Change<'a> {
             old_best: self.old_best.filter(valid),
             before: self.before,
         }
+    }
+    /// Some route has or had no next hop.
+    #[inline]
+    pub(super) fn is_about_unresolved(&self) -> bool {
+        self.new.is_some_and(Rte::is_unresolved) || self.old.is_some_and(Rte::is_unresolved)
     }
 }
 
@@ -163,6 +168,10 @@ impl Core {
     /// in the queue for those whose protocol is running a hook, or for all when there
     /// is older common work.
     pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: &Change<'_>) {
+        let has_unresolved = c.is_about_unresolved();
+        if has_unresolved {
+            self.announce_unresolved(t, n, c);
+        }
         let c = c.valid();
         let about = Aspects::new(ty, &c);
         if !about.is_any() {
@@ -175,7 +184,7 @@ impl Core {
         let tab = &mut self.tables[t];
         let seq = tab.next_seq();
         if tab.is_watched() {
-            self.notify_watchers(t, about, n, c.new_best);
+            self.notify_watchers(t, about, n, &c);
         }
         if listeners.items.is_empty() {
             return;
@@ -192,7 +201,7 @@ impl Core {
         let chosen = self.choose_listeners(t, &listeners, about, &c);
         for l in listeners.told(chosen.as_deref()) {
             let mode = l.mode.for_net(n);
-            if !about.concern(mode) {
+            if !about.concern(mode) || has_unresolved && l.hears_unresolved {
                 continue;
             }
             let Some(ch) = self.channels.get(l.ch) else { continue };
@@ -226,6 +235,27 @@ impl Core {
             tab.reuse_released_ids();
         } else {
             self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
+        }
+    }
+    /// Tell channels which want it about a change of a route without a next hop. They do not
+    /// hear about it from the usual announcement.
+    #[cold]
+    pub(super) fn announce_unresolved(&mut self, t: TableId, n: &NetAddr, c: &Change<'_>) {
+        let listeners = self.rt_listeners(t);
+        if !listeners.needs_unresolved {
+            return;
+        }
+        let imported = |r: &&Rte| r.is_imported();
+        let c = Change { new: c.new.filter(imported), old: c.old.filter(imported), ..Change::default() };
+        let seq = self.tables[t].next_seq();
+        let hears = |ch: &ChannelId| {
+            let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down);
+            c.is_some_and(|c| seq > c.rt.export_start)
+        };
+        let to = listeners.items.iter().filter(|l| l.hears_unresolved).map(|l| l.ch).filter(hears);
+        let to: Listeners = to.collect();
+        if !to.is_empty() {
+            self.postpone_announcement(t, RaMode::Any, seq, n, &c, None, to, false);
         }
     }
     /// Announce changes of several routes of a network made at once, and then their
@@ -271,7 +301,8 @@ impl Core {
         let of_channel = |ch: &ChannelId| {
             let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
             let with_copy = self.protos.get(c.proto).and_then(|p| p.class.with_copy);
-            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy, by_targets: c.is_told_by_targets() })
+            let (by_targets, hears_unresolved) = (c.is_told_by_targets(), c.rt.hears_unresolved);
+            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy, by_targets, hears_unresolved })
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
@@ -319,12 +350,16 @@ impl Core {
     }
     /// Other users of the table than channels.
     #[cold]
-    pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
+    pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, c: &Change<'_>) {
         if about.best {
-            self.trace_best(t, n, best);
-            self.rt_notify_hostcache(t, n);
+            self.trace_best(t, n, c.new_best);
             self.rt_flowspec_notify(t, n);
         }
+        // A recursive route beside the best one matters unless that is recursive, too.
+        let is_recursive = |r: Option<&Rte>| r.is_some_and(|r| r.attrs.own_hostentry(t).is_some());
+        let is_important =
+            about.best || !is_recursive(c.new_best) && (is_recursive(c.new) || is_recursive(c.old));
+        self.rt_notify_hostcache(t, n, is_important);
         self.rt_schedule_notify(t);
     }
     #[cold]
@@ -507,7 +542,8 @@ impl Core {
             let knows = ch.table != t || a.seq <= ch.rt.export_start || is_other_mode;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
                 let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
-                let l = Listener { ch: *id, proto: ch.proto, mode, with_copy, by_targets: false };
+                let l =
+                    Listener { ch: *id, proto: ch.proto, mode, with_copy, by_targets: false, hears_unresolved: false };
                 self.announce_to(l, mode, about, &a.net, &c, a.routes.as_deref());
             }
         }
@@ -739,6 +775,23 @@ impl Core {
         self.channels[ch].export_map.test(r.id)
     }
 
+    /// The hook `preexport` of a protocol, which does not have to know about discard routes.
+    pub(crate) fn ask_preexport(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        n: &NetAddr,
+        r: &Rte,
+    ) -> PreExport {
+        let verdict = inst.preexport(self, ch, n, r);
+        if !r.attrs.is_discard() {
+            return verdict;
+        }
+        match self.protos[self.channels[ch].proto].class.id {
+            ProtoClassId::Kernel | ProtoClassId::Pipe => verdict,
+            _ => PreExport::Reject,
+        }
+    }
     /// Pass a route through the `preexport` hook and the export filter
     /// (`export_filter`). `silent` suppresses statistics and messages.
     fn export_filter<'r>(
@@ -749,7 +802,14 @@ impl Core {
         r: &'r Rte,
         silent: bool,
     ) -> Option<Cow<'r, Rte>> {
-        match inst.preexport(self, ch, n, r) {
+        if self.is_kept_from(ch, n) {
+            if !silent {
+                self.channels[ch].stats.exp_updates_rejected += 1;
+                self.rte_trace_out(D_FILTERS, ch, n, r, "rejected [not installed]");
+            }
+            return None;
+        }
+        match self.ask_preexport(inst, ch, n, r) {
             PreExport::Accept => {
                 if !silent {
                     self.rte_trace_out(D_FILTERS, ch, n, r, "forced accept by protocol");
@@ -773,7 +833,7 @@ impl Core {
             // BGP replaces an undefined filter while reading the configuration. If
             // one got here, nothing may leak.
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run_shared(f, n, &mut r, silent) == FilterResult::Accept,
+            f => self.f_with_export(ch, |core| core.f_run_shared(f, n, &mut r, silent)) == FilterResult::Accept,
         };
         if !is_accepted {
             if !silent {
@@ -904,15 +964,48 @@ impl Core {
         let Some(mut r) = self.tables[t].find_valid(n).and_then(|net| net.best()).cloned() else {
             return false;
         };
-        match inst.preexport(self, ch, n, &r) {
+        match self.ask_preexport(inst, ch, n, &r) {
             PreExport::Accept => true,
             PreExport::Process => match filter {
                 FilterRef::Accept => true,
                 FilterRef::Reject | FilterRef::Undef => false,
-                f => self.f_run(f, n, &mut r, true) == FilterResult::Accept,
+                f => self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept,
             },
             _ => false,
         }
+    }
+
+    /// Announce present routes of a network to a channel, which did not get them, or withdraw them
+    /// with `is_withdraw`, although nothing has changed in the table.
+    pub(super) fn export_again(&mut self, ch: ChannelId, t: TableId, n: &NetAddr, routes: &Routes, is_withdraw: bool) {
+        let Some(best) = routes.first() else { return };
+        let was_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
+        let source = self.rt.source.replace(t);
+        self.with_inst(self.channels[ch].proto, |inst, core| {
+            let mut to = Notification { inst, ch, net: n, refeed: false };
+            let mode = core.channels[ch].ra_mode.for_net(n);
+            for r in routes.iter().filter(|_| is_withdraw || mode == RaMode::Any) {
+                // Some may be exported when the routes were unwanted just for a moment.
+                match core.is_exported(ch, r) {
+                    true if is_withdraw => core.rt_notify_basic(&mut to, None, Some(r)),
+                    false if !is_withdraw => core.rt_notify_basic(&mut to, Some(r), None),
+                    _ => {}
+                }
+            }
+            if !is_withdraw && !core.is_exported(ch, best) {
+                match mode {
+                    RaMode::Undef | RaMode::Flood | RaMode::Any => {}
+                    RaMode::Optimal => core.rt_notify_basic(&mut to, Some(best), None),
+                    RaMode::Accepted => core.rt_notify_accepted(&mut to, Some(routes), Some(routes), None, None),
+                    RaMode::Merged => core.rt_notify_merged(&mut to, routes, &Change::default()),
+                }
+            }
+            core.rte_updates_done();
+        });
+        self.rt.source = source;
+        let tab = &mut self.tables[t];
+        tab.announcing = was_announcing;
+        tab.reuse_released_ids();
     }
 
     // Feeding
@@ -940,6 +1033,8 @@ impl Core {
             false => FibCursor::default(),
         });
         self.channels[ch].feed_active = Some(cursor);
+        let is_bgp = self.protos[self.channels[ch].proto].class.id == ProtoClassId::Bgp;
+        let depth = if is_bgp { Depth::Attributes } else { Depth::Routes };
         let (mut count, mut unwanted) = (0, Unwanted::default());
         loop {
             // The channel has to know about previous changes of a network before it
@@ -956,7 +1051,7 @@ impl Core {
             if count >= ROUTES_PER_RUN && self.tables[t].fib.next(&mut { cursor }).is_some() {
                 return false;
             }
-            let batch = self.tables[t].fib.next_batch(&mut cursor);
+            let batch = self.tables[t].fib.next_batch(&mut cursor, depth);
             if batch.is_empty() {
                 self.channels[ch].feed_active = None;
                 return true;
@@ -1021,10 +1116,13 @@ impl Core {
         cursor: FibCursor,
         unwanted: &mut Unwanted,
     ) -> usize {
-        let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &mut self.channels[ch];
+        let hears_unresolved = c.rt.hears_unresolved;
+        let is_heard = |r: &&Rte| r.is_valid() || hears_unresolved && r.is_unresolved();
+        let has_some = |net: &&super::Net| net.routes.iter().any(|r| is_heard(&r));
+        let Some(net) = self.tables[t].fib.slot(slot).filter(has_some) else { return 0 };
         let mode = c.ra_mode.for_net(&net.addr);
-        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes {
+        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes && !hears_unresolved {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
             let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);
             if routes.clone().all(|r| !c.export_map.test(r.id) && is_unwanted(r)) {
@@ -1037,7 +1135,7 @@ impl Core {
         let n = net.addr.clone();
         let routes: Routes = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
-            _ => net.valid().cloned().collect(),
+            _ => net.routes.iter().filter(is_heard).cloned().collect(),
         };
         let best = routes.first();
         let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };

@@ -144,11 +144,17 @@ impl OspfProto {
             let area = &mut self.areas[route.oa];
             area.rt.nets.include(&r.net, route.metric1);
         }
+        // 11.1: a discard route for each range. One for everything would hide default routes of others.
+        let discard = self.backbone().filter(|_| self.config().discard_routes);
+        let discard = discard.map(|oa| OspfRoute::discard(RouteKind::Inter, oa, self.router_id));
         for net in self.active_aggregates(|a| &a.rt.nets) {
             let entry = self.rt.entry(&net);
             entry.is_aggregate = true;
             // 16.2 (3)
             entry.route.take_if(|n| n.kind == RouteKind::Inter);
+            if entry.route.is_none() && net.pxlen() > 0 {
+                entry.route = discard.clone();
+            }
         }
     }
     pub(super) fn active_aggregates(&self, nets: fn(&OspfArea) -> &Aggregates) -> Vec<NetAddr> {
@@ -267,7 +273,7 @@ impl OspfProto {
     }
 
     /// Find new and lost endpoints of virtual links (`ospf_check_vlinks`, 16.7).
-    fn check_vlinks(&mut self, core: &mut Core) {
+    pub(super) fn check_vlinks(&mut self, core: &mut Core) {
         for ifa in self.iface_list.clone() {
             if self.ifaces.get(ifa).is_some_and(|i| i.is_vlink()) {
                 self.check_vlink(core, ifa);

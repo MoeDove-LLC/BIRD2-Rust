@@ -468,15 +468,25 @@ pub fn prefix_lsa_body(ref_type: LsaType, ref_id: u32, ref_rt: u32, prefixes: &[
 
 // LSAs with TLVs: Grace-LSA and router information LSA
 
+/// Type and value
+type Tlv<'a> = (u16, &'a [u8]);
+
+/// The first TLV and what follows, `None` when it does not fit. Octets which fill up its last word may
+/// be missing at the end of another TLV.
+fn split_tlv(b: &[u8]) -> Option<(Tlv<'_>, &[u8])> {
+    let head = word(b.get(..4)?, 0);
+    let len = head as u16 as usize;
+    let val = b.get(4..4 + len)?;
+    let rest = b.get(4 + len.next_multiple_of(4)..).unwrap_or_default();
+    Some((((head >> 16) as u16, val), rest))
+}
 /// Walk over TLVs, ends at a malformed one.
-pub fn tlvs(body: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+pub fn tlvs(body: &[u8]) -> impl Iterator<Item = Tlv<'_>> {
     let mut rest = body;
     std::iter::from_fn(move || {
-        let head = word(rest.get(..4)?, 0);
-        let len = head as u16 as usize;
-        let val = rest.get(4..4 + len)?;
-        rest = rest.get(4 + len.next_multiple_of(4)..)?;
-        Some(((head >> 16) as u16, val))
+        let (tlv, next) = split_tlv(rest)?;
+        rest = next;
+        Some(tlv)
     })
 }
 /// Value of the first TLV of this type, zero unless it has 4 octets
@@ -494,16 +504,16 @@ pub fn put_tlv(b: &mut Vec<u8>, ty: u16, val: &[u8]) {
 // Validation
 
 /// Whether TLVs fit in the body and fill it (`lsa_validate_tlvs`).
-fn validate_tlvs(mut b: &[u8]) -> bool {
+pub fn validate_tlvs(mut b: &[u8]) -> bool {
     while !b.is_empty() {
-        let Some(head) = b.get(..4) else { return false };
-        let len = u16::from_be_bytes([head[2], head[3]]) as usize;
-        match b.get(4 + len.next_multiple_of(4)..) {
-            Some(rest) => b = rest,
-            None => return false,
-        }
+        let Some((_, rest)) = split_tlv(b) else { return false };
+        b = rest;
     }
     true
+}
+/// The same for TLVs, some of which have others inside (RFC 7684 5).
+fn validate_nested(b: &[u8], inside: fn(u16, &[u8]) -> Option<&[u8]>) -> bool {
+    validate_tlvs(b) && tlvs(b).all(|(ty, val)| inside(ty, val).is_none_or(validate_tlvs))
 }
 fn validate_rt(body: &[u8], is_v2: bool) -> bool {
     let Some(mut rest) = body.get(4..) else { return false };
@@ -568,6 +578,8 @@ pub fn lsa_validate(ty: LsaType, is_v2: bool, body: &[u8]) -> bool {
         LsaType::LINK if !is_v2 => validate_prefixes(body.get(LINK_HDRLEN..), word(body, 5)),
         LsaType::PREFIX if !is_v2 => validate_prefixes(body.get(PREFIX_HDRLEN..), word(body, 0) >> 16),
         LsaType::GR | LsaType::RI_LINK | LsaType::RI_AREA | LsaType::RI_AS => validate_tlvs(body),
+        LsaType::EXT_PREFIX_AREA | LsaType::EXT_PREFIX_AS if is_v2 => validate_nested(body, ls::prefix_subs),
+        LsaType::EXT_LINK_AREA if is_v2 => validate_nested(body, ls::link_subs),
         LsaType::OPAQUE_LINK | LsaType::OPAQUE_AREA | LsaType::OPAQUE_AS => true,
         // Other unknown LSAs are fine in OSPFv3; in OSPFv2 they are rejected
         // before.

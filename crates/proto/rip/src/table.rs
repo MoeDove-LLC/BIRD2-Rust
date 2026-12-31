@@ -423,7 +423,8 @@ impl Rip {
             (metric, tag) = (infinity, 0);
             is_valid = false;
         }
-        let nh = r.attrs.nexthop();
+        // Others would send packets without our labels, so the gateway may not know the network.
+        let nh = r.attrs.nexthop().filter(|nh| nh.labels.is_empty());
         let out = Advert {
             metric,
             tag: tag as u16,

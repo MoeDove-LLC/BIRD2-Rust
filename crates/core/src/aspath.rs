@@ -96,6 +96,7 @@ fn metric(ty: u8, n: usize) -> u32 {
 /// allow the respective segments (`as_path_valid`).
 pub fn valid(data: &[u8], bs: usize, sets: bool, confed: bool) -> Result<(), String> {
     let mut rest = data;
+    let mut zero = None;
     while !rest.is_empty() {
         let bad = |what: &str, val: usize| Err(format!("{what} ({val}) at {}", data.len() - rest.len()));
         let [ty, n, ..] = *rest else { return bad("segment framing error", 0) };
@@ -113,9 +114,18 @@ pub fn valid(data: &[u8], bs: usize, sets: bool, confed: bool) -> Result<(), Str
         if n == 0 {
             return bad("zero-length segment", ty_num);
         }
+        let asns = &rest[2..rest.len() - tail.len()];
+        let has_zero = match bs {
+            4 => asns.as_chunks().0.contains(&[0; 4]),
+            _ => asns.as_chunks().0.contains(&[0; 2]),
+        };
+        if has_zero {
+            zero.get_or_insert(data.len() - rest.len());
+        }
         rest = tail;
     }
-    Ok(())
+    // RFC 7607 2
+    zero.map_or(Ok(()), |pos| Err(format!("reserved AS number (0) at {pos}")))
 }
 
 /// Path with 4-octet AS numbers from one with 2-octet ones (`as_path_16to32`).
@@ -261,6 +271,25 @@ pub fn last(path: &[u8]) -> Option<u32> {
         None
     } else {
         asns.next_back()
+    }
+}
+
+/// Origin of a route according to its path, RFC 6811 2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    As(u32),
+    /// The path does not leave our AS or confederation.
+    Own,
+    /// Several numbers in a set
+    Unknown,
+}
+/// The path decides by its last segment.
+pub fn origin(path: &[u8]) -> Origin {
+    match segments(path).filter(|(_, asns)| asns.len() > 0).last() {
+        Some((ty, _)) if is_confed(ty) => Origin::Own,
+        Some((AS_PATH_SEQUENCE, mut asns)) => asns.next_back().map_or(Origin::Own, Origin::As),
+        Some(_) => Origin::Unknown,
+        None => Origin::Own,
     }
 }
 
@@ -609,6 +638,16 @@ mod tests {
         for f in [first, first_regular, last] {
             assert_eq!(f(&[]), None);
         }
+    }
+
+    /// RFC 6811 2
+    #[test]
+    fn origins() {
+        let one = |ty| origin(&path(&[(2, &[7]), (ty, &[1, 2])]));
+        assert_eq!([1, 2, 3, 4].map(one), [Origin::Unknown, Origin::As(2), Origin::Own, Origin::Own]);
+        assert_eq!((origin(&[]), origin(&path(&[(2, &[])]))), (Origin::Own, Origin::Own));
+        // An empty segment does not count.
+        assert_eq!(origin(&path(&[(2, &[1]), (1, &[])])), Origin::As(1));
     }
 
     #[test]

@@ -174,13 +174,14 @@ impl BgpProto {
             return;
         }
         let tables = [
-            ("IGP IPv4 table:", c.igp_table_ip4),
-            ("IGP IPv6 table:", c.igp_table_ip6),
-            ("Base table:    ", c.base_table),
+            ("IGP IPv4 table:", &c.igp.ip4.tables[..]),
+            ("IGP IPv6 table:", &c.igp.ip6.tables),
+            ("Base table:    ", c.base_table.as_slice()),
         ];
-        for (what, table) in tables {
-            if let Some(t) = table.and_then(|t| core.tables.get(t)) {
-                cli_msg!(cli, -1006, "    {what} {}", t.name);
+        for (what, tables) in tables {
+            let names = core.rt_table_names(tables.iter().copied());
+            if !names.is_empty() {
+                cli_msg!(cli, -1006, "    {what} {names}");
             }
         }
     }
@@ -243,6 +244,12 @@ fn show_capabilities(cli: &CliRef, caps: &Caps) {
     }
     if caps.ext_messages {
         line("Extended message");
+    }
+    if any(|c| c.labels > 0) {
+        line("Multiple labels");
+        let of = |c: &AfCaps| format!(" {} {}", family_name(c.afi), c.labels);
+        let limits: String = caps.families.iter().filter(|c| c.labels > 0).map(of).collect();
+        cli_msg!(cli, -1006, "        RX limits:{limits}");
     }
     if caps.gr_aware {
         line("Graceful restart");

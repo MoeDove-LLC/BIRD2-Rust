@@ -4,11 +4,14 @@
 mod codec;
 mod exchange;
 mod fuzz;
+mod paths;
+mod prefix_sid;
 mod received;
+mod rfc;
 mod selection;
 mod sessions;
 
-use crate::proto::{BgpProto, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
+use crate::proto::{BgpProto, LabelStacks, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use crate::BGP;
 use bird_core::prelude::*;
 use bird_core::table::RaMode;
@@ -51,6 +54,9 @@ impl Proto for Offline {
             c.next_hop_addr = if addr.is_zero() { p.local_ip } else { addr };
             c.ext_next_hop = c.conf.ext_next_hop;
             (c.add_path_rx, c.add_path_tx) = (c.conf.add_path.rx, c.conf.add_path.tx);
+            // The neighbor has the same capability.
+            let labels = c.conf.multiple_labels.count();
+            c.labels = LabelStacks::new(c.conf.multiple_labels, labels, labels);
             core.channels[c.id].ra_mode = match () {
                 _ if c.add_path_tx => RaMode::Any,
                 _ if c.conf.secondary => RaMode::Accepted,
@@ -59,9 +65,14 @@ impl Proto for Offline {
         }
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
+            if p.channels[i].conf.import_table {
+                core.channel_setup_in_table(p.channels[i].id);
+                core.channels[p.channels[i].id].reloadable = true;
+            }
         }
         core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);
+        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         PState::Up
     }
     fn rt_notify(
@@ -79,6 +90,9 @@ impl Proto for Offline {
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.0.reconfigure(core, new)
+    }
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        self.0.reload_routes(core, ch)
     }
     fn channel_reconfigure(
         &mut self,

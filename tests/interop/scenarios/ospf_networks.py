@@ -13,6 +13,7 @@ import re
 import time
 
 from netlab import Failure, check, sh
+from scenarios._ospf_original import as_original
 
 EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../expected")
 # OSPFv2, OSPFv3 and OSPFv3 with IPv4 (RFC 5838) run together. The last one uses
@@ -94,12 +95,16 @@ class Net:
 
     def start(self, configs):
         for i, (n, impl, c) in enumerate(zip(self.routers, self.impls, configs), 1):
-            n.start(impl, HEAD.format(i=i) + c)
+            n.start(impl, HEAD.format(i=i) + self.for_impl(impl, c))
         self.export_again()
+
+    def for_impl(self, impl, config):
+        """Everybody has to do what the original does, which is in the expected outputs."""
+        return as_original(config) if impl == "new" else config
 
     def reconfigure(self, configs):
         for i, (n, c) in enumerate(zip(self.routers, configs), 1):
-            reply = n.reconfigure(HEAD.format(i=i) + c)
+            reply = n.reconfigure(HEAD.format(i=i) + self.for_impl(n.impl, c))
             check(reply[-1][0] in (3, 4), f"{n.name}: {reply}")
         self.export_again()
 
@@ -233,7 +238,7 @@ def protocols(areas, routes="", options="", export="all"):
         if name == "o2":
             own = own.replace("link lsa suppression yes;", "")
         if routes:
-            text += f"protocol static s{name} {{ {channel} {{ {table}}};\n{family(routes)}\n}}\n"
+            text += f"protocol static s{name} {{ check link off; {channel} {{ {table}}};\n{family(routes)}\n}}\n"
         text += f"protocol ospf {version} {name} {{\n"
         text += f"  {channel} {{ {table}import all; export {family(export) if routes else 'none'}; }};\n"
         text += f"  {options}\n{family(own)}\n}}\n"

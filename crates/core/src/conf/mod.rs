@@ -8,6 +8,7 @@
 mod commit;
 mod glob;
 pub mod grammar;
+mod igp;
 mod iproute;
 mod keywords;
 pub mod lexer;
@@ -21,6 +22,7 @@ mod tests;
 
 pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
 pub(crate) use lexer::errno_text;
+pub use igp::IgpTables;
 pub use lexer::Tok;
 pub use parser::Parser;
 pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};

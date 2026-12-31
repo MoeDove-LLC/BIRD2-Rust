@@ -83,6 +83,7 @@ impl BgpProto {
         c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
         c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
         c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+        c.labels = LabelStacks::new(cf.multiple_labels, loc.labels, rem.labels);
 
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;
@@ -127,6 +128,10 @@ impl BgpProto {
     fn prepare_channel(&mut self, core: &mut Core, i: usize) {
         if !self.channels[i].is_prepared {
             self.lock_tables(core, i);
+        } else if self.channels[i].conf.import_table && core.channels[self.channels[i].id].in_table.is_none()
+        {
+            // Kept over a restart, while the import filter has begun to use RPKI
+            core.channel_begin_in_table(self.channels[i].id);
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;
@@ -146,9 +151,7 @@ impl BgpProto {
         let c = &mut self.channels[i];
         c.is_prepared = true;
         (c.stale_timer, c.refresh_timer) = (long_lived, refresh);
-        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
-            core.rt_lock_table(t);
-        }
+        c.other_tables().for_each(|t| core.rt_lock_table(t));
         if c.conf.import_table {
             core.channel_setup_in_table(c.id);
         }
@@ -156,10 +159,12 @@ impl BgpProto {
             core.channel_setup_out_table(c.id);
         }
     }
-    /// Received flowspec routes are to be compared with unicast ones, also after
-    /// changes of them.
+    /// Received routes are used just when their next hop is resolvable, and flowspec routes are to
+    /// be compared with unicast ones, also after changes of them.
     pub(crate) fn begin_validation(&self, core: &mut Core, i: usize) {
         let c = &self.channels[i];
+        core.channel_set_needs_next_hop(c.id, !c.conf.allow_unresolved);
+        core.channels[c.id].rt.needs_installed = !c.conf.allow_uninstalled;
         if let Some(base_table) = c.base_table.filter(|_| c.conf.validate) {
             let ch = &mut core.channels[c.id];
             ch.rt.flow_validation = Some(FlowValidation { base_table, interior: self.is_interior });
@@ -189,9 +194,7 @@ impl BgpProto {
             let table = ch.table;
             core.rt_flowspec_unlink(v.base_table, table);
         }
-        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
-            core.rt_unlock_table(t);
-        }
+        c.other_tables().for_each(|t| core.rt_unlock_table(t));
         *c = BgpChannel::new(c.id, &c.conf);
     }
 

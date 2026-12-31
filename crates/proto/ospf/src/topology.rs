@@ -12,6 +12,7 @@ use crate::proto::OspfProto;
 use crate::*;
 
 pub use external::{Export, Subnet};
+pub use own::address_rank;
 
 /// Specification of an LSA to be originated (`struct ospf_new_lsa` and the
 /// buffer `lsab`).
@@ -77,6 +78,7 @@ impl OspfProto {
         if ty.affects_routes() {
             self.schedule_rtcalc(core);
         }
+        self.ls_lsa_changed(core, id, ty);
     }
 
     /// Handle a received unexpected self-originated LSA (`ospf_advance_lsa`, 13.4

@@ -3,10 +3,9 @@
 
 use crate::file::DumpFile;
 use bird_core::bgpwatch::{mrt_finish, mrt_record, MRT_HEADER};
-use bird_core::fib::FibCursor;
+use bird_core::fib::{Depth, FibCursor};
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::lib::patmatch::patmatch;
-use bird_core::lib::prefetch::prefetch;
 use bird_core::lib::time::format_real_time;
 use bird_core::prelude::*;
 use bird_proto_bgp::af::{AfDesc, Afi};
@@ -309,13 +308,11 @@ impl Current {
     ) -> io::Result<bool> {
         let fib = &core.tables[self.table].fib;
         while *rest > 0 {
-            let batch = fib.next_batch(&mut self.cursor);
+            let batch = fib.next_batch(&mut self.cursor, Depth::Attributes);
             if batch.is_empty() {
                 return Ok(true);
             }
-            let nets = || batch.iter().filter_map(|i| fib.slot(*i));
-            nets().for_each(prefetch_attrs);
-            for net in nets() {
+            for net in batch.iter().filter_map(|i| fib.slot(*i)) {
                 *rest = rest.saturating_sub(1 + net.routes.len());
                 self.dump_net(core, o, net, errors);
                 self.file.write_some()?;
@@ -410,14 +407,6 @@ impl Current {
             }
         }
         mrt_finish(&mut b[start..]);
-    }
-}
-
-/// Load attributes of routes to the cache of the processor. A dump spends most of its time
-/// by waiting for them otherwise.
-fn prefetch_attrs(net: &Net) {
-    for a in net.routes.first().into_iter().flat_map(|r| r.attrs.eattrs.iter()) {
-        prefetch(a.val.data().as_ptr());
     }
 }
 

@@ -1,0 +1,88 @@
+//! Tables where next hops are looked for: the option `igp table`, and a warning when labelled routes
+//! do not use the paths which some protocol makes for them.
+
+use super::{CfResult, Parser, ProtoConfig};
+use crate::filter::FilterRef;
+use crate::hostcache::{Via, Vias};
+use crate::log_warn;
+use crate::table::TableConfig;
+use bird_lib::NetType;
+use std::rc::Rc;
+
+/// Tables for next hops of both families, in the order in which they are asked.
+#[derive(Clone, Default, Debug)]
+pub struct IgpTables {
+    pub ip4: Vec<Rc<TableConfig>>,
+    pub ip6: Vec<Rc<TableConfig>>,
+}
+
+impl IgpTables {
+    /// Tables after the words `igp table`. They replace those of the same family which were given
+    /// before. `mismatch` is the message about a table of another type.
+    pub fn parse(&mut self, p: &mut Parser<'_>, mismatch: &str) -> CfResult {
+        let mut new = IgpTables::default();
+        loop {
+            let t = p.rtable()?;
+            let list = match t.addr_type {
+                NetType::Ip4 => &mut new.ip4,
+                NetType::Ip6 => &mut new.ip6,
+                _ => return p.err(mismatch),
+            };
+            if list.iter().any(|x| Rc::ptr_eq(x, &t)) {
+                return p.err(format!("IGP table {} is given twice", t.name));
+            }
+            list.push(t);
+            if !p.eat(",")? {
+                break;
+            }
+        }
+        for (list, new) in [(&mut self.ip4, new.ip4), (&mut self.ip6, new.ip6)] {
+            if !new.is_empty() {
+                *list = new;
+            }
+        }
+        Ok(())
+    }
+    /// The same for the running daemon, whose tables have been made from the configuration.
+    pub fn vias(&self) -> Vias {
+        let via = |list: &[Rc<TableConfig>]| Via { tables: list.iter().map(|t| t.table.get()).collect() };
+        Vias { ip4: via(&self.ip4), ip6: via(&self.ip6) }
+    }
+}
+
+/// A channel with labelled routes, and where it looks for their next hops.
+pub(super) struct Labelled {
+    channel: String,
+    tables: IgpTables,
+}
+
+impl Parser<'_> {
+    /// Routes of the channel are of use only with a path to their next hop, unless that is the next
+    /// router: with just their own label they would get to a router which does not know it, RFC 4364 5.
+    pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables) {
+        self.labelled.push(Labelled { channel, tables: tables.clone() });
+    }
+    /// At the end of the configuration, warn about channels which would never use the paths of a protocol.
+    pub(super) fn check_labelled(&self) {
+        let of_paths = |p: &&Rc<ProtoConfig>| p.class.id.makes_paths();
+        // Path protocols have another channel, which only follows the IGP.
+        let tables = |p: &Rc<ProtoConfig>| {
+            let has_paths = |t: &Rc<TableConfig>| matches!(t.addr_type, NetType::Ip4 | NetType::Ip6);
+            let importing = p.channels.iter().filter(|c| !matches!(c.in_filter, FilterRef::Reject));
+            let found = importing.filter_map(|c| c.table.clone()).filter(has_paths);
+            found.map(|t| (p.name.clone(), t)).collect::<Vec<_>>()
+        };
+        let paths: Vec<_> = self.cf.protos.iter().filter(of_paths).flat_map(tables).collect();
+        let Some((proto, table)) = paths.first() else { return };
+        for c in &self.labelled {
+            let mut used = c.tables.ip4.iter().chain(&c.tables.ip6);
+            if !used.any(|t| paths.iter().any(|p| Rc::ptr_eq(&p.1, t))) {
+                log_warn!(
+                    "{}: Next hops are not looked for in table {}, which has the paths of {proto}, see option igp table",
+                    c.channel,
+                    table.name
+                );
+            }
+        }
+    }
+}

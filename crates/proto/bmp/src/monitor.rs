@@ -287,7 +287,7 @@ impl Bmp {
     ) -> ChannelId {
         let known = self.received.get(&table).filter(|_| source == Source::Received).copied();
         let ch = known.unwrap_or_else(|| {
-            let ch = self.open_channel(core, table, ra_mode);
+            let ch = self.open_channel(core, source, table, ra_mode);
             if source == Source::Received {
                 self.received.insert(table, ch);
             }
@@ -318,7 +318,7 @@ impl Bmp {
     }
 
     /// `bmp_add_table`
-    fn open_channel(&self, core: &mut Core, table: TableId, ra_mode: RaMode) -> ChannelId {
+    fn open_channel(&self, core: &mut Core, source: Source, table: TableId, ra_mode: RaMode) -> ChannelId {
         let t = &core.tables[table];
         let ch = core.proto_add_channel(
             self.id,
@@ -344,6 +344,8 @@ impl Bmp {
                 spec: None,
             }),
         );
+        // Routes without a next hop belong to what was received, RFC 4271 9.1.2.
+        core.channels[ch].rt.hears_unresolved = source == Source::Received;
         core.channel_pause_feeding(ch, self.is_paused);
         core.channel_open(ch);
         ch

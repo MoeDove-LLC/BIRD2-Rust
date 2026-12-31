@@ -1,10 +1,11 @@
 //! Interfaces, their sockets and timers.
 
 use crate::auth::{self, PacketCounter};
-use crate::config::{BabelConfig, IfaceConfig, IP_UDP_HEADERS, MIN_MTU};
+use crate::config::{BabelConfig, IfaceConfig, IfaceType, IP_UDP_HEADERS, MIN_MTU};
 use crate::neighbor::{BabelNeighbor, NeighborId};
 use crate::packet::{Seqno, HEADER_LENGTH};
-use crate::send::{PendingAck, Queue};
+use crate::send::{Changes, PendingAck, Queue, QUEUE_DELAY};
+use crate::table::{round_up, EntrySet};
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
@@ -20,8 +21,18 @@ pub const IP6_BABEL_ROUTERS: Ip6 = Ip6::build(0xff02_0000, 0, 0, 0x0001_0006);
 /// packet causes thousands of them when the table is large, so later there is one answer for each
 /// hello interval, as in the original.
 const QUICK_TABLES: i64 = 3;
-/// Triggered updates are not sent more often.
+/// Triggered updates are not sent more often, unless a change is urgent: a lost route, another
+/// source of a route or an answer which somebody is waiting for. These have to be sent in 200 ms
+/// (RFC 8966, sections 3.1 and 3.7.2). That is enough for [`KICK`] or this interval, and for a
+/// long queue.
 const TRIGGERED_INTERVAL: Btime = Btime::secs(1);
+const URGENT_INTERVAL: Btime = Btime::millis(100);
+/// Each of them looks at the whole table, so routes which change all the time are not urgent.
+const URGENT_UPDATES: RateLimit = RateLimit::new(2, 20);
+/// Regular messages are sent sooner by a random part of their period, up to a tenth. Otherwise
+/// routers which have started together would send them together (section 3.1). They must not
+/// be late, as the interval is a promise, so they may also wait in the queue for a while.
+const JITTER_PART: i64 = 10;
 /// Hellos sent because of new neighbors: each of them goes to everybody and may contain an IHU
 /// for each neighbor.
 const GREETINGS: RateLimit = RateLimit::new(5, 5);
@@ -54,10 +65,14 @@ pub struct BabelIface {
     pub counter: PacketCounter,
 
     pub queue: Queue,
-    pub send_event: EventId,
+    pub send_timer: TimerId,
     /// Maximum length of a packet without IP and UDP headers and without data for
     /// authentication.
     pub body_limit: usize,
+    /// Entries which were advertised here and whose retraction was not acknowledged by all neighbors.
+    pub told: EntrySet,
+    /// When the interface was started, neighbors may have remembered older routes.
+    pub started: Btime,
     /// Urgent updates which were not acknowledged by all neighbors.
     pub pending: Vec<PendingAck>,
     pub ack_nonce: u16,
@@ -69,11 +84,13 @@ pub struct BabelIface {
     timer: TimerId,
     pub next_hello: Btime,
     pub next_regular: Btime,
-    next_triggered: Btime,
+    last_triggered: Btime,
     /// The whole table is not sent sooner because of a request.
     next_table: Btime,
     /// Time of the oldest change to be sent.
     want_triggered: Option<Btime>,
+    is_urgent: bool,
+    urgent_updates: RateLimit,
     /// A neighbor wants all routes.
     wants_table: bool,
     /// It works without a socket.
@@ -84,9 +101,12 @@ pub struct BabelIface {
 impl BabelIface {
     /// Time when something has to be sent because of a change or a request.
     fn triggered_time(&self) -> Option<Btime> {
-        let table = self.wants_table.then_some(self.next_table);
-        let first = self.want_triggered.map(|_| Btime::ZERO).into_iter().chain(table).min()?;
-        Some(first.max(self.next_triggered))
+        // Other changes are sent within a half of the interval of hellos.
+        let limit = (self.cf.hello_interval / 2).max(URGENT_INTERVAL).min(self.cf.update_interval / 2);
+        let usual = self.last_triggered + TRIGGERED_INTERVAL.min(limit);
+        let change = if self.is_urgent { usual.min(self.last_triggered + URGENT_INTERVAL) } else { usual };
+        let table = self.wants_table.then_some(usual.max(self.next_table));
+        self.want_triggered.map(|_| change).into_iter().chain(table).min()
     }
     fn is_link_up(&self) -> bool {
         !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
@@ -109,6 +129,15 @@ impl BabelIface {
         let is_ip4_used =
             !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
         (if is_ip4_used { self.next_hop4 } else { self.next_hop6 }, self.next_hop6)
+    }
+    /// Are routes not advertised to the link from which they have come (RFC 8966, section 3.7.4)? All
+    /// routers there have to hear each other, which is known about wires and links with two ends.
+    pub fn has_split_horizon(&self) -> bool {
+        self.cf.split_horizon.unwrap_or(match self.cf.ty {
+            IfaceType::Wired => true,
+            IfaceType::Wireless => false,
+            IfaceType::Tunnel => !self.iface.has(IfFlags::MULTIACCESS),
+        })
     }
     pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
         let (for_ip4, for_ip6) = self.next_hops();
@@ -196,7 +225,7 @@ impl Babel {
     fn reconfigure_iface(&mut self, core: &mut Core, id: IfaceId, new: Rc<IfaceConfig>) {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
-        let old_next_hops = i.next_hops();
+        let (old_next_hops, had_split_horizon) = (i.next_hops(), i.has_split_horizon());
         let old = std::mem::replace(&mut i.cf, new.clone());
         i.set_next_hops();
         if !new.has_same_auth(&old) {
@@ -220,8 +249,17 @@ impl Babel {
         if self.ifaces[id].next_hops() != old_next_hops {
             self.trigger_table(core, id);
         }
+        if self.ifaces[id].has_split_horizon() != had_split_horizon {
+            let on_link = self.tables.iter_mut().filter(|(_, en)| en.link == id);
+            on_link.for_each(|(_, en)| (en.updated, en.urgent) = (now, now));
+            self.trigger_iface(core, id, true);
+        }
         for n in self.ifaces[id].neighbors.clone() {
             self.update_cost(core, n);
+            // The time to the next IHU was promised according to the old interval (section 3.4.2).
+            if let Some(n) = self.neighbors.get_mut(n).filter(|_| new.hello_interval > old.hello_interval) {
+                n.ihu_countdown = 0;
+            }
             if self.neighbors.get(n).is_some_and(BabelNeighbor::wants_ihu) {
                 self.ifaces[id].next_hello = now;
             }
@@ -262,8 +300,15 @@ impl Babel {
             hello_seqno: Seqno(random_u32() as u16),
             counter: PacketCounter::new(),
             queue: Queue::default(),
-            send_event: core.event_new(owner, proto_hook(pid, move |p: &mut Babel, c| p.send_queue(c, id))),
+            send_timer: core.timer_new(
+                owner,
+                Btime::ZERO,
+                Btime::ZERO,
+                proto_hook(pid, move |p: &mut Babel, c| p.send_queue(c, id)),
+            ),
             body_limit: 0,
+            told: EntrySet::default(),
+            started: Btime::ZERO,
             pending: vec![],
             ack_nonce: 0,
             timer: core.timer_new(
@@ -276,9 +321,11 @@ impl Babel {
             next_regular: Btime::ZERO,
             greetings: GREETINGS,
             by_addr: HashMap::new(),
-            next_triggered: Btime::ZERO,
+            last_triggered: Btime::ZERO,
             next_table: Btime::ZERO,
             want_triggered: None,
+            is_urgent: false,
+            urgent_updates: URGENT_UPDATES,
             wants_table: false,
             #[cfg(test)]
             is_simulated: false,
@@ -301,7 +348,7 @@ impl Babel {
         }
         core.olock_release(i.lock);
         core.timer_free(i.timer);
-        core.event_free(i.send_event);
+        core.timer_free(i.send_timer);
     }
 
     /// `babel_iface_locked`
@@ -357,9 +404,10 @@ impl Babel {
     fn update_buffers(&mut self, core: &mut Core, id: IfaceId) {
         let name = &core.protos[self.id].name;
         let i = &mut self.ifaces[id];
-        let mtu = (i.iface.mtu.get() as usize).max(MIN_MTU);
+        let mtu = (i.iface.mtu.get() as usize).clamp(MIN_MTU, u16::MAX.into());
         let or_mtu = |v| if v > 0 { v } else { mtu };
-        let mut tx_size = or_mtu(i.cf.tx_length);
+        // Longer packets are not allowed, and all up to the MTU have to be received (RFC 8966, section 4).
+        let mut tx_size = or_mtu(i.cf.tx_length).min(mtu);
         let overhead = auth::overhead(&i.cf);
         let least = IP_UDP_HEADERS + HEADER_LENGTH + MIN_BODY_LENGTH + overhead;
         if tx_size < least {
@@ -371,7 +419,7 @@ impl Babel {
         }
         i.body_limit = tx_size - IP_UDP_HEADERS - overhead;
         if let Some(sk) = i.sock {
-            core.sk_set_rbsize(sk, or_mtu(i.cf.rx_buffer).max(tx_size));
+            core.sk_set_rbsize(sk, i.cf.rx_buffer.max(mtu).max(tx_size));
             core.sk_set_tbsize(sk, tx_size);
         }
     }
@@ -398,6 +446,8 @@ impl Babel {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
+        // There will be a retraction of everything.
+        (i.told, i.started) = (EntrySet::default(), now);
         // Neighbors known before may have forgotten us meanwhile.
         for n in &i.neighbors {
             if let Some(n) = self.neighbors.get_mut(*n) {
@@ -406,8 +456,9 @@ impl Babel {
         }
         i.next_hello = first_time(now, i.cf.hello_interval);
         i.next_regular = first_time(now, i.cf.update_interval);
-        i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
-        (i.want_triggered, i.wants_table, i.next_table) = (None, false, Btime::ZERO);
+        i.last_triggered = now;
+        (i.want_triggered, i.is_urgent) = (None, false);
+        (i.wants_table, i.next_table) = (false, Btime::ZERO);
         core.timer_start(i.timer, KICK);
 
         self.send_hello(core, id, None);
@@ -436,7 +487,7 @@ impl Babel {
         if self.ifaces[id].is_up {
             self.send_hello(core, id, Some(crate::packet::MIN_INTERVAL));
             self.send_wildcard_retraction(core, id);
-            self.send_queue(core, id);
+            self.flush_queue(core, id);
         }
     }
 
@@ -447,23 +498,18 @@ impl Babel {
     fn iface_timer(&mut self, core: &mut Core, id: IfaceId) {
         let Some(i) = self.ifaces.get_mut(id).filter(|i| i.is_up) else { return };
         let now = core.now();
-        // The period does not depend on delays.
-        let next = |last: Btime, period: Btime| {
-            let missed = (now - last).to_us() / period.to_us().max(1);
-            last + period * (missed + 1)
-        };
         if now >= i.next_hello {
-            i.next_hello = next(i.next_hello, i.cf.hello_interval);
+            i.next_hello = next_time(now, i.cf.hello_interval);
             self.send_hello(core, id, None);
         }
         let i = &mut self.ifaces[id];
         if now >= i.next_regular {
             trace!(core, self.id, D_EVENTS, "Sending regular updates on {}", i.iface.name);
-            i.next_regular = next(i.next_regular, i.cf.update_interval);
+            i.next_regular = next_time(now, i.cf.update_interval);
             self.send_wanted(core, id, true);
         } else if i.triggered_time().is_some_and(|t| now >= t) {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates on {}", i.iface.name);
-            i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
+            i.last_triggered = now;
             let is_whole = i.wants_table && now >= i.next_table;
             if is_whole {
                 let interval = i.cf.hello_interval;
@@ -478,11 +524,14 @@ impl Babel {
         let acks = i.pending.iter().map(|p| p.expires);
         let next = acks.chain(triggered).fold(i.next_hello.min(i.next_regular), Btime::min);
         core.timer_set(i.timer, next);
+        // This time was random already.
+        self.hurry(core, id, Btime::ZERO);
     }
     /// Send the whole table or changes.
     fn send_wanted(&mut self, core: &mut Core, id: IfaceId, is_whole: bool) {
         let i = &mut self.ifaces[id];
         let change = i.want_triggered.take();
+        i.is_urgent = false;
         i.wants_table &= !is_whole;
         let since = change.filter(|_| !is_whole).unwrap_or(Btime::ZERO);
         self.send_update(core, id, since, change);
@@ -500,7 +549,9 @@ impl Babel {
     }
     /// `babel_iface_kick_timer`
     fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
-        core.timer_set_min(self.ifaces[id].timer, core.now() + KICK);
+        // Usually, there is something to do on several interfaces, which is done together then.
+        let when = round_up(core.now() + KICK / 2 + random_time(KICK / 2), KICK / 10);
+        core.timer_set_min(self.ifaces[id].timer, when);
     }
     /// Let the timer repeat urgent updates.
     pub(crate) fn watch_pending(&self, core: &mut Core, id: IfaceId) {
@@ -512,12 +563,16 @@ impl Babel {
 
     /// Send entries updated just now, or since the previous call, soon
     /// (`babel_trigger_iface_update`).
-    pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId) {
+    pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId, is_urgent: bool) {
+        self.changes = Changes::default();
         let i = &mut self.ifaces[id];
         if i.is_up {
             // A table which is wanted may have to wait longer.
-            let was_triggered = i.want_triggered.is_some();
+            let mut was_triggered = i.want_triggered.is_some();
             i.want_triggered.get_or_insert(core.now());
+            if is_urgent && !i.is_urgent && !i.urgent_updates.limit(core.now()) {
+                (i.is_urgent, was_triggered) = (true, false);
+            }
             self.schedule_triggered(core, id, was_triggered);
         }
     }
@@ -546,16 +601,25 @@ impl Babel {
         self.kick_iface_timer(core, id);
     }
     /// Neighbors have to know about a change made now (`babel_trigger_update`).
-    pub(crate) fn trigger_update(&mut self, core: &mut Core) {
+    pub(crate) fn trigger_update(&mut self, core: &mut Core, is_urgent: bool) {
         for i in 0..self.iface_order.len() {
-            self.trigger_iface(core, self.iface_order[i]);
+            self.trigger_iface(core, self.iface_order[i], is_urgent);
         }
     }
 }
 
+/// Time of the next regular message after one which is sent now.
+pub fn next_time(now: Btime, period: Btime) -> Btime {
+    let part = period / JITTER_PART;
+    now + period - QUEUE_DELAY.min(part) - random_time(part)
+}
 /// The first time is random to avoid synchronization of routers.
 fn first_time(now: Btime, period: Btime) -> Btime {
-    now + Btime::micros(random_upto(period.to_us().max(1) as u64 - 1) as i64)
+    now + random_time(period)
+}
+/// Random time shorter than the given one.
+pub fn random_time(max: Btime) -> Btime {
+    Btime::micros(random_upto(max.to_us().max(1) as u64 - 1) as i64)
 }
 
 #[cfg(test)]
