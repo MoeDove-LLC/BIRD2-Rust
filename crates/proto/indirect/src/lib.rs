@@ -158,6 +158,13 @@ impl Indirect {
         if !kernel.loopback {
             return problem("Kernel drops packets with labels from lo");
         }
+        let table = &core.tables[core.channels[self.mpls].table];
+        let is_of_kernel =
+            |c: &ChannelId| core.protos[core.channels[*c].proto].class.id == ProtoClassId::Kernel;
+        if !table.channels.iter().any(is_of_kernel) {
+            // Packets would get lost in the kernel, which has label routes of another table only.
+            return problem(&format!("No protocol kernel has the table {} for labels", table.name));
+        }
         // What works is not tried again.
         let error = self.obstacle.as_ref().and_then(|_| core.krt_try_objects().err())?;
         let help = if error.errno == libc::EOPNOTSUPP { ", run: modprobe mpls_iptunnel" } else { "" };
@@ -289,8 +296,8 @@ impl Proto for Indirect {
         }
     }
     fn label_describe(&self, core: &Core, label: u32) -> Option<String> {
-        let (addr, tables) = core.egress_of_label(label)?;
-        Some(format!("{addr} in {}", core.rt_table_names(tables.iter().copied())))
+        let (addr, via) = core.egress_of_label(label)?;
+        Some(format!("{addr} in {}", core.rt_table_names(via.tables.into_iter())))
     }
     fn path_describe(&self, core: &Core, a: IpAddr) -> Option<String> {
         let routers = core.egress_routers().into_iter().filter(|r| r.addr == a);

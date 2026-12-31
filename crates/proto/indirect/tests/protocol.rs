@@ -1,11 +1,31 @@
 //! Life of protocol `indirect` and of its labels.
 
+use bird_core::hostcache::Via;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_testkit::path::PATHS;
-use bird_testkit::Lab;
+use bird_testkit::{Lab, DUMMY};
 
+/// Has just a channel. Tests say what the kernel can do.
+static KERNEL: ProtoClass = ProtoClass {
+    name: "Kernel",
+    template: "kernel",
+    id: ProtoClassId::Kernel,
+    start_keywords: &["kernel"],
+    init: |core, id, cf| {
+        cf.channels.iter().for_each(|c| _ = core.proto_add_channel(id, c));
+        Box::new(Kernel { id })
+    },
+    ..DUMMY
+};
+struct Kernel {
+    id: ProtoId,
+}
+impl Proto for Kernel {
+    proto_common!();
+}
 const CLASSES: &[&ProtoClass] = &[
+    &KERNEL,
     &bird_proto_indirect::INDIRECT,
     &bird_proto_l3vpn::L3VPN,
     &bird_proto_pipe::PIPE,
@@ -89,6 +109,28 @@ fn labels_of_routers() {
     assert_eq!(l.routes("mtab"), ["100 unicast 10.0.1.2%eth1 [i]", "102 unicast 10.0.1.3%eth1 [i]"]);
 }
 
+/// Two neighbors on a link may announce the same address with link-local ones of their own (RFC 2545 3). They are
+/// different next hops.
+#[test]
+fn link_local_addresses() {
+    let mut l = lab();
+    let flags = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTIACCESS;
+    l.iface_flags("eth1", 2, flags, &["2001:db8:1::1/64"]);
+    l.configure(&(config(10, "", "") + "protocol static { ipv6; route 2001:db8:1::/64 via \"eth1\"; }"));
+    let table = |l: &Lab, name: &str| l.core.tables.iter().find(|(_, t)| t.name == name).unwrap().0;
+    let via = Via { tables: [table(&l, "master6")].into_iter().collect(), indirect: true };
+    let ip = |s: &str| IpAddr::parse(s).unwrap();
+    let dep = table(&l, "svc");
+    let entries: Vec<_> = ["fe80::1", "fe80::2", "fe80::1"]
+        .map(|link| {
+            l.run(|core| core.rt_get_hostentry_via(&via, ip("2001:db8:1::9"), ip(link), dep)).unwrap()
+        })
+        .into();
+    l.settle();
+    assert!(Rc::ptr_eq(&entries[0], &entries[2]));
+    assert_eq!(l.routes("mtab"), ["100 unicast fe80::1%eth1 [i]", "101 unicast fe80::2%eth1 [i]"]);
+}
+
 /// The option of static routes changes without a restart.
 #[test]
 fn option_of_static_routes() {
@@ -162,9 +204,12 @@ fn obstacles_in_the_kernel() {
     use bird_core::mpls::MplsKernel;
     let mut l = lab();
     let services = "route 10.1.0.0/16 recursive 192.0.2.1; route 10.2.0.0/16 recursive 192.0.2.2;";
-    let text = config(10, "", services);
-    l.configure(&text.replace("protocol indirect i {", "protocol indirect i { disabled;"));
-    let kernel = l.proto("core").id;
+    let text = |table: &str| {
+        let kernel = format!("mpls table mtab2; protocol kernel k {{ mpls {{ table {table}; }}; }}");
+        config(10, "", services).replace("protocol indirect i {", "protocol indirect i { disabled;") + &kernel
+    };
+    l.configure(&text("mtab2"));
+    let kernel = l.proto("k").id;
     let ready =
         MplsKernel { present: true, limit: 101, loopback: true, is_ready: true, ..MplsKernel::default() };
     l.run(|core| core.mpls_serve(kernel, MplsKernel::default(), Rc::new(|_, _| {})));
@@ -191,6 +236,11 @@ fn obstacles_in_the_kernel() {
     assert_eq!(state(&mut l, MplsKernel { is_ready: false, ..ready }), is("Waiting for protocol kernel", ""));
     let dropped = "Kernel drops packets with labels from lo";
     assert_eq!(state(&mut l, MplsKernel { loopback: false, ..ready }), is(dropped, dropped));
+    // Its label routes come from another table.
+    let foreign = "No protocol kernel has the table mtab for labels";
+    assert_eq!(state(&mut l, ready), is(foreign, foreign));
+    l.configure(&text("mtab"));
+    l.command("enable i");
     // This test has no connection to a kernel.
     let refused = "Kernel refuses next hop objects with labels (Transport endpoint is not connected)";
     assert_eq!(state(&mut l, ready), is(refused, refused));
@@ -290,6 +340,18 @@ fn refused_label_routes() {
     // Another filter is tried at once.
     l.configure(&config(10, "", SERVICES));
     assert_eq!(l.routes("svc")[2], "10.3.0.0/16 unicast %lo mpls 102 [st]");
+    // One which refuses a label in use must not leave packets without a way.
+    l.configure(&config(10, "import where net.label != 100;", SERVICES));
+    let routes = l.routes("svc");
+    assert_eq!(
+        routes[1..3],
+        ["10.2.0.0/16 unicast 10.0.1.2%eth1 mpls 7 [st]", "10.3.0.0/16 unicast %lo mpls 102 [st]"]
+    );
+    let lost = "i: Route of label 100 for 192.0.2.1 is not in the kernel, its routes have usual next hops";
+    assert_eq!(warnings(&mut l), [lost]);
+    l.configure(&config(10, "", SERVICES));
+    later(&mut l);
+    assert_eq!(l.routes("svc")[1], "10.2.0.0/16 unicast %lo mpls 100/7 [st]");
 }
 
 /// Two instances follow each other. All label routes of the first one stay until nobody uses them.

@@ -22,7 +22,7 @@
 
 use crate::attrs::{Nexthop, Nexthops, Rta, Rtd, Rts};
 use crate::channel::ChannelId;
-use crate::hostcache::{rta_apply_hostentry, HostCache, HostEntry};
+use crate::hostcache::{rta_apply_hostentry, HostCache, HostEntry, Via};
 use crate::iface::{IfFlags, Iface};
 use crate::mpls::RangeId;
 use crate::proto::{ProtoClassId, ProtoId};
@@ -192,7 +192,7 @@ impl Core {
             self.egress_settle();
         }
     }
-    /// Announce all label routes again.
+    /// Announce all label routes again. Another filter of the channel may refuse some of them.
     pub fn egress_announce(&mut self, pid: ProtoId) {
         if let Some(s) = self.egress.server_of(pid) {
             s.is_short = false;
@@ -200,7 +200,7 @@ impl Core {
         for (label, host) in self.egress_labelled() {
             self.egress_import(label, Some(&host));
         }
-        self.egress_update();
+        self.egress_look(pid, false);
     }
     /// To be called every few seconds: forget routers without routes, look whether label routes are in the
     /// kernel, and try to get labels again.
@@ -209,14 +209,26 @@ impl Core {
         self.egress_settle();
         let Some(s) = self.egress.server_of(pid).filter(|s| s.state == State::Open) else { return };
         s.is_short = false;
-        let (table, name) = (s.table, self.protos[pid].name.clone());
+        self.egress_look(pid, true);
+    }
+    /// Look which label routes are missing, and whether packets fit into links. Without `in_kernel`, just those
+    /// routes count which are not even in the table, as the kernel cannot have the others yet.
+    fn egress_look(&mut self, pid: ProtoId, in_kernel: bool) {
+        let Some(table) = self.egress.server_of(pid).map(|s| s.table) else { return };
+        let name = self.protos[pid].name.clone();
         let (mut lost, mut found) = (vec![], vec![]);
         for (label, host) in self.egress_labelled() {
             self.egress_check_mtu(&name, &host);
-            let Some(is_missing) = self.egress_is_missing(table, label) else { continue };
+            let missed = match self.egress_route(table, label) {
+                // Nobody waits for the end of a refusal by a filter.
+                None => MAX_MISSED,
+                // A route without a way has nothing to do in the kernel.
+                Some(r) if !in_kernel || !r.attrs.is_reachable() => continue,
+                Some(r) => u8::from(self.egress_is_missing(table, r)),
+            };
             let Some(e) = self.egress.routers.get_mut(&Router::of(&host)) else { continue };
             let was_usable = e.is_usable();
-            e.missed = if is_missing { e.missed.saturating_add(1) } else { 0 };
+            e.missed = if missed > 0 { e.missed.saturating_add(missed) } else { 0 };
             match (was_usable, e.is_usable()) {
                 (true, false) => lost.push((label, host.addr)),
                 (false, true) => found.push((label, host.addr)),
@@ -247,10 +259,10 @@ impl Core {
         }
     }
 
-    /// The address to which the label belongs, and the tables where it is looked for
-    pub fn egress_of_label(&self, label: u32) -> Option<(IpAddr, &[TableId])> {
-        let (router, _) = self.egress.routers.iter().find(|(_, e)| e.label == label)?;
-        Some((router.addr, &router.tables))
+    /// The address to which the label belongs, and where it is looked for
+    pub fn egress_of_label(&self, label: u32) -> Option<(IpAddr, Via)> {
+        let r = self.egress_route(self.egress.server.as_ref()?.table, label)?;
+        r.attrs.hostentry.as_ref().map(|he| (he.addr, he.via()))
     }
     /// All egress routers, also those without a label, by their addresses
     pub fn egress_routers(&self) -> Vec<EgressView> {
@@ -419,18 +431,13 @@ impl Core {
         let net = self.tables.get(table)?.fib.find(&NetAddr::Mpls { label })?;
         net.best().filter(|r| r.sender(self) == ch)
     }
-    /// Is a protocol `kernel` there which does not have the label route? `None` for a route without a way,
-    /// which has nothing to do there.
-    fn egress_is_missing(&self, table: TableId, label: u32) -> Option<bool> {
-        let Some(r) = self.egress_route(table, label) else { return Some(true) };
-        if !r.attrs.is_reachable() {
-            return None;
-        }
+    /// Is a protocol `kernel` there which does not have the label route?
+    fn egress_is_missing(&self, table: TableId, r: &Rte) -> bool {
         let channels = self.tables[table].channels.iter().filter_map(|c| self.channels.get(*c));
         let mut kernels =
             channels.filter(|c| self.protos[c.proto].class.id == ProtoClassId::Kernel).peekable();
         let has_kernel = kernels.peek().is_some();
-        Some(has_kernel && (!kernels.any(|c| c.export_map.test(r.id)) || has_sync_error(self, table, r)))
+        has_kernel && (!kernels.any(|c| c.export_map.test(r.id)) || has_sync_error(self, table, r))
     }
     /// Labels with an entry of their routers
     fn egress_labelled(&self) -> Vec<(u32, Rc<HostEntry>)> {
