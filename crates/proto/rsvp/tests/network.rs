@@ -192,7 +192,7 @@ fn chain() {
     );
     let text = c.cli(0, "show rsvp tunnels \"one\"");
     assert!(
-        text.contains("one to 192.0.2.4: up for 0:00:0") && text.contains("path 1: as the IGP says"),
+        text.contains("\"one\" to 192.0.2.4: up for 0:00:0") && text.contains("path 1: as the IGP says"),
         "{text}"
     );
     let way = format!("way: 10.0.0.2 (label {first}), 10.0.1.3 (label {second}), 10.0.2.4 (implicit null)");
@@ -287,7 +287,7 @@ fn given_hops() {
     r.net.cut(bc, true);
     r.wait_for(&[0, 3, 2]);
     let log = r.log(0);
-    assert!(has(&log, "Tunnel t is down: ") && has(&log, "Tunnel t is up, path 2"), "{log:?}");
+    assert!(has(&log, "Tunnel \"t\" is down: ") && has(&log, "Tunnel \"t\" is up, path 2"), "{log:?}");
     let text = r.net.cli(0, "show rsvp tunnels \"t\"");
     assert!(text.contains(
         "path 1: 10.0.0.2, 10.0.1.3\n \tpath 2: 192.0.2.4, loose 192.0.2.3\n \tpath 3: as the IGP says"
@@ -311,7 +311,8 @@ fn given_hops() {
     let log = r.log(0);
     let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
     assert_eq!(count("cannot use path 1: No answer"), 1, "{log:?}");
-    assert_eq!(count("cannot use path 3: No route to the destination (from 192.0.2.1)"), 1, "{log:?}");
+    let why = "cannot use path 3: No route to the destination (from 192.0.2.1: no route in master4)";
+    assert_eq!(count(why), 1, "{log:?}");
     r.net.repair();
     r.wait_for(&[0, 1, 2]);
 }
@@ -477,11 +478,15 @@ fn reconfiguration() {
     c.net.run_until("the other end", secs(60), |net| has_path(net, 0, 1) && !has_path(net, 0, 2));
     let label = |c: &Chain| c.routes(0, "lsp4")[0].clone();
     assert!(!label(&c).contains("mpls"), "{}", label(&c));
+    let uses_lo = |c: &Chain| c.net.lab(1).core.mpls_used_ifaces().any(|(i, _)| *i.name == *"lo");
+    assert!(!uses_lo(&c));
     c.net.configure(1, &rsvp("explicit null;"));
     c.net.run_until("explicit null", secs(60), |net| {
         net.lab(0).routes("lsp4").first().is_some_and(|r| r.contains("mpls 0 "))
     });
     assert_eq!(c.net.walk_path(0, "lsp4", c.net.addr(1)), Ok(2));
+    // Linux drops what is below this label unless `lo` accepts labels. Protocol `kernel` cares for that.
+    assert!(uses_lo(&c));
 }
 
 /// Tunnels of a template, and more blocks for one of them: each changes the options which it has.
@@ -561,7 +566,13 @@ fn kernel_without_labels() {
     let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
     let text = |limit: u32| format!("{} {}", rsvp(""), forwarder(limit));
     c.wait_for_path(2);
-    assert!(has(&c.log(1), "no protocol kernel has the channel 'mpls'"));
+    let log = c.log(1);
+    assert!(has(&log, "no protocol kernel has the channel 'mpls'"), "{log:?}");
+    // Linux would drop Path of others.
+    assert!(has(
+        &log,
+        "No protocol kernel exports table master4, so LSPs of others cannot get through this router"
+    ));
     for _ in 0..2 {
         c.net.configure(1, &text(0));
         c.net.run(secs(10));
@@ -578,7 +589,7 @@ fn kernel_without_labels() {
     }
     let log = c.log(1);
     assert!(
-        has(&log, "Kernel does not accept labels any more") && !has(&log, "no protocol kernel"),
+        has(&log, "Kernel does not accept labels any more") && !has(&log, "has the channel 'mpls'"),
         "{log:?}"
     );
 }
@@ -694,7 +705,7 @@ fn end_and_beginning() {
     assert!(c.routes(1, "mtab").is_empty() && !c.cli(1, "show mpls labels").contains(" r "));
     c.net.run(Btime::millis(50));
     assert!(!has_path(&c.net, 0, 2) && lsps(&mut c.net, 2).is_empty());
-    assert!(has(&c.log(0), "Tunnel one is down: "));
+    assert!(has(&c.log(0), "Tunnel \"one\" is down: "));
     c.net.lab_mut(1).command("enable r");
     c.wait_for_path(2);
     assert_ne!(c.routes(1, "mtab"), first);
@@ -891,7 +902,7 @@ fn followed_routes() {
         );
         c.net.run(secs(30));
         let text = c.cli(0, "show rsvp tunnels");
-        !text.contains("No route to the destination (from 192.0.2.1)")
+        !text.contains("No route to the destination (from 192.0.2.1")
     };
     // Path gets to the neighbor, which has no route and is silent.
     assert!(asks(&mut c, "", "", "198.51.100.1"));
@@ -908,6 +919,76 @@ fn followed_routes() {
     assert_eq!(c.routes(0, "lsp4"), ["10.0.0.2/32 unicast 10.0.0.2%l0 [r]"]);
 }
 
+/// When this router has no way itself, commands and the log say what the user has to change.
+#[test]
+fn why_there_is_no_way() {
+    let statics = "protocol static s { ipv4; route 198.51.100.7/32 via 10.0.0.2 mpls 77; route 198.51.100.8/32 blackhole; }";
+    let mut c = Chain::new(3, "");
+    let usual = rsvp("tunnel \"t\" { to 192.0.2.3; };");
+    let why = |c: &mut Chain, from: &str, to: &str| {
+        assert!(usual.contains(from), "{from}");
+        c.net.configure(0, COMMON);
+        c.log(0);
+        c.net.configure(0, &(statics.to_string() + &usual.replace(from, to)));
+        c.net.run(secs(20));
+        let text = c.cli(0, "show rsvp tunnels");
+        let (_, why) = text.split_once("(from 192.0.2.1: ").unwrap_or_else(|| panic!("{text}"));
+        let why = why.split_once(')').unwrap().0.to_string();
+        let log = c.log(0);
+        assert!(
+            has(&log, &format!("cannot use path 1: No route to the destination (from 192.0.2.1: {why})")),
+            "{log:?}"
+        );
+        assert!(c.cli(0, "show rsvp tunnels \"t\"").contains(&why));
+        why
+    };
+    let (channel, tunnel) = ("{ table lsp4; }", "to 192.0.2.3;");
+    assert_eq!(why(&mut c, tunnel, "to 198.51.100.1;"), "no route in master4");
+    assert_eq!(why(&mut c, tunnel, "to 198.51.100.8;"), "packets are dropped by the route in master4");
+    assert_eq!(
+        why(&mut c, tunnel, "to 198.51.100.7;"),
+        "only routes of BGP or with labels of others are in master4"
+    );
+    assert_eq!(why(&mut c, tunnel, "to 192.0.2.1;"), "192.0.2.1 is an address of this router");
+    let filter = "{ table lsp4; export none; }";
+    assert_eq!(why(&mut c, channel, filter), "the export filter refuses its routes in master4");
+    assert_eq!(why(&mut c, "protocol rsvp r {", "protocol rsvp r { igp s;"), "no route of s in master4");
+    assert_eq!(why(&mut c, channel, "{ table lsp4; igp table lsp4; }"), "no route in lsp4");
+    let way = "the way leads over l0, which is not an interface of r";
+    assert_eq!(why(&mut c, "interface \"l*\" { refresh 5;", "interface \"eth*\" { refresh 5;"), way);
+    // A router which refuses LSPs of others for such a reason can be asked, too.
+    c.net.configure(0, &usual);
+    c.net.configure(1, &rsvp("").replace("interface \"l*\" { refresh 5;", "interface \"l0\" { refresh 5;"));
+    c.net.run(secs(20));
+    let text = c.cli(0, "show rsvp tunnels");
+    assert!(text.contains("No route to the destination (from 10.0.0.2),"), "{text}");
+    let core = &c.net.lab(1).core;
+    let p = core.protos[core.find_proto("r").unwrap()].inst.as_ref().unwrap();
+    let describe = |to: &str| p.path_describe(core, IpAddr::parse(to).unwrap()).unwrap();
+    assert_eq!(describe("192.0.2.2"), "192.0.2.2 is an address of this router");
+    let text = describe("192.0.2.3");
+    let why = "the way leads over l1, which is not an interface of r";
+    assert_eq!(text, format!("no tunnel to 192.0.2.3, and LSPs of others cannot go there: {why}"));
+}
+
+/// Nobody has heard anything from a router without RSVP, which looks like a firewall or lost packets.
+#[test]
+fn silent_neighbor() {
+    let mut c = Chain::new(3, "tunnel \"t\" { to 192.0.2.3; };");
+    c.net.configure(1, COMMON);
+    c.net.run(secs(20));
+    let text = c.cli(0, "show rsvp neighbors");
+    assert!(text.contains("10.0.0.2        l0              Silent        1  no"), "{text}");
+    let text = c.cli(0, "show rsvp tunnels");
+    assert!(
+        text.contains(" Down     0:00:20  ") && text.contains("path 1 is being set up, last failure: "),
+        "{text}"
+    );
+    c.net.configure(1, &rsvp(""));
+    c.wait_for_path(2);
+    assert!(c.cli(0, "show rsvp neighbors").contains("Up            1  yes"));
+}
+
 /// Filters of both channels change while LSPs are up. Routes go and come back without another LSP.
 #[test]
 fn routes_come_again() {
@@ -921,6 +1002,9 @@ fn routes_come_again() {
         c.net.configure(1, &rsvp("").replace("{ table mtab;", &format!("{{ table mtab; {filter}")));
         c.net.run(Btime::millis(100));
         assert_eq!((c.routes(0, "lsp4"), c.routes(1, "mtab")), (path[..count].into(), entry[..count].into()));
+        let text = c.cli(0, "show rsvp tunnels");
+        let why = ", but the import filter keeps its path out of table lsp4";
+        assert_eq!((text.contains(" Up "), text.contains(why)), (true, count == 0), "{text}");
     }
     // The end of the tunnel gives its label back, too.
     assert!(c.cli(0, "show mpls labels").contains("tunnels to 192.0.2.3"));
@@ -942,10 +1026,11 @@ fn reasons() {
         let p = core.protos[core.find_proto("r").unwrap()].inst.as_ref().unwrap();
         p.path_describe(core, IpAddr::parse(to).unwrap()).unwrap()
     };
-    assert_eq!(describe(&c, "192.0.2.3"), "tunnel one is up: via 10.0.0.2 on l0");
+    assert_eq!(describe(&c, "192.0.2.3"), "tunnel \"one\" is up: via 10.0.0.2 on l0");
     assert_eq!(describe(&c, "192.0.2.2"), "no tunnel to 192.0.2.2");
     let text = describe(&c, "198.51.100.1");
-    let why = "tunnel two is down: No route to the destination (from 192.0.2.1), next attempt in ";
+    let why = "tunnel \"two\" is down: No route to the destination (from 192.0.2.1: no route in master4), \
+               next attempt in ";
     assert!(text.starts_with(why), "{text}");
     c.net.configure(0, &rsvp("router address 192.0.2.99;"));
     assert_eq!(describe(&c, "192.0.2.3"), "Waiting for address 192.0.2.99");

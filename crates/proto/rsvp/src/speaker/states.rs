@@ -60,6 +60,7 @@ impl Speaker {
         if !neighbor.has_states() {
             // We send nothing to one which was silent, so it has begun, and lives.
             is_back = std::mem::take(&mut neighbor.is_silent);
+            neighbor.is_heard = false;
             neighbor.hello.begin();
             if ifaces.get(&neighbor.address.iface).is_some_and(|i| i.hello.is_some()) {
                 neighbor.hello.track(now, true);

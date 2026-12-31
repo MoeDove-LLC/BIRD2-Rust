@@ -91,7 +91,7 @@ impl Rsvp {
         self.open_sockets(core, new.iter().copied());
         for (command, why) in wrong_settings(new.iter().filter_map(|i| self.links.get(i))) {
             log_warn!(
-                "{}: {why}, so LSPs of others cannot go through this router, run: {command}",
+                "{}: {why}, so LSPs of others may not get through this router, run: {command}",
                 self.name(core)
             );
         }

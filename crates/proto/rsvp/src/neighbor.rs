@@ -61,6 +61,9 @@ pub struct Neighbor {
     pub address: NextHop,
     queue: BTreeSet<(Btime, Side)>,
     pub hello: Hello,
+    /// It has sent something since the first common state. Path is not from the address of a neighbor, and does not
+    /// count here.
+    pub is_heard: bool,
     /// It does not answer Hellos any more.
     pub is_silent: bool,
     /// The outside says that it cannot be used, until it says something else. A Hello changes nothing then: it
@@ -96,6 +99,10 @@ impl Neighbor {
     }
     pub fn number_of_states(&self) -> usize {
         self.queue.len()
+    }
+    /// Does it speak RSVP at all? There is a sign of it.
+    pub fn speaks(&self) -> bool {
+        self.is_heard || self.queue.iter().any(|(_, s)| !s.is_output)
     }
     pub fn enter(&mut self, s: Side, t: &mut Timing) {
         t.queued = t.due();
@@ -160,6 +167,7 @@ impl Neighbors {
             address: a,
             queue: BTreeSet::new(),
             hello: Hello::new(instance),
+            is_heard: false,
             is_silent: false,
             is_unusable: false,
             idle_until: Btime::ZERO,

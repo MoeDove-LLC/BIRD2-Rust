@@ -58,9 +58,11 @@ pub(super) struct Tunnel {
     is_outdated: bool,
     /// Recorded routes were too large.
     is_too_long: bool,
-    last_failure: Option<(Btime, Cause)>,
+    last_failure: Option<Failure>,
     /// The first router of the last LSP which has failed. With several equal ways, the next one is tried then.
     failed_hop: Option<NextHop>,
+    /// Without an active LSP: since when.
+    down_since: Btime,
     /// Place in the queue of all tunnels.
     queued: Btime,
 }
@@ -93,8 +95,11 @@ impl Tunnel {
     pub(super) fn attempt_at(&self) -> Option<Btime> {
         Some(self.attempt_at).filter(|t| *t < Btime::INFINITY)
     }
-    pub(super) fn last_failure(&self) -> Option<(Btime, Cause)> {
+    pub(super) fn last_failure(&self) -> Option<Failure> {
         self.last_failure
+    }
+    pub(super) fn down_since(&self) -> Btime {
+        self.down_since
     }
 }
 
@@ -134,6 +139,7 @@ impl Speaker {
                     is_too_long: false,
                     last_failure: None,
                     failed_hop: None,
+                    down_since: now,
                     queued: Btime::INFINITY,
                 };
                 self.by_endpoint.insert((tunnel.options.endpoint, id));
@@ -334,7 +340,7 @@ impl Speaker {
     /// Go to the next path of the list. After the last one, wait longer than the last time.
     fn path_failed(&mut self, now: Btime, id: u16, path: usize, cause: Cause) {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
-        t.last_failure = Some((now, cause));
+        t.last_failure = Some(Failure { at: now, path, cause });
         t.path = path + 1;
         t.attempt_at = now;
         let retry = (t.path >= t.candidates()).then(|| self.wait_longer(now, id)).flatten();
@@ -429,8 +435,8 @@ impl Speaker {
         }
         t.old.retain(|(x, _)| *x != lsp);
         if let Some((ended, since)) = t.active.take_if(|(x, _)| x.id == lsp) {
-            t.last_failure = Some((now, cause));
-            t.failed_hop = Some(ended.hop);
+            t.last_failure = Some(Failure { at: now, path: ended.path, cause });
+            (t.down_since, t.failed_hop) = (now, Some(ended.hop));
             self.changed_paths.insert(endpoint);
             if t.next.as_ref().is_some_and(|x| x.is_complete) {
                 self.switch(now, id);
@@ -499,6 +505,16 @@ impl Speaker {
             t.attempt_at = t.attempt_at.min(at);
             self.queue_tunnel(id);
         }
+    }
+    /// The first step of a path which does not contain this router. Its way there decides about the next router.
+    pub fn first_step(&self, options: &TunnelOptions, path: usize) -> Prefix {
+        let steps = options.paths.get(path).into_iter().flatten();
+        let mut nets = steps.filter_map(|s| match s {
+            Step::Node { to, .. } => Some(*to),
+            // The parser makes no others.
+            _ => None,
+        });
+        nets.find(|p| !self.is_in(p)).unwrap_or(Prefix::host(options.endpoint))
     }
 
     // The path to an egress router

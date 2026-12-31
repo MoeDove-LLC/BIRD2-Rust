@@ -3,7 +3,7 @@
 
 use crate::config::{self, RsvpConfig};
 use crate::follow::NextHop;
-use crate::options::{Action, Options, Report, TunnelOptions};
+use crate::options::{Action, Cause, Options, Report, TunnelOptions};
 use crate::routes::{LabelUse, Path, Routes};
 use crate::show::{self, hop_text};
 use crate::sockets::Link;
@@ -67,7 +67,7 @@ pub(crate) struct Rsvp {
     /// Runs [`Rsvp::run`].
     event: EventId,
 
-    own: OwnAddresses,
+    pub own: OwnAddresses,
     /// Something may be new about interfaces and their addresses.
     ifaces_changed: bool,
     /// Interfaces with RSVP by their indices
@@ -281,6 +281,14 @@ impl Rsvp {
                 self.name(core)
             );
         }
+        if let Some(why) = self.lacks_kernel_routes(core) {
+            log_warn!("{}: {why}, so LSPs of others cannot get through this router", self.name(core));
+        }
+        if self.conf().explicit_null {
+            // The kernel takes the label away and looks at the next one as if the packet had come from there.
+            let lo = core.ifaces.list.iter().find(|i| i.has(IfFlags::LOOPBACK)).cloned();
+            lo.into_iter().for_each(|lo| core.mpls_use_iface(self.id, &lo, true));
+        }
         self.tables.begin(core);
         self.speaker = Speaker::new(self.options(core, &self.cf), random_u64());
         self.update_addresses(core);
@@ -288,6 +296,17 @@ impl Rsvp {
         self.update_tunnels(core);
         self.wake(core);
         true
+    }
+    /// Path of others is addressed to the last router. Linux gives it to us only when it has a route for it.
+    pub(crate) fn lacks_kernel_routes(&self, core: &Core) -> Option<String> {
+        let table = core.channels[self.channels.igp].table;
+        let has_routes = |ch: &ChannelId| {
+            let c = &core.channels[*ch];
+            c.table == table && !matches!(c.out_filter, FilterRef::Reject)
+        };
+        let mut kernels = core.protos.iter().map(|(_, p)| p).filter(|p| p.class.id == ProtoClassId::Kernel);
+        let is_there = kernels.any(|p| p.channels.iter().any(has_routes));
+        (!is_there).then(|| format!("No protocol kernel exports table {}", core.tables[table].name))
     }
     /// Another module, or another limit of labels
     fn kernel_changed(&mut self, core: &mut Core) {
@@ -390,6 +409,10 @@ impl Rsvp {
         }
     }
     fn report_tunnel(&mut self, core: &Core, number: u16, r: &Report) {
+        let why = match r {
+            Report::Failed { path, cause, .. } => self.why_failed(core, number, *path, cause),
+            _ => String::new(),
+        };
         let Some(t) = self.tunnels.get_mut(&number) else { return };
         let (level, text) = match r {
             Report::Up { path, .. } => {
@@ -397,8 +420,8 @@ impl Rsvp {
                 (Level::Info, format!("is up, path {}", path + 1))
             }
             Report::Down { cause, .. } => (Level::Warn, format!("is down: {cause}")),
-            Report::Failed { path, cause, .. } => {
-                let text = format!("cannot use path {}: {cause}", path + 1);
+            Report::Failed { path, .. } => {
+                let text = format!("cannot use path {}: {why}", path + 1);
                 // The same attempts go on for ever. The first ones are enough for the log, commands show the rest.
                 if t.logged.contains(&text) {
                     return;
@@ -412,7 +435,22 @@ impl Rsvp {
             _ => return,
         };
         let name = &core.protos[self.id].name;
-        log_rl_msg(&mut self.log_tunnels, level, format_args!("{name}: Tunnel {} {text}", t.name));
+        log_rl_msg(&mut self.log_tunnels, level, format_args!("{name}: Tunnel \"{}\" {text}", t.name));
+    }
+    /// Why a path of a tunnel cannot be used. When this router has no way, the user can do something about it, so the
+    /// reason is there as well.
+    pub(crate) fn why_failed(&self, core: &Core, tunnel: u16, path: usize, cause: &Cause) -> String {
+        let options = self.tunnels.get(&tunnel).and_then(|t| self.conf().tunnels.get(&t.name));
+        let why = match (cause, options) {
+            (Cause::Error(e), Some(o)) if e.node == self.router && e.error.is_no_way() => {
+                let to = self.speaker.first_step(o, path);
+                let is_ours = self.own.all.contains(&to.address);
+                let why = || format!("{} is an address of this router", to.address);
+                if is_ours { Some(why()) } else { self.why_no_way(core, to) }.map(|why| (e, why))
+            }
+            _ => None,
+        };
+        why.map_or_else(|| cause.to_string(), |(e, why)| format!("{} (from {}: {why})", e.error, e.node))
     }
 
     // BFD

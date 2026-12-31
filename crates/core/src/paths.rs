@@ -149,6 +149,30 @@ impl Core {
         let table = &self.tables[self.channels.get(ch)?.table];
         table.longest_match(to, |n| Some((&n.addr, self.rt_best_exported(ch, &n.addr)?)))
     }
+    /// Why there is none with a next hop, in words for users. When only routes of one protocol are followed, it is given by `igp`.
+    pub fn rt_why_no_way(&self, ch: ChannelId, to: &NetAddr, igp: Option<&str>) -> String {
+        let c = &self.channels[ch];
+        let table = &self.tables[c.table];
+        let is_from = |r: &Rte, name: &str| self.protos.get(r.src.proto).is_some_and(|p| *p.name == *name);
+        let (mut is_there, mut is_of_igp, mut is_plain) = (false, false, false);
+        table.longest_match(to, |n| {
+            for r in n.valid().filter(|r| r.sender_proto(self) != c.proto) {
+                let of_igp = igp.is_none_or(|name| is_from(r, name));
+                is_there = true;
+                is_of_igp |= of_igp;
+                is_plain |= of_igp && path_preexport(r) != PreExport::Reject;
+            }
+            None::<()>
+        });
+        let why = match igp {
+            _ if !is_there => "no route in".into(),
+            Some(name) if !is_of_igp => format!("no route of {name} in"),
+            _ if !is_plain => "only routes of BGP or with labels of others are in".into(),
+            _ if self.rt_way_exported(ch, to).is_some() => "packets are dropped by the route in".into(),
+            _ => String::from("the export filter refuses its routes in"),
+        };
+        format!("{why} {}", table.name)
+    }
 }
 
 /// Paths of several instances of a class are compared by the metric of the IGP.

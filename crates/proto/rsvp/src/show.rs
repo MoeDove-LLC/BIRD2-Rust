@@ -137,7 +137,11 @@ impl Rsvp {
             let request = self.neighbors.get(&n.address).copied().flatten();
             let request = request.and_then(|b| core.bfd.requests.get(b));
             let bfd = request.map_or(String::new(), |b| format!("{:?}", b.status.state));
-            let state = if n.is_down { "Down" } else { "Up" };
+            let state = match n {
+                _ if n.is_down => "Down",
+                _ if n.is_unknown => "Silent",
+                _ => "Up",
+            };
             row([&address.to_string(), name, state, &n.states.to_string(), hellos, &bfd]);
         }
     }
@@ -173,6 +177,9 @@ impl Rsvp {
         }
         for (command, why) in wrong_settings(self.links.values()) {
             cli_msg!(cli, -CODE_IFACE, "{why}, run: {command}");
+        }
+        if let Some(why) = self.lacks_kernel_routes(core) {
+            cli_msg!(cli, -CODE_IFACE, "{why}, which LSPs of others need");
         }
     }
 
@@ -211,24 +218,33 @@ impl Rsvp {
         for t in &tunnels {
             let o = &t.options;
             let (state, since, path) = match &t.active {
-                Some((path, since, _)) => ("Up", Some(*since), (path + 1).to_string()),
-                None => ("Down", t.last_failure.map(|(at, _)| at), String::new()),
+                Some((path, since, _)) => ("Up", *since, (path + 1).to_string()),
+                None => ("Down", t.down_since, String::new()),
             };
-            let time = since.map_or(String::new(), |t| age(core, t));
+            let time = age(core, since);
             row([&o.name, &o.endpoint.to_string(), state, &time, &path, &self.tunnel_details(core, t)]);
         }
     }
     /// The way of a tunnel, or why there is none, and what will happen next.
     fn tunnel_details(&self, core: &Core, t: &TunnelView) -> String {
         let mut parts = vec![];
-        match (&t.active, &t.last_failure) {
-            (Some((_, _, l)), _) => parts.extend(l.to.map(|h| format!("via {}", hop_text(core, &h)))),
-            (None, Some((_, cause))) => parts.push(cause.to_string()),
-            (None, None) => {}
+        let failure = t.last_failure.filter(|_| t.active.is_none());
+        let failure = failure.map(|f| self.why_failed(core, t.id, f.path, &f.cause));
+        if let Some((_, _, l)) = &t.active {
+            parts.extend(l.to.map(|h| format!("via {}", hop_text(core, &h))));
+            let table = &core.tables[core.channels[self.channels.paths].table];
+            let net = table.fib.find(&NetAddr::host(t.options.endpoint.into()));
+            if !net.into_iter().flat_map(|n| n.valid()).any(|r| r.src.proto == self.id) {
+                parts.push(format!("but the import filter keeps its path out of table {}", table.name));
+            }
         }
         if let Some((path, _)) = &t.next {
             parts.push(format!("path {} is being set up", path + 1));
-        } else if let Some(at) = t.attempt_at.filter(|_| t.active.is_none()) {
+            parts.extend(failure.map(|f| format!("last failure: {f}")));
+            return parts.join(", ");
+        }
+        parts.extend(failure);
+        if let Some(at) = t.attempt_at.filter(|_| t.active.is_none()) {
             parts.push(format!("next attempt in {:.0} s", (at - core.now()).max(Btime::ZERO)));
         } else if t.is_outdated {
             parts.push("not as configured, there was no other way".into());
@@ -241,9 +257,9 @@ impl Rsvp {
         let o = &t.options;
         let state = match &t.active {
             Some((path, since, _)) => format!("up for {}, path {}", age(core, *since), path + 1),
-            None => "down".into(),
+            None => format!("down for {}", age(core, t.down_since)),
         };
-        row(format!("{} to {}: {state}", o.name, o.endpoint));
+        row(format!("\"{}\" to {}: {state}", o.name, o.endpoint));
         row(format!(
             "\ttunnel {}, priority {} {}, switch delay {:.1} s",
             t.id, o.setup, o.hold, o.switch_delay
@@ -263,8 +279,9 @@ impl Rsvp {
         if t.is_outdated {
             row("\tthe options or the way have changed, and there was no other LSP since then".into());
         }
-        if let Some((at, cause)) = &t.last_failure {
-            row(format!("\tlast failure {} ago: {cause}", age(core, *at)));
+        if let Some(f) = &t.last_failure {
+            let why = self.why_failed(core, t.id, f.path, &f.cause);
+            row(format!("\tlast failure {} ago, path {}: {why}", age(core, f.at), f.path + 1));
         }
         if let Some(at) = t.attempt_at {
             let paths = if t.active.is_some() { " for a better path" } else { "" };
@@ -315,10 +332,19 @@ impl Rsvp {
         let to_it = tunnels.iter().filter(|t| t.options.endpoint == a.to_ip4());
         let text = |t: &TunnelView| {
             let state = if t.active.is_some() { "up" } else { "down" };
-            format!("tunnel {} is {state}: {}", t.options.name, self.tunnel_details(core, t))
+            format!("tunnel \"{}\" is {state}: {}", t.options.name, self.tunnel_details(core, t))
         };
         let texts: Vec<_> = to_it.map(text).collect();
-        Some(if texts.is_empty() { format!("no tunnel to {a}") } else { texts.join("; ") })
+        if !texts.is_empty() {
+            return Some(texts.join("; "));
+        }
+        if self.own.all.contains(&a.to_ip4()) {
+            return Some(format!("{a} is an address of this router"));
+        }
+        // Somebody may ask at a router which refuses LSPs of others.
+        let why = self.why_no_way(core, Prefix::host(a.to_ip4()));
+        let why = why.map_or(String::new(), |why| format!(", and LSPs of others cannot go there: {why}"));
+        Some(format!("no tunnel to {a}{why}"))
     }
 }
 

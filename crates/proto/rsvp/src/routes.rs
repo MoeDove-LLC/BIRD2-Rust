@@ -25,28 +25,37 @@ impl Outside for Routes<'_> {
     fn new_label(&mut self) -> Option<u32> {
         self.tables.new_label(self.core)
     }
-    /// Addresses of links are the only ones of other routers which are known here.
     fn neighbors(&mut self, to: Prefix) -> NextHops {
-        let address = to.address;
-        let links = self.links.iter().filter(|(_, l)| to == Prefix::host(address) && l.has_neighbor(address));
-        links.map(|(iface, _)| NextHop { iface: *iface, address }).collect()
+        neighbors(self.links, to)
     }
     fn ways(&mut self, to: Prefix) -> NextHops {
-        let direct = self.neighbors(to);
-        if !direct.is_empty() {
-            return direct;
-        }
-        let host = (to == Prefix::host(to.address)).then_some(to.address);
-        let to = NetAddr::ip4(to.address, to.len);
-        let Some((_, r)) = self.core.rt_way_exported(self.igp, &to) else { return direct };
-        let hop = |nh: &Nexthop| {
-            // Without a gateway, the address is on the link.
-            let address = if nh.gw.is_zero2() { host? } else { nh.gw.to_ip4() };
-            Some(NextHop { iface: nh.iface.as_ref()?.index.get(), address })
-        };
-        let ip4 = r.attrs.nh.iter().filter(|nh| nh.gw.is_zero2() || nh.gw.is_ip4());
-        ip4.filter_map(hop).collect()
+        ways(self.core, self.links, self.igp, to)
     }
+}
+
+/// Addresses of links are the only ones of other routers which are known here.
+fn neighbors(links: &BTreeMap<u32, Link>, to: Prefix) -> NextHops {
+    let address = to.address;
+    let links = links.iter().filter(|(_, l)| to == Prefix::host(address) && l.has_neighbor(address));
+    links.map(|(iface, _)| NextHop { iface: *iface, address }).collect()
+}
+fn ways(core: &Core, links: &BTreeMap<u32, Link>, igp: ChannelId, to: Prefix) -> NextHops {
+    let direct = neighbors(links, to);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let host = (to == Prefix::host(to.address)).then_some(to.address);
+    let Some((_, r)) = core.rt_way_exported(igp, &net_of(to)) else { return direct };
+    let hop = |nh: &Nexthop| {
+        // Without a gateway, the address is on the link.
+        let address = if nh.gw.is_zero2() { host? } else { nh.gw.to_ip4() };
+        Some(NextHop { iface: nh.iface.as_ref()?.index.get(), address })
+    };
+    let ip4 = r.attrs.nh.iter().filter(|nh| nh.gw.is_zero2() || nh.gw.is_ip4());
+    ip4.filter_map(hop).collect()
+}
+fn net_of(p: Prefix) -> NetAddr {
+    NetAddr::ip4(p.address, p.len)
 }
 
 /// What a label of ours is for.
@@ -64,6 +73,24 @@ pub(crate) struct Path {
 }
 
 impl Rsvp {
+    /// Why this router has no next router for addresses in this network, in words for users. `None` when it has one.
+    pub(crate) fn why_no_way(&self, core: &Core, to: Prefix) -> Option<String> {
+        let igp = self.channels.igp;
+        let hops = ways(core, &self.links, igp, to);
+        let name = |h: &NextHop| core.if_find_by_index(h.iface).map_or("?".into(), |i| i.name.clone());
+        let is_link = |h: &&NextHop| self.links.contains_key(&h.iface);
+        if hops.iter().filter(is_link).any(|h| !self.speaker.is_down(h)) {
+            return None;
+        }
+        Some(match (hops.iter().find(is_link), hops.first()) {
+            (Some(h), _) => format!("router {} on {} is down", h.address, name(h)),
+            (None, Some(h)) => {
+                format!("the way leads over {}, which is not an interface of {}", name(h), self.name(core))
+            }
+            (None, None) => core.rt_why_no_way(igp, &net_of(to), self.conf().igp.as_deref()),
+        })
+    }
+
     fn hop(&self, h: &Hop, weight: u8) -> PathHop {
         let NextHop { iface, address } = h.to;
         // The address of an unnumbered link belongs to another one.

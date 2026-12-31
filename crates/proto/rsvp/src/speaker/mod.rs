@@ -14,7 +14,7 @@ mod view;
 mod ways;
 
 pub use transmit::Datagram;
-pub use view::{LspView, NeighborView, TunnelView};
+pub use view::{Failure, LspView, NeighborView, TunnelView};
 
 use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
 use crate::hello::Hello;
@@ -199,6 +199,9 @@ impl Speaker {
     /// ignored.
     pub fn receive(&mut self, now: Btime, outside: &mut dyn Outside, at: &Arrival, data: &[u8]) {
         let Some(iface) = self.ifaces.get(&at.iface).map(|i| i.address) else { return };
+        if let Some(n) = self.neighbors.find(&at.sender()).and_then(|n| self.neighbors.get_mut(n)) {
+            n.is_heard = true;
+        }
         match decode(data) {
             Err(Fault::Malformed(why)) => self.report(Report::Malformed { from: at.sender(), why }),
             Err(Fault::Refused(r)) => {
