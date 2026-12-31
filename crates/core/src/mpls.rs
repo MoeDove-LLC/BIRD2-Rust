@@ -13,15 +13,19 @@
 //!
 //! Protocols which need labels without such routes, or given ones from several ranges, take them
 //! directly by [`Core::mpls_label_new`] and [`Core::mpls_label_take`].
+//!
+//! Protocol `kernel` installs routes of MPLS tables. [`Core::mpls_kernel`] says what the kernel can do.
 
 mod domain;
 mod fec;
 mod lease;
+mod setup;
 mod show;
 
 pub use domain::{DomainId, MplsDomain, MplsRange, RangeId};
 pub use fec::FecMap;
 pub use lease::LabelTaken;
+pub use setup::{MplsHook, MplsKernel, MplsNotice, MplsSetup};
 pub use show::{SHOW_MPLS_LABELS, SHOW_MPLS_RANGES};
 
 use crate::attrs::Rta;

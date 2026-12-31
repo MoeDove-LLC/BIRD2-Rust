@@ -345,6 +345,7 @@ impl Core {
             self.free_owned(pid);
             self.bfd_remove_handler(pid);
             self.ls_leave(pid);
+            self.mpls_leave(pid);
         }
     }
     /// The last channel of a protocol has been flushed.

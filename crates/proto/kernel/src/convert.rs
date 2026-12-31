@@ -1,13 +1,16 @@
 //! Translation of routes between routing tables and the kernel.
 
 use crate::attrs::*;
+use bird_core::mpls::MplsKernel;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::route::{METRICS_MAX, RTAX_CC_ALGO, RTAX_FEATURES, RTAX_LOCK};
+use bird_core::sys::netlink::route::{METRICS_MAX, RTAX_CC_ALGO, RTAX_FEATURES, RTAX_LOCK, RTAX_MTU};
 use bird_core::sys::netlink::{Metric, NexthopObject, Route, RouteNexthop, RouteNexthops};
+use smallvec::SmallVec;
 
 /// Route to be installed with the given kernel metric (`nl_send_route`).
-/// `None` for destinations unknown to the kernel. Its MPLS routes are only unicast.
-pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option<Route> {
+/// `None` for destinations unknown to the kernel. Its MPLS routes are only unicast, and `labels` is
+/// what it can do with them.
+pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta, labels: MplsKernel) -> Option<Route> {
     let mut r = Route::new(n.clone(), table);
     r.priority = metric;
     r.ty = match a.dest {
@@ -43,7 +46,53 @@ pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option
         r.metrics
             .push((id, if id == RTAX_CC_ALGO { Metric::Text(string(e)) } else { Metric::Num(e.val.int()) }));
     }
+    if n.net_type() == NetType::Mpls {
+        simplify(&mut r, labels);
+    }
     Some(r)
+}
+
+/// Leave just what the kernel can do in a label route.
+fn simplify(r: &mut Route, labels: MplsKernel) {
+    // From the headers of the shortest packet of IPv4 to the largest value which it reports
+    const MTUS: std::ops::RangeInclusive<u32> = 68..=65520;
+    r.metrics.retain(|(id, v)| labels.mtu && *id == RTAX_MTU && matches!(v, Metric::Num(v) if MTUS.contains(v)));
+    let hops = &mut r.nexthops;
+    let has_weights = hops.iter().any(|h| h.weight != hops[0].weight);
+    if has_weights && !labels.weights {
+        let weights: Vec<u32> = hops.iter().map(|h| u32::from(h.weight) + 1).collect();
+        let list = std::mem::take(hops).into_iter().zip(repetitions(&weights));
+        *hops = list.flat_map(|(h, n)| std::iter::repeat_n(h, n as usize)).collect();
+    }
+    if !has_weights || !labels.weights {
+        hops.iter_mut().for_each(|h| h.weight = 0);
+    }
+}
+
+/// Largest number of next hops of a label route to which repeated ones are added
+const MAX_REPEATED: u32 = 16;
+
+/// How many times each next hop has to be there so that packets are divided about by the weights.
+fn repetitions(weights: &[u32]) -> SmallVec<[u32; 16]> {
+    let sum: u32 = weights.iter().sum();
+    let mut best = SmallVec::from_elem(1, weights.len());
+    let mut least = deviation(&best, weights);
+    for total in weights.len() as u32 + 1..=MAX_REPEATED {
+        // The nearest numbers, but each next hop is used.
+        let list: SmallVec<[u32; 16]> = weights.iter().map(|w| ((2 * w * total + sum) / (2 * sum)).max(1)).collect();
+        let error = deviation(&list, weights);
+        if error < least && list.iter().sum::<u32>() <= MAX_REPEATED {
+            (best, least) = (list, error);
+        }
+    }
+    best
+}
+/// Part of packets which do not go where the weights want them
+fn deviation(numbers: &[u32], weights: &[u32]) -> f64 {
+    let sum = |list: &[u32]| f64::from(list.iter().sum::<u32>());
+    let (all, all_weights) = (sum(numbers), sum(weights));
+    let shares = numbers.iter().zip(weights).map(|(n, w)| (f64::from(*n) / all, f64::from(*w) / all_weights));
+    shares.map(|(is, should)| (is - should).abs()).sum::<f64>() / 2.0
 }
 
 /// Text of an attribute, which may have a final zero.
@@ -210,6 +259,8 @@ mod tests {
     fn net() -> NetAddr {
         NetAddr::ip4(Ip4::new(10, 0, 0, 0), 8)
     }
+    const USUAL: MplsKernel = MplsKernel { present: true, limit: 1000, weights: false, mtu: false };
+    const ENHANCED: MplsKernel = MplsKernel { weights: true, mtu: true, ..USUAL };
 
     #[test]
     fn export() {
@@ -217,7 +268,7 @@ mod tests {
         let eth0 = iface(&mut core, "eth0", 7);
         let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unicast);
         a.nh.push(Nexthop { iface: Some(eth0), weight: 3, ..Default::default() });
-        let r = to_kernel(&net(), 1000, 32, &a).unwrap();
+        let r = to_kernel(&net(), 1000, 32, &a, USUAL).unwrap();
         assert_eq!((r.ty, r.scope, r.table, r.priority), (1, libc::RT_SCOPE_LINK, 1000, 32));
         assert_eq!((r.nexthops[0].ifindex, r.nexthops[0].weight), (7, 3));
 
@@ -230,29 +281,29 @@ mod tests {
         // Attributes of other protocols do not matter.
         a.eattrs.set_int(ea_code(ProtoClassId::L3vpn, 0), 0, EaType::Int, 1);
         a.eattrs.set_int(ea_code(ProtoClassId::Bgp, 2), 0, EaType::Int, 1);
-        let r = to_kernel(&net(), 254, 0, &a).unwrap();
+        let r = to_kernel(&net(), 254, 0, &a, USUAL).unwrap();
         assert_eq!((r.scope, r.realm, r.prefsrc), (0, 5, Some(ip("192.0.2.9"))));
         assert_eq!(r.metrics[..], [(2, Metric::Num(1400)), (16, Metric::Text("bbr".into()))]);
         assert_eq!(r.nexthops[0].labels, [100, 200]);
 
         // One hop of several without a gateway
         a.nh.insert(0, Nexthop { gw: IpAddr::NONE, ..a.nh[0].clone() });
-        assert_eq!(to_kernel(&net(), 254, 0, &a).unwrap().scope, 0);
+        assert_eq!(to_kernel(&net(), 254, 0, &a, USUAL).unwrap().scope, 0);
         a.eattrs.set_int(EA_KRT_SCOPE, 0, EaType::Int, 200);
         a.dest = Rtd::Prohibit;
-        let r = to_kernel(&net(), 254, 0, &a).unwrap();
+        let r = to_kernel(&net(), 254, 0, &a, USUAL).unwrap();
         assert_eq!((r.ty, r.scope), (libc::RTN_PROHIBIT, 200));
         a.dest = Rtd::None;
-        assert_eq!(to_kernel(&net(), 254, 0, &a), None);
+        assert_eq!(to_kernel(&net(), 254, 0, &a, USUAL), None);
 
         // The kernel refuses labels with other destinations than a next hop.
         let label = NetAddr::Mpls { label: 100 };
         for dest in [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit] {
             a.dest = dest;
-            assert!(to_kernel(&label, 254, 0, &a).is_none() && to_kernel(&net(), 254, 0, &a).is_some());
+            assert!(to_kernel(&label, 254, 0, &a, USUAL).is_none() && to_kernel(&net(), 254, 0, &a, USUAL).is_some());
         }
         a.dest = Rtd::Unicast;
-        assert!(to_kernel(&label, 254, 0, &a).is_some());
+        assert!(to_kernel(&label, 254, 0, &a, USUAL).is_some());
     }
 
     #[test]
@@ -269,8 +320,62 @@ mod tests {
         assert_eq!(a.eattrs.get_int(EA_KRT_METRIC, 0), 100);
         assert_eq!(a.eattrs.find(metric_code(1)).unwrap().ty, EaType::Bitfield);
         r.protocol = 12;
-        assert_eq!(to_kernel(&net(), 254, 100, &a), Some(r.clone()));
+        assert_eq!(to_kernel(&net(), 254, 100, &a, USUAL), Some(r.clone()));
         r.ty = libc::RTN_THROW;
         assert_eq!(from_kernel(&mut core, ProtoId::NONE, &r, false), None);
+    }
+
+    /// What the usual module refuses is not sent to it.
+    #[test]
+    fn label_routes() {
+        let mut core = Core::new(vec![]);
+        let eth0 = iface(&mut core, "eth0", 7);
+        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unicast);
+        let mut route = |weights: &[u8], mtu: u32, k| {
+            let hop = |(i, w): (usize, &u8)| {
+                let gw = IpAddr::from(Ip4::new(192, 0, 2, i as u8 + 1));
+                Nexthop { gw, iface: Some(eth0.clone()), weight: *w, ..Nexthop::default() }
+            };
+            a.nh = weights.iter().enumerate().map(hop).collect();
+            a.eattrs.set_int(metric_code(RTAX_MTU), 0, EaType::Int, mtu);
+            a.eattrs.set_int(metric_code(3), 0, EaType::Int, 5);
+            let r = to_kernel(&NetAddr::Mpls { label: 100 }, 254, 0, &a, k).unwrap();
+            // The kernel shows it as it is, so a scan finds no difference.
+            let shown = r.clone().as_reported();
+            assert!(r.same_dest(&shown) && r.same_attrs(&shown), "{r:?}");
+            let hops: Vec<_> = r.nexthops.iter().map(|h| (h.gw.octets().last().copied().unwrap(), h.weight)).collect();
+            (hops, r.metrics.to_vec())
+        };
+        let mtu = |v| vec![(RTAX_MTU, Metric::Num(v))];
+        assert_eq!(route(&[0, 2], 1400, USUAL), (vec![(1, 0), (2, 0), (2, 0), (2, 0)], vec![]));
+        assert_eq!(route(&[0, 2], 1400, ENHANCED), (vec![(1, 0), (2, 2)], mtu(1400)));
+        // Equal weights are none.
+        for k in [USUAL, ENHANCED] {
+            assert_eq!(route(&[4, 4], 67, k), (vec![(1, 0), (2, 0)], vec![]));
+            assert_eq!(route(&[4], 65521, k), (vec![(1, 0)], vec![]));
+        }
+        assert_eq!((route(&[1], 68, ENHANCED).1, route(&[1], 65520, ENHANCED).1), (mtu(68), mtu(65520)));
+    }
+
+    #[test]
+    fn weights_as_repetitions() {
+        let list = |w: &[u32]| repetitions(w).to_vec();
+        assert_eq!((list(&[1, 3]), list(&[30, 10]), list(&[256, 1])), (vec![1, 3], vec![3, 1], vec![15, 1]));
+        assert_eq!((list(&[10, 20, 30]), list(&[7, 7])), (vec![1, 2, 3], vec![1, 1]));
+        assert_eq!(list(&[1; 300]).len(), 300);
+        assert_eq!(list(&[1, 2].repeat(8)), [1; 16]);
+        let mut all = vec![];
+        for a in 1..16u32 {
+            for b in 1..=16 - a {
+                all.push(vec![a, b]);
+                all.extend((1..=(16 - a - b)).map(|c| vec![a, b, c]));
+            }
+        }
+        // Nothing else would be better.
+        for w in [vec![3, 200], vec![99, 101], vec![5, 11, 17], vec![1, 50, 50], vec![256, 3, 90], vec![33, 34, 35]] {
+            let best = all.iter().filter(|n| n.len() == w.len()).map(|n| deviation(n, &w)).fold(1.0, f64::min);
+            let ours = list(&w);
+            assert!(ours.iter().sum::<u32>() <= MAX_REPEATED && deviation(&ours, &w) < best + 1e-9, "{w:?} {ours:?} {best}");
+        }
     }
 }

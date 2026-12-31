@@ -444,13 +444,7 @@ impl Core {
     /// logged (`nl_exchange`). A missing object is not an error for
     /// `ignore_missing`; it is reported as ESRCH for routes and ENOENT for bridges.
     pub fn krt_request(&mut self, req: Request, ignore_missing: bool) -> Result<(), NlError> {
-        self.krt_flush();
-        let r = match &mut self.krt.requests {
-            Some(s) => s.request(req),
-            None => return Err(NlError::new(ENOTCONN)),
-        };
-        self.krt_log_warnings();
-        match r {
+        match self.krt_try_request(req) {
             Err(e) if ignore_missing && matches!(e.errno, ESRCH | ENOENT) => Ok(()),
             Err(e) => {
                 self.krt_log_error(&e);
@@ -458,6 +452,17 @@ impl Core {
             }
             Ok(()) => Ok(()),
         }
+    }
+    /// The same when it is not known whether the kernel can do it. The caller says what a failure
+    /// means.
+    pub fn krt_try_request(&mut self, req: Request) -> Result<(), NlError> {
+        self.krt_flush();
+        let r = match &mut self.krt.requests {
+            Some(s) => s.request(req),
+            None => return Err(NlError::new(ENOTCONN)),
+        };
+        self.krt_log_warnings();
+        r
     }
 
     /// Send a request together with following ones, at the latest at the end of this step
