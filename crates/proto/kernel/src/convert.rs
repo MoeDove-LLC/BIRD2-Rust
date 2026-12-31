@@ -56,7 +56,8 @@ pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta, labels: M
 fn simplify(r: &mut Route, labels: MplsKernel) {
     // From the headers of the shortest packet of IPv4 to the largest value which it reports
     const MTUS: std::ops::RangeInclusive<u32> = 68..=65520;
-    r.metrics.retain(|(id, v)| labels.mtu && *id == RTAX_MTU && matches!(v, Metric::Num(v) if MTUS.contains(v)));
+    r.metrics
+        .retain(|(id, v)| labels.mtu && *id == RTAX_MTU && matches!(v, Metric::Num(v) if MTUS.contains(v)));
     let hops = &mut r.nexthops;
     let has_weights = hops.iter().any(|h| h.weight != hops[0].weight);
     if has_weights && !labels.weights {
@@ -79,7 +80,8 @@ fn repetitions(weights: &[u32]) -> SmallVec<[u32; 16]> {
     let mut least = deviation(&best, weights);
     for total in weights.len() as u32 + 1..=MAX_REPEATED {
         // The nearest numbers, but each next hop is used.
-        let list: SmallVec<[u32; 16]> = weights.iter().map(|w| ((2 * w * total + sum) / (2 * sum)).max(1)).collect();
+        let list: SmallVec<[u32; 16]> =
+            weights.iter().map(|w| ((2 * w * total + sum) / (2 * sum)).max(1)).collect();
         let error = deviation(&list, weights);
         if error < least && list.iter().sum::<u32>() <= MAX_REPEATED {
             (best, least) = (list, error);
@@ -300,7 +302,10 @@ mod tests {
         let label = NetAddr::Mpls { label: 100 };
         for dest in [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit] {
             a.dest = dest;
-            assert!(to_kernel(&label, 254, 0, &a, USUAL).is_none() && to_kernel(&net(), 254, 0, &a, USUAL).is_some());
+            assert!(
+                to_kernel(&label, 254, 0, &a, USUAL).is_none()
+                    && to_kernel(&net(), 254, 0, &a, USUAL).is_some()
+            );
         }
         a.dest = Rtd::Unicast;
         assert!(to_kernel(&label, 254, 0, &a, USUAL).is_some());
@@ -343,7 +348,8 @@ mod tests {
             // The kernel shows it as it is, so a scan finds no difference.
             let shown = r.clone().as_reported();
             assert!(r.same_dest(&shown) && r.same_attrs(&shown), "{r:?}");
-            let hops: Vec<_> = r.nexthops.iter().map(|h| (h.gw.octets().last().copied().unwrap(), h.weight)).collect();
+            let hops: Vec<_> =
+                r.nexthops.iter().map(|h| (h.gw.octets().last().copied().unwrap(), h.weight)).collect();
             (hops, r.metrics.to_vec())
         };
         let mtu = |v| vec![(RTAX_MTU, Metric::Num(v))];
@@ -372,10 +378,21 @@ mod tests {
             }
         }
         // Nothing else would be better.
-        for w in [vec![3, 200], vec![99, 101], vec![5, 11, 17], vec![1, 50, 50], vec![256, 3, 90], vec![33, 34, 35]] {
-            let best = all.iter().filter(|n| n.len() == w.len()).map(|n| deviation(n, &w)).fold(1.0, f64::min);
+        for w in [
+            vec![3, 200],
+            vec![99, 101],
+            vec![5, 11, 17],
+            vec![1, 50, 50],
+            vec![256, 3, 90],
+            vec![33, 34, 35],
+        ] {
+            let best =
+                all.iter().filter(|n| n.len() == w.len()).map(|n| deviation(n, &w)).fold(1.0, f64::min);
             let ours = list(&w);
-            assert!(ours.iter().sum::<u32>() <= MAX_REPEATED && deviation(&ours, &w) < best + 1e-9, "{w:?} {ours:?} {best}");
+            assert!(
+                ours.iter().sum::<u32>() <= MAX_REPEATED && deviation(&ours, &w) < best + 1e-9,
+                "{w:?} {ours:?} {best}"
+            );
         }
     }
 }

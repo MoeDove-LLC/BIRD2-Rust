@@ -88,16 +88,16 @@ changes settings itself, but does not load the module:
 - `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
   one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
   Never do it for interfaces of customers, who could send packets to any VPN then.
-- Old values come back when the protocol ends and removes its routes. They do not with `persist` or
-  after a graceful restart, since the new daemon does not know them, nor when the option is switched
-  off, as the routes would be lost. Label routes of other programs are not removed by a lower limit.
+- Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
+  graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
+  off, as packets would be lost. The limit stays when other programs have label routes above the old one.
 
 **Weights and MTU.** With the usual module `mpls_router`, next hops of a label route are repeated to respect
 their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module
 [mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced) has weights and an MTU for label
 routes. It is recognized by its version, gets weights as they are, and the MTU from the attribute
 `krt_mtu`, which the usual module does not know. The kernel chooses the next hop by labels and
-addresses, not by ports.
+addresses, by ports only with `multipath_hash_policy` of the enhanced module.
 
 **Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
 until 60 s after the recovery, and other labels are given to routes (RFC 4781 5). A range should have twice as

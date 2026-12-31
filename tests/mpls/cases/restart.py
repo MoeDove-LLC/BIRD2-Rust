@@ -37,7 +37,10 @@ def restart(lab, node, config, how):
     check(label_routes(node) == old, f"{old} became {label_routes(node)} without the daemon")
     node.start("new", config, "-R")
     began = time.monotonic()
-    lab.wait(lambda: "Graceful restart done" in node.log().rsplit("Started", 1)[-1], 60, "the recovery")
+    is_done = lambda: "Graceful restart done" in node.log().rsplit("Graceful restart started", 1)[-1]
+    lab.wait(lambda: len(label_routes(node)) > len(old), 10, "the first new label")
+    check(not is_done(), "new labels had to wait for the end of the recovery")
+    lab.wait(is_done, 60, "the recovery")
     lab.wait(lambda: len(label_routes(node)) >= 2 * len(old), 20, "new labels")
     both = label_routes(node)
     check(both | old == both, f"{old} became {both}")
@@ -193,3 +196,39 @@ def test_old_labels(lab):
     expect("the same for another protocol", l101=3, l102=4)
     p.stop()
     expect("the end of the daemon")
+
+
+def test_small_range(lab):
+    """There are no other labels than those of the previous daemon, so they are used again."""
+    p = router(lab, "p", "192.0.2.1/32")
+    p.ip("link", "add", "d0", "type", "dummy")
+    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
+    p.ip("link", "set", "d0", "up")
+
+    def config(*nets):
+        text = BASE.format(number=1, policy="prefix").replace("scan time 5", "scan time 1000")
+        text = text.replace("mpls domain labels;", "mpls domain labels { label range small { start 500; length 3; }; }")
+        routes = "".join(f"route 198.51.{n}.0/24 via 10.0.1.{n};" for n in nets)
+        return text + f"protocol static {{ ipv4; mpls {{ table mtab; label range small; label policy prefix; }}; {routes} }}"
+
+    def expect(*nets):
+        """The kernel has the routes of labels which are in the table."""
+        def is_right():
+            labels = {re.search(r"mpls_label: (\d+)", "\n".join(r))[1]: n for n, r in p.routes("table master4 all").items()}
+            found = {str(label): re.search(r"via inet 10\.0\.1\.(\d+)", r)[1] for label, r in label_routes(p).items()}
+            return len(labels) == len(nets) and all(found.get(x) == n.split(".")[2] for x, n in labels.items())
+
+        lab.wait(is_right, 5, f"routes to {nets}, there are {label_routes(p)}")
+        check(sorted(label_routes(p)) == [500, 501, 502] and not refused(p), f"{label_routes(p)} {refused(p)}")
+
+    p.start("new", config(11, 12, 13))
+    expect(11, 12, 13)
+    p.proc.send_signal(signal.SIGKILL)
+    p.proc.wait(10)
+    p.start("new", config(12), "-R")
+    lab.wait(lambda: "kept for neighbors with old labels" in p.log(), 5, "the first scan")
+    check("MPLS range small is too small for a restart" in p.log(), p.log())
+    expect(12)
+    # These get labels with routes which nobody has removed.
+    p.reconfigure(config(12, 13, 11))
+    expect(11, 12, 13)
