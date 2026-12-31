@@ -1,7 +1,7 @@
 //! Queue of messages and their sending.
 
 use crate::auth::{self, PseudoHeader};
-use crate::config::{BabelConfig, IHU_INTERVAL_FACTOR};
+use crate::config::{HOLD_TIME_FACTOR, IHU_INTERVAL_FACTOR};
 use crate::iface::{random_time, BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY, MAX_INTERVAL};
@@ -191,7 +191,14 @@ impl Horizon {
     }
     /// The route in the entry is ours, or the selected one.
     fn offer(&self, i: &BabelIface, id: EntryId, en: &Entry, neighbors: &Arena<BabelNeighbor>) -> Offer {
-        let is_from_here = || en.selected.and_then(|n| neighbors.get(n)).is_some_and(|n| n.iface == self.id);
+        // Some routers cannot use an IPv4 route with an IPv6 next hop, but they can use us (RFC 9229,
+        // section 5).
+        let is_for_everybody =
+            || i.next_hop(&en.addr).is_ip6() || en.selected_route().is_some_and(|r| r.next_hop.is_ip4());
+        let is_from_here = || {
+            en.selected.and_then(|n| neighbors.get(n)).is_some_and(|n| n.iface == self.id)
+                && is_for_everybody()
+        };
         if !self.is_used || en.metric < INFINITY && (en.router_id == self.own_id || !is_from_here()) {
             Offer::Open
         } else if i.told.contains(id) {
@@ -387,8 +394,6 @@ impl Babel {
         let i = self.ifaces.get_mut(id)?;
         let horizon = Horizon::new(i, id, self.router_id);
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
-        // Neighbors may use an update nearly for this time without another one.
-        let source_expiry = SOURCE_EXPIRY.max(self.cf.spec::<BabelConfig>().hold_time);
         let mut w = Writer::new(std::mem::take(&mut self.buf), limit, i.local);
         let (mut urgent, mut repetitions) = (vec![], 0);
         while let Some(next) = i.queue.front(target) {
@@ -410,7 +415,9 @@ impl Babel {
                         // Not when it is hidden
                         let is_real = en.valid != Validity::Dummy && en.metric == u.metric;
                         if is_real {
-                            en.note_sent(en.router_id != self.router_id, core.now() + source_expiry);
+                            // Neighbors may use an update nearly for this time without another one.
+                            let expiry = SOURCE_EXPIRY.max(u.interval * HOLD_TIME_FACTOR);
+                            en.note_sent(en.router_id != self.router_id, core.now() + expiry);
                         }
                         if u.metric < INFINITY {
                             i.told.insert(id);

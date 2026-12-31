@@ -385,7 +385,8 @@ impl Entry {
     fn update_source(&mut self, router_id: u64, seqno: Seqno, metric: u16, expires: Btime) {
         match self.sources.iter_mut().find(|s| s.router_id == router_id) {
             Some(s) => {
-                s.expires = expires;
+                // An answer which nobody repeats is valid for longer than others.
+                s.expires = s.expires.max(expires);
                 if seqno.is_newer(s.seqno) || seqno == s.seqno && metric < s.metric {
                     (s.seqno, s.metric) = (seqno, metric);
                 }
@@ -769,14 +770,11 @@ impl Babel {
     /// Do everything what was planned for entries. Returns the time of the next
     /// check (`babel_expire_routes`).
     pub(crate) fn expire_entries(&mut self, core: &mut Core, now: Btime) -> Btime {
-        let (hold_time, is_smoothed) = (self.conf().hold_time, self.conf().is_smoothed());
+        let hold_time = self.conf().hold_time;
         let mut next = Btime::INFINITY;
         // Usually, there is nothing to do with most entries, so they are looked at in the
-        // order of memory first.
-        let change_time = |en: &Entry| match is_smoothed {
-            true => en.change_time(|n| self.smoothing(n), now),
-            false => Btime::INFINITY,
-        };
+        // order of memory first. Routes may be waiting also when smoothing was just switched off.
+        let change_time = |en: &Entry| en.change_time(|n| self.smoothing(n), now);
         let due = self.tables.sorted_ids(|en| {
             let deadline = en.deadline(hold_time).min(change_time(en));
             let is_due = deadline <= now || en.is_unreachable || en.is_empty();
@@ -787,7 +785,7 @@ impl Babel {
         });
         for id in due {
             let Some(en) = self.tables.get(id) else { continue };
-            if is_smoothed && en.change_time(|n| self.smoothing(n), now) < Btime::INFINITY {
+            if en.change_time(|n| self.smoothing(n), now) < Btime::INFINITY {
                 self.select_route(core, id, None);
             }
             let own_id = self.router_id;
@@ -1130,6 +1128,7 @@ mod tests {
         assert_eq!(update(1, 6, 500, 5), (6, 500, 305));
         assert_eq!(update(2, 1, 1, 6), (1, 1, 306));
         assert_eq!(update(1, 0x9000, 10, 6), (6, 500, 306));
+        assert_eq!(update(1, 6, 500, 5), (6, 500, 306));
         assert_eq!(en.sources.len(), 2);
     }
 

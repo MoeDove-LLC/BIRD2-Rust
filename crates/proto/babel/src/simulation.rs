@@ -69,11 +69,17 @@ struct Options {
     shares_id: bool,
     /// Networks are source-specific and they overlap.
     is_sadr: bool,
+    /// Every other router sends all routes to all links, as the original does.
+    is_mixed: bool,
+    /// The second network is a part of the first one.
+    is_nested: bool,
 }
 impl Options {
     fn nets(self) -> [&'static str; 3] {
         if self.is_sadr {
             ["2001:db8::/32 from ::/0", "2001:db8::/32 from 2001:db8:1::/48", "2001:db8:1::/48 from ::/0"]
+        } else if self.is_nested {
+            ["10.0.0.0/8", "10.1.0.0/16", "12.0.0.0/8"]
         } else {
             ["10.0.0.0/8", "11.0.0.0/8", "12.0.0.0/8"]
         }
@@ -189,11 +195,12 @@ impl Network {
     }
     fn config(&self, r: usize, own: &[usize], router_id: usize) -> String {
         let o = self.options;
+        let horizon = if o.is_mixed && r % 2 == 1 { "split horizon no;" } else { "" };
         let routes: String = own.iter().map(|k| format!("route {} blackhole; ", o.nets()[*k])).collect();
         let mut ifaces = String::new();
         for (k, l) in self.links.iter().enumerate() {
             for m in l.members.iter().filter(|m| m.0 == r) {
-                ifaces += &format!("interface \"l{k}\" {{ rxcost {}; {} }};\n", m.1, o.iface);
+                ifaces += &format!("interface \"l{k}\" {{ rxcost {}; {} {horizon} }};\n", m.1, o.iface);
             }
         }
         let debug = if self.trace { "debug all;" } else { "" };
@@ -298,8 +305,12 @@ impl Network {
 
     /// Where a router sends packets for a network.
     fn next(&self, r: usize, k: usize) -> Option<usize> {
-        let (table, net) = (self.nodes[r].lab.table(self.options.table()), self.options.net(k));
-        let best = table.fib.iter().find(|n| n.addr == net)?.routes.first()?;
+        let table = self.nodes[r].lab.table(self.options.table());
+        let find = |k| {
+            let net = self.options.net(k);
+            table.fib.iter().find(|n| n.addr == net)?.routes.first()
+        };
+        let best = find(k).or_else(|| find(0).filter(|_| self.options.is_nested && k == 1))?;
         let gw = best.attrs.nh.first().filter(|_| best.attrs.dest == Rtd::Unicast)?.gw;
         (0..self.nodes.len()).find(|r| ip(&address(*r)) == gw)
     }
@@ -380,7 +391,7 @@ impl Network {
     fn random_event(&mut self) {
         let link = self.random.below(self.links.len());
         let r = self.random.below(self.nodes.len());
-        match self.random.below(8) {
+        match self.random.below(9) {
             0 | 1 => {
                 let l = &mut self.links[link];
                 l.is_cut = !l.is_cut;
@@ -397,6 +408,10 @@ impl Network {
             }
             4 | 5 => {
                 let k = self.random.below(NETS);
+                if self.options.is_nested && k == 1 {
+                    // The source itself does not wait with a less specific route.
+                    return;
+                }
                 let r = if k < SINGLE { k } else { r };
                 let own = &mut self.nodes[r].own;
                 if own.contains(&k) {
@@ -412,6 +427,15 @@ impl Network {
                 self.links[link].loss = [0, 10, 50, 90][self.random.below(4)];
                 let text = format!("link {link} loses {} % of packets", self.links[link].loss);
                 self.note(text);
+            }
+            7 => {
+                // Also routes hidden by the split horizon are sent then.
+                let net = self.options.net(self.random.below(NETS));
+                self.note(format!("router {r} asks for {net}"));
+                with(&mut self.nodes[r].lab, |p, core| {
+                    let neighbors: Vec<_> = p.neighbors.iter().map(|(n, _)| n).collect();
+                    neighbors.into_iter().for_each(|n| p.send_route_request(core, &net, n));
+                });
             }
             _ => {
                 self.note(format!("router {r} is started again"));
@@ -441,11 +465,12 @@ impl Network {
         self.now - start
     }
     fn run(&mut self, rounds: usize) -> Vec<Btime> {
+        let long = number("LONG", 3000) as usize;
         let mut times = vec![self.converge(Btime::secs(200))];
         for _ in 0..rounds {
             for _ in 0..1 + self.random.below(8) {
                 self.random_event();
-                for _ in 0..[1, 20, 100, 500, 3000][self.random.below(5)] {
+                for _ in 0..[1, 20, 100, 500, long][self.random.below(5)] {
                     self.step();
                 }
             }
@@ -463,7 +488,7 @@ fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// `SEED` and `ROUNDS` are for longer tests.
+/// `SEED`, `COUNT`, `ROUNDS` and `LONG` (steps after an event) are for longer tests.
 #[test]
 fn random_networks() {
     let variants = [
@@ -482,9 +507,11 @@ fn random_networks() {
             is_sadr: true,
             ..Options::default()
         },
+        Options { iface: "hello interval 1 s;", is_mixed: true, ..Options::default() },
+        Options { iface: "hello interval 1 s; update interval 2 s;", is_nested: true, ..Options::default() },
     ];
     let seed = number("SEED", 0);
-    for s in seed..seed + number("COUNT", 7) {
+    for s in seed..seed + number("COUNT", 9) {
         let mut n = Network::new(s, variants[s as usize % variants.len()]);
         let times = n.run(number("ROUNDS", 1) as usize);
         eprintln!("seed {s}: {} routers, {} links, {times:?}", n.nodes.len(), n.links.len());

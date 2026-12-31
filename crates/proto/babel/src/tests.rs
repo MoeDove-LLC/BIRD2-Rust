@@ -1785,3 +1785,54 @@ fn new_number_of_own_networks() {
     all.sort();
     assert_eq!(all, nets.map(|n| (n.to_string(), 2)));
 }
+
+/// A neighbor which has asked for a route hidden by the split horizon may use it for a long time,
+/// as nobody repeats the answer. Its distance has to be known for that time, otherwise we could use the
+/// neighbor when our route is lost.
+#[test]
+fn distances_of_answers() {
+    let net4 = "10.1.0.0/16";
+    let forever = |m: Message| match m {
+        Message::Update(u) => Message::Update(Update { interval: Btime::secs(600), ..u }),
+        Message::Hello { seqno, .. } => {
+            Message::Hello { is_unicast: false, seqno, interval: Btime::secs(600), timestamp: None }
+        }
+        Message::Ihu { to, rxcost, .. } => {
+            Message::Ihu { to, rxcost, interval: Btime::secs(600), timestamps: None }
+        }
+        m => m,
+    };
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.receive(N2, &[hello(1), ihu(96), update(net4, 5, 7, 10)].map(forever));
+    r.receive(N3, &[hello(1), ihu(96), Message::RouteRequest(Some(net(net4)))].map(forever));
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    for _ in 0..70 {
+        Lab::skip_time(Btime::secs(10));
+        r.lab.settle();
+        r.lab.wait(Btime::millis(2));
+    }
+    // Without the split horizon, the neighbor sends the route back.
+    r.receive(N3, &[update(net4, 5, 7, 202)].map(forever));
+    r.receive(N2, &[retraction(Some(net4))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+}
+
+/// Routes which wait are used when metrics are not smoothed any more.
+#[test]
+fn smoothing_is_switched_off() {
+    let net4 = "10.1.0.0/16";
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 1, 200)]);
+    r.neighbor(N3, &[update(net4, 6, 1, 100)]);
+    r.receive(N3, &[retraction(Some(net4))]);
+    Lab::skip_time(Btime::secs(3));
+    r.lab.settle();
+    r.receive(N3, &[update(net4, 6, 1, 100)]);
+    let metric =
+        |r: &mut Router| r.with(|p, _| p.tables.iter().next().unwrap().selected_route().map(|r| r.metric));
+    assert_eq!(metric(&mut r), Some(296));
+    let options = "interface \"eth0\" { split horizon no; };";
+    r.lab.configure(&format!("protocol babel b {{ {CHANNELS} metric smoothing 0; {options} }}"));
+    r.lab.wait(Btime::millis(1200));
+    assert_eq!(metric(&mut r), Some(196));
+}

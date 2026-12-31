@@ -10,7 +10,7 @@ const HELLO_INTERVAL: Btime = Btime::secs(4);
 const UPDATE_INTERVAL_FACTOR: i64 = 4;
 pub const IHU_INTERVAL_FACTOR: i64 = 3;
 /// How long an unreachable route is kept, relatively to the update interval.
-const HOLD_TIME_FACTOR: i64 = 4;
+pub const HOLD_TIME_FACTOR: i64 = 4;
 const RXCOST_WIRED: u16 = 96;
 const RXCOST_WIRELESS: u16 = 256;
 const RTT_COST_TUNNEL: u16 = 96;
