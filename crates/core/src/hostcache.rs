@@ -404,7 +404,7 @@ impl Core {
         *may_change |= r.may_change;
 
         he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
-        he.is_own.set(r.is_own);
+        let was_own = he.is_own.replace(r.is_own);
         he.nexthop_linkable.set(r.linkable);
         let old_metric = he.igp_metric.replace(r.igp_metric);
         let old = he.src.replace(r.src);
@@ -412,7 +412,7 @@ impl Core {
             (Some(old), Some(new)) => Rc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
         };
-        !is_same_route || old_metric != r.igp_metric
+        !is_same_route || old_metric != r.igp_metric || was_own != r.is_own
     }
 
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {

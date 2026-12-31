@@ -171,9 +171,12 @@ fn own_address() {
         flags: Default::default(),
     };
     i.addrs.borrow_mut().push(Rc::new(own));
-    s.resolve(1, &hosts(0, 24), 0, |a| {
-        (a.source, a.nh[0].gw, a.nh[0].iface) = (Rts::Device, IpAddr::NONE, Some(i.clone()));
-    });
+    let on_link = |s: &mut Chains| {
+        s.resolve(1, &hosts(0, 24), 0, |a| {
+            (a.source, a.nh[0].gw, a.nh[0].iface) = (Rts::Device, IpAddr::NONE, Some(i.clone()));
+        });
+    };
+    on_link(&mut s);
     s.resolve(2, &hosts(0, 1), 2, |_| {});
     let log = messages(|| {
         s.update(0, &net(1), 0, host(200), &[1, 2]);
@@ -181,6 +184,18 @@ fn own_address() {
     });
     assert_eq!(log, ["Next hop address 198.51.100.200 is a local address of iface eth0"]);
     assert_eq!([1, 2].map(|i| s.routes(0, &net(i))), [["0 m0 "], ["0 m0 ::"]]);
+
+    // The address, or the route to its network, comes and goes while nothing else changes.
+    s.withdraw(0, &net(2), 0);
+    s.w.core.rt_update_hostcache(s.tables[1]);
+    for _ in 0..2 {
+        s.lose(1, &hosts(0, 24));
+        s.run(false);
+        assert_eq!(s.routes(0, &net(1)), ["0 m30 192.0.2.2"]);
+        on_link(&mut s);
+        messages(|| s.run(false));
+        assert_eq!(s.routes(0, &net(1)), ["0 m0 "]);
+    }
 }
 
 /// Lists of tables which end in the same way share entries. Those which nobody uses are dropped.
