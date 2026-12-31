@@ -4,7 +4,7 @@ use crate::auth::{self, PacketCounter};
 use crate::config::{BabelConfig, IfaceConfig, IfaceType, IP_UDP_HEADERS, MIN_MTU};
 use crate::neighbor::{BabelNeighbor, NeighborId};
 use crate::packet::{Seqno, HEADER_LENGTH};
-use crate::send::{PendingAck, Queue};
+use crate::send::{PendingAck, Queue, QUEUE_DELAY};
 use crate::table::EntrySet;
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
@@ -30,8 +30,8 @@ const URGENT_INTERVAL: Btime = Btime::millis(100);
 /// Each of them looks at the whole table, so routes which change all the time are not urgent.
 const URGENT_UPDATES: RateLimit = RateLimit::new(2, 20);
 /// Regular messages are sent sooner by a random part of their period, up to a tenth. Otherwise
-/// routers which have started together would send them together (section 3.1). They cannot
-/// be late, as the interval is a promise.
+/// routers which have started together would send them together (section 3.1). They must not
+/// be late, as the interval is a promise, so they may also wait in the queue for a while.
 const JITTER_PART: i64 = 10;
 /// Hellos sent because of new neighbors: each of them goes to everybody and may contain an IHU
 /// for each neighbor.
@@ -605,7 +605,8 @@ impl Babel {
 
 /// Time of the next regular message after one which is sent now.
 pub fn next_time(now: Btime, period: Btime) -> Btime {
-    now + period - random_time(period / JITTER_PART)
+    let part = period / JITTER_PART;
+    now + period - QUEUE_DELAY.min(part) - random_time(part)
 }
 /// The first time is random to avoid synchronization of routers.
 fn first_time(now: Btime, period: Btime) -> Btime {

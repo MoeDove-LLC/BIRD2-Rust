@@ -40,6 +40,8 @@ const PACKET_GAP: Btime = Btime::millis(1);
 /// So many of them in a long queue, which is sent in larger portions then. Otherwise a large
 /// table would take seconds, and urgent messages would wait behind it.
 const MAX_GAPS: usize = 50;
+/// Usually, messages do not wait longer than this in the queue, because of all of the above.
+pub const QUEUE_DELAY: Btime = Btime::millis(60);
 /// Usual number of updates in a packet, or less.
 const PACKED_UPDATES: usize = 32;
 
@@ -161,11 +163,11 @@ impl Queue {
         let is_kept = |u: Urgency| !with_urgent && u != Urgency::Normal;
         self.multicast.retain(|i| !matches!(i, Item::Entry(_, u) if !is_kept(*u)));
     }
-    /// A hello which was not sent yet. Another one could be in the same packet, so both would
-    /// be lost at once (RFC 8966, section 4.6.5).
-    fn waiting_hello(&mut self) -> Option<&mut Message> {
-        self.multicast.iter_mut().find_map(|i| match i {
-            Item::Message(m) if matches!(**m, Message::Hello { .. }) => Some(&mut **m),
+    /// A hello which was not sent yet, and its place. Another one could be in the same packet, so both
+    /// would be lost at once (RFC 8966, section 4.6.5).
+    fn waiting_hello(&mut self) -> Option<(usize, &mut Message)> {
+        self.multicast.iter_mut().enumerate().find_map(|(k, i)| match i {
+            Item::Message(m) if matches!(**m, Message::Hello { .. }) => Some((k, &mut **m)),
             _ => None,
         })
     }
@@ -518,8 +520,10 @@ impl Babel {
         }
         let i = &mut self.ifaces[id];
         let interval = interval.unwrap_or(i.cf.hello_interval);
-        if let Some(Message::Hello { interval: waiting, .. }) = i.queue.waiting_hello() {
+        let mut place = None;
+        if let Some((k, Message::Hello { interval: waiting, .. })) = i.queue.waiting_hello() {
             *waiting = interval;
+            place = Some(k + 1);
         } else {
             let seqno = i.hello_seqno;
             i.hello_seqno = seqno.next();
@@ -541,8 +545,12 @@ impl Babel {
             r.ihu_countdown -= 1;
             // An IHU may be lost as well, so there is one with each hello then (appendix B).
             if r.wants_ihu() || r.is_lossy() {
-                let m = self.make_ihu(core, id, n);
-                m.into_iter().for_each(|m| self.enqueue(core, id, m));
+                let Some(m) = self.make_ihu(core, id, n) else { continue };
+                match place {
+                    None => self.enqueue(core, id, m),
+                    // Its timestamps are useful just in the packet with the hello.
+                    Some(k) => self.ifaces[id].queue.multicast.insert(k, Item::Message(Box::new(m))),
+                }
             }
         }
     }
@@ -765,7 +773,8 @@ fn schedule(core: &mut Core, i: &BabelIface) {
     let is_ready = i.sock.is_some() && !i.queue.is_blocked && !i.queue.is_empty();
     if is_ready && !core.timer_active(i.send_timer) {
         // Messages in the middle of a queue have waited already.
-        let jitter = if i.queue.portion > 0 { Btime::ZERO } else { random_time(SEND_JITTER) };
+        let max = if i.queue.portion > 0 { Btime::ZERO } else { SEND_JITTER.min(i.cf.hello_interval / 10) };
+        let jitter = random_time(max);
         core.timer_set(i.send_timer, i.queue.next_packet.max(core.now() + jitter));
     }
 }

@@ -1650,10 +1650,15 @@ fn times_of_regular_messages() {
     hellos.dedup();
     assert!(hellos.len() > 8, "{hellos:?}");
 
-    let (now, period) = (Btime::secs(100), Btime::secs(4));
-    let times: Vec<_> = (0..1000).map(|_| (next_time(now, period) - now).to_ms()).collect();
-    assert!(times.iter().all(|t| (3600..=4000).contains(t)));
-    assert!(times.iter().any(|t| *t < 3650) && times.iter().any(|t| *t > 3950));
+    // They may wait in the queue for up to 60 ms, but not longer than a tenth of the period.
+    for (period, longest) in [(4000, 3940), (100, 90)] {
+        let next = || next_time(Btime::secs(100), Btime::millis(period)) - Btime::secs(100);
+        let times: Vec<_> = (0..1000).map(|_| next().to_us() as f64 / 1000.0).collect();
+        let (shortest, part) = (longest - period / 10, period as f64 / 80.0);
+        assert!(times.iter().all(|t| (shortest as f64..=longest as f64).contains(t)));
+        assert!(times.iter().any(|t| *t < shortest as f64 + part));
+        assert!(times.iter().any(|t| *t > longest as f64 - part));
+    }
 }
 
 /// There is one hello in a packet, and an IHU goes with each of them when some were lost or when the
@@ -1681,6 +1686,16 @@ fn hellos_and_their_answers() {
 
     r.receive(N2, &[hello(1), ihu(96)]);
     r.sent();
+    // An IHU goes to the packet with the hello, not behind a long queue.
+    r.with(|p, core| {
+        p.send_hello(core, id, None);
+        (0..200).for_each(|i| p.send_retraction(core, id, &net(&format!("10.1.{i}.0/24"))));
+        p.neighbors.iter_mut().for_each(|(_, n)| n.ihu_countdown = 0);
+        p.send_hello(core, id, None);
+    });
+    let sent = r.sent();
+    assert!(matches!([&sent[0].1, &sent[1].1], [Message::Hello { .. }, Message::Ihu { .. }]), "{sent:?}");
+    r.with(|p, _| p.neighbors.iter_mut().for_each(|(_, n)| n.ihu_countdown = 3));
     let next = |r: &mut Router| {
         send(r);
         count(r).1
