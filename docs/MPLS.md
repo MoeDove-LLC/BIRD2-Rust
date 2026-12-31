@@ -324,10 +324,17 @@ notice nothing of that: the label never leaves this router.
 | `gateway recursive` | 5000 | 1450 ms | 90 ms |
 | `gateway indirect` | 1 | 0.3 ms | below 10 ms |
 
-This was measured by `tests/perf/indirect.py` in a test kernel, on a computer which did other work, too. Everything is quicker on a
-real one, but the number of changes is the same. When the new path has another metric, the daemon tells that to its 5000 routes
-afterwards, which takes 70 ms of CPU and changes nothing in the kernel. The daemon needs the same memory, 257 instead of 256
-octets for each route.
+This was measured by `tests/perf/indirect.py` in a test kernel, which runs as a program and is much slower than a real one, on a
+computer which did other work, too. The usual kernel of the same computer (Linux 6.18) has no MPLS, so only the first two could be
+measured there, with plain routes:
+
+| 500000 routes, usual kernel | 5000 of them move | 62500 of them move |
+|---|---|---|
+| BIRD 2.20.1 | 125 ms | 550 ms |
+| `gateway recursive` | 50 ms | 210 ms |
+
+When the new path has another metric, the daemon tells that to its 5000 routes afterwards, which takes 70 ms of CPU in the test
+kernel and changes nothing in the routes there. The daemon needs the same memory, 257 instead of 256 octets for each route.
 
 ### When to use it
 
@@ -338,8 +345,10 @@ octets for each route.
 - **IPv6 over an IPv4 network with labels** (6PE, `extended next hop`). Linux refuses IPv6 routes with labels and an IPv4 next
   hop, but not such a route for a label.
 - It does not help when the other router itself dies. Then all of its routes move to other next hops, one by one.
-- With a few thousand routes, the usual way is quick enough. **It is off by default, as every packet pays for it**, see below.
-- It has not been tried with much traffic on real network cards. Do that before you rely on it.
+- With a few thousand routes for each router, the usual way is quick enough, as the second table shows. **It is off by default, as
+  every packet pays for it**, see below.
+- It has not been tried with much traffic on real network cards. Do that before you rely on it. `tests/perf/indirect.py --here`
+  repeats the measurements with the kernel of your computer, and with `--packets 1000000` those of the second pass.
 
 ### Example
 

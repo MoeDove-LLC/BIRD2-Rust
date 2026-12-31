@@ -314,7 +314,7 @@ with these, the quickest one which is sufficient first:
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
 - **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR. Other load tests
   compare it with the original. `tests/perf/indirect.py` does so in a test kernel for one moved path of many routes, and measures
-  how long the kernel needs for packets which go through `lo`.
+  how long the kernel needs for packets which go through `lo`. With `--here`, it uses the kernel of the computer.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with

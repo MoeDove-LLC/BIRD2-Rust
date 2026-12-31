@@ -203,7 +203,8 @@ multipath (measured).
   over to the next link), one more step of TTL, `net.mpls.conf.lo.input=1`, the MTU has to be given to the route, rules of firewalls see `lo`,
   and strict `rp_filter` drops plain IP packets which come back. So it is an option.
 - With 500000 routes over 100 routers, a moved path was one change after 0.3 ms, instead of 5000 changes within 1450 ms with
-  `recursive` and 2100 ms with the original (`tests/perf/indirect.py`, test kernel on a busy computer).
+  `recursive` and 2100 ms with the original (`tests/perf/indirect.py`, test kernel on a busy computer). With a usual kernel, 5000
+  changes take 50 ms with `recursive` and 125 ms with the original, and 62500 changes 210 and 550 ms (`--here`).
 
 It does not help when an egress router dies: its routes move one by one.
 
@@ -1279,7 +1280,8 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 - For users: convergence which does not depend on the number of routes, also with plain OSPF.
 - Tests: 5000 paths change and no service route does; objects without users are removed; both values of
   `nexthop_compat_mode`; IPv4, IPv6 and VRF in all kernels; random changes against recursive next hops
-  (`indirect/tests/ways.rs`). To do: packets per second through `lo` against a direct next hop on a real computer.
+  (`indirect/tests/ways.rs`). To do: packets per second through `lo` against a direct next hop on a real computer
+  (`tests/perf/indirect.py --here --packets 1000000`, needs the modules for MPLS).
 
 **A1. Loss of neighbors.** 600 lines. Needs S1 or L1.
 - Files: new `core/src/adjacency.rs`; `kernel.rs` (a scan which lets failures through).

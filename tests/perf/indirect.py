@@ -9,7 +9,11 @@ The kernel needs MPLS, so this runs in a test kernel, in which everything takes 
     tools/testkernel/run.sh linux-stock python3 tests/perf/indirect.py --packets 50000
 
 `--own-labels` gives each route a label of its own, as VPNs have it with a label for each network. With `--metric`, the other
-path has another metric, so all routes over it change in the daemon, too. `--packets` measures how long the kernel needs to forward packets. There is one processor for everything, so only the differences say something.
+path has another metric, so all routes over it change in the daemon, too. `--packets` measures how long the kernel needs to
+forward packets. There is one processor for everything, so only the differences say something.
+
+With `--here`, the kernel of this computer is used, in namespaces and without root. Its times are those which users will see.
+Without the modules mpls_router and mpls_iptunnel, it can do so for plain routes only, and not for `gateway indirect`.
 """
 
 import argparse
@@ -40,7 +44,12 @@ class Changes:
     def __init__(self, node):
         with inside(node):
             self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
-        self.sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 28)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 28)
+        except PermissionError:
+            # Some may get lost, which is no error at the start.
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 28)
+            self.sock.setsockopt(SOL_NETLINK, NO_ENOBUFS, 1)
         self.sock.bind((0, 0))
         for group in (RTNLGRP_IPV4_ROUTE, RTNLGRP_MPLS_ROUTE):
             self.sock.setsockopt(SOL_NETLINK, ADD_MEMBERSHIP, group)
@@ -108,7 +117,7 @@ def run(args, name, mode):
     del text
     pid = a.proc.pid
     cpu = lambda: time.clock_gettime((~pid << 3) | 2)
-    took, count = changes.collect(args.routes)
+    took, count = changes.collect(1 if args.here else args.routes)
     rss, kernel = memory(pid)
     each = 1024 / args.routes
     print(f"{name}: {count} changes at the start in {took:.1f} s, {cpu():.1f} s of CPU with the configuration, ", end="")
@@ -212,17 +221,25 @@ def main():
     ap.add_argument("--metric", action="store_true")
     ap.add_argument("--moves", type=int, default=5)
     ap.add_argument("--packets", type=int, help="measure forwarding instead")
+    ap.add_argument("--here", action="store_true", help="use the kernel of this computer")
     ap.add_argument("--only", choices=["original", "recursive", "indirect"])
     args = ap.parse_args()
     args.new = os.path.abspath(args.new)
-    # The test kernel has no other networks.
-    os.environ["NETLAB_INSIDE"] = "1"
+    if not args.here:
+        # The test kernel has no other networks.
+        os.environ["NETLAB_INSIDE"] = "1"
     netlab.enter_namespace()
+    has_mpls = os.path.isdir("/proc/sys/net/mpls")
     if args.packets:
+        check(has_mpls, "this kernel has no MPLS: modprobe -a mpls_router mpls_iptunnel")
         return forward(args)
     for name, mode in (("original", "recursive"), ("recursive", "recursive"), ("indirect", "indirect")):
-        if args.only in (None, name) and (name != "original" or args.ref):
-            run(args, name, mode)
+        if args.only not in (None, name) or name == "original" and not args.ref:
+            continue
+        if mode == "indirect" and not has_mpls:
+            print("indirect: this kernel has no MPLS: modprobe -a mpls_router mpls_iptunnel")
+            continue
+        run(args, name, mode)
 
 
 if __name__ == "__main__":
