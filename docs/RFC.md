@@ -247,6 +247,9 @@ protocol bgp {
 - **Routes over labelled paths are announced with our own address and label** (RFC 8277 3.2.2, RFC 4271 5.1.3)
   - Before: A static route whose next hop is reached with labels, for example over a static label route, was sent to interior neighbors with the gateway of the path as its next hop and with the labels of the path. That gateway is not the end of the path and has given the label to us only. In channels without labels, the gateway of a route with a label of its own (`via 10.0.0.9 mpls 77`) was sent as well, so neighbors sent plain packets there.
   - Now: Such a route is sent with our own address, and in labelled channels with our own label. In labelled channels, routes over a plain gateway with labels of their own are sent as before. A VPN route over a path for which this router has no label is not sent, and the log says `This router has no MPLS label for the route of a VPN`; a channel `mpls` in the protocol which makes the route gives it one. Routes of protocols which make paths are treated in the same way.
+- **Messages about routes without a next hop name the tables** (RFC 4271 9.1.2)
+  - Before: `show route` said `not used: next hop 10.9.0.1 is not reachable`.
+  - Now: It says `not used: next hop 10.9.0.1 is not reachable in table master4`, or `in tables lsp4, master4`. Next hops which a filter has set are not looked for in a table, so their message is as before.
 
 ## Protocol evpn
 
@@ -790,9 +793,3 @@ protocol babel {
 - **Gateways which get labels are not announced by OSPF and RIP** (RFC 2328 A.4.5, RFC 2453 4.4)
   - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
   - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
-
-## BGP: routes
-
-- **Messages about routes without a next hop name the tables** (RFC 4271 9.1.2)
-  - Before: `show route` said `not used: next hop 10.9.0.1 is not reachable`.
-  - Now: It says `not used: next hop 10.9.0.1 is not reachable in table master4`, or `in tables lsp4, master4`. Next hops which a filter has set are not looked for in a table, so their message is as before.

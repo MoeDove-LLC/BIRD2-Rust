@@ -150,13 +150,28 @@ protocol bgp pe1 {
 ## What the kernel needs
 
 Linux 6.12 and 6.18 are tested. The VRF of the example is made by `ip link add red type vrf table 100`,
-`ip link set red up` and `ip link set eth1 master red`. BIRD does not change settings of the kernel:
+`ip link set red up` and `ip link set eth1 master red`. These settings are always yours:
 
     modprobe -a mpls_router mpls_iptunnel
     sysctl -w net.ipv4.ip_forward=1
-    sysctl -w net.mpls.platform_labels=1048575      # zero by default: no labels at all
     sysctl -w net.mpls.conf.eth0.input=1            # for each interface of protocol ldp
-    sysctl -w net.mpls.conf.lo.input=1              # with `explicit null` only
+
+The kernel accepts no labels before it is told how many there are. BIRD does that when it may, see
+[OPTIONS.md](OPTIONS.md#mpls):
+
+```bird
+protocol kernel {
+        mpls { table labels; export all; };
+        mpls setup on;                          # sets net.mpls.platform_labels, and input for lo
+}
+```
+
+Without the option, BIRD changes nothing, and the log of protocol `kernel` has the command with the right number:
+
+    sysctl -w net.mpls.platform_labels=10000        # zero by default: no labels at all
+    sysctl -w net.mpls.conf.lo.input=1              # in addition, with `explicit null` of protocol ldp
+
+`show mpls kernel` shows what the kernel can do and which interfaces accept labels.
 
 - Switch on `input` just for interfaces between your own routers. Whoever can send labelled packets can send
   them to any VPN.
@@ -227,7 +242,9 @@ just that of this neighbor. When some of the keys of TCP-AO stay, the session do
 
 ### Traffic to the routers themselves
 
-With a table of its own, paths are used by VPNs only. With the main table, `ipv4 { table master4; }`, everything
+With a table of its own, paths are used by VPNs, and by routes whose protocol names the table: `igp table lsp4, master4;` in a
+channel `ipv4` of BGP uses a path as long as there is one, and the plain route of OSPF otherwise. A VPN should name
+the table of paths only. With the main table, `ipv4 { table master4; }`, everything
 which goes to an address of another router uses them. Then:
 
 - Routes to these addresses come from LDP and not from OSPF. A filter with `source = RTS_OSPF` does not match
@@ -236,7 +253,7 @@ which goes to an address of another router uses them. Then:
   choice: `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
   `igp table lsp4;` still means only paths. `import none` is important, as routes of OSPF are no paths.
 
-Do not announce paths as external routes of OSPF, RIP or Babel: `export where source !~ [ RTS_LDP ];`.
+OSPF, RIP and Babel never announce paths to others, whatever their export filter says.
 
 ## Commands
 
@@ -245,7 +262,9 @@ Do not announce paths as external routes of OSPF, RIP or Babel: `export where so
 | `show ldp neighbors [<protocol>]` | sessions, and why there is none |
 | `show ldp interfaces [<protocol>]` | where Hellos are exchanged, and with whom |
 | `show ldp bindings [<prefix>] [<protocol>]` | labels of a network: ours, those of neighbors, and those which are used |
+| `show mpls path <ip> [table <table>[, <table>]]` | every step from a next hop to the gateway and its labels, or why there is no way |
 | `show mpls labels [<label>]` | what a label of ours is for, and where it leads |
+| `show mpls kernel` | what the kernel can do with labels, and which interfaces accept them |
 | `show route table lsp4` | paths |
 
 ```
@@ -293,8 +312,9 @@ When `show protocols` says `Waiting for address`, the transport address is missi
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
 | `the export filter refuses its routes in master4` | Our own option `export` |
 
-**A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP. There has to be a path to
-it in the table given by `igp table`. A route of OSPF is not enough.
+**A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP, and says in which tables it was looked for.
+`show mpls path <next hop> table lsp4` shows how far the way goes. There has to be a path in the table given by `igp
+table`. A route of OSPF is not enough.
 
 **Everything looks right, but packets are lost.** Compare `ip -f mpls route` with `show route table labels_table`,
 and look at the settings of the kernel above: `net.mpls.conf.IFACE.input` is forgotten most often. `ping -M do -s

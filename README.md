@@ -6,22 +6,49 @@ same configuration files, answers the same commands and speaks the same protocol
 
 中文说明见 [README.zh-CN.md](README.zh-CN.md)。
 
-What is different:
+**This is the branch `bird5`.** Unlike `main`, it does not always behave as BIRD 2: it follows the RFC where BIRD
+does not, and it has protocols for label switched paths which BIRD does not have. Read
+[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. The branch is under development, and there is no
+release of it: the [packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of `main`.
+
+## The branch bird5
+
+| | State |
+|---|---|
+| Behaviour as the RFCs say, 124 changes from `main` | ready, each with its RFC and tests in [docs/RFC.md](docs/RFC.md); many have an option for the old behaviour |
+| LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md) |
+| Labels in the kernel: weights, MTU, settings, restarts without lost packets | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
+| OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
+| SRv6 | BGP knows and reflects VPN routes with SIDs of SRv6, but no packet is sent by them |
+| RSVP-TE, SR-MPLS | the logic is there and tested; the daemon does not offer the protocols yet |
+| Policies, fast reroute, SR for IPv6 | planned, see [docs/LABELS.md](docs/LABELS.md) |
+
+`main` keeps the behaviour of BIRD 2.20. Its repairs of security, crashes and speed are merged into `bird5`
+again and again, never the other way round. Which branch to use:
+
+- `main`, to replace BIRD 2 without any change in the network.
+- `bird5`, to follow the RFCs, or for LDP.
+
+## What is different from BIRD 2
 
 - **Route flap damping** (RFC 2439, RFC 7196) for every channel which imports routes,
   see [docs/DAMPING.md](docs/DAMPING.md).
 - Defects of the original are corrected, and features which it documents as missing,
   experimental or preliminary are finished. Every difference is in
-  [docs/DIFFERENCES.md](docs/DIFFERENCES.md). New options only add to the
-  configuration language, existing files keep their meaning.
+  [docs/DIFFERENCES.md](docs/DIFFERENCES.md), those of `bird5` only in [docs/RFC.md](docs/RFC.md). All
+  configuration files of BIRD 2.20 are accepted; on this branch, some defaults mean something else.
 - Less CPU time and memory for the same work, see [Performance](#performance).
 
 Protocols: BGP (with all address families of the original, dynamic neighbors,
 graceful restart, roles, TCP-MD5 and TCP-AO), OSPFv2 and OSPFv3, RIP and RIPng, Babel,
 BFD, router advertisements, RPKI to Router with ROA and ASPA, BMP, MRT, static, direct,
-device, kernel, pipe, aggregator, L3VPN, EVPN, bridge and perf. The branch `bird5` has LDP, too.
+device, kernel, pipe, aggregator, L3VPN, EVPN, bridge, perf and LDP.
 
 ## In place of bird2 on Debian and Ubuntu
+
+The packages of the releases are made from `main`. A package of `bird5` is built by `tools/package.sh` from a clone with
+its tags, and is installed in the same way.
 
 Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
 its SHA-256 and install it:
@@ -89,12 +116,15 @@ In addition:
 
 | File | For |
 |---|---|
+| [docs/MIGRATION.md](docs/MIGRATION.md) | operators: from BIRD 2 or `main` to `bird5`: what can change in a network, and the way back |
+| [docs/RFC.md](docs/RFC.md) | operators and reviewers: every change of `bird5` with its RFC, option and tests |
 | [docs/INSTALL.md](docs/INSTALL.md) | operators: taking the place of the package bird2, going back, making a release |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
 | [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, problems and how to find them |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |
+| [docs/LABELS.md](docs/LABELS.md) | developers: design and plan of LDP, RSVP-TE, segment routing and SRv6 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | developers: structure of the program, rules for hooks |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | maintainers: new versions of the original, where a change belongs, releases |
 
@@ -111,6 +141,7 @@ versions every month and opens an issue for them. The procedure is in [docs/MAIN
     tools/original.py build v2.20.1       # the original, for comparisons
     tests/interop/run.py --new target/release/bird --ref PATH/TO/ORIGINAL/bird
     tools/ci.sh                           # what continuous integration runs
+    tools/ci.sh mpls                      # packets with labels, in test kernels which need no root
 
 The interoperability tests connect both implementations in network namespaces and
 compare routes, messages and output. They need `unshare` for users and no root.
@@ -120,6 +151,8 @@ iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is sh
 the result line, but counted as passed in the summary.
 
 ## Performance
+
+The large table was measured with `main`, to which these scripts belong. The section after it compares `bird5`.
 
 Both programs got the same load in turns on the same computer (16 threads, Linux 6.18 in WSL 2),
 most of them three times; the table has the medians. The original was built by
@@ -182,10 +215,24 @@ of the original. The others are:
   own memory, without pages of files which the system can drop at any time, is 0.8 MB
   instead of 1.3 MB.
 
+### bird5, main, BIRD 2 and BIRD 3
+
+Two loads of BGP, measured on 2026-12-31 before LDP was merged. BIRD 3.4.1 ran with its default threads and with
+`threads 8;`.
+
+![Seven figures relative to the better result of BIRD 3.4.1. For the large table, bird5 needs 38% of the CPU time, 54% of the time and 40% of the memory. For the route server it needs 39%, 77%, 3.4 times the peak of memory, and 64% of the memory afterwards](docs/images/bird3.png)
+
+- `bird5` needs as much CPU time and memory as `main` for the large table, and 5 % more CPU time for the route server.
+- BIRD 3 is better in one figure: its peak of memory is 56 MB when 10 thousand routes are sent to 300 sessions at once,
+  ours is 188 MB. Afterwards ours is 35 MB and that of BIRD 3 is 55 MB.
+- With 8 threads BIRD 3 finishes the route server in 3.1 s instead of 5.0 s, `bird5` in 2.4 s with one thread.
+- Other loads were not compared with BIRD 3.
+
 ## Limits
 
 - Other systems than Linux are not supported.
-- Not included, as in the original: IS-IS, LDP, segment routing, BGP-LS, BGPsec.
+- LDP is for IPv4 and works outside of VRFs only.
+- Not included, as in the original: IS-IS, BGP-LS, BGPsec. RSVP-TE and segment routing are not ready, see above.
 
 ## Licence
 

@@ -1281,7 +1281,7 @@ now = "Such a route is announced without another next hop, so packets come to th
 files = ["crates/proto/ospf/src/topology/external.rs", "crates/proto/rip/src/table.rs"]
 tests = ["forwarding_addresses_and_labels", "foreign_next_hops"]
 
-[["BGP: routes"]]
+[["BGP: messages and routes"]]
 title = "Messages about routes without a next hop name the tables"
 rfc = "RFC 4271 9.1.2"
 before = "`show route` said `not used: next hop 10.9.0.1 is not reachable`."

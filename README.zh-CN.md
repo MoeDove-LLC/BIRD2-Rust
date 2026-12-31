@@ -5,19 +5,45 @@
 
 English: [README.md](README.md)
 
-与原版的不同：
+**这里是 `bird5` 分支。** 和 `main` 不同，它的行为不完全等同于 BIRD 2：BIRD 不符合 RFC 的地方，按 RFC
+来；还增加了 BIRD 没有的标签转发协议。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。
+这个分支还在开发，没有发布过版本，[Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases)
+里的安装包都来自 `main`。
+
+## bird5 分支
+
+| | 状态 |
+|---|---|
+| 按 RFC 修正行为，与 `main` 相差 124 处 | 可用。每处都写明了 RFC 依据和对应的测试，很多可以用选项退回旧行为，见 [docs/RFC.md](docs/RFC.md) |
+| LDP（IPv4），以及承载在上面的 VPN | 可用。和 FRR 互通过，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md) |
+| 内核里的标签路由：权重、MTU、内核设置、重启不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| 依次在多张表里解析下一跳（`igp table lsp4, master4`） | 可用 |
+| OSPFv2 的流量工程信息 | 能通告、能查看，还没有功能用它计算路径 |
+| SRv6 | BGP 能识别并反射带 SRv6 SID 的 VPN 路由，还不能用来转发 |
+| RSVP-TE、SR-MPLS | 核心逻辑已写好并测试过，守护进程里还不能配置 |
+| SR 策略、快速重路由、IPv6 的 SR | 计划中，见 [docs/LABELS.md](docs/LABELS.md) |
+
+`main` 保持 BIRD 2.20 的行为。它的安全、崩溃和性能修复会不断合并进 `bird5`，反过来则不会。怎么选：
+
+- 想直接替换 BIRD 2、网络行为完全不变，用 `main`。
+- 想按 RFC 工作，或者需要 LDP，用 `bird5`。
+
+## 与原版的不同
 
 - **路由阻尼（route flap damping）**，依据 RFC 2439 和 RFC 7196，任何导入路由的 channel 都可以
   打开，见 [docs/DAMPING.md](docs/DAMPING.md)。
 - 修正了原版的缺陷，补完了原版文档里写明缺失、试验性或初步的功能。每一处差异都记在
-  [docs/DIFFERENCES.md](docs/DIFFERENCES.md)。新选项只增加语法，现有配置文件的含义不变。
+  [docs/DIFFERENCES.md](docs/DIFFERENCES.md)，只属于 `bird5` 的记在 [docs/RFC.md](docs/RFC.md)。BIRD 2.20
+  的配置文件都能直接读取，但在这个分支上，有些默认值的含义变了。
 - 同样的工作用更少的 CPU 时间和内存，见[性能](#性能)。
 
 支持的协议：BGP（原版的全部地址族、动态邻居、graceful restart、角色、TCP-MD5 和 TCP-AO）、
 OSPFv2 与 OSPFv3、RIP 与 RIPng、Babel、BFD、路由器通告（RAdv）、RPKI（ROA 和 ASPA）、BMP、
-MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf。`bird5` 分支还有 LDP。
+MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf、LDP。
 
 ## 替换 Debian、Ubuntu 上的 bird2
+
+Release 里的安装包来自 `main`。要用 `bird5`，请克隆仓库（连同标签），用 `tools/package.sh` 自己打包，安装方法相同。
 
 下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
 
@@ -79,12 +105,15 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 | 文件 | 内容 |
 |---|---|
+| [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md) | 从 BIRD 2 或 `main` 换到 `bird5`：网络里可能有什么变化，怎样退回（中文） |
+| [docs/RFC.md](docs/RFC.md) | `bird5` 的每一处行为变化，附 RFC、选项和测试 |
 | [docs/INSTALL.md](docs/INSTALL.md) | 替换 bird2 软件包、退回原版、发布新版本 |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
 | [docs/MPLS.md](docs/MPLS.md) | LDP：完整的 VPN 配置示例、选项、命令和故障排查 |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
+| [docs/LABELS.md](docs/LABELS.md) | LDP、RSVP-TE、segment routing、SRv6 的设计和计划 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 程序结构，给开发者看 |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | 怎样跟进原版的新版本 |
 
@@ -100,6 +129,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
     tools/original.py build v2.20.1       # 编译原版，用来对照
     tests/interop/run.py --new target/release/bird --ref 原版路径/bird
     tools/ci.sh                           # 持续集成运行的全部检查
+    tools/ci.sh mpls                      # 在测试内核里用真实报文测标签转发，不需要 root
 
 互通测试把两个实现放进网络命名空间里互联，比较路由、报文和命令输出。需要系统允许普通用户使用
 `unshare`，不需要 root。
@@ -108,6 +138,8 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 `tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
 
 ## 性能
+
+下面这张大表测的是 `main`，后面一节是 `bird5` 的对比。
 
 两个程序在同一台机器上（16 线程，WSL 2 里的 Linux 6.18）轮流接受同样的负载，大多测三遍，表中是中位数。原版由
 `tools/original.py` 按默认选项编译。数值越低越好，比值小于 1 表示用得比原版少。负载脚本在
@@ -163,10 +195,23 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 - 空闲守护进程的常驻内存高约 3%，因为程序文件更大。除去系统随时可以回收的文件页，它自己占用
   的内存是 0.8 MB，原版 1.3 MB。
 
+### bird5、main、BIRD 2 和 BIRD 3
+
+两种 BGP 负载，2026-12-31 在合并 LDP 之前测量。BIRD 3.4.1 分别用默认线程和 `threads 8;` 运行。
+
+![七项指标，以 BIRD 3.4.1 的较好成绩为 100%。大表负载下 bird5 的 CPU 时间是 38%，完成时间 54%，内存 40%；路由服务器负载下分别是 39%、77%，内存峰值是 3.4 倍，发完后的内存是 64%](docs/images/bird3.zh-CN.png)
+
+- 大表负载下，`bird5` 的 CPU 时间和内存与 `main` 相同；路由服务器负载下多用 5% 的 CPU 时间。
+- BIRD 3 有一项更好：把 1 万条路由同时发给 300 个会话时，它的内存峰值是 56 MB，我们是 188 MB。发完以后我们占
+  35 MB，BIRD 3 占 55 MB。
+- 开 8 线程时，BIRD 3 完成路由服务器负载的时间从 5.0 秒降到 3.1 秒；`bird5` 用一个线程是 2.4 秒。
+- 其他负载没有和 BIRD 3 比过。
+
 ## 限制
 
 - 只支持 Linux。
-- 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
+- LDP 只支持 IPv4，也不支持在 VRF 里使用。
+- 和原版一样不包含：IS-IS、BGP-LS、BGPsec。RSVP-TE 和 segment routing 还没完成，见上文。
 
 ## 许可证
 
