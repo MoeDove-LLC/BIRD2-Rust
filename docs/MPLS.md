@@ -162,21 +162,25 @@ The kernel accepts no labels before it is told how many there are. BIRD does tha
 ```bird
 protocol kernel {
         mpls { table labels; export all; };
-        mpls setup on;                          # sets net.mpls.platform_labels, and input for lo
+        mpls setup on;                          # sets net.mpls.platform_labels, and input for lo only
 }
 ```
 
-Without the option, BIRD changes nothing, and the log of protocol `kernel` has the command with the right number:
+Without the option, BIRD changes nothing, and you need these commands. The log of protocol `kernel` has the first one with the
+right number:
 
     sysctl -w net.mpls.platform_labels=10000        # zero by default: no labels at all
     sysctl -w net.mpls.conf.lo.input=1              # in addition, with `explicit null` of protocol ldp
+
+Routes with labels which the kernel did not take before are installed by the next scan of protocol `kernel`, up to a minute later, or
+at once by `birdc reload kernel2`, with the name of that protocol.
 
 `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
 
 - Switch on `input` just for interfaces between your own routers. Whoever can send labelled packets can send
   them to any VPN.
-- Every label needs 4 octets. Packets which are too long for a link are dropped silently, so the MTU between
-  the routers should be at least 8 octets larger than that of customers.
+- Every label needs 4 octets, so the MTU between the routers should be at least 8 octets larger than that of customers. The first
+  router tells the sender when a packet is too long for its link, but those on the way drop it silently.
 - A strict `rp_filter` drops packets whose way back is another one.
 
 ## Options
@@ -237,8 +241,15 @@ template.
 
 Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF are left out. Loss of its
 sessions is avoided where a change of the configuration allows it. A new `transport address`, `keepalive time`,
-`explicit null`, `loop detection` or `hop count limit` ends all sessions, another password or `ttl security`
-just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
+`explicit null`, `loop detection` or `hop count limit`, and `graceful restart` switched on or off, end all sessions, another
+password or `ttl security` just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
+
+### Not there yet
+
+- Labels do not survive a restart of this router, also with `birdc graceful restart` and `-R`: its neighbors take back all paths
+  through it until OSPF and the sessions are up again. Only neighbors which restart are helped.
+- OSPF uses a new link before LDP is ready there (no synchronization, RFC 5443). VPNs have no path for that time.
+- Ordered control, IPv6 and VRFs.
 
 ### Traffic to the routers themselves
 
@@ -293,12 +304,16 @@ a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may d
 | Reason | What to do |
 |---|---|
 | `no route to ...` | OSPF has to announce the address on the loopback of the neighbor: `interface "lo" { stub; };` there |
-| `Connection refused`, `Connection timed out` | A firewall for TCP port 646, or passwords which are not the same |
+| `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, or TTL security refuses them, see below |
+| `Connection refused` | Nobody listens on this port of the neighbor |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
-| `KeepAlive timer expired` before the first session | The way of OSPF to the neighbor leads through another router, although both are on one link. TTL security refuses that: `ttl security off` for this neighbor |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |
+
+TTL security refuses packets which have passed two or more other routers. That happens when the way of OSPF to a neighbor is another
+one than the common link, because of its cost. `ttl security off` for this neighbor allows it; one of the two routers
+is enough.
 
 When `show protocols` says `Waiting for address`, the transport address is missing on this router.
 
