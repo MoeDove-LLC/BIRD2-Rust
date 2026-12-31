@@ -126,9 +126,6 @@ impl Vlans {
         }
         self.ports.retain(|_, p| !p.vlans.is_empty());
     }
-    pub fn is_managed(&self, port: u32) -> bool {
-        self.ports.get(&port).is_some_and(Port::is_managed)
-    }
 
     /// Changes of requested VLANs. A network identifier may belong to one VLAN only,
     /// so it is taken from the previous one first.
@@ -289,7 +286,6 @@ mod tests {
         assert_eq!(w.show(), [(10, 0, Some(100))]);
         // The port is left as it was, and other VLANs are not touched any more.
         assert!(w.vlans.withdraw(w.protos[1], None));
-        assert!(!w.vlans.is_managed(PORT));
         w.scan();
         assert_eq!(w.show(), [(1, UNTAGGED, None), (7, 0, None), (11, 0, None)]);
         w.kernel.insert(20, (0, None));

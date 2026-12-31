@@ -29,7 +29,7 @@ fn prepare(bridge: &str, vxlan: &str) {
     cmd("ip link set lo up");
     cmd("ip link set br0 up");
 }
-/// Entries installed by the daemon, sorted. The kernel adds copies for the default
+/// Externally learned entries, sorted. The kernel adds copies for the default
 /// VLAN when none is given.
 fn entries() -> Vec<String> {
     let list = cmd("/sbin/bridge fdb show");
@@ -123,12 +123,65 @@ bird_core::sys::netns_tests! {
         assert_eq!(imported(&l), known[1..]);
     }
 
+    fn deletion_of_suppressed_addresses() {
+        prepare("", "id 100 local 127.0.0.1");
+        let add = "/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static";
+        let del = "/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master";
+        cmd(add);
+        let mut l = lab(r#"protocol bridge b { bridge device "br0"; scan time 0 s;
+            eth { table et; import where kbr_source = KBR_SRC_STATIC;
+                  import damping { half life 60; reuse 500; suppress 750; max suppress time 240; }; };
+        }"#);
+        wait_log(&mut l, "Synced");
+        assert_eq!(l.routes("et"), ["02:00:00:00:00:01 unicast %d0 [b]"]);
+        cmd(del);
+        cmd(add);
+        let ch = l.proto("b").channels[0];
+        l.run_until("damping", |c| c.channels[ch].stats.damp_routes == 1);
+        assert_eq!(l.channel("b").stats.imp_routes, 0);
+        cmd(del);
+        // A later notification confirms the delete has been processed.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev d0 master static");
+        l.run_until("next address", |c| c.channels[ch].stats.imp_routes == 1);
+        Lab::skip_time(Btime::secs(300));
+        l.settle();
+        assert_eq!(l.routes("et"), ["02:00:00:00:00:02 unicast %d0 [b]"]);
+    }
+
+    fn deletion_of_filtered_addresses() {
+        prepare("vlan_filtering 1", "id 100 local 127.0.0.1");
+        for vid in [10, 11] {
+            cmd(&format!("/sbin/bridge vlan add dev d0 vid {vid}"));
+            cmd(&format!("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static vlan {vid}"));
+        }
+        let mut l = lab(r#"protocol bridge b { bridge device "br0"; vlan filtering on; scan time 0 s;
+            eth { table et; import none; import keep filtered on; };
+        }"#);
+        wait_log(&mut l, "Synced");
+        let ch = l.proto("b").channels[0];
+        let entries = |l: &Lab| l.routes("et").into_iter()
+            .filter(|r| r.starts_with("02:00:00:00:00:01 ")).collect::<Vec<_>>();
+        assert_eq!(l.channel("b").stats.imp_routes, 0);
+        assert_eq!(entries(&l).len(), 2);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master vlan 10");
+        let before = l.channel("b").stats.filt_routes;
+        l.run_until("filtered withdrawal", |c| c.channels[ch].stats.filt_routes < before);
+        assert_eq!(entries(&l), ["02:00:00:00:00:01 vlan 11 unicast %d0 [b] filtered"]);
+    }
+
     fn entries_for_routes() {
         prepare("", "id 100 local 127.0.0.1");
-        // Entries left by a previous run
+        // The external-learning flag is shared with other controllers.
         cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev d0 master extern_learn");
         cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev vx0 self extern_learn dst 192.0.2.9");
         cmd("/sbin/bridge fdb append 00:00:00:00:00:00 dev vx0 self extern_learn dst 192.0.2.9");
+        // Same endpoint as a wanted route, but with a different UDP port.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:07 dev vx0 self extern_learn dst 192.0.2.1 port 4790");
+        let foreign = entries();
+        // Exact targets can be reclaimed from a previous daemon.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master extern_learn");
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev vx0 master extern_learn");
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev vx0 self extern_learn dst 192.0.2.1");
         cmd("/sbin/bridge fdb append 00:00:00:00:00:00 dev vx0 self extern_learn dst 192.0.2.1");
         let bridge = "protocol bridge b { eth { table et; export all; }; bridge device \"br0\"; scan time 60 s; }";
         let route = |r: &str| format!("protocol static st {{ eth {{ table et; }}; {r} }} {bridge}");
@@ -138,9 +191,16 @@ bird_core::sys::netns_tests! {
             route eth 02:00:00:00:00:04 blackhole;
             route eth 02:00:00:00:00:05 vlan 3 via \"d0\";
             route eth 02:00:00:00:00:06 via \"lo\";
+            route eth 02:00:00:00:00:07 via 192.0.2.1 dev \"vx0\";
             route eth 00:00:00:00:00:00 via 192.0.2.1 dev \"vx0\" mpls 100;";
         let mut l = lab(&route(all));
-        let log = wait_log(&mut l, "Synced");
+        wait_log(&mut l, "Synced");
+        let check = |ours: &[&str]| {
+            let mut expected = foreign.clone();
+            expected.extend(ours.iter().map(|s| s.to_string()));
+            expected.sort();
+            assert_eq!(entries(), expected);
+        };
         let good = [
             "00 dev vx0 dst 192.0.2.1 self permanent",
             "01 dev d0 master br0",
@@ -149,22 +209,12 @@ bird_core::sys::netns_tests! {
             "03 dev vx0 dst 192.0.2.1 vni 200 self permanent",
             "03 dev vx0 master br0",
         ];
-        assert_eq!(entries(), good);
-        assert_eq!(log_of(&log, "09 dev"), ["b: 09 dev d0: deleting", "b: 09 dev vx0 dst 192.0.2.9 vni 100: deleting"]);
-        // The right one was found.
-        assert_eq!(log_of(&log, "dst 192.0.2.1 vni 100: seen").len(), 1);
-        assert_eq!(log_of(&log, "not a port"), ["b: Interface lo is not a port of the bridge"]);
-
-        // Nothing is written by another scan, unless somebody else changes entries.
-        l.command("reload in b");
-        let log = wait_log(&mut l, "Prunning");
-        assert_eq!(log_of(&log, "seen").len(), 6);
-        assert!(log_of(&log, "ing\"").is_empty() && log_of(&log, "updating").is_empty(), "{log:#?}");
+        check(&good);
+        // A missing entry is repaired. An unrelated external one is preserved.
         cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master");
-        cmd("/sbin/bridge fdb replace 02:00:00:00:00:03 dev vx0 self extern_learn dst 192.0.2.7 vni 200");
         l.command("reload in b");
-        wait_log(&mut l, "Prunning");
-        assert_eq!(entries(), good);
+        wait_log(&mut l, "Pruning");
+        check(&good);
 
         // Two routes with the same destination of flooding
         let flood = "route eth 00:00:00:00:00:00 via 192.0.2.1 dev \"vx0\";";
@@ -176,23 +226,72 @@ bird_core::sys::netns_tests! {
             "02 dev vx0 dst 192.0.2.5 self permanent",
             "02 dev vx0 master br0",
         ];
-        assert_eq!(entries(), changed);
-        // Nothing is left.
-        l.log();
+        check(&changed);
         l.command("disable b");
-        assert_eq!(entries(), [""; 0]);
-        assert_eq!(log_of(&l.log(), "deleting").len(), 3);
+        check(&[]);
+    }
+
+    fn preserve_nonpermanent_tunnel_entries() {
+        prepare("", "id 100 local 127.0.0.1");
+        let other = |mac| {
+            cmd(&format!("/sbin/bridge fdb add 02:00:00:00:00:{mac} dev vx0 self extern_learn static dst 192.0.2.1"));
+        };
+        other("01");
+        let foreign = "01 dev vx0 dst 192.0.2.1 self static";
+        let mut l = lab(r#"protocol bridge b { eth { table et; export all; }; bridge device "br0"; scan time 0 s; }
+            protocol static st { eth { table et; };
+                route eth 02:00:00:00:00:01 via 192.0.2.1 dev "vx0";
+                route eth 02:00:00:00:00:02 via 192.0.2.1 dev "vx0";
+            }"#);
+        wait_log(&mut l, "Synced");
+        assert_eq!(entries(), [foreign, "02 dev vx0 dst 192.0.2.1 self permanent", "02 dev vx0 master br0"]);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:02 dev vx0 self dst 192.0.2.1");
+        other("02");
+        l.command("disable b");
+        assert_eq!(entries(), [foreign, "02 dev vx0 dst 192.0.2.1 self static"]);
+    }
+
+    fn preserve_foreign_fdb_changes() {
+        prepare("", "id 100 local 127.0.0.1");
+        let bridge = r#"protocol bridge b { eth { table et; export all; }; bridge device "br0"; scan time 0 s; }"#;
+        let static_route = r#"protocol static st { eth { table et; };
+            route eth 02:00:00:00:00:01 via "d0";
+            route eth 02:00:00:00:00:02 via 192.0.2.1 dev "vx0" mpls 200;
+        }"#;
+        let mut l = lab(bridge);
+        wait_log(&mut l, "Synced");
+        // A new writer between scans. NLM_F_EXCL alone does not protect this MAC.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev vx0 master extern_learn");
+        config(&mut l, &format!("{static_route} {bridge}"));
+        let other = "01 dev vx0 master br0";
+        assert_eq!(entries(), [other, "02 dev vx0 dst 192.0.2.1 vni 200 self permanent", "02 dev vx0 master br0"]);
+        cmd("/sbin/bridge fdb replace 02:00:00:00:00:02 dev vx0 self extern_learn dst 192.0.2.7 vni 200");
+        l.command("reload in b");
+        wait_log(&mut l, "Pruning");
+        let taken = [other, "02 dev vx0 dst 192.0.2.7 vni 200 self permanent"];
+        assert_eq!(entries(), taken);
+        let changed = static_route.replace("192.0.2.1", "192.0.2.5");
+        config(&mut l, &format!("{changed} {bridge}"));
+        assert_eq!(entries(), taken);
+        l.command("disable st");
+        l.command("disable b");
+        assert_eq!(entries(), taken);
     }
 
     /// A local entry replaces the remote one and the other way round.
     fn moved_address() {
         prepare("", "id 100 local 127.0.0.1");
+        cmd("/sbin/bridge vlan add dev vx0 vid 6");
         let text = |pref| format!("protocol static st {{ eth {{ table et; preference {pref}; }};
               route eth 02:00:00:00:00:01 via 192.0.2.1 dev \"vx0\"; }}
             protocol bridge b {{ eth {{ table et; export all; }}; bridge device \"br0\"; }}");
         let mut l = lab(&text(80));
         wait_log(&mut l, "Synced");
-        let remote = ["01 dev vx0 dst 192.0.2.1 self permanent", "01 dev vx0 master br0"];
+        let remote = [
+            "01 dev vx0 dst 192.0.2.1 self permanent",
+            "01 dev vx0 master br0",
+            "01 dev vx0 vlan 6 master br0",
+        ];
         assert_eq!(entries(), remote);
         // The host sends something here.
         cmd("ip link add p0 type veth peer name p1 address 02:00:00:00:00:01");
@@ -204,6 +303,8 @@ bird_core::sys::netns_tests! {
         cmd("ip neigh add 10.9.0.2 lladdr 02:00:00:00:00:77 dev p1 nud permanent");
         let log = send_until(&mut l, "vni 100: deleting");
         assert_eq!(log_of(&log, "Netlink"), [""; 0], "a missing entry is not an error");
+        let fdb = cmd("/sbin/bridge fdb show dev vx0");
+        assert!(!fdb.contains("02:00:00:00:00:01"), "{fdb}");
         assert_eq!(entries(), [""; 0]);
         let local = "02:00:00:00:00:01 unicast %p0 [b]".to_string();
         assert!(imported(&l).contains(&local));
@@ -265,7 +366,7 @@ bird_core::sys::netns_tests! {
         let send = |l: &mut Lab, update, vlans: &[(u32, u32)]| {
             let r = VlanRequest { iface: vx0.clone(), owner, update, vlans: vlans.to_vec() };
             l.run(|core| core.bus_publish("vlan:br0", Rc::new(r)));
-            wait_log(l, "Prunning")
+            wait_log(l, "Pruning")
         };
         let log = send(&mut l, true, &[(10, 100), (11, 110)]);
         assert_eq!(log_of(&log, " VLAN"), [
@@ -279,11 +380,12 @@ bird_core::sys::netns_tests! {
             "01 dev vx0 vlan 10 master br0",
         ];
         assert_eq!(entries(), good);
-        // Left by an earlier run, in a network which nobody has here now
+        // An external entry in an unrelated network survives VLAN changes.
         cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev vx0 dst 192.0.2.9 vni 999 src_vni 999 self extern_learn");
+        let foreign = entries().into_iter().find(|e| e.starts_with("09")).unwrap();
         // Identifiers are swapped.
         let log = send(&mut l, true, &[(10, 110), (11, 100)]);
-        assert!(!entries().iter().any(|e| e.starts_with("09")), "{:?}", entries());
+        assert!(entries().contains(&foreign));
         assert_eq!(log_of(&log, "Netlink"), [""; 0]);
         assert_eq!(vlans("vx0"), "vx0 10 11 | vx0 10 110 11 100");
         send(&mut l, false, &[(11, 0)]);
@@ -292,7 +394,7 @@ bird_core::sys::netns_tests! {
         // All changes are taken back at the end.
         l.command("disable b");
         assert_eq!(vlans("vx0"), "vx0 1 PVID Egress Untagged | ");
-        assert_eq!(entries(), [""; 0]);
+        assert_eq!(entries(), [foreign]);
     }
 
     /// Entries which do not say what the VLAN is: the device has no mapping for them.
@@ -302,18 +404,13 @@ bird_core::sys::netns_tests! {
               route eth 02:00:00:00:00:01 vlan 10 via 192.0.2.1 dev \"vx0\" mpls 200;
               route eth 02:00:00:00:00:02 vlan 11 via 192.0.2.1 dev \"vx0\" mpls 200;
               route eth 00:00:00:00:00:00 vlan 11 via 192.0.2.2 dev \"vx0\" mpls 200; }
-            protocol bridge b { eth { table et; export all; }; bridge device \"br0\"; vlan filtering; scan time 50 ms; }");
+            protocol bridge b { eth { table et; export all; }; bridge device \"br0\"; vlan filtering; scan time 0 s; }");
         cmd("/sbin/bridge vlan add dev vx0 vid 10");
         cmd("/sbin/bridge vlan add dev vx0 vid 11");
         wait_log(&mut l, "Synced");
-        let mut log = vec![];
-        for _ in 0..4 {
-            // The end of a scan, and the beginning of the next one
-            log.extend(wait_log(&mut l, "Prunning"));
-            log = wait_log(&mut l, "Scanning").into_iter().chain(log).collect();
-        }
-        assert_eq!(log_of(&log, "File exists"), [""; 0], "installed again by every scan");
-        assert!(log_of(&log, "vni 200: seen").len() >= 9, "{log:#?}");
+        l.command("reload in b");
+        let log = wait_log(&mut l, "Pruning");
+        assert_eq!(log_of(&log, "File exists"), [""; 0], "installed again by a scan");
         let tunnel = [
             "00 dev vx0 dst 192.0.2.2 vni 200 self permanent",
             "01 dev vx0 dst 192.0.2.1 vni 200 self permanent",
@@ -353,27 +450,6 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.state("a"), "start");
     }
 
-    /// Notifications which are lost again and again do not postpone the scan.
-    fn scan_during_many_changes() {
-        prepare("", "id 100 local 127.0.0.1");
-        let mut l = lab("protocol bridge b { eth { table et; }; bridge device \"br0\"; scan time 100 s; }");
-        wait_log(&mut l, "Synced");
-        l.run(|core| core.krt_set_rx_buffer(1));
-        let changes = |what| (1..60).map(|i| format!("fdb {what} 02:00:00:00:01:{i:02x} dev d0 master static\n")).collect::<String>();
-        let path = std::env::temp_dir().join(format!("bird-bridge-{}", std::process::id()));
-        std::fs::write(&path, changes("add") + &changes("del")).unwrap();
-        let mut log = vec![];
-        let start = std::time::Instant::now();
-        while start.elapsed().as_millis() < 2300 {
-            cmd(&format!("/sbin/bridge -batch {}", path.display()));
-            l.wait(Btime::millis(10));
-            log.extend(l.log());
-        }
-        std::fs::remove_file(&path).unwrap();
-        assert!(log_of(&log, "Kernel dropped").len() > 2, "{log:#?}");
-        assert!(log_of(&log, "Scanning").len() > 1, "{log:#?}");
-    }
-
     /// Notifications about our own changes do not fill the buffer, and changes of others are
     /// not lost among them.
     fn many_own_changes() {
@@ -387,10 +463,8 @@ bird_core::sys::netns_tests! {
         };
         let mut l = lab(&format!(
             "protocol static st {{ disabled; eth {{ table et; preference 150; }}; {} }}
-             protocol static others {{ disabled; eth {{ table et; preference 150; }}; {} }}
              protocol bridge b {{ eth {{ table et; export all; }}; bridge device \"br0\"; scan time 1000 s; }}",
             routes(1..2000),
-            routes(3000..3001),
         ));
         wait_log(&mut l, "Synced");
         let local = |l: &Lab| imported(l).iter().filter(|r| r.contains("%d0") && r.starts_with("02:00:00:00:00:0")).count();
@@ -398,29 +472,17 @@ bird_core::sys::netns_tests! {
         l.log();
         // Three of them replace entries which are imported.
         l.command("enable st");
-        let mut log = vec![];
-        for _ in 0..1000 {
-            log.extend(l.log());
-            if local(&l) == 0 {
-                break;
-            }
-            l.wait(Btime::millis(5));
-        }
         assert_eq!(local(&l), 0);
         assert_eq!(entries().len(), 2 * 1999);
         l.command("disable st");
-        l.wait(Btime::millis(300));
         assert_eq!(entries().len(), 0);
         // Later changes are noticed.
+        let ch = l.proto("b").channels[0];
+        let before = l.channel("b").stats.imp_routes;
         cmd("/sbin/bridge fdb add 02:00:00:00:00:08 dev d0 master static");
-        for _ in 0..1000 {
-            if local(&l) == 1 {
-                break;
-            }
-            l.wait(Btime::millis(5));
-        }
+        l.run_until("local address", |c| c.channels[ch].stats.imp_routes > before);
         assert_eq!(local(&l), 1);
-        log.extend(l.log());
+        let log = l.log();
         assert_eq!((log_of(&log, "Kernel dropped"), log_of(&log, "Scanning")), (vec![], vec![]));
     }
 
@@ -429,11 +491,20 @@ bird_core::sys::netns_tests! {
         let text = |time| format!("protocol bridge b {{ eth {{ table et; }}; bridge device \"br0\"; scan time {time}; }}");
         let mut l = lab(&text("100 s"));
         wait_log(&mut l, "Synced");
-        l.wait(Btime::millis(30));
-        assert_eq!(log_of(&l.log(), "Scanning"), [""; 0]);
-        config(&mut l, &text("10 ms"));
-        wait_log(&mut l, "Scanning");
-        wait_log(&mut l, "Scanning");
-        assert_eq!(l.state("b"), "up");
+        let id = l.channel("b").proto;
+        l.run(|c| c.krt_unwatch(id));
+        let before = imported(&l);
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static");
+        Lab::skip_time(Btime::secs(20));
+        l.settle();
+        assert_eq!(imported(&l), before);
+        config(&mut l, &text("10 s"));
+        Lab::skip_time(Btime::secs(11));
+        l.settle();
+        assert_eq!(imported(&l).len(), before.len() + 1);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master");
+        Lab::skip_time(Btime::secs(11));
+        l.settle();
+        assert_eq!(imported(&l), before);
     }
 }

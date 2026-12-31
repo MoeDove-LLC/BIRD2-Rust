@@ -466,8 +466,10 @@ differences = ["Protocol static"]
 "crates/sys/src/netlink/route.rs:put_multipath" = ["sysdep/linux/netlink.c:nl_{open,close}_nexthop", "sysdep/linux/netlink.c:nh_bufsize"]
 "crates/sys/src/netlink/route.rs:put_metrics" = ["sysdep/linux/netlink.c:nl_add_metrics"]
 "crates/sys/src/netlink/bridge.rs:request" = ["sysdep/linux/netlink.c:kbr_{replace,update}_fdb"]
+"crates/proto/bridge/src/scan.rs:collect" = ["proto/bridge/bridge.c:kbr_got_fdb"]
+"crates/proto/bridge/src/scan.rs:reconcile" = ["proto/bridge/bridge.c:kbr_prune_fdbs"]
 "crates/proto/bridge/src/lib.rs:index" = ["sysdep/linux/netlink.c:kbr_bridge_id"]
-"crates/proto/bridge/src/lib.rs:scan" = ["sysdep/linux/netlink.c:kbr_do_{fdb,vlan}_scan"]
+"crates/proto/bridge/src/scan.rs:scan" = ["sysdep/linux/netlink.c:kbr_do_{fdb,vlan}_scan"]
 "crates/proto/bridge/src/lib.rs:shutdown" = ["sysdep/linux/netlink.c:kbr_sys_shutdown"]
 "crates/core/src/krt.rs:KernelLink" = [
     "sysdep/unix/krt.c:krt_io_init", "sysdep/linux/netlink.c:krt_sys_{io_init,shutdown,reconfigure}",

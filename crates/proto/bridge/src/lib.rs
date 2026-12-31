@@ -8,19 +8,20 @@
 //! tunnel devices on requests of other protocols, see [`vlan`].
 
 mod fdb;
+mod scan;
 mod vlan;
 
 use bird_core::bus::VlanRequest;
 use bird_core::krt::{Accepted, EventKinds, KernelNotice};
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, Fdb, FdbKind, FdbOp};
+use bird_core::sys::netlink::bridge::{dump_vlans, update_vlan, FdbKind, FdbOp};
 use bird_core::sys::netlink::{Event, Request};
 use bird_core::{log_rl, log_warn, trace};
 use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
 use fdb::{Database, Entry, Kernel, Tunnel, Wanted};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt::Write;
 use vlan::{Change, Vlans};
 
@@ -72,7 +73,7 @@ const SOURCES: [(char, &str); 4] = [('B', "bird"), ('L', "local"), ('S', "static
 
 fn source_code(kind: FdbKind) -> u32 {
     match kind {
-        FdbKind::External => 0,
+        FdbKind::External | FdbKind::Foreign => 0,
         FdbKind::Local => KBR_SRC_LOCAL,
         FdbKind::Static => KBR_SRC_STATIC,
         FdbKind::Dynamic => KBR_SRC_DYNAMIC,
@@ -177,12 +178,6 @@ struct Port {
     iface: Option<Rc<Iface>>,
     /// Network identifier of a VXLAN device, zero when there may be more of them.
     vni: Option<u32>,
-}
-impl Port {
-    /// The interface, unless the entry belongs to another bridge.
-    fn iface_of(&self, f: &Fdb, bridge: u32) -> Option<&Rc<Iface>> {
-        self.iface.as_ref().filter(|_| f.master.is_none_or(|m| m == bridge))
-    }
 }
 
 impl Bridge {
@@ -334,6 +329,8 @@ impl Bridge {
             id: self.id,
             main: self.main,
             bridge,
+            from_snapshot: false,
+            timer: self.timer,
             requests: &self.requests,
             answer: &self.answer,
             vlans: &self.vlans,
@@ -349,53 +346,6 @@ impl Bridge {
         self.kernel(core);
     }
 
-    /// Compare the state of the kernel with what it should be (`kbr_scan`).
-    fn scan(&mut self, core: &mut Core) {
-        let Some(ch) = self.main.filter(|_| self.ready) else { return };
-        trace!(core, self.id, D_EVENTS, "Scanning bridge table");
-        let start = Btime::now_mono();
-        // VLANs have to exist before entries which belong to them.
-        let has_vlans = self.config().vlan_filtering && self.read_vlans(core);
-        if has_vlans {
-            self.add_vlans(core);
-        }
-        let t = core.channels[ch].table;
-        core.rt_refresh_begin(t, ch);
-        // What the kernel has refused before is known from the scan too.
-        self.finish_requests(core);
-        let by_vni = self.vlans.by_vni();
-        // Entries of a port follow one after another.
-        let mut port = Port::default();
-        let is_complete = core.krt_dump_again(&dump_fdb(self.index()), &mut |core, e| match e {
-            None => self.db.scan_begin(),
-            Some(Event::Fdb { new: true, fdb }) => {
-                if port.index != fdb.ifindex {
-                    port = self.find_port(core, fdb.ifindex);
-                }
-                self.scanned(core, &fdb, &port, &by_vni)
-            }
-            Some(_) => {}
-        });
-        // Without the complete list, nothing can be said about missing entries.
-        let is_first = !self.db.synced;
-        if is_complete.is_ok_and(|c| c) {
-            trace!(core, self.id, D_EVENTS, "Prunning bridge table");
-            let (db, mut k) = self.kernel(core);
-            db.scan_end(&mut k);
-            core.rt_refresh_end(t, ch);
-            if is_first {
-                trace!(core, self.id, D_EVENTS, "Synced");
-            }
-        } else {
-            let (db, mut k) = self.kernel(core);
-            db.scan_apply(&mut k);
-        }
-        if has_vlans {
-            self.remove_vlans(core);
-        }
-        self.scan_cost = Btime::now_mono() - start;
-    }
-
     fn find_port(&self, core: &Core, index: u32) -> Port {
         let iface = core.if_find_by_index(index).filter(|i| i.master_index.get() == self.index());
         let vxlan = iface.as_ref().filter(|i| iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN));
@@ -406,54 +356,16 @@ impl Bridge {
     fn is_vlan_valid(&self, vid: u16) -> bool {
         (vid != 0) == self.config().vlan_filtering
     }
-    /// An entry found by a scan (`nl_parse_fdb`, `kbr_got_fdb`). Entries of others
-    /// are imported from the bridge only.
-    fn scanned(&mut self, core: &mut Core, f: &Fdb, port: &Port, by_vni: &HashMap<(u32, u32), u16>) {
-        let Some(i) = port.iface_of(f, self.index()) else { return };
-        let is_ours = f.kind == FdbKind::External;
-        if !f.own {
-            if !self.is_vlan_valid(f.vid) {
-                return;
-            }
-            let e = Entry { mac: f.mac, vid: f.vid, port: f.ifindex, tunnel: None };
-            return if is_ours { self.review(core, &e) } else { self.import(core, f, Some(i)) };
-        }
-        let Some(vni) = port.vni.filter(|_| is_ours) else { return };
-        // The kernel leaves out identifiers which are the same as of the device.
-        let tunnel = Tunnel { dst: f.dst, vni: f.vni.unwrap_or(vni), src_vni: f.src_vni.unwrap_or(vni) };
-        let mut e = Entry { mac: f.mac, vid: 0, port: f.ifindex, tunnel: Some(tunnel) };
-        if self.config().vlan_filtering {
-            match self.db.vlan_of(&e).or_else(|| by_vni.get(&(e.port, tunnel.src_vni)).copied()) {
-                Some(vid) => e.vid = vid,
-                // VLANs of the port are managed here, so nothing else may use it.
-                None if self.vlans.is_managed(e.port) => {}
-                None => {
-                    let (n, vni) = (NetAddr::Eth { mac: f.mac, vid: 0 }, tunnel.src_vni);
-                    trace!(core, self.id, D_PACKETS, "FDB {n} unknown vni {vni}");
-                    return;
-                }
-            }
-        }
-        self.review(core, &e)
-    }
-    fn review(&mut self, core: &mut Core, e: &Entry) {
-        let (db, mut k) = self.kernel(core);
-        db.scan(&mut k, e);
-    }
-    /// Import a local address, or withdraw it.
-    fn import(&self, core: &mut Core, f: &Fdb, i: Option<&Rc<Iface>>) {
+    /// Import a local address.
+    fn import(&self, core: &mut Core, mac: MacAddr, vid: u16, kind: FdbKind, i: &Rc<Iface>) {
         let Some(ch) = self.main else { return };
-        let a = i.map(|i| {
-            let mut a = Rta::new(Rts::Bridge, Scope::Universe, Rtd::Unicast);
-            // Whatever else is known about addresses behind a tunnel, as from EVPN, is
-            // better than traffic from there.
-            let is_remote = f.kind == FdbKind::Dynamic && iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN);
-            a.pref = if is_remote { 0 } else { core.channels[ch].preference };
-            a.nh.push(Nexthop { iface: Some(i.clone()), ..Nexthop::default() });
-            a.eattrs.set_int(EA_KBR_SOURCE, 0, EaType::Int, source_code(f.kind));
-            a
-        });
-        core.rte_update_main(self.id, &NetAddr::Eth { mac: f.mac, vid: f.vid }, a);
+        let mut a = Rta::new(Rts::Bridge, Scope::Universe, Rtd::Unicast);
+        // Prefer explicit information about remote addresses (e.g. EVPN) to learned traffic.
+        let is_remote = kind == FdbKind::Dynamic && iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN);
+        a.pref = if is_remote { 0 } else { core.channels[ch].preference };
+        a.nh.push(Nexthop { iface: Some(i.clone()), ..Nexthop::default() });
+        a.eattrs.set_int(EA_KBR_SOURCE, 0, EaType::Int, source_code(kind));
+        core.rte_update_main(self.id, &NetAddr::Eth { mac, vid }, Some(a));
     }
 
     /// A notification of the kernel. Our own changes are not reported, unless that is not
@@ -462,20 +374,32 @@ impl Bridge {
         let (new, f) = match n {
             KernelNotice::Event(Event::Fdb { new, fdb }) => (*new, fdb),
             KernelNotice::Event(_) => return,
-            KernelNotice::Overrun => {
-                let delay = OVERRUN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST)));
-                return self.scan_within(core, delay);
-            }
+            KernelNotice::Overrun => return self.rescan(core),
         };
-        if f.own || !self.is_vlan_valid(f.vid) {
+        if f.own || !self.is_vlan_valid(f.vid) || f.master.is_some_and(|m| m != self.index()) {
             return;
         }
         let port = self.find_port(core, f.ifindex);
-        let Some(i) = port.iface_of(f, self.index()) else { return };
-        if new && f.kind != FdbKind::External {
-            self.import(core, f, Some(i));
-        } else if let Some(ch) = self.main {
-            withdraw(core, self.id, ch, f.mac, f.vid);
+        if new && !f.kind.is_external() {
+            if let Some(i) = &port.iface {
+                self.import(core, f.mac, f.vid, f.kind, i);
+            }
+            return;
+        }
+        let Some(ch) = self.main else { return };
+        let n = NetAddr::Eth { mac: f.mac, vid: f.vid };
+        let Some(r) = learned(core, self.id, ch, &n) else { return };
+        // A scan may already have seen a move. Neither a detached port nor a next
+        // hop set by the import filter tells us where the address was learned.
+        let learned_on = r.attrs.nh.first().and_then(|nh| nh.iface.as_ref());
+        if !new
+            && !r.flags.contains(RteFlags::WATCHED)
+            && learned_on.zip(port.iface.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+            && r.attrs.eattrs.get_int(EA_KBR_SOURCE, 0) == source_code(f.kind)
+        {
+            core.rte_update_main(self.id, &n, None);
+        } else {
+            self.scan_within(core, RESCAN_DELAY);
         }
     }
 
@@ -578,17 +502,10 @@ impl Bridge {
     }
 }
 
-/// Withdraw a local address if it was imported.
-fn withdraw(core: &mut Core, id: ProtoId, ch: ChannelId, mac: MacAddr, vid: u16) {
-    let c = &core.channels[ch];
-    if c.stats.imp_routes == 0 {
-        return;
-    }
-    let n = NetAddr::Eth { mac, vid };
-    let net = core.tables[c.table].fib.find(&n);
-    if net.is_some_and(|n| n.routes.iter().any(|r| r.src.proto == id)) {
-        core.rte_update_main(id, &n, None);
-    }
+/// Include filtered and damped addresses, neither of which counts as imported.
+fn learned<'a>(core: &'a Core, id: ProtoId, ch: ChannelId, n: &NetAddr) -> Option<&'a Rte> {
+    let net = core.tables[core.channels[ch].table].fib.find(n)?;
+    net.routes.iter().find(|r| r.src.proto == id && r.sender(core) == ch)
 }
 
 /// Only one next hop with an interface can be installed. A filter may change it.
@@ -608,6 +525,8 @@ struct Netlink<'a> {
     id: ProtoId,
     main: Option<ChannelId>,
     bridge: u32,
+    from_snapshot: bool,
+    timer: Option<TimerId>,
     requests: &'a Requests,
     answer: &'a Rc<dyn Fn(bool)>,
     vlans: &'a Vlans,
@@ -618,6 +537,49 @@ impl Netlink<'_> {
     fn port_name(&self, e: &Entry) -> Rc<str> {
         self.core.if_find_by_index(e.port).map_or("?".into(), |i| (*i.name).into())
     }
+
+    /// Between snapshots another writer can take over a key without a
+    /// notification. Even NLM_F_EXCL can move an externally learned MAC.
+    fn may_change(&mut self, e: &Entry, old: Option<&Entry>, iface: &Iface, delete: bool) -> bool {
+        // Flood destinations are appended and removed individually. A lookup
+        // would return just the first destination in the list.
+        if self.from_snapshot || e.mac.is_zero() {
+            return true;
+        }
+        let found = match self.core.krt_get(e.to_kernel().lookup(self.bridge)) {
+            Ok(None) => return !delete,
+            Ok(Some(Event::Fdb { new: true, fdb }))
+                if fdb.mac == e.mac && fdb.master.is_none_or(|master| master == self.bridge) =>
+            {
+                fdb
+            }
+            _ => {
+                // Unsupported lookups and inconclusive replies require a full dump.
+                if let Some(t) = self.timer {
+                    self.core.timer_set_min(t, self.core.now() + OVERRUN_DELAY);
+                }
+                return false;
+            }
+        };
+        // An untagged master write also created a copy for every VLAN of
+        // this port. A learned move can change only the untagged entry. A
+        // delete on the old port removes its copies and cannot remove the
+        // address on the new port.
+        if delete && e.tunnel.is_none() && e.vid == 0 && found.ifindex != e.port {
+            return true;
+        }
+        if !found.kind.is_external() {
+            return !delete;
+        }
+        let old = if delete { Some(e) } else { old };
+        let Some(old) = old.filter(|_| found.kind == FdbKind::External) else { return false };
+        let actual = if found.own {
+            Entry::from_tunnel(&found, device_vni(iface), old.vid)
+        } else {
+            Entry { mac: found.mac, vid: found.vid, port: found.ifindex, tunnel: None }
+        };
+        actual == *old
+    }
 }
 
 impl Kernel for Netlink<'_> {
@@ -625,11 +587,15 @@ impl Kernel for Netlink<'_> {
         let is_delete = op == FdbOp::Delete;
         // Entries are gone with their interface.
         let Some(i) = self.core.if_find_by_index(e.port) else { return is_delete };
-        if i.master_index.get() != self.bridge && !(is_delete && e.tunnel.is_some()) {
+        if i.master_index.get() != self.bridge {
             if !is_delete {
                 let name = &self.core.protos[self.id].name;
                 log_rl!(self.limit, Warn, "{name}: Interface {} is not a port of the bridge", i.name);
             }
+            return is_delete;
+        }
+        if !self.may_change(e, old, &i, is_delete) {
+            self.trace(e, "skipping unverified change");
             return is_delete;
         }
         let request: Request = e.to_kernel().request(op);
@@ -641,7 +607,10 @@ impl Kernel for Netlink<'_> {
         self.core.krt_request_later(request, Some(Accepted::Hook(self.answer.clone())), false);
         // An address which we take over is not a local one any more.
         if let (None, Some(ch)) = (e.tunnel, self.main) {
-            withdraw(self.core, self.id, ch, e.mac, e.vid);
+            let n = NetAddr::Eth { mac: e.mac, vid: e.vid };
+            if learned(self.core, self.id, ch, &n).is_some() {
+                self.core.rte_update_main(self.id, &n, None);
+            }
         }
         true
     }
@@ -692,13 +661,8 @@ impl Proto for Bridge {
         let old = std::mem::replace(&mut self.cf, new.clone());
         if let (true, Some(t)) = (old.spec::<BridgeConfig>().scan_time != c.scan_time, self.timer) {
             core.timer_set_recurrent(t, c.scan_time);
-            // The first scan is started later.
-            if core.timer_active(t) || self.ready {
-                match c.scan_time {
-                    Btime(0) => core.timer_stop(t),
-                    period => core.timer_start(t, period),
-                }
-            }
+            // Preserve a pending retry even when periodic scans are disabled.
+            self.scan_within(core, Btime(0));
         }
         true
     }
@@ -740,8 +704,7 @@ impl Proto for Bridge {
         if mac.is_zero() {
             db.set_flood(&mut k, vid, source, tunnel);
         } else {
-            db.set(&mut k, mac, vid, false, bridge);
-            db.set(&mut k, mac, vid, true, tunnel);
+            db.set_route(&mut k, mac, vid, bridge, tunnel);
         }
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
@@ -762,23 +725,4 @@ impl Proto for Bridge {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// When entries which replace one another are refused, the first one stays.
-    #[test]
-    fn refused_requests() {
-        let entry = |port| Entry { mac: MacAddr([2, 0, 0, 0, 0, 1]), vid: 0, port, tunnel: None };
-        let refused_of = |answers: [bool; 3]| {
-            let requests = Requests::default();
-            let sent = [(entry(2), Some(entry(1))), (entry(3), Some(entry(2))), (entry(4), Some(entry(3)))];
-            requests.sent.borrow_mut().extend(sent);
-            answers.into_iter().for_each(|a| requests.answer(a));
-            requests.refused.take().into_iter().map(|(e, old)| (e.port, old.unwrap().port)).collect::<Vec<_>>()
-        };
-        assert!(refused_of([true, true, true]).is_empty());
-        assert_eq!(refused_of([false, true, true]), [(2, 1)]);
-        assert_eq!(refused_of([true, false, false]), [(3, 2), (4, 2)]);
-        assert_eq!(refused_of([false, false, false]), [(2, 1), (3, 1), (4, 1)]);
-    }
-}
+mod tests;
