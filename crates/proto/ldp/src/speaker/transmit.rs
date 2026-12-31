@@ -34,6 +34,15 @@ impl Speaker {
         data
     }
 
+    /// Send something to a neighbor whose session is up, at least a KeepAlive. When it does not know the session any
+    /// more, there is no answer.
+    pub fn probe(&mut self, router: u32) {
+        let neighbor = self.neighbors.find(router).and_then(|n| self.neighbors.get(n)).filter(|n| n.is_up);
+        if let Some(c) = neighbor.and_then(|n| self.conns.get_mut(&n.conn?)) {
+            c.session.probe();
+        }
+    }
+
     fn make_messages(&mut self, id: ConnId) {
         let null = self.null_label();
         let Speaker { conns, neighbors, db, addresses, .. } = self;

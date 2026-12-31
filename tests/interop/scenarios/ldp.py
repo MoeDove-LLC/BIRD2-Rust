@@ -413,6 +413,46 @@ def test_ttl_security(lab, a, b):
     end(n, sp)
 
 
+def test_no_route_for_a_while(lab, a, b):
+    """The IGP loses the way to a neighbor for longer than it takes TCP to become slow. The session goes on at once when
+    the route is back. When the neighbor was restarted meanwhile and could not tell us, it ends long before the KeepAlive
+    timer: the system of the neighbor refuses our data, but we do not hear that because of TTL security."""
+    routes = lambda way, more="": config("198.51.100.9" if way is None else THEIRS[1], gateway=way or "10.0.0.2", routes=more)
+    n, s = nodes(lab, THEIRS[1])
+    s.ip("route", "del", f"{OURS}/32")
+    n.start(a, routes("10.0.0.2"))
+    s.start(a, config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    is_up = lambda: all(" Up " in x.show("show ldp neighbors") for x in (n, s))
+    lab.wait(is_up, 10, "a session")
+
+    # Labels which are new meanwhile come without a delay, and those which are gone and back again are no news.
+    ours = lambda: s.show("show ldp bindings 198.51.100.7")
+    n.reconfigure(routes(None, "route 198.51.100.6/32 via 10.0.0.2;"))
+    time.sleep(1)
+    n.reconfigure(routes(None, "route 198.51.100.7/32 via 10.0.0.2;"))
+    # TCP would send again after 3 and 6 s.
+    time.sleep(2.6)
+    check("label" not in ours() and is_up(), f"something came without a route: {ours()}")
+    n.reconfigure(routes("10.0.0.2", "route 198.51.100.7/32 via 10.0.0.2;"))
+    lab.wait(lambda: f"from {OURS}: label" in ours(), 1, "the new label")
+    check(n.log().count("is up") == 1, "another session")
+
+    # The neighbor dies, and its system cannot tell it to us either.
+    s.reconfigure(config("198.51.100.9", own=THEIRS[1]))
+    n.reconfigure(routes(None))
+    s.stop(signal.SIGKILL)
+    os.unlink(s.path("ctl"))
+    s.start(a, config("198.51.100.9", own=THEIRS[1]))
+    time.sleep(5)
+    check(" Up " in n.show("show ldp neighbors"), "we have noticed the end")
+    s.reconfigure(config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    n.reconfigure(routes("10.0.0.2"))
+    time.sleep(5)
+    check(n.log().count("is up") == 1, "the neighbor had no time to find the way back")
+    lab.wait(lambda: n.log().count("is up") == 2 and is_up(), 20, "a new session")
+    check("no answer to what we have sent" in n.log(), n.log()[-1000:])
+
+
 def test_restart(lab, a, b):
     """The session is back at once after a restart, whoever connects, as all paths through this router are gone."""
     n, s = nodes(lab, THEIRS[1])

@@ -248,6 +248,9 @@ impl Ldp {
     }
     /// After changes of routes, tell the speaker which neighbors are concerned. A session should come up as soon as
     /// the IGP sends packets to a neighbor, as those of VPNs are lost until then.
+    ///
+    /// Those with a session get something: TCP repeats later and later what it could not send without a route, but
+    /// sends all of it with new data. And the neighbor may have been restarted meanwhile and not know the session.
     pub(crate) fn update_ways(&mut self, core: &Core) {
         if !std::mem::take(&mut self.routes_changed) {
             return;
@@ -255,10 +258,14 @@ impl Ldp {
         let is_new = |p: &Peer| self.way(core, p.transport) != p.way.as_ref();
         for router in self.peers.iter().filter(|(_, p)| is_new(p)).map(|(r, _)| *r).collect::<Vec<_>>() {
             let way = self.peers.get(&router).and_then(|p| self.way(core, p.transport)).cloned();
+            let has_way = way.is_some();
             if let Some(p) = self.peers.get_mut(&router) {
                 p.way = way;
             }
             self.speaker.way_changed(core.now(), router);
+            if has_way {
+                self.speaker.probe(router);
+            }
         }
     }
 }
@@ -368,7 +375,8 @@ impl Ldp {
 
     /// A neighbor was found, has another transport address, or is gone.
     pub(crate) fn neighbor_changed(&mut self, core: &mut Core, router: u32, transport: Option<IpAddr>) {
-        let new = transport.map(|transport| Peer { transport, ..Peer::default() });
+        let way = transport.and_then(|a| self.way(core, a)).cloned();
+        let new = transport.map(|transport| Peer { transport, way, ..Peer::default() });
         let old = match new {
             Some(p) => self.peers.insert(router, p),
             None => self.peers.remove(&router),
@@ -543,7 +551,7 @@ impl Ldp {
     }
 
     /// The connection is gone, or there was none.
-    fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
+    pub(crate) fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
         if let Some(c) = self.conns.remove(&conn) {
             core.sk_close(c.sk);
         }

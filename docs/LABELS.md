@@ -308,7 +308,9 @@ has after a restart, begin a new attempt at once. The passive side sends a Hello
 0.25 s at first and 2 s at most, as TCP repeats its segments later and later. When an interface loses
 its address or carrier, its adjacencies remain for 15 s: the end of the session could not be told to the neighbor, and when that
 one connects, it would do nothing for minutes. Only the active side ends sessions when the carrier is lost, as its neighbor
-may have done the same (ldpd does) and waits for a connection.
+may have done the same (ldpd does) and waits for a connection. A neighbor which was restarted without being able to tell us
+does not know our session: after a new route to it, and with a new number of its configuration, it gets a KeepAlive, and when TCP has
+repeated something six times without an answer, which takes 13 s, the session ends.
 
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.

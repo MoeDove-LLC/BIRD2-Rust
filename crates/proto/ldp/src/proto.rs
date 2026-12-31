@@ -59,6 +59,10 @@ fn route_info(_: &Core, r: &Rte, out: &mut String) {
 /// When our own work has taken so long, data of neighbors are waiting, which come before timeouts.
 const LATE: Btime = Btime::millis(100);
 const FIRST_DATA: Btime = Btime::millis(10);
+/// How often connections are looked at, and how often TCP may repeat our data without an answer. That takes 13 s, longer
+/// than the IGP of the neighbor needs to find the way back to us.
+const CHECK_TIME: Btime = Btime::secs(5);
+const MAX_REPETITIONS: u8 = 6;
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 
@@ -93,6 +97,8 @@ pub(crate) struct Ldp {
     /// When to open sockets again which could not be opened.
     pub sockets_retry: Option<Btime>,
     pub conns: HashMap<ConnId, Connection>,
+    /// When [`Ldp::end_dead_sessions`] has something to do.
+    next_check: Btime,
     /// Keys on the listening socket by the addresses of neighbors.
     pub keys: BTreeMap<IpAddr, TcpAuth>,
     /// Connections with something to send.
@@ -167,6 +173,7 @@ impl Ldp {
             is_listening: false,
             sockets_retry: None,
             conns: HashMap::new(),
+            next_check: Btime::ZERO,
             keys: BTreeMap::new(),
             writers: vec![],
             peers: BTreeMap::new(),
@@ -281,8 +288,23 @@ impl Ldp {
         if self.sockets_retry.take_if(|t| *t <= core.now()).is_some() {
             self.open_sockets(core);
         }
+        self.end_dead_sessions(core);
         self.speaker.timeout(core.now());
         self.wake(core);
+    }
+    /// A neighbor which was restarted, but could not tell us, does not know our connection. Its system says so in vain,
+    /// because of TTL security, and the KeepAlive timer needs minutes. While its Hellos come, there has to be an answer
+    /// to our data. TCP does not count when we have no route to it.
+    fn end_dead_sessions(&mut self, core: &mut Core) {
+        // The timer fires for each Hello of ours.
+        if core.now() < self.next_check {
+            return;
+        }
+        self.next_check = core.now() + CHECK_TIME;
+        let is_dead = |c: &Connection| core.sk_repetitions(c.sk).is_ok_and(|n| n >= MAX_REPETITIONS);
+        for conn in self.conns.iter().filter(|(_, c)| is_dead(c)).map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.lost(core, conn, "no answer to what we have sent".into());
+        }
     }
 
     /// Begin when our end of connections is there. Otherwise we wait for it, and `false` is returned.

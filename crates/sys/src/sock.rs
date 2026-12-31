@@ -943,6 +943,21 @@ pub fn set_min_ttl(fd: BorrowedFd<'_>, af: Af, ttl: u8) -> SkResult {
     set_int(fd, level, opt, ttl as _, what).map_err(|e| unsupported(e, missing))
 }
 
+/// How often TCP has repeated the oldest data since the last answer of the other side. A neighbor which does not read
+/// still answers.
+pub fn repetitions(fd: BorrowedFd<'_>) -> SkResult<u8> {
+    let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
+    let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the buffer is a live structure of the given length, for which any value is valid.
+    unsafe {
+        let p = info.as_mut_ptr().cast();
+        if libc::getsockopt(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, p, &mut len) < 0 {
+            return Err(SkError::last("TCP_INFO"));
+        }
+        Ok(info.assume_init().tcpi_retransmits)
+    }
+}
+
 /// Replace the error of an option unknown to the kernel by a better text.
 pub(crate) fn unsupported(e: SkError, text: &'static str) -> SkError {
     if e.errno == libc::ENOPROTOOPT {

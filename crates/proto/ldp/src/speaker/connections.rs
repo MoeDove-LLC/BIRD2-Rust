@@ -114,6 +114,8 @@ impl Speaker {
         }
         if is_reconfigured {
             self.forgive(now, n);
+            // It may be another instance which does not know the session.
+            self.probe(router);
         }
         if heard.is_new_address {
             let (place, from) = (heard.place, Some(arrival.from));

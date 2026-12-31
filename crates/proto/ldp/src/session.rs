@@ -289,6 +289,12 @@ impl Session {
     pub fn push(&mut self, body: &Body) -> u32 {
         self.out.push(body)
     }
+    /// Have something to send.
+    pub fn probe(&mut self) {
+        if self.out.is_empty() {
+            self.out.push(&Body::KeepAlive);
+        }
+    }
     /// Octets which wait.
     pub fn waiting(&self) -> usize {
         self.out.len()
@@ -311,9 +317,7 @@ impl Session {
     /// `true` when the time of the neighbor is up. Otherwise a KeepAlive may be waiting then.
     pub fn is_late(&mut self, now: Btime) -> bool {
         if now >= self.send_by {
-            if self.out.is_empty() {
-                self.out.push(&Body::KeepAlive);
-            }
+            self.probe();
             // Without space in the socket, the message above still waits then.
             self.send_by = now + self.keepalive / PDUS_PER_KEEPALIVE;
         }

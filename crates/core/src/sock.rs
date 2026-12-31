@@ -658,6 +658,10 @@ impl Core {
         let s = self.sk_get(id)?;
         sys::set_min_ttl(s.borrow_fd(), s.af, ttl)
     }
+    /// How often TCP has repeated our data without an answer.
+    pub fn sk_repetitions(&self, id: SockId) -> SkResult<u8> {
+        sys::repetitions(self.sk_get(id)?.borrow_fd())
+    }
     /// Set or, with `None`, remove a TCP-MD5 key (`sk_set_md5_auth`) for an
     /// address or a prefix. For a connection to be opened, it is enough to set
     /// [`SockParams::password`].

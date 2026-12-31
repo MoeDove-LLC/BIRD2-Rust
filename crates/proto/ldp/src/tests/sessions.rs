@@ -671,7 +671,12 @@ fn neighbor_returns_first() {
         let conn = lab.up(k);
         lab.pass(secs(1));
         lab.hellos.clear();
+        lab.sent.clear();
         lab.hello_with(k, |h| h.sequence = Some(if is_new { 2 } else { 1 })).unwrap();
+        lab.settle();
+        // It has to answer to something, in case that its last words were lost.
+        let probes = lab.take().into_iter().filter(|b| *b == Body::KeepAlive).count();
+        assert_eq!(probes, usize::from(is_new));
         lab.send(conn, k, notification(Status::SHUTDOWN));
         lab.pass(Btime(0));
         let expected = (usize::from(is_new), usize::from(is_new && k == 1));
