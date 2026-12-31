@@ -264,15 +264,21 @@ impl Speaker {
         Some(Datagram { to, source: iface.address, ttl: TTL, packet: Packet::Message(message) })
     }
 
-    /// LSPs for one Resv, beginning with this one. While some of them are refused for their size, the
-    /// others go without them (RFC 2205 3.5).
+    /// LSPs for one Resv, beginning with this one: those with a label whose Path came with the same handle, as
+    /// there is one in the message. While some of them are refused for their size, the others go without
+    /// them (RFC 2205 3.5).
     fn sharers(&self, now: Btime, l: u32, n: u32, style: Style) -> Vec<u32> {
-        let Some(session) = self.lsps.get(l).map(|lsp| lsp.session) else { return vec![] };
+        let Some(this) = self.lsps.get(l) else { return vec![] };
         if style == Style::Fixed {
             return vec![l];
         }
-        let is_there = |lsp: &Lsp| lsp.input_from(n).is_some_and(|i| lsp.inputs[i].label.is_some());
-        let others = self.members(&session).filter(|(x, lsp)| *x != l && is_there(lsp)).map(|(x, _)| x);
+        let origin = |lsp: &Lsp| {
+            let input = &lsp.inputs[lsp.input_from(n)?];
+            input.from.filter(|_| input.label.is_some())
+        };
+        let is_with_it = |lsp: &Lsp| origin(lsp).is_some_and(|o| Some(o) == origin(this));
+        let others =
+            self.members(&this.session).filter(|(x, lsp)| *x != l && is_with_it(lsp)).map(|(x, _)| x);
         let all: Vec<u32> = [l].into_iter().chain(others).collect();
         let is_free = |l: &u32| self.lsps.get(*l).is_some_and(|lsp| !lsp.is_blockaded(now));
         let free: Vec<u32> = all.iter().copied().filter(is_free).collect();

@@ -212,23 +212,22 @@ impl Speaker {
         let Some(l) = self.find(&e.session, &e.sender) else { return };
         let Some(lsp) = self.lsps.get(l) else { return };
         let from = Next::Hop(at.sender());
-        let source = lsp.outputs.iter().find(|o| o.next() == from).map(|o| o.is_leaving);
-        if source == Some(true) {
-            // Packets do not go there any more when the new way is ready.
+        let is_present = lsp.output(from).is_some();
+        if !is_present && self.neighbors.find(&at.sender()).is_some() {
+            // Packets do not go there any more, or not when the new way is ready. The error is late.
             return;
         }
         if e.error.error.is_fatal() && self.go_back(now, outside, l) {
             return;
         }
         // The error is about the Path which was sent there. While routes change, an LSP can have other
-        // inputs, and their routers would end what still works, or send the error round and round.
-        let previous = |i: &Input| i.from.and_then(|f| self.neighbors.get(f.neighbor)).map(|n| n.address);
-        let chosen = self.lsps.get(l).and_then(|lsp| lsp.chosen(from));
-        let is_concerned = |(k, i): &(usize, &Input)| {
-            previous(i) != Some(at.sender()) && (source.is_none() || chosen == Some(*k))
+        // inputs, and their routers would end what still works, or send the error round and round. One which
+        // has used an address that we do not know may mean any of them.
+        let Some(lsp) = self.lsps.get(l) else { return };
+        let concerned: Vec<usize> = match is_present {
+            true => lsp.chosen(from).into_iter().collect(),
+            false => (0..lsp.inputs.len()).collect(),
         };
-        let inputs = self.lsps.get(l).into_iter().flat_map(|lsp| lsp.inputs.iter().enumerate());
-        let concerned: Vec<usize> = inputs.filter(is_concerned).map(|(k, _)| k).collect();
         // The state is still here, whatever the routers behind us have done.
         let error = ErrorSpec { flags: e.error.flags & !ErrorSpec::STATE_REMOVED, ..e.error };
         if self.may_forward(now, l) {

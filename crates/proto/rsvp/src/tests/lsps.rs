@@ -568,6 +568,25 @@ fn shared_reservations() {
     assert_eq!(get!(Resv, &sent[1].1).filters[0].flow, &*flow(1000.0));
 }
 
+/// The previous hop has two logical interfaces on this link. A message has one handle, so it is for LSPs of one of
+/// them (RFC 2205 3.3).
+#[test]
+fn shared_by_two_interfaces() {
+    let mut lab = Lab::new();
+    let lsps = [(1, 77), (2, 78), (3, 77)];
+    for (lsp, handle) in lsps {
+        lab.receive(X, &TestPath { handle, ..TestPath::new(lsp) }.from(X));
+    }
+    lab.receive(A, &TestResv::new(&[(1, 501), (2, 502), (3, 503)]).from(A));
+    lab.pass(secs(100));
+    let mut seen = BTreeSet::new();
+    for (_, m) in lab.sent().iter().filter(|(to, _)| *to == X) {
+        let r = get!(Resv, m);
+        seen.extend(r.filters.iter().map(|f| (f.sender.lsp, r.hop.handle)));
+    }
+    assert_eq!(seen, lsps.into());
+}
+
 /// Style FF: each LSP has its own message and flowspec.
 #[test]
 fn fixed_reservations() {

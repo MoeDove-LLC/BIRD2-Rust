@@ -83,9 +83,12 @@ fn errors_with_several_previous_hops() {
     assert_eq!(lab.log(), ["a: PathErr 1 24/7"]);
     lab.receive(A, &e);
     assert_eq!(lab.log(), ["x: PathErr 1 24/7"]);
-    // From an address which we do not know: to all, but not back
+    // From a neighbor to which it does not lead
     lab.receive(X, &e);
-    assert_eq!(lab.log(), ["a: PathErr 1 24/7"]);
+    assert_eq!(lab.log().len(), 0);
+    // From an address which we do not know: to all
+    lab.receive(NextHop { address: ip4("10.0.2.9"), ..B }, &e);
+    assert_eq!(lab.log(), ["x: PathErr 1 24/7", "a: PathErr 1 24/7"]);
     (0..10).for_each(|_| lab.receive(A, &e));
     assert_eq!(lab.log().len(), 2);
     lab.pass(secs(1));
@@ -356,7 +359,9 @@ fn new_way_fails() {
     assert_eq!(lab.log().len(), 0);
     lab.receive(B, &e(Error::NO_ROUTE));
     assert_eq!(lab.log(), ["a: Path 1", "b: PathTear 1"]);
-    assert_eq!(next_hop(&lab, 100), (A, Some(500)));
+    // The same error once more comes from a way which was left already.
+    lab.receive(B, &e(Error::NO_ROUTE));
+    assert_eq!((lab.log().len(), next_hop(&lab, 100)), (0, (A, Some(500))));
     // The old one has failed in the meantime.
     lab.reroute(Some(B));
     lab.pass(Btime::millis(2100));
