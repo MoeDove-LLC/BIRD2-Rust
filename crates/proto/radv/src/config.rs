@@ -1,7 +1,8 @@
 //! Configuration of the protocol and its grammar (`proto/radv/config.Y`).
 
-use crate::packet::{encode_domain, MAX_CUSTOM_LEN};
+use crate::packet::{encode_domain, route_option, MAX_CUSTOM_LEN, OPT_ROUTE};
 use bird_core::prelude::*;
+use std::collections::BTreeMap;
 
 const DEFAULT_MAX_RA_INT: u32 = 600;
 const DEFAULT_MIN_DELAY: u32 = 3;
@@ -34,13 +35,6 @@ impl Clone for RadvConfig {
     }
 }
 
-impl RadvConfig {
-    /// How long a withdrawn route is needed by some interface.
-    pub fn max_route_linger(&self) -> Btime {
-        self.ifaces.iter().map(|i| i.route_linger).max().unwrap_or_default()
-    }
-}
-
 /// Definitions which may be both global and local.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct OptionLists {
@@ -49,6 +43,18 @@ pub struct OptionLists {
     /// Domains are in the format used in packets.
     pub dnssl: Vec<(DnsLifetime, Rc<[u8]>)>,
     pub custom: Vec<(u8, Rc<[u8]>)>,
+    /// Custom type 24 options, keyed by destination just like learned routes.
+    pub routes: BTreeMap<NetAddr, (Preference, u32)>,
+}
+
+impl OptionLists {
+    fn add_route(&mut self, p: &Parser<'_>, net: NetAddr, value: (Preference, u32)) -> CfResult {
+        if self.routes.get(&net).is_some_and(|old| *old != value) {
+            return p.err(format!("Conflicting RA route information options for {net}"));
+        }
+        self.routes.insert(net, value);
+        Ok(())
+    }
 }
 
 /// Validity of information about DNS.
@@ -196,6 +202,14 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if discovers && cf.channel(NetType::Neighbor).is_none() {
         return p.err("Router discovery requires neighbor channel");
     }
+    // Global options can follow interface definitions. Validate the
+    // combined set now, before replacing any running configuration.
+    let c = cf.spec_mut::<RadvConfig>();
+    for i in c.ifaces.iter_mut().filter(|i| !i.custom_local) {
+        for (net, value) in &c.options.routes {
+            Rc::make_mut(i).options.add_route(p, net.clone(), *value)?;
+        }
+    }
     Ok(())
 }
 
@@ -225,7 +239,12 @@ fn option_list_item(p: &mut Parser<'_>, o: &mut OptionLists) -> CfResult<bool> {
         let Ok(ty) = u8::try_from(ty) else {
             return p.err("RA custom type must be in range 0-255");
         };
-        if val.len() > MAX_CUSTOM_LEN {
+        if ty == OPT_ROUTE {
+            let Some((net, pref, lifetime)) = route_option(&val) else {
+                return p.err("Invalid RA route information option");
+            };
+            o.add_route(p, net, (pref, lifetime))?;
+        } else if val.len() > MAX_CUSTOM_LEN {
             p.warn(format!("RA custom option must have at most {MAX_CUSTOM_LEN} octets, it is ignored"));
         } else {
             o.custom.push((ty, val));

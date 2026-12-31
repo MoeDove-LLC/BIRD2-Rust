@@ -53,10 +53,7 @@ pub static RADV: ProtoClass = ProtoClass {
     parse_item: config::parse_item,
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(Radv::new(core, pid, cf)),
-    rte: RteHooks {
-        attr_text: Some(attr_text),
-        ..RteHooks::EMPTY
-    },
+    rte: RteHooks { attr_text: Some(attr_text), ..RteHooks::EMPTY },
     commands: show::COMMANDS,
     parse_global: None,
     with_copy: None,
@@ -74,21 +71,17 @@ fn attr_text(_: &Core, a: &Eattr) -> AttrText {
     }
 }
 
-/// More specific route to be advertised (`struct radv_route`). It has no next hop,
-/// as it always leads to this router.
-#[derive(Clone, Debug)]
-struct Route {
-    attrs: RouteAttrs,
-    /// Withdrawn routes are advertised with zero lifetime for a while.
-    valid: bool,
-    /// Time of the last change.
-    changed: Btime,
-}
 /// Values from attributes; options of the interface are used without them.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct RouteAttrs {
     preference: Option<Preference>,
     lifetime: Option<u32>,
+}
+
+impl RouteAttrs {
+    fn resolve(&self, c: &config::IfaceConfig) -> (Preference, u32) {
+        (self.preference.unwrap_or(c.route_preference), self.lifetime.unwrap_or(c.route_lifetime.secs))
+    }
 }
 
 /// `struct radv_proto`
@@ -100,9 +93,7 @@ struct Radv {
     iface_order: Vec<IfaceId>,
     /// The trigger is present, or there is none.
     active: bool,
-    routes: BTreeMap<NetAddr, Route>,
-    /// Time when some withdrawn route may be forgotten.
-    prune_time: Btime,
+    routes: BTreeMap<NetAddr, RouteAttrs>,
     /// Reports changes of many routes to interfaces at once.
     routes_event: EventId,
 
@@ -132,7 +123,6 @@ impl Radv {
             iface_order: vec![],
             active: false,
             routes: BTreeMap::new(),
-            prune_time: Btime::INFINITY,
             routes_event: EventId::NONE,
             neighbor_channel,
             routers: BTreeMap::new(),
@@ -184,43 +174,39 @@ impl Radv {
             log_warn!("{}: Invalid ra_preference value {p} on route {n}", self.name(core));
             attrs = RouteAttrs { preference: Some(Preference::Medium), lifetime: Some(0) };
         }
-        if self.routes.get(n).is_some_and(|r| r.valid && r.attrs == attrs) {
+        if self.routes.get(n) == Some(&attrs) {
             return;
         }
-        self.routes.insert(n.clone(), Route { attrs, valid: true, changed: core.now() });
+        self.routes.insert(n.clone(), attrs);
         core.event_schedule(self.routes_event);
     }
     fn withdraw_route(&mut self, core: &mut Core, n: &NetAddr) {
-        let now = core.now();
-        let Some(r) = self.routes.get_mut(n).filter(|r| r.valid) else { return };
-        (r.valid, r.changed) = (false, now);
-        self.prune_time = self.prune_time.min(now + self.conf().max_route_linger());
-        core.event_schedule(self.routes_event);
-    }
-    /// Remove routes which were advertised as withdrawn long enough
-    /// (`radv_prune_routes`).
-    fn prune_routes(&mut self, now: Btime) {
-        if now < self.prune_time {
-            return;
-        }
-        let linger = self.conf().max_route_linger();
-        let mut next = Btime::INFINITY;
-        self.routes.retain(|_, r| {
-            let expires = r.changed + linger;
-            if !r.valid && expires > now {
-                next = next.min(expires);
+        let Some(attrs) = self.routes.remove(n) else { return };
+        for (_, i) in self.ifaces.iter_mut() {
+            if !i.cf.options.routes.contains_key(n) {
+                i.withdraw(n, attrs.resolve(&i.cf), core.now());
             }
-            r.valid || expires > now
-        });
-        self.prune_time = next;
+        }
+        core.event_schedule(self.routes_event);
     }
     /// Consequences of a new configuration for routes which were exported before.
     fn reconfigure_routes(&mut self, core: &mut Core, old: &RadvConfig) {
         let cf = self.cf.clone();
         let new = cf.spec::<RadvConfig>();
+        // The header takes over when the default route is no longer an
+        // option. A lingering zero-lifetime RIO would override that header
+        // on every Type C host (RFC 4191 section 3.1).
+        if !new.propagate_routes || new.trigger.as_ref().is_some_and(|t| t.pxlen() == 0) {
+            let default = NetAddr::ip6(Ip6::default(), 0);
+            self.routes.remove(&default);
+            for (_, i) in self.ifaces.iter_mut() {
+                i.forget_default();
+            }
+        }
         if !new.propagate_routes {
-            let list: Vec<_> = self.routes.iter().filter(|r| r.1.valid).map(|r| r.0.clone()).collect();
-            list.iter().for_each(|n| self.withdraw_route(core, n));
+            while let Some(n) = self.routes.keys().next().cloned() {
+                self.withdraw_route(core, &n);
+            }
         } else if let Some(t) = &new.trigger {
             self.withdraw_route(core, t);
         }
@@ -241,7 +227,6 @@ impl Proto for Radv {
     fn start(&mut self, core: &mut Core) -> PState {
         let (pid, owner) = (self.id, Owner::Proto(self.id));
         self.active = self.conf().trigger.is_none();
-        self.prune_time = Btime::INFINITY;
         self.routes_event =
             core.event_new(owner, proto_hook(pid, |p: &mut Radv, core| p.notify_all(core, Event::Change)));
         self.routers_timer = core.timer_new(
@@ -258,7 +243,11 @@ impl Proto for Radv {
         for id in self.iface_order.clone() {
             self.stop_advertising(core, id);
         }
-        PState::Down
+        if self.iface_order.is_empty() {
+            PState::Down
+        } else {
+            PState::Stop
+        }
     }
     fn cleanup(&mut self, _: &mut Core) {
         self.ifaces = Arena::new();
@@ -277,8 +266,8 @@ impl Proto for Radv {
         }
         let old = std::mem::replace(&mut self.cf, new.clone());
         self.active = self.is_trigger_present(core);
-        self.reconfigure_routes(core, old.spec());
         self.reconfigure_ifaces(core);
+        self.reconfigure_routes(core, old.spec());
         true
     }
 

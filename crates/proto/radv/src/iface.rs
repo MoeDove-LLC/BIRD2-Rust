@@ -1,6 +1,6 @@
 //! Interfaces, timers of advertisements and their contents.
 
-use crate::config::{DnsLifetime, IfaceConfig, OptionLists};
+use crate::config::{DnsLifetime, IfaceConfig, OptionLists, Preference};
 use crate::packet::{self, advertised, Advertisement, Header, Message, TooMuch};
 use crate::prefixes::Prefix;
 use crate::Radv;
@@ -11,6 +11,8 @@ use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
 use std::collections::BTreeMap;
 
+/// Minimum delay between router advertisements on ordinary multicast links (RFC 4861 6.2.6).
+const MIN_DELAY: Btime = Btime::secs(3);
 /// `MAX_INITIAL_RTR_ADVERTISEMENTS`
 const INITIAL_COUNT: u8 = 3;
 /// `MAX_INITIAL_RTR_ADVERT_INTERVAL`
@@ -26,6 +28,60 @@ const MAX_PACKETS: usize = 64;
 
 pub type IfaceId = Id<RadvIface>;
 
+/// The multicast limit belongs to the link. A new owner of the interface
+/// lock may start immediately after its predecessor sent a final RA.
+#[derive(Default)]
+struct RecentMulticasts {
+    sent: BTreeMap<u32, Btime>,
+    prune_at: Btime,
+}
+impl RecentMulticasts {
+    fn remember(&mut self, index: u32, last: Btime, now: Btime) {
+        if now >= self.prune_at {
+            self.sent.retain(|_, t| *t + MIN_DELAY > now);
+            self.prune_at = now + MIN_DELAY;
+        }
+        if last + MIN_DELAY > now {
+            self.sent.insert(index, last);
+        }
+    }
+}
+
+/// The first multicast may be delayed beyond a short linger interval.
+pub(super) struct Withdrawal {
+    changed: Btime,
+    /// None once sent. Even with persistent send errors, a host won't
+    /// retain the old route beyond its advertised lifetime.
+    pending_until: Option<Btime>,
+    /// The packet containing this option in the current rotation.
+    packet: Option<usize>,
+}
+
+impl Withdrawal {
+    pub(super) fn new(now: Btime, lifetime: u32) -> Self {
+        Self { changed: now, pending_until: Some(now + Btime::secs(lifetime.into())), packet: None }
+    }
+
+    fn record(&mut self, ra: &Advertisement, first: &mut Option<usize>) {
+        if self.pending_until.is_some() {
+            let index = ra.current_packet();
+            self.packet = Some(index);
+            first.get_or_insert(index);
+        }
+    }
+
+    fn lingers(&mut self, now: Btime, linger: Btime, valid: &mut Btime, defer: bool) -> bool {
+        self.packet = None;
+        let end = self.changed + linger;
+        let end = self.pending_until.map_or(end, |t| end.max(t));
+        if linger.is_zero() || (end <= now && !defer) {
+            return false;
+        }
+        *valid = (*valid).min(end);
+        true
+    }
+}
+
 /// `struct radv_iface`
 pub struct RadvIface {
     pub iface: Rc<Iface>,
@@ -35,12 +91,26 @@ pub struct RadvIface {
     open_failed: bool,
     sock: Option<SockId>,
     pub prefixes: BTreeMap<NetAddr, Prefix>,
+    /// Former RIOs, scoped to the link on which they were advertised.
+    withdrawn: BTreeMap<NetAddr, (Preference, Withdrawal)>,
+    /// A packet with pending withdrawals may go ahead of the regular rotation.
+    priority: Option<usize>,
+    /// Short lifetimes require a complete rotation before repacking.
+    preserve_positions: bool,
+    /// Advance the regular cursor at least every other multicast.
+    rotate_next: bool,
     /// The last advertisement, which says that this router must not be used.
     closing: bool,
+    /// Give a congested socket one more chance without blocking shutdown.
+    retry_final: bool,
 
     pub timer: TimerId,
     /// Time of the last advertisement for all.
     pub last: Option<Btime>,
+    /// Rotate through the current packets; never queue a snapshot across changes.
+    next_packet: usize,
+    /// Only an actual solicitation can shorten the periodic interval.
+    solicited: usize,
     /// How many of the first advertisements remain; these are more frequent.
     initial: u8,
     /// Router lifetime in the last advertisement.
@@ -53,6 +123,42 @@ pub struct RadvIface {
     solicitors: Vec<(Btime, IpAddr)>,
     answer_timer: TimerId,
     answers: RateLimit,
+}
+
+impl RadvIface {
+    pub(crate) fn forget_default(&mut self) {
+        self.withdrawn.remove(&NetAddr::ip6(Ip6::default(), 0));
+    }
+
+    pub(crate) fn withdraw(&mut self, net: &NetAddr, route: (Preference, u32), now: Btime) {
+        if self.sock.is_some() && self.cf.route_linger > Btime::ZERO {
+            let (preference, lifetime) = route;
+            self.withdrawn.insert(net.clone(), (preference, Withdrawal::new(now, lifetime)));
+            self.packets = None;
+        }
+    }
+
+    fn set_config(&mut self, cf: Rc<IfaceConfig>, now: Btime) {
+        // A deleted default passes back to the header or a propagated RIO.
+        let old = std::mem::replace(&mut self.cf, cf);
+        for (n, &route) in &old.options.routes {
+            if n.pxlen() > 0 && !self.cf.options.routes.contains_key(n) {
+                self.withdraw(n, route, now);
+            }
+        }
+    }
+
+    fn lifetime(&self, active: bool) -> u32 {
+        if self.closing {
+            0
+        } else {
+            advertised(self.cf.default_lifetime, active)
+        }
+    }
+
+    fn multicast_delay(&self) -> Btime {
+        self.cf.min_delay.max(MIN_DELAY).min(Btime::secs(self.cf.max_ra_int.into()))
+    }
 }
 
 /// Reasons to send an advertisement.
@@ -85,13 +191,21 @@ impl Radv {
 
     /// `radv_if_notify`
     pub(crate) fn iface_changed(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
+        // During daemon shutdown Device flushes the interface inventory,
+        // even though the link and our bound socket are still usable. Keep
+        // a pending final advertisement until its multicast deadline.
+        if core.protos[self.id].state == PState::Stop && core.config.as_ref().is_some_and(|c| c.shutdown) {
+            return;
+        }
         let id = self.find_iface(i);
         if change.intersects(IfChange::UPDOWN | IfChange::LLV6) {
             if let Some(id) = id {
                 self.remove_iface(core, id);
             }
-            if let Some(cf) = self.wanted_iface(core, i) {
-                self.add_iface(core, i, cf);
+            if core.protos[self.id].state == PState::Up {
+                if let Some(cf) = self.wanted_iface(core, i) {
+                    self.add_iface(core, i, cf);
+                }
             }
             return;
         }
@@ -131,9 +245,16 @@ impl Radv {
             open_failed: false,
             sock: None,
             prefixes: BTreeMap::new(),
+            withdrawn: BTreeMap::new(),
+            priority: None,
+            preserve_positions: false,
+            rotate_next: false,
             closing: false,
+            retry_final: false,
             timer: TimerId::NONE,
             last: None,
+            next_packet: 0,
+            solicited: 0,
             initial: 0,
             router_lifetime: 0,
             packets: None,
@@ -174,7 +295,11 @@ impl Radv {
         self.ifaces[id].open_failed = result.is_err();
         match result {
             Ok(sk) => {
-                self.ifaces[id].sock = Some(sk);
+                let i = &mut self.ifaces[id];
+                i.sock = Some(sk);
+                let index = i.iface.index.get();
+                let last = core.shared_state::<RecentMulticasts>().sent.remove(&index);
+                i.last = last.filter(|t| *t + MIN_DELAY > core.now());
                 self.notify(core, id, Event::Init);
             }
             Err(e) => {
@@ -195,14 +320,43 @@ impl Radv {
         if let Some(sk) = i.sock {
             core.sk_close(sk);
         }
+        if let Some(last) = i.last {
+            let now = core.now();
+            core.shared_state::<RecentMulticasts>().remember(i.iface.index.get(), last, now);
+        }
         core.olock_release(i.lock);
+        if self.iface_order.is_empty() && core.protos[self.id].state == PState::Stop {
+            core.proto_notify_state(self.id, PState::Down);
+        }
     }
     /// Tell hosts that they must not use this router any more
     /// (`radv_iface_shutdown`).
     pub(crate) fn stop_advertising(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
-        (i.closing, i.packets) = (true, None);
-        self.send_ra(core, id, None);
+        if i.sock.is_none() || !i.iface.is_up() || i.iface.has(IfFlags::IGNORE) {
+            return self.remove_iface(core, id);
+        }
+        if i.closing {
+            return;
+        }
+        i.closing = true;
+        i.retry_final = true;
+        i.packets = None;
+        i.next_packet = 0;
+        i.solicited = 0;
+        i.solicitors.clear();
+        core.timer_stop(i.answer_timer);
+        // A single final multicast is enough (RFC 4861 6.2.5). Even the
+        // last one must respect the multicast spacing on this link.
+        let iface = i.iface.clone();
+        let at = i.last.map_or(Btime::ZERO, |t| t + MIN_DELAY);
+        self.withdraw_routers(core, &iface);
+        if at > core.now() {
+            let i = &self.ifaces[id];
+            core.timer_set(i.timer, at);
+        } else {
+            self.timer_fired(core, id);
+        }
     }
 
     pub(crate) fn reconfigure_ifaces(&mut self, core: &mut Core) {
@@ -214,8 +368,15 @@ impl Radv {
                     if !cf.router_discovery {
                         self.withdraw_routers(core, &i);
                     }
-                    self.ifaces[id].cf = cf;
-                    if self.ifaces[id].open_failed {
+                    let iface = &mut self.ifaces[id];
+                    // A quick undo may cancel a still pending final multicast.
+                    iface.closing = false;
+                    if !cf.solicited_ra_unicast {
+                        iface.solicitors.clear();
+                        core.timer_stop(iface.answer_timer);
+                    }
+                    iface.set_config(cf, core.now());
+                    if iface.open_failed {
                         self.lock_acquired(core, id);
                         continue;
                     }
@@ -223,10 +384,7 @@ impl Radv {
                     // few more advertisements.
                     self.notify(core, id, Event::Change);
                 }
-                (Some(id), None) => {
-                    self.stop_advertising(core, id);
-                    self.remove_iface(core, id);
-                }
+                (Some(id), None) => self.stop_advertising(core, id),
                 (None, Some(cf)) => self.add_iface(core, &i, cf),
                 (None, None) => {}
             }
@@ -243,7 +401,7 @@ impl Radv {
     /// Plan an advertisement (`radv_iface_notify`).
     pub(crate) fn notify(&mut self, core: &mut Core, id: IfaceId, ev: Event) {
         let i = &self.ifaces[id];
-        if i.sock.is_none() {
+        if i.sock.is_none() || i.closing {
             return;
         }
         trace!(core, self.id, D_EVENTS, "Event {} on {}", ev.name(), i.iface.name);
@@ -252,12 +410,14 @@ impl Radv {
             self.ifaces[id].initial = INITIAL_COUNT;
             self.update_prefixes(core, id);
         }
-        let (i, now) = (&self.ifaces[id], core.now());
-        let earliest = i.last.map_or(now, |t| (t + i.cf.min_delay).max(now));
+        let (i, now) = (&mut self.ifaces[id], core.now());
+        let earliest = i.last.map_or(now, |t| (t + i.multicast_delay()).max(now));
         if ev == Event::Solicitation {
-            // More routers may answer at once.
+            // Count parts when we actually send. A change can alter their number.
+            i.solicited = MAX_PACKETS;
             core.timer_set_min(i.timer, earliest + Btime(random_upto(MAX_ANSWER_DELAY.0 as u64) as i64));
         } else {
+            i.solicited = 0;
             core.timer_set(i.timer, earliest);
         }
     }
@@ -265,24 +425,37 @@ impl Radv {
         let (cf, pid, now) = (self.cf.clone(), self.id, core.now());
         let i = &mut self.ifaces[id];
         i.update_prefixes(cf.spec(), now, |s| trace!(core, pid, D_EVENTS, "{s}"));
-        i.prune_prefixes(now, |s| trace!(core, pid, D_EVENTS, "{s}"));
     }
     /// `radv_timer`
     fn timer_fired(&mut self, core: &mut Core, id: IfaceId) {
         let (pid, now) = (self.id, core.now());
-        let Some(i) = self.ifaces.get_mut(id) else { return };
+        let Some(i) = self.ifaces.get(id) else { return };
         trace!(core, pid, D_EVENTS, "Timer fired on {}", i.iface.name);
-        i.prune_prefixes(now, |s| trace!(core, pid, D_EVENTS, "{s}"));
-        i.last = Some(now);
+        let sent = self.send_ra(core, id, None);
+        let i = &mut self.ifaces[id];
+        if i.closing {
+            if sent == SkSend::Sleep && i.retry_final {
+                i.retry_final = false;
+                core.timer_start(i.timer, Btime::millis(100));
+                return;
+            }
+            return self.remove_iface(core, id);
+        }
+        if sent != SkSend::Done {
+            // A congested socket did not send and must not advance the cursor.
+            core.timer_start(i.timer, MIN_DELAY);
+            return;
+        }
+        // Every multicast, even one part of a split response, resets the
+        // periodic timer (RFC 4861 sections 6.2.4 and 6.2.6).
         let (min, max) = (Btime::secs(i.cf.min_ra_int.into()), Btime::secs(i.cf.max_ra_int.into()));
         let mut t = min + Btime(random_upto((max - min).0 as u64) as i64);
+        i.initial = i.initial.saturating_sub(1);
         if i.initial > 0 {
             t = t.min(MAX_INITIAL_INTERVAL);
-            i.initial -= 1;
         }
-        core.timer_start(i.timer, t);
-        self.prune_routes(now);
-        self.send_ra(core, id, None);
+        let interval = if i.solicited > 0 { t.min(i.multicast_delay()) } else { t };
+        core.timer_set(i.timer, i.last.unwrap_or(now).max(now) + interval);
     }
 
     // Solicitations
@@ -309,26 +482,65 @@ impl Radv {
         if let Some(next) = i.solicitors.iter().map(|s| s.0).min() {
             core.timer_set(i.answer_timer, next);
         }
-        due.into_iter().for_each(|to| self.send_ra(core, id, Some(to)));
+        if due.into_iter().any(|to| self.send_ra(core, id, Some(to)) != SkSend::Done) {
+            self.notify(core, id, Event::Solicitation);
+        }
     }
 
     // Advertisements
 
     /// Send an advertisement to a host or to all of them (`radv_send_ra`).
-    fn send_ra(&mut self, core: &mut Core, id: IfaceId, to: Option<IpAddr>) {
-        let Some(sk) = self.ifaces[id].sock.filter(|sk| core.sk_tx_buffer_empty(*sk)) else { return };
+    fn send_ra(&mut self, core: &mut Core, id: IfaceId, to: Option<IpAddr>) -> SkSend {
+        let Some(sk) = self.ifaces[id].sock else { return SkSend::Error };
         let packets = self.current_ra(core, id);
-        let i = &self.ifaces[id];
-        match to {
-            None => trace!(core, self.id, D_PACKETS, "Sending RA via {}", i.iface.name),
-            Some(to) => trace!(core, self.id, D_PACKETS, "Sending RA to {to} via {}", i.iface.name),
-        }
-        for p in packets.iter() {
-            if core.sk_send_to(sk, p, to.unwrap_or(ALL_NODES), 0) != SkSend::Done {
-                log_warn!("{}: TX queue full on {}", self.name(core), i.iface.name);
-                break;
+        let i = &mut self.ifaces[id];
+        let name = &i.iface.name;
+        if let Some(to) = to {
+            trace!(core, self.id, D_PACKETS, "Sending RA to {to} via {name}");
+            for p in packets.iter() {
+                let sent = core.sk_send_to(sk, p, to, 0);
+                if sent != SkSend::Done {
+                    return sent;
+                }
+            }
+        } else {
+            trace!(core, self.id, D_PACKETS, "Sending RA via {name}");
+            let n = packets.len();
+            let next = i.next_packet % n;
+            let index = if i.closing {
+                0
+            } else if i.preserve_positions || i.rotate_next || i.solicited > 0 {
+                next
+            } else {
+                i.priority.unwrap_or(next)
+            };
+            let sent = core.sk_send_to(sk, &packets[index], ALL_NODES, 0);
+            if sent != SkSend::Done {
+                return sent;
+            }
+            i.last = Some(Btime::now_mono());
+            i.rotate_next = index != next;
+            if index == next {
+                i.next_packet = (index + 1) % n;
+                i.solicited = i.solicited.min(n).saturating_sub(1);
+            }
+            if i.priority.is_some() {
+                // A unicast or a failed multicast retires no withdrawals.
+                for (n, (_, w)) in &mut i.withdrawn {
+                    if n.pxlen() == 0 || w.packet == Some(index) {
+                        w.pending_until = None;
+                    }
+                }
+                for w in i.prefixes.values_mut().filter_map(|p| p.withdrawal.as_mut()) {
+                    if w.packet == Some(index) {
+                        w.pending_until = None;
+                    }
+                }
+                i.packets = None;
             }
         }
+        i.router_lifetime = i.lifetime(self.active);
+        SkSend::Done
     }
     pub(crate) fn current_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
         let i = &self.ifaces[id];
@@ -338,63 +550,138 @@ impl Radv {
         }
     }
     fn prepare_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
-        let (mut ra, lifetime) = self.header(id);
+        let mut ra = self.header(id);
         let mut valid_time = Btime::INFINITY;
-        if self.add_options(core.now(), &self.ifaces[id], &mut ra, &mut valid_time).is_err() {
-            let (name, iface) = (&core.protos[self.id].name, &self.ifaces[id].iface.name);
-            let text = format_args!("{name}: Too many RA options on interface {iface}");
-            log_rl_msg(&mut self.log_options, Level::Warn, text);
-        }
+        let truncated = self.add_options(core, id, &mut ra, &mut valid_time).is_err();
+        let shortest = ra.shortest;
         let packets = Rc::new(ra.into_packets());
         let i = &mut self.ifaces[id];
-        (i.packets, i.valid_time, i.router_lifetime) = (Some(packets.clone()), valid_time, lifetime);
+        let (name, iface) = (&core.protos[self.id].name, &i.iface.name);
+        let rotation = i.cf.max_ra_int * packets.len() as u32;
+        // Giving withdrawals extra turns may double the refresh interval.
+        // Keep the ordinary rotation when an option cannot wait that long.
+        i.preserve_positions = shortest <= 2 * rotation;
+        if truncated {
+            let text = format_args!("{name}: Too many RA options on interface {iface}");
+            log_rl_msg(&mut self.log_options, Level::Warn, text);
+        } else if !i.closing && packets.len() > 1 && shortest < rotation {
+            let text = format_args!("{name}: RA option lifetime {shortest}s on {iface} may expire before all advertisements repeat (up to {rotation}s)");
+            log_rl_msg(&mut self.log_options, Level::Warn, text);
+        }
+        (i.packets, i.valid_time) = (Some(packets.clone()), valid_time);
         packets
     }
-    /// Beginning of an advertisement, and the lifetime of the router in it.
-    fn header(&self, id: IfaceId) -> (Advertisement, u32) {
+    /// Beginning of an advertisement.
+    fn header(&self, id: IfaceId) -> Advertisement {
         let i = &self.ifaces[id];
         let c = &i.cf;
-        let lifetime = if i.closing { 0 } else { advertised(c.default_lifetime, self.active) };
         let h = Header {
             hop_limit: c.current_hop_limit,
             managed: c.managed,
             other_config: c.other_config,
             preference: c.default_preference,
             // The parser checks its range.
-            lifetime: lifetime as u16,
+            lifetime: i.lifetime(self.active) as u16,
             reachable_time: c.reachable_time,
             retrans_timer: c.retrans_timer,
         };
-        (Advertisement::new(&h, i.iface.mtu.get() as usize, MAX_PACKETS), lifetime)
+        Advertisement::new(&h, i.iface.mtu.get() as usize, MAX_PACKETS)
     }
     /// Append all options (`radv_prepare_ra`). When there is no place for one of
     /// them, the rest is left out. `valid_time` is lowered to the time when some
     /// of them has to disappear.
     fn add_options(
-        &self,
-        now: Btime,
-        i: &RadvIface,
+        &mut self,
+        core: &Core,
+        id: IfaceId,
         ra: &mut Advertisement,
         valid_time: &mut Btime,
     ) -> Result<(), TooMuch> {
-        let (c, global) = (&i.cf, &self.conf().options);
+        let (i, now) = (&mut self.ifaces[id], core.now());
+        let (c, global) = (&i.cf, &self.cf.spec::<crate::config::RadvConfig>().options);
+        let usable = !i.closing && (self.active || !c.route_lifetime.sensitive);
+        // Expiring withdrawals can move live options behind the cursor.
+        // Defer compaction until the rotation wraps if a missed turn could
+        // let those options expire.
+        let defer = i.preserve_positions && i.next_packet != 0;
+        // A reappearing route (including a newly exposed propagated
+        // route) supersedes a withdrawal, even before it reaches the wire.
+        i.withdrawn.retain(|n, (_, w)| {
+            !c.options.routes.contains_key(n)
+                && !self.routes.contains_key(n)
+                && w.lingers(now, c.route_linger, valid_time, defer)
+        });
+        i.prefixes.retain(|net, p| {
+            let Some(w) = &mut p.withdrawal else { return true };
+            let keep = w.lingers(now, c.prefix_linger, valid_time, defer);
+            if !keep {
+                trace!(core, self.id, D_EVENTS, "Removing prefix {net} on {}", i.iface.name);
+            }
+            keep
+        });
+        let mut route = |net: &NetAddr| {
+            let dynamic = self.routes.get(net).map(|r| r.resolve(c));
+            let explicit = c.options.routes.get(net).copied();
+            if explicit.is_some() && dynamic.is_some() && explicit != dynamic {
+                let name = &core.protos[self.id].name;
+                let iface = &i.iface.name;
+                log_rl_msg(
+                    &mut self.log_options,
+                    Level::Warn,
+                    format_args!(
+                        "{name}: Configured RA route for {net} overrides propagated route on {iface}"
+                    ),
+                );
+            }
+            let (preference, lifetime) = explicit.or(dynamic)?;
+            Some((preference, if usable { lifetime } else { 0 }))
+        };
+        let default = NetAddr::ip6(Ip6::default(), 0);
+        if let Some((pref, lifetime)) = route(&default) {
+            ra.default_route(pref, lifetime)?;
+        } else if let Some((pref, _)) = i.withdrawn.get(&default) {
+            ra.default_route(*pref, 0)?;
+        }
+        // Preserve the positions of unchanged options across withdrawals.
+        // Merge the three ordered sources without copying the routing table.
+        let mut add_routes = |ra: &mut Advertisement, first: &mut Option<usize>| -> Result<(), TooMuch> {
+            let mut dynamic = self.routes.keys().peekable();
+            let mut explicit = c.options.routes.keys().peekable();
+            let mut removed = i.withdrawn.iter_mut().peekable();
+            loop {
+                let live = [dynamic.peek(), explicit.peek()].into_iter().flatten().copied().min();
+                if let Some((net, (pref, w))) = removed.next_if(|(n, _)| live.is_none_or(|l| *n < l)) {
+                    if net.pxlen() > 0 {
+                        ra.route(net, *pref, 0)?;
+                        w.record(ra, first);
+                    }
+                    continue;
+                }
+                let Some(net) = live else { return Ok(()) };
+                dynamic.next_if_eq(&net);
+                explicit.next_if_eq(&net);
+                if net.pxlen() > 0 {
+                    if let Some((preference, lifetime)) = route(net) {
+                        ra.route(net, preference, lifetime)?;
+                    }
+                }
+            }
+        };
+        i.priority = None;
+        // The final multicast still gives routes precedence over other options.
+        if i.closing {
+            add_routes(ra, &mut i.priority)?;
+        }
         if c.link_mtu > 0 {
             ra.mtu(c.link_mtu)?;
         }
-        // Whether something withdrawn has to be advertised.
-        let mut lingers = |changed: Btime, linger: Btime| {
-            let end = changed + linger;
-            if end > now {
-                *valid_time = (*valid_time).min(end);
-            }
-            end > now
-        };
-        for (net, p) in &i.prefixes {
-            if p.valid {
-                let lifetimes = [p.cf.valid, p.cf.preferred].map(|l| advertised(l, self.active));
-                ra.prefix(net, p.cf.flags, lifetimes[0], lifetimes[1])?;
-            } else if lingers(p.changed, c.prefix_linger) {
+        for (net, p) in &mut i.prefixes {
+            if let Some(w) = &mut p.withdrawal {
                 ra.prefix(net, p.cf.flags, 0, 0)?;
+                w.record(ra, &mut i.priority);
+            } else {
+                let [valid, preferred] = [p.cf.valid, p.cf.preferred].map(|l| advertised(l, self.active));
+                ra.prefix(net, p.cf.flags, valid, preferred)?;
             }
         }
         let lists =
@@ -404,15 +691,12 @@ impl Radv {
         for (ty, data) in lists(c.custom_local).flat_map(|l| &l.custom) {
             ra.custom(*ty, data)?;
         }
-        for (n, r) in &self.routes {
-            let preference = r.attrs.preference.unwrap_or(c.route_preference);
-            if r.valid {
-                let usable = !i.closing && (self.active || !c.route_lifetime.sensitive);
-                let lifetime = r.attrs.lifetime.unwrap_or(c.route_lifetime.secs);
-                ra.route(n, preference, if usable { lifetime } else { 0 })?;
-            } else if lingers(r.changed, c.route_linger) {
-                ra.route(n, preference, 0)?;
-            }
+        if !i.closing {
+            add_routes(ra, &mut i.priority)?;
+        }
+        // A withdrawn default is present in every packet.
+        if i.withdrawn.get(&default).is_some_and(|(_, w)| w.pending_until.is_some()) {
+            i.priority.get_or_insert(i.next_packet % (ra.current_packet() + 1));
         }
         Ok(())
     }
@@ -438,7 +722,9 @@ impl Radv {
                 p.receive(core, id, data, info);
                 data.len()
             }),
-            tx: proto_tx(self.id, move |p: &mut Radv, core, _| p.tx_ready(core, id)),
+            // Do not keep obsolete datagrams in the socket across reloads.
+            // A failed multicast leaves the cursor at the same packet.
+            tx: None,
             err: proto_err(self.id, move |p: &mut Radv, core, _, errno| {
                 if let Some(i) = p.ifaces.get(id) {
                     let error = bird_core::sys::strerror(errno);
@@ -460,18 +746,11 @@ impl Radv {
             }
         }
     }
-    /// Some advertisement was not sent because of a full queue (`radv_tx_hook`).
-    fn tx_ready(&mut self, core: &mut Core, id: IfaceId) {
-        if let Some(i) = self.ifaces.get(id) {
-            log_info!("{}: TX queue ready on {}", self.name(core), i.iface.name);
-            self.notify(core, id, Event::Solicitation);
-        }
-    }
     /// `radv_rx_hook`
     fn receive(&mut self, core: &mut Core, id: IfaceId, data: &[u8], info: &RxInfo) {
         let Some(i) = self.ifaces.get(id) else { return };
         let is_own = i.iface.llv6.borrow().as_ref().is_some_and(|a| a.ip == info.faddr);
-        if info.lifindex != i.iface.index.get() || is_own {
+        if i.closing || info.lifindex != i.iface.index.get() || is_own {
             return;
         }
         let from = info.faddr;

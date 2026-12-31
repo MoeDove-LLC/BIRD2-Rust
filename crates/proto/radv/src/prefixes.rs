@@ -1,7 +1,7 @@
 //! Prefixes advertised on an interface.
 
 use crate::config::{PrefixConfig, RadvConfig};
-use crate::iface::RadvIface;
+use crate::iface::{RadvIface, Withdrawal};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -10,8 +10,7 @@ pub struct Prefix {
     /// Options of the current or the last definition.
     pub cf: Rc<PrefixConfig>,
     /// Prefixes which disappeared are advertised with zero lifetimes for a while.
-    pub valid: bool,
-    pub changed: Btime,
+    pub(super) withdrawal: Option<Withdrawal>,
 }
 
 /// Definition for a prefix of an interface (`radv_prefix_match`).
@@ -28,29 +27,17 @@ impl RadvIface {
         let nets = addrs.iter().filter(|a| !a.ip.is_ip4() && a.scope > Scope::Link).map(|a| &a.prefix);
         let wanted: BTreeMap<_, _> =
             nets.map(|n| (n, find_config(self, cf, n))).filter(|(_, c)| !c.skip).collect();
-        for (net, p) in self.prefixes.iter_mut().filter(|(_, p)| p.valid) {
+        for (net, p) in self.prefixes.iter_mut().filter(|(_, p)| p.withdrawal.is_none()) {
             if !wanted.contains_key(net) {
                 log(format!("Invalidating prefix {net} on {}", self.iface.name));
-                (p.valid, p.changed) = (false, now);
+                p.withdrawal = Some(Withdrawal::new(now, p.cf.valid.secs));
             }
         }
         for (net, cf) in wanted {
-            let old = self.prefixes.insert(net.clone(), Prefix { cf, valid: true, changed: now });
+            let old = self.prefixes.insert(net.clone(), Prefix { cf, withdrawal: None });
             if old.is_none() {
                 log(format!("Adding new prefix {net} on {}", self.iface.name));
             }
         }
-    }
-    /// Forget prefixes which were advertised as invalid long enough
-    /// (`radv_prune_prefixes`).
-    pub fn prune_prefixes(&mut self, now: Btime, mut log: impl FnMut(String)) {
-        let linger = self.cf.prefix_linger;
-        self.prefixes.retain(|net, p| {
-            let keep = p.valid || p.changed + linger > now;
-            if !keep {
-                log(format!("Removing prefix {net} on {}", self.iface.name));
-            }
-            keep
-        });
     }
 }

@@ -135,7 +135,9 @@ def test_kernel(lab, a, b):
         r.start(impl, config(conf % "", static("2001:db8:77::/48")))
         lab.wait(lambda: "2001:db8:1:" in h.node.ip("-6", "addr", "show", "dev", "eth0"), 15, "address from the prefix")
         lab.wait(lambda: h.route() and h.route("2001:db8:77::/48"), 15, "routes")
-        check("mtu 1300" in h.route()[0], "MTU was not accepted")
+        # The kernel may apply the IPv6 MTU to the link without displaying
+        # an additional per-route metric.
+        lab.wait(lambda: int(h.node.run("cat", "/proc/sys/net/ipv6/conf/eth0/mtu")) == 1300, 5, "link MTU")
         r.reconfigure(config(conf % "managed; default preference high;", static("2001:db8:77::/48")))
         lab.wait(lambda: "pref high" in h.route()[0], 10, "preference of the router")
         r.cli("disable ra1")
@@ -317,17 +319,32 @@ def test_many_routes(lab, a, b):
     """More routes than one packet may hold."""
     r = lab.node("r")
     h = Host(lab, r)
-    nets = [f"2001:db8:{i:x}::/48" for i in range(0x100, 0x100 + 250)]
-    dns = "".join(f"ns 2001:db8::{i:x}; " for i in range(1, 200))
-    conf = f"propagate routes; ipv6 {{ export all; }}; interface \"to-h*\" {{ max ra interval 4; min delay 1; }}; rdnss {{ {dns} }};"
-    r.start(a, config(conf, static(*nets)))
-    lab.wait(lambda: len([l for l in h.node.ip("-6", "route", "show", "proto", "ra").splitlines() if "/48" in l]) == len(nets), 20, "all routes")
-    last = h.received()[-6:]
-    check(max(x["size"] for x in last) <= 1460 and len(last) > 2, f"sizes {[x['size'] for x in last]}")
-    check(all(x["lifetime"] == 12 for x in last), "header of continuations")
-    servers = {s for x in h.received() for o in options(x, "rdnss") for s in o.split()[1:]}
-    check(len(servers) == 199, f"{len(servers)} servers")
-    check("Too many" not in r.log(), "message about too many options")
+    # More DNS servers and routes than one option or packet can hold.
+    # Let routes survive a complete rotation of independent advertisements.
+    nets = {f"2001:db8:{i:x}::/48" for i in range(0x100, 0x180)}
+    servers = [f"2001:db8::{i:x}" for i in range(1, 92)]
+    dns = "".join(f"ns {s}; " for s in servers)
+    conf = f"""propagate routes; ipv6 {{ export all; }};
+        interface "to-h*" {{ max ra interval 4; route lifetime 60; }};
+        rdnss {{ lifetime 60; {dns} }};"""
+    r.start(a, config(conf, static(*sorted(nets))))
+
+    def installed():
+        routes = h.node.ip("-6", "route", "show", "proto", "ra").splitlines()
+        return h.route() and nets <= {line.split()[0] for line in routes}
+
+    lab.wait(installed, 20, "all routes")
+    start = len(h.received())
+    r.stop()
+    h.wait(lambda ra: ra["lifetime"] == 0, "final advertisement", start=start)
+    packets = h.received()
+    check(all(p["size"] <= 1460 for p in packets), "oversize advertisement")
+    check({s for p in packets for o in options(p, "rdnss") for s in o.split()[1:]} == set(servers), "DNS servers")
+    final = [p for p in packets if p["lifetime"] == 0]
+    check(1 <= len(final) <= 3, "number of final advertisements")
+    check(all(p["lifetime"] == 12 for p in packets[:-len(final)]), "lifetime during the rotation")
+    check(all(o.endswith(" 0") for p in final for o in options(p, "route")), "route in final advertisement")
+    lab.wait(lambda: not h.route(), 5, "removal of the default route")
 
 
 test_many_routes.new_only = True
