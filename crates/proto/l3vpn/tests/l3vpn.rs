@@ -458,11 +458,14 @@ fn best_usable_route() {
     };
     let (via, stale) = ("via 192.0.2.8", "bgp_community.add((65535, 6));");
     let better = "bgp_local_pref = 200;";
-    assert_eq!(choose(route(1, "unreachable", better), route(2, via, "")), (2, Rtd::Unicast));
+    let missing = "recursive 203.0.113.3";
+    assert_eq!(choose(route(1, missing, better), route(2, via, "")), (2, Rtd::Unicast));
+    // An explicit policy discard keeps its preference.
+    assert_eq!(choose(route(1, "unreachable", better), route(2, via, "")), (1, Rtd::Unreachable));
     assert_eq!(choose(route(1, via, &format!("{stale} {better}")), route(2, via, "")), (2, Rtd::Unicast));
     // A path which works is better than a new one which does not.
-    assert_eq!(choose(route(1, via, stale), route(2, "unreachable", better)), (1, Rtd::Unicast));
-    assert_eq!(choose(route(1, "unreachable", ""), route(2, "unreachable", better)), (2, Rtd::Unreachable));
+    assert_eq!(choose(route(1, via, stale), route(2, missing, better)), (1, Rtd::Unicast));
+    assert_eq!(choose(route(1, missing, ""), route(2, missing, better)), (2, Rtd::Unreachable));
 }
 
 /// A VPN route of BGP whose next hop is not resolvable does not get to a VRF, so another PE is

@@ -141,13 +141,14 @@ fn changing_next_hop() {
     s.resolve(&hosts(0, 16), |_| {});
     s.run();
     assert_eq!(l.log(), ["10.0.1.0/24 0 m10 192.0.2.1"]);
-    // An unreachable resolving route is the same as none.
+    // Losing an intentional discard changes the route even when both
+    // destinations are rendered as "unreachable".
     s.resolve(&hosts(0, 16), |a| (a.dest, a.nh) = (Rtd::Unreachable, Default::default()));
     s.run();
     assert_eq!(l.log(), ["10.0.1.0/24 0 m10 "]);
     s.w.withdraw(s.ospf, &hosts(0, 16), 0);
     s.run();
-    assert_eq!(l.log(), [""; 0]);
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m0 "]);
     // The resolving route has other destination than a next hop.
     s.resolve(&hosts(0, 16), |a| (a.dest, a.nh) = (Rtd::Blackhole, Default::default()));
     s.run();
@@ -335,9 +336,9 @@ fn random_resolution(sorted: bool, seed: u64) {
         }
         s.run();
         for r in s.w.core.tables[s.t].fib.iter().flat_map(|n| &n.routes) {
-            assert_eq!(r.is_valid(), !needs_next_hop || r.attrs.dest != Rtd::Unreachable, "round {round}");
             let addr = r.attrs.hostentry.as_ref().unwrap().addr;
             let via = s.w.core.tables[s.igp].route(&NetAddr::host(addr));
+            assert_eq!(r.is_valid(), !needs_next_hop || via.is_some(), "round {round}");
             let Some(via) = via else {
                 assert_eq!((r.attrs.dest, r.attrs.nh.len()), (Rtd::Unreachable, 0), "round {round}");
                 continue;
@@ -666,14 +667,16 @@ fn unresolved_routes_are_not_used() {
     assert_eq!([best.log(), any.log()], [["10.0.1.0/24 -"]; 2]);
     assert_eq!((count(&s), s.w.core.tables[s.t].rt_count), ((2, 2, 0, 2), 2));
 
-    // Other destinations are intended. A route to nowhere is not a way to the next hop.
-    s.resolve(&hosts(0, 24), |a| (a.dest, a.nh) = (Rtd::Unreachable, Default::default()));
+    // An intentional discard is usable. A local guard must not make
+    // another route usable even when its destination also says unreachable.
+    for dest in [Rtd::Blackhole, Rtd::Prohibit, Rtd::Unreachable] {
+        s.resolve(&hosts(0, 24), |a| (a.dest, a.nh) = (dest, Default::default()));
+        s.run();
+        assert_eq!((best.log().len(), s.attrs(&n).dest, count(&s).1), (1, dest, 0));
+    }
+    s.resolve(&hosts(0, 24), |a| *a = Rta::new_discard(Rts::Static));
     s.run();
-    assert_eq!(s.w.routes(s.t, &n).len(), 2);
-    assert!(s.w.routes(s.t, &n).iter().all(|r| r.starts_with('(')) && best.log().is_empty());
-    s.resolve(&hosts(0, 24), |a| (a.dest, a.nh) = (Rtd::Blackhole, Default::default()));
-    s.run();
-    assert_eq!((best.log().len(), s.attrs(&n).dest), (1, Rtd::Blackhole));
+    assert_eq!((best.log(), count(&s).1), (vec!["10.0.1.0/24 -".to_string()], 2));
     s.w.withdraw(s.ospf, &hosts(0, 24), 0);
     s.run();
     best.log();

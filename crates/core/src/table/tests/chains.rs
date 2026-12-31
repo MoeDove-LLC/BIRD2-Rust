@@ -112,6 +112,9 @@ fn order_of_tables() {
     // A route to nowhere is no way, but another destination is a purpose.
     s.resolve(1, &hosts(0, 24), 1, nowhere(Rtd::Unreachable));
     assert_eq!(next(&mut s), ["10.0.1.0/24 0 m30 192.0.2.3"]);
+    // A local guard prevents forwarding even through a fallback table.
+    s.resolve(1, &hosts(0, 24), 1, |a| *a = Rta::new_discard(Rts::Static));
+    assert_eq!(next(&mut s), ["10.0.1.0/24 -"]);
     s.resolve(1, &hosts(0, 24), 1, nowhere(Rtd::Blackhole));
     assert_eq!(next(&mut s), ["10.0.1.0/24 0 m20 "]);
     s.lose(1, &hosts(0, 24));

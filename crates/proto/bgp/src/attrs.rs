@@ -922,7 +922,7 @@ pub fn aigp_set_metric(data: &[u8], metric: u64) -> Vec<u8> {
 pub fn total_aigp(a: &Rta) -> Option<u64> {
     let aigp = aigp_metric(a.eattrs.get_data(EA_AIGP)?)?;
     let step = match a.igp_metric {
-        _ if a.dest == Rtd::Unreachable => AIGP_MAX,
+        _ if a.resolution_failed => AIGP_MAX,
         IGP_METRIC_UNKNOWN.. => AIGP_MAX,
         // Every step costs something.
         m => m.max(1).into(),

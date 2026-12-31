@@ -165,7 +165,6 @@ impl BgpProto {
         let session_iface = self.neigh.as_ref().and_then(|n| n.iface());
         let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
         let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
-        let flags = if is_watched { RteFlags::WATCHED } else { RteFlags::empty() };
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;
@@ -181,7 +180,15 @@ impl BgpProto {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
             let src = sources.get(core, n.path_id);
-            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte { flags, ..Rte::new(a, &src) }), src);
+            let new = attrs.map(|a| {
+                let mut r = Rte::new(a, &src);
+                // A bad label can remove the next hop of this NLRI.
+                if is_watched && r.attrs.is_reachable() {
+                    r.flags |= RteFlags::WATCHED;
+                }
+                r
+            });
+            core.rte_update_later(c.id, n.net, new, src);
         }
         Ok(())
     }

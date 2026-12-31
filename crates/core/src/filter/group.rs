@@ -77,7 +77,12 @@ impl RouteKey {
     /// Append the value of the key for the route. Nothing is appended after an error.
     pub fn write(&self, core: &Core, n: &NetAddr, r: &Rte, out: &mut KeyBytes) -> Result<(), KeyError> {
         match &self.0 {
-            Kind::Static(a) => write_val(&a.get(n, r), out).map_err(KeyError::Unsupported),
+            Kind::Static(a) => {
+                if matches!(a, StaticAttr::Dest | StaticAttr::Gw | StaticAttr::Ifname) {
+                    out.push(u8::from(r.attrs.resolution_failed));
+                }
+                write_val(&a.get(n, r), out).map_err(KeyError::Unsupported)
+            }
             Kind::Dynamic(a) => {
                 write_attr(a, &r.attrs, out);
                 Ok(())
@@ -172,6 +177,9 @@ pub fn copy_common(keys: &[RouteKey], from: &Rta, to: &mut Rta) {
         }
     }
 
+    if has(&[StaticAttr::Dest, StaticAttr::Gw, StaticAttr::Ifname]) {
+        to.resolution_failed = from.resolution_failed;
+    }
     let Some(old) = from.nexthop().filter(|_| from.dest == Rtd::Unicast) else { return };
     let mut nh = Nexthop::default();
     if has(&[StaticAttr::Gw, StaticAttr::Ifname]) {

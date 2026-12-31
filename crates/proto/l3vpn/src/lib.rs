@@ -143,6 +143,7 @@ impl L3vpn {
             eattrs: old.eattrs.clone(),
             pref: core.channels[dst].preference,
             nh: old.nh.clone(),
+            resolution_failed: old.resolution_failed,
             ..Rta::new(Rts::L3vpn, Scope::Universe, old.dest)
         };
         // New labels may be assigned, and next hops of BGP are not valid in another

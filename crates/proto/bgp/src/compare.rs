@@ -38,7 +38,7 @@ fn is_stale(r: &Rte) -> bool {
     r.attrs.eattrs.get_data(bgp_ea(BA_COMMUNITY)).is_some_and(|c| sets::contains(c, COMM_LLGR_STALE))
 }
 fn is_resolvable(r: &Rte) -> bool {
-    r.attrs.dest != Rtd::Unreachable
+    !r.attrs.resolution_failed
 }
 
 /// The neighboring AS from which a route has come (`bgp_get_neighbor`).
@@ -380,12 +380,15 @@ pub fn route_info(core: &Core, r: &Rte, out: &mut String) {
     if is_stale(r) {
         out.push('s');
     }
+    // The CLI marks unreachable destinations, including explicit discards.
+    // Selection separately checks whether next-hop resolution failed.
+    let unreachable = a.dest == Rtd::Unreachable;
     match (total_aigp(a), a.igp_metric) {
-        (Some(m), _) if m < AIGP_MAX => {
+        (Some(m), _) if !unreachable && m < AIGP_MAX => {
             let _ = write!(out, "/{m}");
         }
         (_, 0) => {}
-        _ if !is_resolvable(r) => out.push_str("/-"),
+        _ if unreachable => out.push_str("/-"),
         (_, IGP_METRIC_UNKNOWN..) => out.push_str("/?"),
         (_, m) => {
             let _ = write!(out, "/{m}");

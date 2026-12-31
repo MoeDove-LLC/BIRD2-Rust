@@ -273,8 +273,16 @@ fn labels() {
         ]
     );
     assert_eq!(w.lab.log(), ["b1: Reserved MPLS label (7)"]);
+    // The failed route is retained but cannot be selected.
+    let primary = w.show("primary").join("\n");
+    assert!(!primary.contains("14.0.0.0/8") && primary.contains("15.0.0.0/8"), "{primary}");
     let text = w.show("all").join("\n");
     assert!(text.contains("BGP.mpls_label_stack: 100/200"), "{text}");
+    // A direct next hop on a different interface is watched. It cannot
+    // make a reserved label usable either.
+    let other = reach("0001 04", "0a000102", "20 000071 0e");
+    w.receive("b1", &update("", &format!("{path}{other}"), "")).unwrap();
+    assert!(!w.show("primary").join("\n").contains("14.0.0.0/8"));
 }
 
 #[test]

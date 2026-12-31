@@ -266,6 +266,8 @@ pub fn check_reserved_labels(a: &mut Rta, labels: &[u32]) -> Result<(), String> 
 }
 fn make_unreachable(a: &mut Rta) {
     (a.dest, a.hostentry) = (Rtd::Unreachable, None);
+    a.resolution_failed = true;
+    a.eattrs.remove(EA_MPLS_POLICY);
     a.nh.clear();
 }
 

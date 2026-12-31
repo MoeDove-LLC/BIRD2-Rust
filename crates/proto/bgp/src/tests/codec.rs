@@ -278,6 +278,8 @@ fn accumulated_metric() {
     a.igp_metric = IGP_METRIC_UNKNOWN;
     assert_eq!(total_aigp(&a), Some(u64::MAX));
     (a.igp_metric, a.dest) = (1, Rtd::Unreachable);
+    assert_eq!(total_aigp(&a), Some(7));
+    a.resolution_failed = true;
     assert_eq!(total_aigp(&a), Some(u64::MAX));
 }
 

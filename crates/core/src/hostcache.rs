@@ -140,7 +140,9 @@ impl HostEntry {
         he
     }
     fn is_final(&self) -> bool {
-        self.dest.get() != Rtd::Unreachable || self.is_own.get()
+        self.dest.get() != Rtd::Unreachable
+            || self.is_own.get()
+            || self.src.borrow().as_ref().is_some_and(|a| a.is_discard())
     }
     /// The same among tables only. A label of ours leads to the way which is found there.
     fn way(&self) -> &HostEntry {
@@ -160,7 +162,7 @@ impl HostEntry {
         const MAX_DEPTH: usize = 32;
         let mut way = self.way().src.borrow().clone();
         for _ in 0..MAX_DEPTH {
-            let Some(a) = way.filter(|a| a.dest != Rtd::Unreachable) else { return false };
+            let Some(a) = way.filter(|a| !a.resolution_failed && !a.is_discard()) else { return false };
             let Some(he) = &a.hostentry else { return true };
             let next = he.way().src.borrow().clone();
             way = next;
@@ -532,7 +534,7 @@ impl Core {
         // when it has none. The copy changes later than the entry, so both have to be reachable.
         let is_copy = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t);
         let is_reached = |a: &Rta| {
-            a.dest != Rtd::Unreachable && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
+            !a.resolution_failed && !a.is_discard() && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
         };
         let is_way = |r: &&Rte| !is_copy(r) || is_reached(&r.attrs);
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
@@ -749,14 +751,13 @@ impl Core {
             self.rt_schedule_nhu(t);
         }
     }
-    /// A route with a recursive next hop which cannot be reached must not be used. Another
-    /// destination, such as `blackhole`, is a purpose, but `unreachable` is not one: this
-    /// is also the way to unused parts of an aggregated network.
+    /// An explicit discard remains usable. The option to allow unresolved
+    /// next hops covers recursive lookups, never invalid BGP labels.
     #[inline]
     pub(crate) fn lacks_next_hop(&self, ch: ChannelId, a: &Rta) -> bool {
-        a.dest == Rtd::Unreachable
-            && a.hostentry.is_some()
-            && self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop)
+        a.resolution_failed
+            && (a.source == Rts::Bgp && a.hostentry.is_none()
+                || self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop))
     }
 
     /// Attributes of a route in the table `t` after a change of what it depends
@@ -768,9 +769,7 @@ impl Core {
         }
         // `rt_next_hop_update_rte`
         let he = r.attrs.own_hostentry(t)?;
-        // It does not matter why the host is unreachable. The metric may differ, but
-        // it has no meaning.
-        if he.resolved().src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {
+        if he.resolved().src.borrow().is_none() && r.attrs.resolution_failed && r.attrs.igp_metric == 0 {
             return None;
         }
         let mut a = (*r.attrs).clone();
@@ -824,6 +823,7 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     a.igp_metric = way.igp_metric.get();
 
     let src = way.src.borrow();
+    a.resolution_failed = src.as_ref().is_none_or(|src| src.resolution_failed || src.is_discard());
     a.nh = match &*src {
         Some(src) if a.dest == Rtd::Unicast => {
             src.nh.iter().filter_map(|nh| resolved_nexthop(nh, he, labels)).collect()
@@ -832,6 +832,7 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     };
     if a.dest == Rtd::Unicast && a.nh.is_empty() {
         a.dest = Rtd::Unreachable;
+        a.resolution_failed = true;
         LABELS_LOG.with_borrow_mut(|l| log_rl!(l, Warn, "No valid nexthop remaining, setting route unreachable"));
     }
     if a.dest == Rtd::Unicast {

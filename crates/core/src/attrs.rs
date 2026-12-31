@@ -570,6 +570,9 @@ pub struct Rta {
     pub source: Rts,
     pub scope: Scope,
     pub dest: Rtd,
+    /// Resolution or label processing failed. An explicit unreachable
+    /// destination is a policy choice. Channel eligibility lives on the Rte.
+    pub resolution_failed: bool,
     pub pref: u16,
     pub nh: Nexthops,
     #[doc(hidden)]
@@ -586,6 +589,7 @@ impl Rta {
             source,
             scope,
             dest,
+            resolution_failed: false,
             pref: 0,
             nh: Nexthops::new(),
             mark: CacheMark::default(),
@@ -605,7 +609,7 @@ impl Rta {
     /// It is a rule for forwarding on this host and not a path to the network, so it is exported
     /// just to other tables and to the kernel.
     pub fn is_discard(&self) -> bool {
-        self.dest == Rtd::Unreachable && self.scope == Scope::Host
+        self.dest == Rtd::Unreachable && self.scope == Scope::Host && !self.resolution_failed
     }
     pub fn is_reachable(&self) -> bool {
         self.dest == Rtd::Unicast
@@ -654,6 +658,7 @@ impl Clone for Rta {
         self.hostentry.clone_from(&from.hostentry);
         self.nh.clone_from(&from.nh);
         (self.source, self.scope, self.dest) = (from.source, from.scope, from.dest);
+        self.resolution_failed = from.resolution_failed;
         (self.pref, self.igp_metric, self.from) = (from.pref, from.igp_metric, from.from);
         self.mark.set(0);
     }
@@ -664,6 +669,7 @@ impl PartialEq for Rta {
         self.source == o.source
             && self.scope == o.scope
             && self.dest == o.dest
+            && self.resolution_failed == o.resolution_failed
             && self.pref == o.pref
             && self.igp_metric == o.igp_metric
             && self.from == o.from
@@ -683,6 +689,7 @@ impl Hash for Rta {
     fn hash<H: Hasher>(&self, h: &mut H) {
         let kind = (self.source as u64) << 16 | (self.scope as u64) << 8 | self.dest as u64;
         h.write_u64(kind << 40 ^ (self.pref as u64) << 32 ^ self.igp_metric as u64);
+        self.resolution_failed.hash(h);
         self.from.hash(h);
         self.hostentry.as_ref().map(Rc::as_ptr).hash(h);
         self.nh.hash(h);
@@ -1418,12 +1425,13 @@ mod tests {
         assert!(Rc::ptr_eq(&a, &core.rta_lookup(a.clone())));
 
         // Every field is significant, for the hash and for the comparison.
-        let changes: [fn(&mut Rta); 9] = [
+        let changes: &[fn(&mut Rta)] = &[
             |a| a.pref = 7,
             |a| a.igp_metric = 7,
             |a| a.from = IpAddr::parse("1.2.3.4").unwrap(),
             |a| a.source = Rts::Static,
             |a| a.dest = Rtd::Blackhole,
+            |a| a.resolution_failed = true,
             |a| a.nh[0].labels.push(16),
             |a| a.nh[0].labels_orig = 1,
             |a| a.eattrs.set_data(0x0408, 0xc0, EaType::IntSet, &[0, 1, 0, 2]),

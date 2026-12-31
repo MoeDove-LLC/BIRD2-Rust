@@ -3,7 +3,7 @@
 
 use crate::*;
 use bird_core::aspath;
-use bird_core::attrs::{Rta, Rtd, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use bird_core::attrs::{Rta, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use bird_core::sets;
 use bird_core::table::Rte;
 use std::cmp::{Ordering, Reverse};
@@ -32,7 +32,7 @@ pub fn is_stale(a: &Rta) -> bool {
 /// What makes a route the last choice, before everything else is compared: its next hop cannot be
 /// reached (RFC 4271 9.1.2.1), or it is stale (RFC 9494 4.4). The better one is less.
 pub fn flaws(a: &Rta) -> (bool, bool) {
-    (a.dest == Rtd::Unreachable, is_stale(a))
+    (a.resolution_failed, is_stale(a))
 }
 
 /// Is the first route better by the rules of BGP (RFC 4271 9.1.2)? Routes without
@@ -144,6 +144,7 @@ mod tests {
             let list = sets::from_iter(communities.into_iter().take(1 + usize::from(is_stale)));
             let a = r.attrs_mut();
             a.dest = dest;
+            a.resolution_failed = dest == Rtd::Unreachable;
             a.eattrs.set_data(EA_BGP_COMMUNITY, 0, EaType::IntSet, &list);
             r
         };

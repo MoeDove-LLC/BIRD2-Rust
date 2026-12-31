@@ -167,8 +167,8 @@ protocol rip {
   - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.
 - **Routes whose next hop is not resolvable are not used** (RFC 4271 9.1.2, 9.1.2.1)
   - Before: A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors.
-  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. A static route `unreachable` is no way to a next hop, while `blackhole` and `prohibit` are ways, so black holes made by a next hop have to use one of these. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes.
-  - Old behaviour: `allow unresolved next hop on` (channel option of BGP, default off)
+  - Now: BGP keeps the route but excludes it from selection, installation, pipes and announcements until its next hop resolves. An explicit static `blackhole` or `prohibit` resolves the lookup. An explicit static `unreachable` does too in the last or only IGP table. In an earlier table it lets the lookup continue. A local discard protecting an unresolved destination cannot resolve another route. `show route` gives the reason and `show protocols all` counts the unused routes.
+  - Old behaviour: `allow unresolved next hop on` for failed recursive lookups in the BGP channel, default off
 
 ```bird
 protocol bgp {

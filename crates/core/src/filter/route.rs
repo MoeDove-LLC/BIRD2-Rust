@@ -158,6 +158,7 @@ impl StaticAttr {
                 }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
+                a.resolution_failed = false;
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
@@ -169,6 +170,7 @@ impl StaticAttr {
                 a.nh.clear();
                 a.nh.extend(keep);
                 a.hostentry = None;
+                a.resolution_failed = false;
                 r.flags -= RteFlags::WATCHED;
             }
             (StaticAttr::Ifname, Val::String(name)) => {
@@ -184,6 +186,7 @@ impl StaticAttr {
                 }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
+                a.resolution_failed = false;
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::GwMpls, Val::Int(label)) => {
