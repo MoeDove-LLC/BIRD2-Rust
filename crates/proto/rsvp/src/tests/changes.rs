@@ -227,6 +227,13 @@ fn longer_way() {
         assert_eq!(lab.log(), expected);
         assert_eq!(next_hop(&lab, 100), (A, Some(500)));
     }
+    // The present one has the longer way: it was there before the other one, so it is not a loop.
+    let mut lab = transit();
+    let path = TestPath { ttl: 200, rate: 5.0, ..TestPath::new(1) };
+    lab.receive_with_ttl(X, 200, &path.from(X));
+    lab.log();
+    let log = send(&mut lab, B, 250, None);
+    assert!(log.contains(&"b: Resv 1=100".into()) && !log.contains(&"x: ResvTear 1".into()), "{log:?}");
 }
 
 // Routes
@@ -251,6 +258,52 @@ fn another_way() {
         ((B, Some(600)), vec!["x: Resv 1=100".into(), "a: PathTear 1".into()])
     );
     assert!(!lab.speaker.lsps()[0].is_moving);
+}
+
+/// The route changes again and again, and the LSP uses its first way until one of the others is ready. When there is
+/// no route at last, it stays there.
+#[test]
+fn many_ways() {
+    let other = NextHop { address: ip4("10.0.1.3"), ..A };
+    let mut lab = transit();
+    for hop in [B, other, B, other] {
+        lab.reroute(Some(hop));
+        lab.pass(Btime::millis(2100));
+        assert!(lab.log().contains(&format!("{}: Path 1", name(hop))));
+        assert_eq!(next_hop(&lab, 100), (A, Some(500)));
+    }
+    lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
+    assert_eq!((next_hop(&lab, 100), lab.speaker.lsps()[0].is_moving), ((other, Some(700)), false));
+
+    let mut lab = transit();
+    for hop in [Some(B), None] {
+        lab.reroute(hop);
+        lab.pass(Btime::millis(2100));
+    }
+    assert!(lab.log().contains(&"b: PathTear 1".into()));
+    assert_eq!((next_hop(&lab, 100), lab.speaker.lsps()[0].is_moving), ((A, Some(500)), false));
+}
+
+/// After a change of routes, messages which say something new do not move the LSP before the time.
+#[test]
+fn news_after_a_change() {
+    let mut lab = transit();
+    lab.reroute(Some(B));
+    lab.receive(X, &TestPath { rate: 5.0, ..TestPath::new(1) }.from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    lab.pass(secs(3));
+    assert!(lab.log().contains(&"b: Path 1".into()));
+}
+
+/// Nobody asks for bandwidth again on the link where an LSP is already.
+#[test]
+fn same_way_on_a_full_link() {
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath::new(1).from(X));
+    lab.world.capacity.insert(1, 1.0);
+    lab.reroute(Some(A));
+    lab.pass(secs(3));
+    assert!(lab.log().iter().all(|m| m == "a: Path 1"));
 }
 
 /// The route comes back before the time, or before the new way is ready.
@@ -640,6 +693,15 @@ fn wrong_reflection() {
     lab.hello(A, true, 5, 0);
     lab.hello(A, false, 5, 99);
     lab.no_lsps();
+    // We do not know its number then (RFC 3209 5.3).
+    let hello = |i: &mut InterfaceOptions| i.hello = Some(secs(9));
+    let mut lab = transit_with(Lab::with(Lab::options(), hello));
+    lab.hello(A, false, 5, 99);
+    lab.receive(X, &TestPath::new(1).from(X));
+    lab.sent();
+    lab.pass(secs(10));
+    let asked = lab.hellos();
+    assert!(asked.iter().any(|h| h.0 == A) && asked.iter().all(|h| h.3 == 0), "{asked:?}");
 }
 
 /// We ask neighbors with common states, unless they have asked us. Silence of 3.5 times the interval is

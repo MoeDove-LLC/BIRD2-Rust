@@ -111,7 +111,7 @@ impl Speaker {
     // Messages from states
 
     /// Let the message about a state wait. Before the queue grows, places are given back of messages which
-    /// are not needed any more. So it is never longer than twice what is needed.
+    /// are not needed any more. So its length depends on what is needed, not on the number of changes.
     pub(super) fn wait_for_socket(&mut self, side: Side, neighbor: u32, ticket: u32) {
         if self.outbox.len() == self.outbox.capacity() {
             let Speaker { outbox, lsps, .. } = self;

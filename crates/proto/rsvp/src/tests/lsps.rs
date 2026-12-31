@@ -126,16 +126,22 @@ fn full_socket_for_long() {
     let mut lab = transit();
     lab.world.space = 0;
     let confirm = Some(ip4("192.0.2.9"));
+    for _ in 0..3 {
+        lab.receive(A, &TestResv::new(&[(1, 500)]).tear(A));
+        lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    }
     for i in 0..30_000 {
         lab.receive(X, &TestPath::new(1).tear(X));
         lab.receive(X, &TestPath::new(1).from(X));
         lab.receive(A, &TestResv { confirm, ..TestResv::new(&[(1, 500)]) }.from(A));
+        lab.receive(A, &TestResv::new(&[(1, 500)]).tear(A));
+        lab.receive(A, &TestResv { confirm, ..TestResv::new(&[(1, 500)]) }.from(A));
         lab.receive(X, &TestPath { route: Some(vec![]), ..TestPath::new(2) }.from(X));
         lab.receive(X, &Hello { ttl: 1, is_request: true, source: 5, destination: 0 }.encode());
         // Labels rest for half a minute.
-        lab.now = lab.now + Btime::millis(if i % 50 == 0 { 31_000 } else { 0 });
+        lab.now = lab.now + Btime::millis(if i % 40 == 0 { 31_000 } else { 0 });
     }
-    assert!(lab.speaker.waiting() <= 2 * 10_010, "{}", lab.speaker.waiting());
+    assert!(lab.speaker.waiting() <= 4 * 10_010, "{}", lab.speaker.waiting());
     lab.world.space = usize::MAX;
     lab.settle();
     let sent = lab.sent();
@@ -143,7 +149,7 @@ fn full_socket_for_long() {
     // The ends which count are there, once.
     let count =
         |kind: &str| sent.iter().filter(|(_, m)| short(&decode(m).unwrap()).starts_with(kind)).count();
-    assert_eq!((count("PathTear"), count("Path "), count("Resv ")), (1, 1, 1));
+    assert_eq!(["PathTear", "Path ", "ResvTear", "Resv "].map(count), [1; 4]);
 }
 
 /// A message of others which becomes longer here than a packet can be. It is not sent.
@@ -788,8 +794,10 @@ fn passing_resv_err() {
     lab.receive(X, &TestPath { rate: 5000.0, ..TestPath::new(2) }.from(X));
     lab.receive(A, &TestResv { rate: 5000.0, ..TestResv::new(&[(2, 501)]) }.from(A));
     lab.log();
-    for expected in [&["a: ResvErr 1 1/2", "x: Resv 1=100"][..], &["a: ResvErr 1 1/2"], &["a: ResvErr 1 1/2"]]
-    {
+    // This one says that nothing was refused (the bit "u" in RFC 2205 appendix B).
+    lab.receive(X, &resv_err(Error { code: 1, value: 0x2002 }, 0, 5000.0, &[1]));
+    assert_eq!(lab.log(), ["a: ResvErr 1 1/8194"]);
+    for expected in [&["a: ResvErr 1 1/2", "x: Resv 1=100"][..], &["a: ResvErr 1 1/2"]] {
         lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 5000.0, &[1]));
         assert_eq!(lab.log(), expected);
     }

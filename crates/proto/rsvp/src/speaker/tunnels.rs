@@ -122,7 +122,7 @@ impl Speaker {
                 self.tunnels.insert(id, tunnel);
             }
         }
-        self.begin_again(now, outside, id);
+        self.begin_again(now, id);
         self.settle(now, outside);
     }
     /// First the traffic goes elsewhere, then routers on the path hear the end.
@@ -140,13 +140,9 @@ impl Speaker {
         }
     }
     /// Try all paths from the first one on, instead of the present attempt.
-    fn begin_again(&mut self, now: Btime, outside: &mut dyn Outside, id: u16) {
+    fn begin_again(&mut self, now: Btime, id: u16) {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
-        let (endpoint, attempt) = (t.options.endpoint, t.next.take());
         (t.path, t.failures, t.attempt_at) = (0, 0, now);
-        if let Some(trunk) = attempt {
-            self.end_trunk(now, outside, endpoint, id, trunk.id);
-        }
         self.queue_tunnel(id);
     }
     fn queue_tunnel(&mut self, id: u16) {
@@ -181,7 +177,8 @@ impl Speaker {
             self.end_old_trunks(now, outside, id);
             let Some(t) = self.tunnels.get_mut(&id) else { continue };
             t.queued = Btime::INFINITY;
-            match t.next.as_ref().filter(|x| x.until <= now) {
+            // One which will be replaced does not matter any more.
+            match t.next.as_ref().filter(|x| x.until <= now && now < t.attempt_at) {
                 Some(trunk) if trunk.is_complete => self.switch(now, id),
                 Some(_) => self.attempt_failed(now, outside, id, Cause::Timeout),
                 None => {}
@@ -199,8 +196,13 @@ impl Speaker {
         ended.into_iter().for_each(|lsp| self.end_trunk(now, outside, endpoint, id, lsp));
     }
 
-    /// Begin an LSP with the next path which is possible in this router.
+    /// Begin an LSP with the next path which is possible in this router, in the place of one which is being
+    /// set up.
     fn attempt(&mut self, now: Btime, outside: &mut dyn Outside, id: u16) {
+        let present = self.tunnels.get_mut(&id).and_then(|t| Some((t.options.endpoint, t.next.take()?)));
+        if let Some((endpoint, trunk)) = present {
+            self.end_trunk(now, outside, endpoint, id, trunk.id);
+        }
         while let Some(t) = self.tunnels.get_mut(&id).filter(|t| t.attempt_at <= now) {
             t.attempt_at = Btime::INFINITY;
             if t.path >= t.candidates() {
@@ -438,17 +440,18 @@ impl Speaker {
         }
     }
 
-    /// The first router of an LSP should be another one now. It gets a new LSP beside it.
+    /// The first router of an LSP should be another one now. The active one gets a new LSP beside it, and one
+    /// which is being set up begins again.
     pub(super) fn reroute_tunnel(&mut self, now: Btime, id: u16, lsp: u16) {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
-        if t.active.as_ref().is_some_and(|(x, _)| x.id == lsp) {
+        if let Some(trunk) = t.next.as_ref().filter(|x| x.id == lsp) {
+            (t.path, t.attempt_at) = (trunk.path, now);
+            self.queue_tunnel(id);
+        } else if t.active.as_ref().is_some_and(|(x, _)| x.id == lsp) {
             t.is_outdated = true;
             if t.next.is_none() {
-                (t.path, t.failures, t.attempt_at) = (0, 0, now);
-                self.queue_tunnel(id);
+                self.begin_again(now, id);
             }
-        } else if t.next.as_ref().is_some_and(|x| x.id == lsp) {
-            self.news.push_back((id, lsp, Some(Cause::Lost)));
         }
     }
     /// Routes or links have changed: what was not possible in this router may be possible now.

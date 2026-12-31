@@ -140,8 +140,8 @@ pub trait Outside {
     /// A free label, which is ours until [`Action::FreeLabel`].
     fn new_label(&mut self) -> Option<u32>;
     /// The next hop on the way to a router with an address in this network: that address, when it is on a
-    /// link of ours, or the gateway of a route of the IGP. Never through a tunnel of our own. When it
-    /// changes, [`crate::Speaker::routes_changed`] is called.
+    /// link of ours, or the gateway of a route of the IGP. Never through a tunnel of our own, and never an
+    /// address of ours. When it changes, [`crate::Speaker::routes_changed`] is called.
     fn way(&mut self, to: Prefix) -> Option<NextHop>;
     /// A router on a link of ours with an address in this network, which may be another one than that on the
     /// link. When it is not known who has the address, the gateway of its route is right: that router

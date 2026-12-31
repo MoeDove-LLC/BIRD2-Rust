@@ -90,8 +90,6 @@ impl Speaker {
         let old = Before { next: input.next, next_route: input.next_route.take(), may_return: true };
         if was_ready && old.next != d.next {
             input.before = Some(Box::new(old));
-        } else {
-            input.before.take_if(|b| b.next == d.next);
         }
         input.next = d.next;
         input.next_route = d.route.map(Into::into);

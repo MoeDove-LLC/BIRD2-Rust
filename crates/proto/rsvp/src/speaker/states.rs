@@ -371,7 +371,7 @@ impl Speaker {
             if !is_wanted && !output.is_leaving {
                 output.is_leaving = true;
                 // Nothing is sent there any more.
-                (output.timing.refresh, output.timing.ticket) = (deadline, 0);
+                output.timing.refresh = deadline;
                 if let Some(to) = output.to {
                     self.hurry(Side { lsp: l, is_output: true }, to.neighbor);
                 }

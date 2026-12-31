@@ -360,6 +360,20 @@ fn order() {
 
 #[test]
 fn flowspecs() {
+    // One is greater when it can fail while the other does not: more of the rate, and not less of the others.
+    let flow = |rate, burst, peak| Flow {
+        service: Service::ControlledLoad,
+        bucket: Bucket { rate, burst, peak, min_packet: 20, max_packet: 1500 },
+    };
+    let small = flow(5.0, 5.0, 5.0);
+    for (other, expected) in [
+        (flow(6.0, 5.0, 5.0), true),
+        (flow(5.0, 6.0, 6.0), false),
+        (flow(6.0, 4.0, 5.0), false),
+        (flow(6.0, 5.0, 4.0), false),
+    ] {
+        assert_eq!(other.is_greater(&small), expected, "{other:?}");
+    }
     let flow = Flow::parse(&hex(FLOW)).unwrap();
     assert_eq!((flow.service, flow.bandwidth(), flow.encode()), (Service::ControlledLoad, 1000.0, hex(FLOW)));
     // RFC 2210 3.2.2, RFC 2997 4.4

@@ -381,6 +381,66 @@ fn routes_during_an_attempt() {
     assert_eq!((path, hop), (1, B));
 }
 
+/// The IGP changes the way of an LSP which is being set up: it begins again there, and that is not a failure.
+#[test]
+fn routes_during_the_setup() {
+    let nowhere = vec![Step::strict(ip4("10.0.1.77"))];
+    let mut lab = with_tunnel(|o| o.paths = vec![nowhere.clone(), vec![], nowhere.clone()]);
+    let first = lab.path(A);
+    lab.reports();
+    let all = Prefix::new(Ip4::NONE, 0);
+    lab.world.ways.insert(all, (B, false));
+    lab.speaker.routes_changed(lab.now, all);
+    lab.pass(Btime::millis(2100));
+    let log = lab.log();
+    assert!(
+        log.contains(&format!("a: PathTear {first}")) && log.last().unwrap().starts_with("b: Path "),
+        "{log:?}"
+    );
+    let (path, lsp) = lab.speaker.tunnels()[0].next.clone().unwrap();
+    assert_eq!((path, lab.reports()), (1, vec![]));
+    lab.label(B, 1, lsp.sender.lsp, 600);
+    assert_eq!(lab.hops(END), [(B, Some(600))]);
+}
+
+/// Other options come at the very time when a new LSP would get the traffic: they count, not that one.
+#[test]
+fn options_at_the_switch() {
+    let mut lab = with_tunnel(|_| {});
+    for (bandwidth, label) in [(1.0, 500), (2.0, 501)] {
+        lab.set_tunnel(1, Some(|o: &mut TunnelOptions| o.bandwidth = bandwidth), None);
+        let lsp = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+        lab.label(A, 1, lsp, label);
+    }
+    let at = lab.now + secs(5);
+    assert_eq!(lab.speaker.next_time().min(at), lab.speaker.next_time());
+    // The timer is late.
+    lab.now = at;
+    lab.set_tunnel(1, Some(|o: &mut TunnelOptions| o.bandwidth = 3.0), None);
+    let lsp = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+    assert_eq!(lab.hops(END), [(A, Some(500))]);
+    lab.label(A, 1, lsp, 502);
+    lab.pass(secs(6));
+    assert_eq!((lab.hops(END), lab.speaker.tunnels()[0].is_outdated), (vec![(A, Some(502))], false));
+}
+
+/// Each change of a route costs the same, however many tunnels wait.
+#[test]
+fn many_waiting_tunnels() {
+    let mut lab = Lab::new();
+    lab.world.ways.clear();
+    for id in 1..=2000 {
+        let options = TunnelOptions::new("test", Ip4(0xc633_6400 + u32::from(id)));
+        lab.speaker.set_tunnel(lab.now, &mut lab.world, id, Some(options));
+    }
+    lab.speaker.timeout(lab.now, &mut lab.world);
+    let start = std::time::Instant::now();
+    for i in 0..10_000 {
+        lab.speaker.routes_changed(lab.now, Prefix::new(Ip4(0x1400_0000 + (i << 8)), 24));
+    }
+    assert!(start.elapsed().as_millis() < 1000);
+}
+
 /// Tunnels which have failed in this router wait for the first change of a route, and for the next one after
 /// another failure.
 #[test]

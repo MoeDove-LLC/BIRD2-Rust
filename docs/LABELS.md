@@ -1087,7 +1087,8 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R2. Traffic engineering.** 3000 lines. Needs R1, T1, T2.
 - Files: `rsvp`; `ospf/src/ls/te.rs` for bandwidth.
-- Content: computed paths, reservations, priorities, make-before-break, new attempts, reoptimization.
+- Content: computed paths, reservations, priorities, make-before-break, new attempts, reoptimization. The MTU of a path
+  (RFC 3209 2.6) needs an ADSPEC in our own Path messages (RFC 2210 2.3.2); routers and egress handle one already.
 - Fulfils: RFC 3209 2.5, 4.6.4, 4.7.3, 4.7.4; RFC 3630 2.5 and 3; RFC 5710 2; RFC 5711 2; RFC 3473 4.4.
 - Tests: a larger tunnel on a full link; preemption; a change of the path under traffic without loss.
 
