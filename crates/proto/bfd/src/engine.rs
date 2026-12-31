@@ -95,12 +95,18 @@ struct Slot {
     destination: Destination,
     /// Socket which exists just for sessions like this one.
     rx: Option<RxKey>,
+    /// Source and destination of the packet which has told the discriminator of the neighbor.
+    contact: Option<(IpAddr, IpAddr)>,
     closing: Option<Closing>,
     /// Time of the item in the queue of timers.
     scheduled: Option<Btime>,
 }
 
 impl Slot {
+    /// Is a packet on the way of those of the neighbor which is known?
+    fn is_neighbor(&self, info: &RxInfo) -> bool {
+        self.contact == Some((info.faddr, info.laddr))
+    }
     fn deadline(&self) -> Option<Btime> {
         self.closing.as_ref().map_or_else(|| self.session.deadline(), |c| Some(c.next))
     }
@@ -231,8 +237,8 @@ impl Engine {
         self.trace(D_EVENTS, format_args!("Session to {} added", path.addr));
         let session = Session::new(now, id, params.session.clone());
         let destination = tx.destination(path.addr);
-        let slot =
-            Slot { session, path, params, tx, tx_socket, destination, rx, closing: None, scheduled: None };
+        let (contact, closing, scheduled) = (None, None, None);
+        let slot = Slot { session, path, params, tx, tx_socket, destination, rx, contact, closing, scheduled };
         self.lax_ttl += is_lax(&slot) as usize;
         self.sessions.insert(id, slot);
         self.schedule(id);
@@ -299,7 +305,10 @@ impl Engine {
         }
         if s.session.rem_id != 0 && s.session.rem_min_rx_int != 0 {
             s.session.admin_down(now);
-            let until = now + s.session.own_detection_time().min(LAST_TIME);
+            // One which has ended the session itself does not react.
+            let has_ended = s.session.rem_state == BfdState::AdminDown;
+            let time = if has_ended { Btime::ZERO } else { s.session.own_detection_time().min(LAST_TIME) };
+            let until = now + time;
             s.closing = Some(Closing { left: LAST_PACKETS, next: now, until });
             self.closing.insert(s.path.clone(), id);
             self.schedule(id);
@@ -593,6 +602,9 @@ impl Engine {
             log_rl!(&mut self.log_auth, Auth, "{name}: Authentication failed for {addr} - {e}");
             return;
         }
+        if s.session.rem_id != h.my_disc {
+            s.contact = Some((info.faddr, info.laddr));
+        }
         let change = s.session.receive(now, &h);
         // A neighbor which has noticed that the session ended needs no more packets.
         if let Some(c) = s.closing.as_mut().filter(|_| h.state <= BfdState::Down) {
@@ -650,12 +662,12 @@ impl Engine {
             return Err(wrong_ttl);
         }
         // For active sessions, the remote discriminator has to match, as anybody may send such a
-        // packet. One with TTL 255 is from the neighbor, which has started again (RFC 5881 3).
-        let is_remote = s.params.min_ttl < 255;
+        // packet. One with TTL 255 is from the neighbor, which has started again (RFC 5881 3),
+        // unless it is for another address of ours: the neighbor may have a session for each.
         if h.your_disc == 0
-            && is_remote
             && s.session.loc_state == BfdState::Up
             && h.my_disc != s.session.rem_id
+            && (s.params.min_ttl < 255 || !s.is_neighbor(info))
         {
             return Err(("mismatched remote id", h.my_disc));
         }
@@ -669,7 +681,7 @@ impl Engine {
         if !key.multihop {
             let ifindex = bound.and_then(|b| b.1.as_ref()).map_or(info.lifindex, |i| i.index);
             let id = self.direct.get(&(info.faddr, ifindex)).copied();
-            return id.or_else(|| self.find_ptp(info.faddr.is_ip4(), ifindex, my_disc));
+            return id.or_else(|| self.find_ptp(info, ifindex, my_disc));
         }
         let local = bound.map_or(info.laddr, |b| b.0);
         let list = self.multihop.get(&info.faddr)?;
@@ -689,13 +701,17 @@ impl Engine {
         (free.next().is_none()).then_some(id)
     }
 
-    /// A point-to-point link has one neighbor, whatever its address is (RFC 5881 6). With more
-    /// sessions, there may be more neighbors, as with some tunnels, and the address decides. For
-    /// the same reason, nobody else may speak for a neighbor which is known already.
-    fn find_ptp(&self, is_ip4: bool, ifindex: u32, my_disc: u32) -> Option<u32> {
-        let [id] = self.ptp.get(&(is_ip4, ifindex))?[..] else { return None };
-        let rem_id = self.sessions.get(&id)?.session.rem_id;
-        (rem_id == 0 || rem_id == my_disc).then_some(id)
+    /// A point-to-point link has one neighbor, whatever its address is (RFC 5881 6). It may have
+    /// more sessions with different addresses of ours. With more sessions for one of them, there may
+    /// be more neighbors, as with some tunnels, and their addresses decide. For the same reason,
+    /// nobody else may speak for a neighbor which is known already.
+    fn find_ptp(&self, info: &RxInfo, ifindex: u32, my_disc: u32) -> Option<u32> {
+        let list = self.ptp.get(&(info.faddr.is_ip4(), ifindex))?;
+        let sessions = list.iter().filter_map(|id| Some((*id, self.sessions.get(id)?)));
+        let mut own = sessions.filter(|(_, s)| s.path.local == info.laddr);
+        let ((id, s), None) = (own.next()?, own.next()) else { return None };
+        let rem_id = s.session.rem_id;
+        (rem_id == 0 || rem_id == my_disc || s.is_neighbor(info)).then_some(id)
     }
 
     fn log_stranger(&mut self, now: Btime, addr: IpAddr) {

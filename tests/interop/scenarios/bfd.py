@@ -254,6 +254,24 @@ def test_crash(lab, a, b):
 test_crash.new_only = True
 
 
+def test_two_addresses(lab, a, b):
+    """Two addresses of a router are two neighbors for the other side, which has two sessions with
+    them. Here is just one, and it stays up with one of these, as clients would see a failure."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    n1.ip("addr", "add", "10.0.0.11/24", "dev", "to-n2")
+    iface = f'interface "to-*" {{ {FAST} }};'
+    n1.start(a, config("1.1.1.1", iface + " neighbor 10.0.0.2;"))
+    n2.start(b, config("2.2.2.2", iface + " neighbor 10.0.0.1; neighbor 10.0.0.11;"))
+    wait_state(lab, n1, "10.0.0.2")
+    time.sleep(0.5)
+    before = sessions(n2)
+    watch = Watch(n1, n2)
+    time.sleep(3)
+    check("Up" in before.values() and sessions(n2) == before, f"sessions {before}, {sessions(n2)}")
+    watch.check()
+
+
 def test_tunnel(lab, a, b):
     """The neighbor at the other end of a tunnel uses an address which nobody expects. It is
     accepted, as there can be nobody else (RFC 5881 6)."""
