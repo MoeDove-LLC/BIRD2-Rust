@@ -306,6 +306,38 @@ fn metric_of_an_outdated_copy() {
     assert_eq!(s.routes(3, &net(1)), ["0 m30 192.0.2.1"]);
 }
 
+/// The present metrics decide between copies of several routes to one network, too.
+#[test]
+fn best_of_outdated_copies() {
+    let mut s = Chains::new(4, false);
+    pipe(&mut s.w, s.tables[0], s.tables[1]);
+    let far = [hosts(16, 28), hosts(32, 28)];
+    let set = |s: &mut Chains, metrics: [u32; 2]| {
+        for (i, metric) in metrics.into_iter().enumerate() {
+            s.resolve(2, &far[i], i as u32 + 1, |a| a.igp_metric = metric);
+        }
+    };
+    set(&mut s, [30, 40]);
+    for (id, h) in [(0, 17), (1, 33)] {
+        s.update(0, &hosts(0, 28), id, host(h), &[2]);
+    }
+    s.update(3, &net(1), 0, host(1), &[1]);
+    s.run(false);
+    assert_eq!(s.routes(3, &net(1)), ["0 m30 192.0.2.1"]);
+    set(&mut s, [50, 40]);
+    // The table with the copies looks for the way before they are updated.
+    for i in [2, 1, 3] {
+        s.w.core.run_deferred();
+        s.w.core.tables[s.tables[1]].hcu_scheduled = true;
+        s.w.core.rt_event(s.tables[i]);
+    }
+    assert_eq!(s.routes(1, &hosts(0, 28)), ["0 m30 192.0.2.1", "1 m40 192.0.2.2"]);
+    assert_eq!(s.routes(3, &net(1)), ["0 m40 192.0.2.2"]);
+    s.run(false);
+    assert_eq!(s.routes(1, &hosts(0, 28))[0], "1 m40 192.0.2.2");
+    assert_eq!(s.routes(3, &net(1)), ["0 m40 192.0.2.2"]);
+}
+
 /// Lists of tables against a plain search in each of them.
 #[test]
 fn random_chains() {

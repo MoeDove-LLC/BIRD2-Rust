@@ -83,7 +83,11 @@ fn several_tables() {
     let tables: Vec<&str> = info.lines().filter_map(|s| s.trim().strip_prefix("IGP IPv4 table: ")).collect();
     assert_eq!(tables, ["lsp4, master4", "lsp4"], "{info}");
 
-    // Tables go although unused entries of others have led to them.
+    // Tables go although unused entries of others, which stay, have led to them.
+    let recursive = |igp: &str| {
+        format!("protocol static x {{ ipv4; igp table {igp}; route 10.9.0.0/16 recursive 192.0.2.5; }}")
+    };
+    l.configure(&("ipv4 table lsp4; ipv4 table lu4;".to_string() + &recursive("master4, lu4, lsp4")));
     l.configure("protocol static x { ipv4; }");
     assert_eq!(l.core.tables.iter().count(), 2);
     assert_eq!(l.log_level(Level::Err), [""; 0]);
