@@ -150,7 +150,11 @@ impl Rip {
                     // It gets an answer.
                     cmd::UPDATE_REQUEST => true,
                     // Nothing else was sent since then, or it is still being repeated.
-                    cmd::UPDATE_ACK => update.flush && self.ifaces[id].seq.wrapping_sub(update.seq) <= 1,
+                    cmd::UPDATE_ACK => {
+                        let i = &self.ifaces[id];
+                        let is_abandoned = i.session.as_ref().is_some_and(|s| s.is_abandoned());
+                        update.flush && i.seq.wrapping_sub(update.seq) <= 1 && !is_abandoned
+                    }
                     _ => false,
                 };
                 self.greet_neighbor(core, id, from, has_table);

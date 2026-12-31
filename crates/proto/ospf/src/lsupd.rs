@@ -571,9 +571,16 @@ impl OspfProto {
         let &NewerLsa { key, entry, ref lsa, header, body } = new;
         let ifa = self.neighbors[n].ifa;
         let oa = self.ifaces[ifa].oa;
+        let is_own_net = |p: &Self| p.ospf2 && key.ty == LsaType::NET && p.is_own_address(oa, key.id);
+        let is_own = !self.gr_recovery && (key.rt == self.router_id || is_own_net(self));
         // 13. (5a) - enforce minimum time between updates for received LSAs
         // We also use this to ratelimit reactions to received self-originated LSAs
-        if en.is_some_and(|en| core.now() - self.lsdb[en].inst_time < MINLSARRIVAL) {
+        //
+        // The end of an LSA does not wait. Where routers form a circle, an old instance may go round, and
+        // its end behind it: each router would refuse the end, as it has just got the LSA, and pass
+        // the old instance to the next one, which has forgotten it meanwhile.
+        let is_end = lsa.age == LSA_MAXAGE && !is_own;
+        if !is_end && en.is_some_and(|en| core.now() - self.lsdb[en].inst_time < MINLSARRIVAL) {
             ptrace!(self, core, D_EVENTS, "Skipping LSA received in less that MinLSArrival");
             return;
         }
@@ -589,8 +596,7 @@ impl OspfProto {
         let body: LsaBody = body.into();
 
         // 13. (5f) - handle self-originated LSAs, see also 13.4.
-        let is_own_net = |p: &Self| p.ospf2 && key.ty == LsaType::NET && p.is_own_address(oa, key.id);
-        if !self.gr_recovery && (key.rt == self.router_id || is_own_net(self)) {
+        if is_own {
             ptrace!(self, core, D_EVENTS, "Received unexpected self-originated LSA");
             self.advance_lsa(core, en, lsa, key, body);
             return;
@@ -639,5 +645,47 @@ impl OspfProto {
     fn is_own_address(&self, oa: AreaId, ip: u32) -> bool {
         let ip = IpAddr::from_ip4(Ip4(ip));
         self.ifaces.iter().any(|(_, i)| i.oa == oa && i.addr.as_ref().is_some_and(|a| a.ip == ip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testnet::*;
+
+    /// An LSA may change once in MinLSArrival, but its end is accepted at once. Otherwise, old instances
+    /// could go round in a circle of routers with their ends behind them.
+    #[test]
+    fn end_of_a_new_lsa() {
+        let mut net = TestNet::v2(r#"area 0 { interface "eth1" { type ptp; }; };"#);
+        let ifa = net.iface(1, IfaceState::Ptp);
+        net.neighbor(ifa, r(2), "10.1.1.2", 0);
+        let mut receive = |rt: u32, sn: i32, age: u16, metric: u32| {
+            let body = ext2("172.16.0.0/16", metric).body(true);
+            let length = (LsaHeader::LEN + body.len()) as u16;
+            let id = ip("172.16.0.0").to_ip4().0;
+            let ty = LsaType::EXT.to_v2() as u16;
+            let mut h = LsaHeader { type_raw: ty, id, rt, sn, age, length, ..LsaHeader::default() };
+            h.generate_checksum(&body);
+            let raw = [&h.to_bytes()[..], &body].concat();
+            net.with(|p, core| {
+                let n = p.neighbors.ids()[0];
+                assert!(p.receive_lsa(core, n, &raw, &mut vec![]).is_ok());
+                let en = p.lsdb.iter().find(|(_, e)| e.ty == LsaType::EXT && e.lsa.rt == rt).unwrap().0;
+                let known = (p.lsdb[en].lsa.sn, p.lsdb[en].is_max_age());
+                // As if it had come just now, however long the test takes.
+                p.lsdb[en].inst_time = core.now() + Btime::secs(1);
+                known
+            })
+        };
+        const FIRST: i32 = i32::MIN + 1;
+        assert_eq!(receive(r(3), FIRST, 0, 1), (FIRST, false));
+        assert_eq!(receive(r(3), FIRST + 1, 0, 2), (FIRST, false));
+        assert_eq!(receive(r(3), FIRST, LSA_MAXAGE, 1), (FIRST, true));
+        // Nobody has to confirm the end, so the LSA is forgotten already and a new one is accepted.
+        assert_eq!(receive(r(3), FIRST + 1, 0, 2), (FIRST + 1, false));
+        // Our reactions to our own LSAs are limited in any case.
+        let own = receive(r(1), FIRST, 0, 1);
+        assert_eq!(receive(r(1), i32::MAX - 1, LSA_MAXAGE, 1), own);
     }
 }

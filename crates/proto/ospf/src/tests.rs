@@ -12,6 +12,7 @@ use crate::proto::OspfProto;
 use crate::topology::NewLsa;
 use crate::*;
 use crate::packet::push_u32;
+use bird_core::iface::IfaceUpdate;
 use bird_core::lib::checksum::ipsum;
 use bird_core::sock::{SkError, SkResult, SkType, SockParams};
 use bird_testkit::Lab;
@@ -595,6 +596,37 @@ fn read_neighbors(net: &mut Net, i: usize) -> impl Fn(&Net, &str) -> Option<u32>
     net.lab.settle();
     let dev = net.iface(i).iface.clone().unwrap();
     move |net, addr| net.lab.core.ls_neighbor(&igp, &dev, IpAddr::parse(addr).unwrap())
+}
+
+/// The last packet of the exchange is repeated with the present MTU. The neighbor refuses it with
+/// the old one, and would wait for another one for ever.
+#[test]
+fn mtu_changed_during_exchange() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp; retransmit 2;");
+        // Answers to the first packet of the master are lost.
+        let flags = if version == V2 { 24 + 3 } else { 16 + 7 };
+        let is_answer = |p: &[u8]| p[1] == 2 && p[flags] & crate::dbdes::I == 0;
+        let is_exchanging =
+            |net: &Net| [(1, 2), (2, 1)].iter().any(|(i, n)| net.state(*i, *n) == NeighState::Exchange);
+        net.until_with("answer", &mut |p| if is_answer(&p) { vec![] } else { vec![p] }, is_exchanging);
+        for i in [1, 2] {
+            net.lab.run(|core| {
+                let old = core.if_find_by_index(i).expect("the interface exists");
+                core.if_update(IfaceUpdate {
+                    name: old.name.to_string(),
+                    index: i,
+                    flags: old.flags.get(),
+                    mtu: 1300,
+                    master_index: 0,
+                    lladdr: old.lladdr.get(),
+                    attrs: None,
+                });
+                core.if_end_partial_update(&old);
+            });
+        }
+        net.converge();
+    }
 }
 
 #[test]

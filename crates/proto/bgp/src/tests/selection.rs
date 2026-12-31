@@ -468,6 +468,32 @@ fn changes_of_worse_paths() {
     assert!(is_needed(None, None));
 }
 
+/// A neighbor may send any number of paths of one network. The option costs little more for them.
+#[test]
+fn time_of_many_paths() {
+    const PATHS: u32 = 6000;
+    for order in ["equal", "worse", "better"] {
+        let time = |options: &str| {
+            let mut w = sessions(&[(65002, options)], "add paths rx;");
+            let msg = |id: u32| {
+                let med = match order {
+                    "equal" => 0,
+                    "worse" => id,
+                    _ => PATHS - id,
+                };
+                let more = format!("800404{med:08x}");
+                update("", &attrs(&[70001 + id % 2], 2, &more), &format!("{id:08x} 180a0102"))
+            };
+            let messages: Vec<_> = (0..PATHS).map(msg).collect();
+            let start = std::time::Instant::now();
+            messages.iter().for_each(|m| w.receive("b2", m).unwrap());
+            start.elapsed()
+        };
+        let (usual, deterministic) = (time(""), time("deterministic med;"));
+        assert!(deterministic < 10 * usual, "{order}: {deterministic:?} instead of {usual:?}");
+    }
+}
+
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
 #[test]
 fn stale_routes() {
