@@ -305,6 +305,16 @@ make more of them.
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.
 
+**Measured** by `tests/perf/ldp_labels.py --ldpd` with 20000 networks, 2 next hops each, and 20 neighbors which have labels for
+all of them. That is the whole daemon with its routes, and ldpd of FRR 10.3 without zebra:
+
+| | CPU | ldpd | Memory | ldpd |
+|---|---|---|---|---|
+| routes | 0.05 s | 0.53 s | 18 MB | 30 MB |
+| all sessions | 0.27 s | 2.3 s | 29 MB | 232 MB |
+| one session ends | 0.01 s | 0.06 s | | |
+| all next hops change | 0.11 s | 1.2 s | 32 MB | 225 MB |
+
 **Synchronization with the IGP** (RFC 5443) is an option of the interface in OSPF, `ldp sync;`. The cost is
 0xffff until LDP is ready. It is off by default, otherwise the first router with LDP would move traffic
 away from itself. **Choice:** it is in OSPF, as with other routers, so that the cost is also raised when
@@ -1214,7 +1224,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 1. **`gateway indirect` is not measured with many packets** or on a real network card. It is not recommended in examples before.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
-   Measure it with a million routes. A separate table for the IGP avoids it.
+   With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
 4. **A change of any table in a list walks through all dependent routes,** as today. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67; older kernels have to be tried.
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Many labels of LDP in the whole daemon: a router with many neighbors, each of which has a label for every
-network. The original has no LDP, so only the new program is measured. The numbers of the state machines alone
-come from `cargo run --release -p bird-proto-ldp --example load`.
+network. The original has no LDP. With `--ldpd`, that of FRR is measured as well, which has to be in the directory
+OTHERS (see `scenarios/others.py`). The numbers of the state machines alone come from
+`cargo run --release -p bird-proto-ldp --example load`.
 
-    ldp_labels.py [--new target/release/bird] [--networks 20000] [--neighbors 20] [--repeat 1]
+    ldp_labels.py [--new target/release/bird] [--networks 20000] [--neighbors 20] [--repeat 1] [--ldpd]
 """
 
 import argparse
@@ -16,6 +17,7 @@ import time
 from meter import Meter, check, enter_namespace
 from netlab import Lab
 from scenarios import _ldp_speaker as ldp
+from scenarios import others
 from scenarios._raw import inside
 
 OURS = "192.0.2.1"
@@ -81,22 +83,110 @@ class Neighbors(threading.Thread):
         s.close()
 
 
-def config(args, first=0):
-    hops = lambda i: " ".join(f"via {Neighbors.gateway((i + w + first) % args.neighbors)}" for w in range(WAYS))
-    routes = "".join(f"route 11.{i >> 16}.{i >> 8 & 255}.{i & 255}/32 {hops(i)};\n" for i in range(args.networks))
-    return f"""
+def routes(args, first=0):
+    """Networks and gateways."""
+    ways = lambda i: [Neighbors.gateway((i + w + first) % args.neighbors) for w in range(WAYS)]
+    return [(f"11.{i >> 16}.{i >> 8 & 255}.{i & 255}/32", ways(i)) for i in range(args.networks)]
+
+
+class Bird:
+    name = "bird"
+
+    def __init__(self, lab, node, args):
+        self.node, self.args = node, args
+        node.start("new", self.config([]))
+        self.meter = Meter(lab, node)
+
+    @staticmethod
+    def config(networks):
+        text = "".join(f"route {net} {' '.join(f'via {w}' for w in ways)};\n" for net, ways in networks)
+        return f"""
 router id {OURS};
 ipv4 table lsp4;
 mpls domain labels {{ label range dynamic {{ start 1000; length 1000000; }}; }}
 mpls table mtab;
 protocol device {{ scan time 1000; }}
-protocol static {{ ipv4; route 192.0.3.0/24 via 10.0.0.2; {routes} }}
+protocol static {{ ipv4; route 192.0.3.0/24 via 10.0.0.2; {text} }}
 protocol kernel {{ ipv4 {{ export where net ~ 192.0.3.0/24; }}; }}
 protocol ldp l {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface "l0"; keepalive time 600; }}
 """
 
+    def set_routes(self, networks):
+        self.node.write("bird.conf", self.config(networks))
+        self.node.cli("configure")
 
-def run(args, lab):
+    def check(self):
+        text = self.node.show("show ldp neighbors")
+        check(text.count(" Up ") == self.args.neighbors and text.count(f" {self.args.networks}") >= self.args.neighbors, text)
+        check(len(self.node.routes("table lsp4")) == self.args.networks, "paths are missing")
+
+    def show(self):
+        self.node.cli("show ldp bindings")
+
+
+class LdpdMeter(Meter):
+    """The three processes of ldpd together"""
+
+    def __init__(self, lab, node):
+        main = node.proc.pid
+        with open(f"/proc/{main}/task/{main}/children") as f:
+            self.pids = [main, *map(int, f.read().split())]
+        super().__init__(lab, node)
+        # They would be those of one process.
+        self.counters.close()
+        self.counters.fds = {}
+
+    def cpu_time(self):
+        return sum(time.clock_gettime((~pid << 3) | 2) for pid in self.pids)
+
+    def memory(self, peak=False):
+        total = 0
+        for self.pid in self.pids:
+            total += super().memory(peak)
+        return total
+
+
+class Ldpd:
+    """ldpd gets its routes from the kernel by zebra, whose work is not measured."""
+
+    name = "ldpd"
+    CONFIG = f"""
+mpls ldp
+ router-id {OURS}
+ address-family ipv4
+  discovery transport-address {OURS}
+  session holdtime 600
+  interface l0
+  exit
+ exit-address-family
+"""
+
+    def __init__(self, lab, node, args):
+        self.lab, self.node, self.args = lab, node, args
+        self.frr = others.Frr(lab, node, ldpd=self.CONFIG)
+        node.proc, node.impl = self.frr.procs["ldpd"], self.name
+        node.ip("route", "add", "192.0.3.0/24", "via", "10.0.0.2")
+        time.sleep(1)
+        self.meter, self.present = LdpdMeter(lab, node), {}
+
+    def set_routes(self, networks):
+        new = {net: " ".join(f"nexthop via {w}" for w in ways) for net, ways in networks}
+        lines = [f"route del {net}" for net in self.present if net not in new] + [f"route replace {net} {ways}" for net, ways in new.items()]
+        for i in range(0, len(lines), 500):
+            self.node.ip("-batch", self.node.write("routes", "\n".join(lines[i : i + 500]) + "\n"))
+            # The kernel drops notifications for zebra when there are too many.
+            time.sleep(0.1)
+        self.present = new
+
+    def check(self):
+        text = self.frr.show("ldpd", "show mpls ldp neighbor")
+        check(text.count("OPERATIONAL") == self.args.neighbors, text)
+
+    def show(self):
+        self.frr.show("ldpd", "show mpls ldp binding")
+
+
+def run(args, lab, program):
     dut, peers = lab.node("dut"), lab.node("peers")
     lab.link(dut, peers, ("10.0.0.1/16", "10.0.0.2/16"), names=("l0", "l0"))
     dut.ip("addr", "add", f"{OURS}/32", "dev", "lo")
@@ -107,11 +197,9 @@ def run(args, lab):
             peers.ip("addr", "add", f"{Neighbors.gateway(k)}/16", "dev", "l0")
     neighbors = Neighbors(peers, args)
     neighbors.start()
-    empty = config(argparse.Namespace(networks=0, neighbors=args.neighbors))
-    dut.start("new", empty)
-    meter = Meter(lab, dut)
-    dut.write("bird.conf", config(args))
-    meter.measure("routes", lambda: dut.cli("configure"), lambda: count(dut) >= args.networks)
+    tested = program(lab, dut, args)
+    meter = tested.meter
+    meter.measure("routes", lambda: tested.set_routes(routes(args)))
 
     def everybody():
         for k in range(args.neighbors):
@@ -123,21 +211,13 @@ def run(args, lab):
     # An announcement of a network has 28 octets.
     has_all = lambda: all(neighbors.received[k] >= 28 * args.networks for k in neighbors.conns)
     meter.measure("all sessions", everybody, has_all)
-    text = dut.show("show ldp neighbors")
-    check(text.count(f" Up ") == args.neighbors and text.count(f" {args.networks}") >= args.neighbors, text)
-    check(len(dut.routes("table lsp4")) == args.networks, "paths are missing")
-    meter.measure("show ldp bindings", lambda: dut.cli("show ldp bindings"))
+    tested.check()
+    meter.measure("show all labels", tested.show)
     meter.measure("one session ends", lambda: neighbors.close(0))
     meter.measure("it comes back", lambda: (neighbors.hello(0), time.sleep(0.05), neighbors.connect(0)), has_all)
-    dut.write("bird.conf", config(args, WAYS))
-    meter.measure("all next hops change, configure", lambda: dut.cli("configure"))
-    dut.write("bird.conf", empty)
-    meter.measure("no routes, configure", lambda: dut.cli("configure"))
+    meter.measure("all next hops change", lambda: tested.set_routes(routes(args, WAYS)))
+    meter.measure("no routes", lambda: tested.set_routes([]))
     neighbors.running = False
-
-
-def count(node):
-    return int(node.show("show ldp bindings 192.0.2.1").split()[1])
 
 
 def main():
@@ -146,16 +226,17 @@ def main():
     p.add_argument("--networks", type=int, default=20000)
     p.add_argument("--neighbors", type=int, default=20)
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--ldpd", action="store_true", help="measure ldpd of FRR, too")
     # Given to all load tests by tools/original.py
     p.add_argument("--ref", help=argparse.SUPPRESS)
     p.add_argument("--ref-libs", help=argparse.SUPPRESS)
     args = p.parse_args()
     enter_namespace()
-    for _ in range(args.repeat):
-        print("ldp_labels, new:", flush=True)
+    for program in [Bird, *([Ldpd] if args.ldpd else [])] * args.repeat:
+        print(f"ldp_labels, {program.name}:", flush=True)
         lab = Lab({"new": args.new})
         try:
-            run(args, lab)
+            run(args, lab, program)
         finally:
             lab.close()
 

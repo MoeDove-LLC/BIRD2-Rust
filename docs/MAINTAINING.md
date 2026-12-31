@@ -296,8 +296,8 @@ with these, the quickest one which is sufficient first:
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
-- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP. Other load tests compare it with the
-  original.
+- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR. Other load tests
+  compare it with the original.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with
