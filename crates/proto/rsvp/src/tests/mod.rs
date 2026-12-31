@@ -363,7 +363,7 @@ pub fn message_of(d: &Datagram) -> Vec<u8> {
     assert_eq!(message[4], ttl, "Send_TTL");
     // Routers look at a message for somebody else because of the option only.
     assert!(has_alert || destination == d.to.address);
-    let destination = Some(destination).filter(|_| has_alert);
+    let destination = has_alert.then_some(destination);
     let m = decode(&message).unwrap();
     // RFC 2205 3.1.3 to 3.1.9: who gets the packet, and whose address it has
     match &m {

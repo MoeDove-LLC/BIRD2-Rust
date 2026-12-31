@@ -969,10 +969,12 @@ fn random_networks() {
         for _ in 0..number("ROUNDS", 2) {
             for _ in 0..6 {
                 net.random_event();
+                net.set_full(chance.below(count), chance.below(count + 1), 46, chance.below(2) == 0);
                 net.run(secs(5));
                 check_ways(&mut net, &nodes);
             }
             net.repair();
+            (0..count).for_each(|n| (0..=count).for_each(|l| net.set_full(n, l, 46, false)));
             for (from, to) in &wanted {
                 wait_for_path(&mut net, *from, *to);
             }
@@ -1014,7 +1016,8 @@ fn pairs(all: &[(NodeId, NodeId)]) -> usize {
 /// Hellos, as some were lost, the neighbor uses the old labels until they expire, and others may have them.
 fn check_ways(net: &mut Net, nodes: &[NodeId]) {
     let events = net.events();
-    let has_loss = events.lines().any(|l| l.contains("loss: ") && !l.contains("loss: 0,"));
+    let is_loss = |l: &str| l.contains("loss: ") && !l.contains("loss: 0,") || l.ends_with("full: true");
+    let has_loss = events.lines().any(is_loss);
     let start = events.lines().rfind(|l| l.ends_with("is started again"));
     let started_at = start.and_then(|l| l.split(' ').next()?.parse::<f64>().ok());
     // 3.5 * 1.5 times the refresh time of 5 s (RFC 2205 3.7)
