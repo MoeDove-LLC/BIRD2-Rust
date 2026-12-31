@@ -197,19 +197,96 @@ fn deterministic_med_and_next_hops() {
     }
     assert!(counts.iter().all(|c| *c > 5), "{counts:?}");
 }
+/// Paths of a network from several sessions. After each change, the same routes are suppressed as
+/// after a complete selection: those which are worse than some other one of their group.
+#[test]
+fn deterministic_med_with_many_paths() {
+    let options = "deterministic med;";
+    let peers = [(65002, options), (65003, options), (65001, options)];
+    let mut w = sessions(&peers, "add paths rx; import keep filtered; import where bgp_med != 5;");
+    let mut seed = 3u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    let (mut suppressed, mut equal) = (0, 0);
+    for step in 0..6000 {
+        let i = random(3);
+        let id = random(4);
+        // There are few paths for a while, and then many of them.
+        let msg = if random(8) < if step / 100 % 2 == 0 { 2 } else { 6 } {
+            update(&format!("{id:08x} 180a0102"), "", "")
+        } else {
+            let mut path = vec![if i < 2 { peers[i as usize].0 } else { 65002 + random(2) }];
+            path.extend((0..random(2)).map(|_| 7));
+            let more = format!("800404{:08x}", random(6)) + if i < 2 { "" } else { "40050400000064" };
+            update("", &attrs(&path, i as u8 + 2, &more), &format!("{id:08x} 180a0102"))
+        };
+        w.receive(&format!("b{}", i + 2), &msg).unwrap();
+        let Some(net) = w.lab.table("master4").fib.iter().next() else { continue };
+        let core = &w.lab.core;
+        let is_better = |a: &Rte, b: &Rte| better(core, &net.addr, a, b);
+        let clean = |r: &Rte| Rte { pflags: 0, ..r.clone() };
+        // Two paths of one neighbor may be equal in everything.
+        let (best, wanted) = (net.best().map(clean), expected(core, net));
+        assert_eq!(best.is_some(), wanted.is_some());
+        if let (Some(best), Some(wanted)) = (&best, &wanted) {
+            assert!(!is_better(wanted, best) && !is_better(best, wanted), "step {step}: {:?}", order(&w));
+        }
+        for r in net.valid() {
+            let (marked, r) = (r.pflags != 0, clean(r));
+            let mut others = net.valid().filter(|o| group(o) == group(&r)).map(clean);
+            let is_worse = others.any(|o| is_better(&o, &r) && !mergable(core, &o, &r));
+            assert_eq!(marked, is_worse, "step {step}: {r:?}");
+            suppressed += usize::from(is_worse);
+            equal += usize::from(!is_worse);
+        }
+    }
+    assert!(suppressed > 5000 && equal > 5000, "{suppressed} {equal}");
+}
+
+/// A neighbor may send any number of paths of one network. The option costs little more for them.
+#[test]
+fn time_of_many_paths() {
+    const PATHS: u32 = 6000;
+    for order in ["equal", "worse", "better"] {
+        let time = |options: &str| {
+            let mut w = sessions(&[(65002, options)], "add paths rx;");
+            let msg = |id: u32| {
+                let med = match order {
+                    "equal" => 0,
+                    "worse" => id,
+                    _ => PATHS - id,
+                };
+                let more = format!("800404{med:08x}");
+                update("", &attrs(&[70001 + id % 2], 2, &more), &format!("{id:08x} 180a0102"))
+            };
+            let messages: Vec<_> = (0..PATHS).map(msg).collect();
+            let start = std::time::Instant::now();
+            messages.iter().for_each(|m| w.receive("b2", m).unwrap());
+            start.elapsed()
+        };
+        let (usual, deterministic) = (time(""), time("deterministic med;"));
+        assert!(deterministic < 10 * usual, "{order}: {deterministic:?} instead of {usual:?}");
+    }
+}
+
+/// First AS number of the path
+fn group(r: &Rte) -> Option<Vec<u8>> {
+    r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).map(|p| p[2..6].to_vec())
+}
 /// The best route of each group and then the best one of them.
 fn expected(core: &Core, net: &Net) -> Option<Rte> {
-    let asn = |r: &Rte| r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).map(|p| p[2..6].to_vec());
     let mut routes: Vec<Rte> = net.routes.iter().filter(|r| r.is_valid()).cloned().collect();
     routes.iter_mut().for_each(|r| r.pflags = 0);
     let best = |list: Vec<&Rte>| {
         list.into_iter().reduce(|a, b| if better(core, &net.addr, b, a) { b } else { a }).cloned()
     };
-    let mut groups: Vec<_> = routes.iter().map(asn).collect();
+    let mut groups: Vec<_> = routes.iter().map(group).collect();
     groups.sort();
     groups.dedup();
     let winners: Vec<Rte> =
-        groups.iter().filter_map(|g| best(routes.iter().filter(|r| asn(r) == *g).collect())).collect();
+        groups.iter().filter_map(|g| best(routes.iter().filter(|r| group(r) == *g).collect())).collect();
     best(winners.iter().collect())
 }
 

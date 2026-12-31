@@ -162,6 +162,10 @@ impl<'a> Candidate<'a> {
 
 /// Is a new route better than an old one (`bgp_rte_better`)?
 pub fn better(_: &Core, _: &NetAddr, new: &Rte, old: &Rte) -> bool {
+    // A suppressed route is never the best one, so its attributes are not read. There may be thousands.
+    if is_suppressed(new) || is_suppressed(old) {
+        return !is_suppressed(new);
+    }
     is_better(new, old)
 }
 fn is_better(new: &Rte, old: &Rte) -> bool {
@@ -245,6 +249,18 @@ fn select_in_group(
             return false;
         }
     }
+    if let Some(order) = compare_with_group(routes, new, group) {
+        match (order, new) {
+            // It becomes the only best route.
+            (Ordering::Greater, Some(i)) => suppress_others(routes, i, group),
+            (Ordering::Equal, Some(i)) => {
+                routes[i].pflags &= !SUPPRESSED;
+                return false;
+            }
+            _ => return false,
+        }
+        return old_best.is_some_and(|b| med_group(b) == group);
+    }
 
     let Some((best, marks)) = choose_in_group(routes, new, group) else { return false };
     // Both are in the same order. There may be many routes, and each access by a place is a walk.
@@ -266,8 +282,33 @@ fn select_in_group(
     }
 }
 
+/// Compare the changed route, which is suppressed now, with the best one of its group. That is any
+/// other which is not suppressed, as all of them are equal in what `Candidate::compare` looks at.
+/// Without a new route, it is worse. `None` when there is no such route, so another one is the best.
+///
+/// A neighbor may send thousands of paths of one network, so attributes of others are not read.
+fn compare_with_group(routes: &Routes, new: Option<usize>, group: Option<MedGroup>) -> Option<Ordering> {
+    let best = routes.iter().find(|r| is_best_in_group(r, group))?;
+    let Some(i) = new else { return Some(Ordering::Less) };
+    let new = Candidate { is_suppressed: false, ..Candidate::new(&routes[i])? };
+    Some(new.compare(&Candidate::new(best)?))
+}
+fn is_best_in_group(r: &Rte, group: Option<MedGroup>) -> bool {
+    !is_suppressed(r) && r.is_valid() && med_group(r) == group
+}
+/// Mark a route as the only best one of its group.
+fn suppress_others(routes: &mut Routes, best: usize, group: Option<MedGroup>) {
+    for (i, r) in routes.iter_mut().enumerate() {
+        if i == best {
+            r.pflags &= !SUPPRESSED;
+        } else if is_best_in_group(r, group) {
+            r.pflags |= SUPPRESSED;
+        }
+    }
+}
+
 /// Places of the best route of a group and of all its members, which of them are
-/// suppressed. The new route belongs to it, too.
+/// suppressed. The new route belongs to it, too, and all others are suppressed until now.
 #[allow(clippy::type_complexity)]
 fn choose_in_group(
     routes: &Routes,
@@ -275,7 +316,7 @@ fn choose_in_group(
     group: Option<MedGroup>,
 ) -> Option<(usize, SmallVec<[(usize, bool); 8]>)> {
     // Filtered routes may be anywhere in the list.
-    let is_member = |r: &Rte| r.is_valid() && med_group(r) == group;
+    let is_member = |r: &Rte| is_suppressed(r) && r.is_valid() && med_group(r) == group;
     let members: Vec<(usize, Candidate)> = routes
         .iter()
         .enumerate()

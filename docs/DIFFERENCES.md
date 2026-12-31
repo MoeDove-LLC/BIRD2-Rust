@@ -515,6 +515,8 @@ Others:
   best of its group, and mishandles a best route which is not from BGP. When the best
   route is replaced by one with another neighboring AS, and there is no other route of the
   former one, C may take the new one without a comparison, even if it is worse than others.
+  It reads attributes of all routes of the group for each new one, so a neighbor with
+  8000 paths of a network (`add paths`) takes 6 to 8 s; here 0.2 to 0.5 s.
 - Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
   RFC 8277 2.4.
 - `bgp_med` and `bgp_next_hop` set for own routes, as in `route 10.0.0.0/8 blackhole {
