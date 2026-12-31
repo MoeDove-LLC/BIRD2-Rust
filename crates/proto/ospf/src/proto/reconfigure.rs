@@ -50,6 +50,8 @@ impl OspfProto {
             core.channel_request_feeding(ch);
         }
         self.schedule_rtcalc(core);
+        // New areas and options
+        self.ls_review(core);
         true
     }
 
@@ -69,6 +71,8 @@ impl OspfProto {
                 }
             }
             self.flush_area(core, cf.id);
+            // LSAs of the whole network are used outside of stub areas only.
+            self.ls_mark_area(oa);
         }
         let options = |c: &AreaConfig| (c.ty, c.default_nssa, c.import_external);
         if options(&old) != options(cf) {

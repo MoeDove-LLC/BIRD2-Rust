@@ -219,7 +219,7 @@ const DAEMON: &str = "router id 1.1.1.1; ipv4 table t; aspa table aspas; roa4 ta
     protocol pipe { table master4; peer table t; import all; export all; }
     protocol direct { ipv4; ipv6; } protocol rip { ipv4 { export all; }; interface \"e*\"; }
     protocol babel { ipv4 { export all; }; ipv6; interface \"e*\"; }
-    protocol ospf { ipv4 { export all; }; area 0 { interface \"e*\"; }; area 2 { nssa; }; }
+    protocol ospf { ipv4 { export all; }; router information; traffic engineering; area 0 { interface \"e*\" { srlg 5; }; }; area 2 { nssa; }; }
     protocol bgp { local 192.0.2.1 as 1; neighbor 192.0.2.7 as 2; passive; ipv4 { import all; export all; import table; import damping; }; }
     protocol aggregator { table master4; peer table t; export all; aggregate on net, bgp_path; merge by { accept; }; }";
 

@@ -1017,7 +1017,7 @@ differences = ["Protocol static"]
 "crates/proto/ospf/src/body.rs:put_tlv" = [
     "proto/ospf/topology.c:{ospf_add_gr_period_tlv,ospf_add_gr_reason_tlv,ospf_add_gr_address_tlv,ospf_add_ric_tlv}",
 ]
-"crates/proto/ospf/src/topology/own.rs:update_ri_lsa" = ["proto/ospf/topology.c:ospf_originate_ri_lsa"]
+"crates/proto/ospf/src/ls/own.rs:router_infos" = ["proto/ospf/topology.c:ospf_originate_ri_lsa"]
 "crates/proto/ospf/src/topology/own.rs:is_configured_stubnet" = ["proto/ospf/topology.c:configured_stubnet"]
 "crates/proto/ospf/src/lsdb.rs:Lsdb" = [
     "proto/ospf/topology.c:{ospf_top_ht_alloc,ospf_top_ht_free,ospf_top_hash_u32,ospf_top_hash,ospf_top_new,ospf_top_free,ospf_hash_find_}",

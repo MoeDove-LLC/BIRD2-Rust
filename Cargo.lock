@@ -323,6 +323,7 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-proto-static",
+ "bird-te",
  "bird-testkit",
  "bitflags",
  "hashbrown",
@@ -437,10 +438,12 @@ dependencies = [
  "bird-core",
  "bird-lib",
  "bird-proto-bgp",
+ "bird-proto-kernel",
  "bird-proto-ospf",
  "bird-proto-rip",
  "bird-proto-static",
  "bird-sys",
+ "bird-te",
  "libc",
 ]
 

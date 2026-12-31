@@ -6,6 +6,7 @@ use bird_core::damping::DampingConfig;
 use bird_core::password::Password;
 use bird_core::prelude::*;
 use bird_core::lib::ip::IP_PREC_INTERNET_CONTROL;
+use bird_core::linkstate::Groups;
 
 pub use grammar::{parse_item, parse_start, postconfig};
 
@@ -44,6 +45,8 @@ pub struct OspfConfig {
     pub ecmp: u32,
     /// Originate router information LSAs (RFC 7770).
     pub router_information: bool,
+    /// Originate LSAs for traffic engineering (RFC 3630).
+    pub traffic_engineering: bool,
     pub spf_delay: Option<SpfDelayConfig>,
     pub areas: Vec<Rc<AreaConfig>>,
     pub vlinks: Vec<Rc<OspfIfaceConfig>>,
@@ -73,6 +76,7 @@ impl OspfConfig {
             gr_max_time: MAX_GR_TIME,
             ecmp: DEFAULT_ECMP_LIMIT,
             router_information: false,
+            traffic_engineering: false,
             spf_delay: None,
             areas: vec![],
             vlinks: vec![],
@@ -285,6 +289,12 @@ pub struct OspfIfaceConfig {
     /// Suppression of a flapping link and of flapping neighbors.
     pub link_damping: Option<Rc<DampingConfig>>,
     pub neighbor_damping: Option<Rc<DampingConfig>>,
+    /// Attributes of the link for traffic engineering. The metric is that of the interface unless there is
+    /// another one.
+    pub te_metric: Option<u32>,
+    pub admin_groups: Groups,
+    /// Shared risk link groups.
+    pub srlg: Vec<u32>,
     pub passwords: Rc<Vec<Password>>,
     /// It comes from a template, or it is a part of a finished configuration. Own
     /// interfaces of a protocol precede those of its template.
@@ -328,6 +338,9 @@ impl OspfIfaceConfig {
             secondary: false,
             link_damping: None,
             neighbor_damping: None,
+            te_metric: None,
+            admin_groups: Groups::default(),
+            srlg: vec![],
             passwords: Rc::new(vec![]),
             inherited: false,
         }

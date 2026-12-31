@@ -238,14 +238,16 @@ impl OspfProto {
         let is_wanted = |ty| match ty {
             LsaType::RT | LsaType::NET => true,
             LsaType::SUM_NET | LsaType::SUM_RT | LsaType::NSSA | LsaType::PREFIX => filter.is_verbose,
-            _ => false,
+            _ => filter.is_verbose && self.ospf2 && ls::USED.contains(&ty) && ty.scope() == LsaScope::Area,
         };
+        let is_external =
+            |ty| ty == LsaType::EXT || self.ospf2 && ls::USED.contains(&ty) && ty.scope() == LsaScope::As;
         let live = || self.lsdb.iter().filter(|(_, e)| !e.is_max_age() && e.has_body());
         let nodes = live().filter(|(_, e)| is_wanted(e.ty));
         let mut nodes: Vec<_> = nodes.filter_map(|(id, e)| Some((e.domain, self.node_of(e)?, id))).collect();
         nodes.sort_unstable_by_key(|(domain, key, _)| (*domain, *key));
 
-        let mut externals = Externals::new(live().filter(|(_, e)| filter.is_verbose && e.ty == LsaType::EXT));
+        let mut externals = Externals::new(live().filter(|(_, e)| filter.is_verbose && is_external(e.ty)));
         let mut items = vec![];
         let mut area = None;
         for part in nodes.chunk_by(|a, b| (a.0, a.1 .0) == (b.0, b.1 .0)) {
@@ -300,7 +302,10 @@ impl OspfProto {
             }
             LsaType::EXT | LsaType::NSSA => self.show_external(cli, e),
             LsaType::PREFIX => self.show_prefixes(cli, e),
-            _ => {}
+            _ => {
+                let lines = ls::describe(e).unwrap_or_default();
+                lines.iter().for_each(|l| cli_msg!(cli, -1016, "\t\t{l}"));
+            }
         }
     }
     fn show_router(&self, cli: &CliRef, e: &LsaEntry, is_verbose: bool) {
@@ -493,7 +498,10 @@ impl OspfProto {
         let l = e.header(core.now());
         let (id, rt) = (RouterId(l.id).to_string(), RouterId(l.rt).to_string());
         let ty = l.etype(self.ospf2);
-        cli_msg!(cli, -1017, " {ty:04x}  {id:<15} {rt:<15}  {:08x} {:>5}    {:04x}", l.sn, l.age, l.checksum);
+        let words = ls::describe(e).filter(|w| self.ospf2 && !w.is_empty());
+        let end = words.map_or(String::new(), |w| format!("  {}", w.join("; ")));
+        let sum = l.checksum;
+        cli_msg!(cli, -1017, " {ty:04x}  {id:<15} {rt:<15}  {:08x} {:>5}    {sum:04x}{end}", l.sn, l.age);
     }
     /// Name of the interface with LSAs of link scope.
     fn link_name(&self, core: &Core, iface_id: u32) -> String {

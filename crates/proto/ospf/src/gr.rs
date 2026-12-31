@@ -137,6 +137,7 @@ impl OspfProto {
             *fadj = fadj.saturating_sub(1);
         }
         self.notify_adjacency(ifa);
+        self.ls_neighbor_changed(core, n, self.neighbors[n].ip);
         self.iface_sm(core, ifa, IfaceEvent::NeighborChange);
     }
     /// The neighbor might be kept only because of its restart.
