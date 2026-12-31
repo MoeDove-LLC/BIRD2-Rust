@@ -45,7 +45,7 @@ KNOWN = {
     *(RESV_CONFIRM, LABEL, LABEL_REQUEST, EXPLICIT_ROUTE, RECORD_ROUTE),
     *(HELLO_REQUEST, HELLO_ACK, SESSION_ATTRIBUTE, SESSION_ATTRIBUTE_GROUPS),
 }
-# Without a content, SCOPE and POLICY_DATA; the last two are known, but not looked at.
+# NULL objects are skipped. SCOPE and POLICY_DATA are known, but nobody looks at them.
 NULL_CLASS, UNUSED_CLASSES = 0, {7, 14}
 
 FF, SE = 0x0A, 0x12
