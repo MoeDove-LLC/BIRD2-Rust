@@ -337,7 +337,8 @@ impl Code {
         let place = |a: Place, b: Place| match (a, b) {
             (Place::Const(a), Place::Const(b)) => {
                 let (a, b) = (&self.values[a as usize], &o.values[b as usize]);
-                a.ty() == b.ty() && a.same(b)
+                // An undefined list equals an empty one, but defined() distinguishes them.
+                a.ty() == b.ty() && a.is_defined() == b.is_defined() && a.same(b)
             }
             (Place::Ea(_), Place::Ea(_)) => self.attr(a) == o.attr(b),
             (a, b) => a == b,
@@ -448,7 +449,11 @@ impl Op {
     }
 
     fn same(&self, o: &Op) -> bool {
-        let table = |a: &Rc<TableConfig>, b: &Rc<TableConfig>| a.name == b.name && a.addr_type == b.addr_type;
+        // A table may be replaced under the same name, also during undo.
+        let table = |a: &TableConfig, b: &TableConfig| {
+            let id = a.table.get();
+            !id.is_none() && id == b.table.get()
+        };
         match (self, o) {
             (Op::Builtin(a), Op::Builtin(b)) | (Op::EaChange(a), Op::EaChange(b)) => a == b,
             (Op::Test { function: a, on: v, skip: m }, Op::Test { function: b, on: w, skip: n }) => {

@@ -391,10 +391,16 @@ fn sameness() {
         defs.to_string() + &bodies.enumerate().map(f).collect::<String>()
     };
     let mut core = core();
-    let (cf, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
-    let cf = cf.unwrap();
-    let (again, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
-    let again = again.unwrap();
+    let text = functions(&mut BODIES.iter().copied());
+    let (cf, _) = log_capture(|| parse(&mut core, &text));
+    let cf = Rc::new(cf.unwrap());
+    let shorthand = text
+        .replace("aspa_check(a1, bgp_path, true)", "aspa_check_upstream(a1)")
+        .replace("aspa_check(a1, bgp_path, false)", "aspa_check_downstream(a1)");
+    let (again, _) = log_capture(|| parse(&mut core, &shorthand));
+    let again = Rc::new(again.unwrap());
+    core.rt_commit(&cf, None);
+    core.rt_commit(&again, Some(&cf));
     filter_commit(&again, Some(&cf));
     let line = |cf: &Config, i: usize| match &*cf.root_scope.find(&format!("f{i}")).unwrap().class.borrow() {
         SymClass::Function(f) => f.body.get().unwrap().clone(),
@@ -418,6 +424,8 @@ fn sameness() {
     };
     let f = "function f(int x) -> int { return x; }";
     assert_eq!(change(f, f), [true]);
+    let unbound = "roa4 table r; function valid() -> bool { return roa_check(r) = ROA_VALID; }";
+    assert_eq!(change(unbound, unbound), [false]);
     assert_eq!(change(f, "function f(int y) -> int { return y; }"), [true]);
     assert_eq!(change(f, "function f(int x; int y) -> int { return x; }"), [false]);
     assert_eq!(change(f, "function g(int x) -> int { return x; }"), [false]);
@@ -429,6 +437,11 @@ fn sameness() {
     let chain = |n| format!("function a() {{ return {n}; }} function b() {{ return a(); }} filter c {{ b(); accept; }}");
     assert_eq!(change(&chain(1), &chain(1)), [true; 3]);
     assert_eq!(change(&chain(1), &chain(2)), [false; 3]);
+
+    let quad = Val::Quad(0x0102_0304);
+    let ip = quad.convert(Ty::Ip).unwrap();
+    assert!(quad.same(&ip));
+    assert!(!Expr::constant(quad, 1).line().same(&Expr::constant(ip, 1).line()));
 }
 
 /// Tables whose changes reload channels are found even in called functions.

@@ -158,13 +158,14 @@ impl Core {
             self.config_add_obstacle(old);
         }
         let old_ref = old.as_ref();
-        crate::filter::filter_commit(&new, old.as_deref());
         if let Some(commit) = self.sysdep.commit {
             commit(self, &new, old_ref);
         }
         self.global_commit(&new, old_ref);
         self.mpls_commit(&new, old_ref);
         self.rt_commit(&new, old_ref);
+        // Compare filters only after their table references have been bound.
+        crate::filter::filter_commit(&new, old.as_deref());
         self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft);
         self.trim_after_configuration();
         // The original does all immediate consequences inside of the calls.

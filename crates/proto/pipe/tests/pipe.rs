@@ -145,6 +145,39 @@ fn reload() {
 }
 
 #[test]
+fn reload_when_an_empty_list_becomes_defined() {
+    for (ty, empty, clear) in [
+        ("clist", "-empty-", ".add((1,1)).delete((1,1))"),
+        ("eclist", "--empty--", ".add((rt,1,1)).delete((rt,1,1))"),
+        ("lclist", "---empty---", ".add((1,2,3)).delete((1,2,3))"),
+        ("bgppath", "+empty+", ".prepend(1).delete(1)"),
+    ] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        // The pipe exports the fixed route of s2, independently of the import by s.
+        for suffix in ["", clear, ""] {
+            let text = format!(
+                "function maker() -> {ty} {{ return {empty}{suffix}; }}
+                 function known() -> bool {{ return defined(maker()); }}
+                 filter named {{ if known() then accept; reject; }}
+                 protocol static s {{ ipv4 {{ import filter named; }}; route 10.0.0.0/16 blackhole; }}
+                 protocol pipe p {{ table t2; peer table t3; import none; export where known(); }}"
+            );
+            configure(&mut l, &text);
+            assert_eq!(l.cli(&format!("eval maker() = {empty}")), "0023 TRUE\n");
+            let n = usize::from(!suffix.is_empty());
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [s]"][..n], "{ty}");
+            assert_eq!(l.routes("t3"), ["10.3.0.0/16 blackhole [s2]"][..n], "{ty}");
+            let updates = |l: &Lab| {
+                (l.channel("s").stats.imp_updates_received, l.channel("p").stats.exp_updates_received)
+            };
+            let before = updates(&l);
+            configure(&mut l, &text);
+            assert_eq!(updates(&l), before, "{ty}");
+        }
+    }
+}
+
+#[test]
 fn limits() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; export all; export limit 1 action block; }");
     assert_eq!(l.routes("t2").len(), 2);

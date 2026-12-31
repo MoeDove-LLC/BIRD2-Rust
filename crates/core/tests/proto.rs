@@ -525,6 +525,39 @@ fn locks_are_shared() {
 }
 
 #[test]
+fn reload_when_a_validation_table_is_replaced() {
+    for (kind, option, check) in [
+        ("roa4", "trie", "roa_check(r, net, 1) = ROA_VALID"),
+        ("roa6", "trie", "roa_check(r, 2001:db8::/32, 1) = ROA_VALID"),
+        ("aspa", "sorted", "aspa_check(r, +empty+, true) = ASPA_VALID"),
+    ] {
+        let config = |value| {
+            format!(
+                "{kind} table r {{ {option} {value}; }};
+                 function checked() -> bool {{ return {check}; }}
+                 filter valid {{ if checked() then accept; reject; }}
+                 protocol fake f1 {{ ipv4 {{ import where {check}; export filter valid; }}; }}"
+            )
+        };
+        let mut l = lab(&config("off"));
+        hooks();
+        for (value, changed) in [(Some("off"), false), (Some("on"), true), (None, true)] {
+            if let Some(value) = value {
+                l.configure(&config(value));
+            } else {
+                l.run(Core::config_undo);
+                l.settle();
+            }
+            let events = hooks();
+            for event in ["f1: ipv4 reload", "f1: ipv4 refeed"] {
+                assert_eq!(events.iter().any(|s| s == event), changed, "{kind}, {value:?}: {events:?}");
+            }
+            assert_eq!(l.core.config_status().0, bird_core::conf::CommitResult::Done);
+        }
+    }
+}
+
+#[test]
 fn reload_after_a_change_of_roa() {
     let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 5 ms; };
         filter valid { if roa_check(r, net, 1) = ROA_VALID then accept; reject; }
