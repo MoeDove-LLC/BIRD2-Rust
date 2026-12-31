@@ -27,6 +27,9 @@ const INITIAL_HOP_COUNT: u8 = 255;
 /// most so many times higher than its present one. If the used route has twice its metric,
 /// it waits for 1.6 half-lives.
 const MAX_PENALTY: f64 = 4.0;
+/// Routes which have waited are used at so many times in a half-life. Updates about many of them are
+/// sent together so.
+const SMOOTHING_STEPS: i64 = 2;
 /// How long feasibility distances are remembered at least.
 pub const SOURCE_EXPIRY: Btime = Btime::secs(300);
 
@@ -434,10 +437,11 @@ impl Entry {
             // same, the result is sooner than it should be, and the entry is looked at again.
             let halves = libm::log2((rest(r) - rest(old)) / f64::from(old.metric - r.metric));
             let half_life = smoothing(r.from).half_life.min(smoothing(old.from).half_life);
-            match halves > 0.0 {
-                // A bit later, as both are equal at that time.
-                true => now + Btime::micros((halves * half_life.to_us() as f64) as i64) + Btime::millis(1),
-                false => now,
+            if halves > 0.0 {
+                let when = now + Btime::micros((halves * half_life.to_us() as f64) as i64);
+                round_up(when, half_life / SMOOTHING_STEPS)
+            } else {
+                now
             }
         };
         candidates.map(time).min().unwrap_or(Btime::INFINITY)
@@ -465,6 +469,11 @@ impl Entry {
     }
 }
 
+/// The next multiple of the step.
+fn round_up(t: Btime, step: Btime) -> Btime {
+    let step = step.to_us().max(1);
+    Btime::micros((t.to_us() / step + 1) * step)
+}
 /// With smoothing, a better route is not used until it is better for some time, so that
 /// routes whose metrics change around one value do not alternate (RFC 8966, section A.3). It
 /// does not have to wait when the old one is much worse now.
@@ -1040,8 +1049,9 @@ mod tests {
                     let is_changed = |t| en.choose(None, |_| HALF, t) == Choice::Select(from[1]);
                     assert!(is_changed(when), "{metric} {old} {smoothed}: {when}");
                     // Those with lower metrics are much better, perhaps sooner.
-                    if when > S * 3 && metric > 104 {
-                        assert!(!is_changed(when - S), "{metric} {old} {smoothed}: {when}");
+                    let step = HALF.half_life / SMOOTHING_STEPS;
+                    if when > S * 2 + step && metric > 104 {
+                        assert!(!is_changed(when - step), "{metric} {old} {smoothed}: {when}");
                         count += 1;
                     }
                 }
