@@ -118,6 +118,9 @@ impl Outside {
     fn compare(&self, speaker: &Speaker) {
         assert_eq!(self.neighbors, speaker.neighbors().map(|n| (n.router, n.transport)).collect());
         assert_eq!(self.adjacencies, speaker.adjacencies().map(|(p, r, a)| ((p, r), a.from)).collect());
+        for (label, (net, _)) in &self.entries {
+            assert_eq!(speaker.labelled_net(*label), Some(net), "label {label}");
+        }
     }
     pub fn labels_in_use(&self) -> usize {
         self.used.len()

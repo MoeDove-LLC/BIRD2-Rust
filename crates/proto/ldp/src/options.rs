@@ -29,9 +29,11 @@ pub struct Options {
     /// Routers which may ask us for targeted Hellos, and the times for them.
     pub accept_targeted: Vec<NetAddr>,
     pub targeted: HelloTimes,
-    /// Ignore neighbors which are not in the list below with a password.
+    /// Ignore neighbors which have no password in the lists below.
     pub password_required: bool,
     pub neighbors: HashMap<u32, NeighborOptions>,
+    /// Transport addresses for whose connections there is a password, whatever the router ID is.
+    pub password_addresses: Vec<IpAddr>,
     /// So many classes may exist. More labels of neighbors are given back, unless we have a route.
     pub max_classes: usize,
 }
@@ -57,14 +59,17 @@ impl Options {
             targeted: HelloTimes::TARGETED,
             password_required: false,
             neighbors: HashMap::new(),
+            password_addresses: vec![],
             max_classes: 1 << 18,
         }
     }
     pub(crate) fn ttl_security(&self, router: u32) -> bool {
         self.neighbors.get(&router).is_none_or(|n| n.ttl_security)
     }
-    pub(crate) fn is_allowed(&self, router: u32) -> bool {
-        !self.password_required || self.neighbors.get(&router).is_some_and(|n| n.has_password)
+    pub(crate) fn is_allowed(&self, router: u32, transport: IpAddr) -> bool {
+        !self.password_required
+            || self.neighbors.get(&router).is_some_and(|n| n.has_password)
+            || self.password_addresses.contains(&transport)
     }
 }
 

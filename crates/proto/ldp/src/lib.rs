@@ -1,14 +1,14 @@
 //! Protocol `ldp`: distribution of labels for routes of an IGP (RFC 5036).
 //!
-//! Here is everything about LDP for IPv4 which needs no sockets, timers or tables: messages
-//! ([`packet`]), the discovery of neighbors, their sessions, and the database of labels. The parts which
-//! connect it to the daemon are not written yet, see `docs/LABELS.md`.
+//! There are two layers. The lower one is LDP for IPv4 without sockets, timers and tables: messages
+//! ([`packet`]), the discovery of neighbors, their sessions, and the database of labels. The upper one connects
+//! it to the daemon. The design is in `docs/LABELS.md`, options and commands are in `docs/MPLS.md`.
 //!
 //! Labels are distributed without requests (downstream unsolicited) and without waiting for
 //! others (independent control), and all of them are kept (liberal retention). There is one label
 //! space for all interfaces.
 //!
-//! # The interface
+//! # The interface between the layers
 //!
 //! One [`Speaker`] is the whole of LDP on a router. It is told what happens, together with the present
 //! time, and says what has to be done. It never calls anything outside.
@@ -90,19 +90,35 @@
 //! | `database` | classes, their routes, next hops and the way to their neighbors |
 //! | `exchange` | labels of one neighbor, and what it knows of ours |
 //! | `speaker` | connects them |
+//! | `proto` | the instance: hooks, the timer, what follows from actions, messages in the log |
+//! | `sockets` | UDP and TCP sockets, the port shared by instances |
+//! | `keys` | TCP-MD5 and TCP-AO |
+//! | `routes` | from routes to classes, and from paths and entries to the tables |
+//! | `config` | options |
+//! | `show`, `trace` | commands, and messages for `debug { packets }` |
+//!
+//! `tests/network.rs` runs networks of daemons.
 //!
 //! `cargo run --release -p bird-proto-ldp --example load` measures time and memory.
 
+mod config;
 mod database;
 mod discovery;
 mod exchange;
+mod keys;
 mod options;
 pub mod packet;
+mod proto;
+mod routes;
 mod session;
+mod show;
+mod sockets;
 mod speaker;
 #[cfg(test)]
 mod tests;
+mod trace;
 
+pub use proto::LDP;
 pub use database::{Route, RouteHop};
 pub use discovery::{Adjacency, Arrival, HelloTimes, Place};
 pub use options::{Action, ConnId, Entry, Hop, NeighborOptions, Options, Report};

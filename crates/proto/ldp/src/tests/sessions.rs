@@ -909,9 +909,13 @@ fn passwords() {
     assert!(lab.hello_with(1, |_| {}).is_ok());
     assert!(lab.hello_with(2, |_| {}).is_err());
     // The password is taken away.
-    assert!(lab.speaker.reconfigure(lab.now, Options { neighbors: [].into(), ..options }));
+    assert!(lab.speaker.reconfigure(lab.now, Options { neighbors: [].into(), ..options.clone() }));
     lab.settle();
     assert_eq!(lab.speaker.neighbors().count(), 0);
+    // That of the other neighbor is known by the address.
+    let options = Options { password_addresses: vec![transport(2)], ..options };
+    assert!(lab.speaker.reconfigure(lab.now, options));
+    assert!(lab.hello_with(2, |_| {}).is_ok());
 }
 
 #[test]
@@ -935,7 +939,18 @@ fn other_options() {
     assert_eq!((lab.last_status(), lab.state(1)), (Some(Status::SHUTDOWN), None));
     lab.pass_with_hellos(1, &[1]);
     lab.up_again(1);
+    // Everything is said once more.
+    lab.route("192.0.2.9/32", Some(via(&[3])));
+    lab.settle();
+    let (entries, before) = (lab.outside.entries.clone(), lab.outside.changes);
+    assert_eq!(entries.len(), 1);
+    lab.speaker.repeat_routes();
+    lab.settle();
+    assert!(lab.outside.changes > before);
+    assert_eq!(lab.outside.entries, entries);
+
     lab.speaker.shutdown(lab.now);
     lab.settle();
     assert_eq!((lab.last_status(), lab.state(1)), (Some(Status::SHUTDOWN), None));
+    assert_eq!((lab.outside.entries.len(), lab.outside.labels_in_use()), (0, 0));
 }

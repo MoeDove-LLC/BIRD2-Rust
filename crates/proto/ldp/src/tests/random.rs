@@ -404,7 +404,7 @@ fn damaged_messages() {
                 ends += 1;
             }
         }
-        test.lab.speaker.shutdown(test.lab.now);
+        (1..=3).for_each(|k| test.lab.speaker.set_interface(test.lab.now, k, None));
         (0..NETS).for_each(|r| test.lab.speaker.set_route(&class(r), None));
         test.lab.settle();
         test.lab.pass(secs(130));

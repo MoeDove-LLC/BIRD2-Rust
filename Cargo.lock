@@ -124,6 +124,7 @@ dependencies = [
  "bird-proto-evpn",
  "bird-proto-kernel",
  "bird-proto-l3vpn",
+ "bird-proto-ldp",
  "bird-proto-mrt",
  "bird-proto-ospf",
  "bird-proto-perf",
@@ -299,8 +300,14 @@ dependencies = [
 name = "bird-proto-ldp"
 version = "2.20.1"
 dependencies = [
+ "bird-core",
  "bird-lib",
+ "bird-proto-direct",
+ "bird-proto-ospf",
+ "bird-proto-pipe",
+ "bird-proto-static",
  "bird-sys",
+ "bird-testkit",
  "hashbrown",
  "smallvec",
 ]

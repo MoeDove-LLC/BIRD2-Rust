@@ -245,7 +245,7 @@ impl Speaker {
         }
         for n in self.neighbors.numbers() {
             let Some(neighbor) = self.neighbors.get(n) else { continue };
-            if !self.options.is_allowed(neighbor.router) {
+            if !self.options.is_allowed(neighbor.router, neighbor.transport) {
                 self.discovery_lost(now, neighbor.router);
             } else if neighbor.refusals > 0 {
                 // The reason may be gone (RFC 5036 2.5.3).
@@ -276,6 +276,11 @@ impl Speaker {
     /// The route of a network which should have a label, `None` when there is none.
     pub fn set_route(&mut self, net: &NetAddr, route: Option<&Route>) {
         self.db.set_route(net, route);
+    }
+
+    /// Tell the outside about all paths and entries again.
+    pub fn repeat_routes(&mut self) {
+        self.db.iter().map(|(c, _)| c).collect::<Vec<_>>().into_iter().for_each(|c| self.db.mark(c));
     }
 
     /// Labels of a neighbor change together with the classes.
@@ -438,11 +443,24 @@ impl Speaker {
             }
         })
     }
+    /// The neighbor of a connection, once it is known.
+    pub fn router_of(&self, conn: ConnId) -> Option<u32> {
+        let n = self.conns.get(&conn)?.neighbor?;
+        self.neighbors.get(n).map(|n| n.router)
+    }
+    /// Networks of all classes.
+    pub fn nets(&self) -> impl Iterator<Item = &NetAddr> + '_ {
+        self.db.iter().map(|(_, class)| &class.net)
+    }
     pub fn classes(&self) -> impl Iterator<Item = ClassView> + '_ {
         self.db.iter().map(|(c, _)| c).filter_map(|c| self.view(c))
     }
     pub fn class(&self, net: &NetAddr) -> Option<ClassView> {
         self.view(self.db.find(net)?)
+    }
+    /// The network of a label of ours.
+    pub fn labelled_net(&self, label: u32) -> Option<&NetAddr> {
+        self.db.find_label(label).map(|class| &class.net)
     }
     fn view(&self, c: u32) -> Option<ClassView> {
         let class = self.db.get(c)?;

@@ -53,7 +53,7 @@ impl Speaker {
     /// Process a datagram from the port of LDP. An error is only interesting for debugging.
     pub fn receive_hello(&mut self, now: Btime, arrival: &Arrival, data: &[u8]) -> Result<(), &'static str> {
         let (router, hello) = read_hello(data, self.options.router_id)?;
-        if !self.options.is_allowed(router) {
+        if !self.options.is_allowed(router, hello.transport.map_or(arrival.from, IpAddr::from)) {
             return Err("a password is required");
         }
         if hello.transport == Some(self.options.transport.to_ip4()) {
@@ -426,11 +426,19 @@ impl Speaker {
             self.finish(now, id, cause);
         }
     }
-    /// End all sessions, as the instance ends. It would open them again after a second, so nothing but the actions
-    /// is taken from it after this.
+    /// End all sessions and return all labels, as the instance ends. It would open sessions again after a
+    /// second, so nothing but the actions is taken from it after this.
     pub fn shutdown(&mut self, now: Btime) {
+        let rest = self.label_rest();
         for id in self.conns.keys().copied().collect::<Vec<_>>() {
             self.stop(now, id, Status::SHUTDOWN);
+        }
+        for class in std::mem::take(&mut self.db).into_classes() {
+            let Some(label) = class.label else { continue };
+            if class.has_entry {
+                self.actions.push_back(Action::Entry { label, net: class.net, entry: None });
+            }
+            self.actions.push_back(Action::FreeLabel { label, rest });
         }
     }
     /// End the session with this router and begin a new one, for example with another password. Refusals of
