@@ -255,8 +255,10 @@ fn routes_with_different_intervals() {
     };
     r.receive(N2, &[every("10.1.0.0/16", 4), every("10.2.0.0/16", 100), every("10.3.0.0/16", 20)]);
     let mut lost_after = |seconds| {
-        // The timer has to run at each planned time.
+        // The timer has to run at each planned time. The neighbor hears about the routes, but it does not
+        // acknowledge anything.
         for _ in 0..seconds {
+            r.sent();
             Lab::skip_time(Btime::secs(1));
         r.lab.settle();
             r.lab.wait(Btime::millis(2));
@@ -1563,6 +1565,106 @@ fn split_horizon_and_requests() {
     answers(&mut r);
     r.receive(N3, &[Message::RouteRequest(Some(net(net4)))]);
     assert_eq!(answers(&mut r).iter().map(|a| (a.0, a.2)).collect::<Vec<_>>(), [(Some(ip(N3)), INFINITY)]);
+}
+
+/// A route which some routers on the link cannot use, as its next hop is of the other family, is
+/// advertised there with our address.
+#[test]
+fn split_horizon_and_families() {
+    let to = |m: Message, hop| {
+        let Message::Update(u) = m else { unreachable!() };
+        Message::Update(Update { next_hop: ip(hop), ..u })
+    };
+    let routes = [
+        to(update("10.1.0.0/16", 5, 7, 10), N2),
+        update("10.2.0.0/16", 5, 7, 10),
+        update("2001:db8::/32", 5, 7, 10),
+    ];
+    for (options, updates) in [("", &["10.1.0.0/16 106"][..]), ("next hop prefer ipv6;", &[])] {
+        let mut r = Router::new(&format!("{SPLIT} {options}"), CHANNELS);
+        r.neighbor(N2, &routes);
+        assert_eq!(r.triggered_updates().0, updates);
+    }
+}
+
+/// A lost route is not unreachable any more when all neighbors know that they cannot use us (RFC 8966,
+/// section 3.5.4).
+#[test]
+fn acknowledged_retractions() {
+    let net4 = "10.1.0.0/16";
+    let nonces = |r: &mut Router| {
+        let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
+            Message::AckRequest { nonce, .. } => Some(Message::Ack { nonce }),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let is_unreachable = |r: &mut Router| {
+        Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
+        r.lab.wait(Btime::millis(20));
+        r.routes("master4") == ["10.1.0.0/16 unreachable [b]"]
+    };
+    let lose = |r: &mut Router| {
+        r.receive(N2, &[retraction(Some(net4))]);
+        r.lab.wait(Btime::millis(120));
+        let acks = nonces(r);
+        // The test may be slow.
+        r.with(|p, core| {
+            let late = core.now() + Btime::secs(60);
+            p.ifaces.iter_mut().for_each(|(_, i)| i.pending.iter_mut().for_each(|a| a.expires = late));
+        });
+        acks
+    };
+    // Two neighbors with a route advertised to them, long after the start.
+    let start = |hears_us| {
+        let mut r = Router::new("", CHANNELS);
+        r.receive(N3, &[hello(1), ihu(if hears_us { 96 } else { INFINITY })]);
+        r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+        r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
+        r
+    };
+    let mut r = start(true);
+    let acks = lose(&mut r);
+    assert_eq!(acks.len(), 1);
+    assert!(is_unreachable(&mut r));
+    r.receive(N2, &acks);
+    assert!(is_unreachable(&mut r));
+    r.receive(N3, &acks);
+    assert!(!is_unreachable(&mut r));
+    assert_eq!(r.routes("master4"), [""; 0]);
+
+    // Somebody may use us without telling that it hears us.
+    let mut r = start(false);
+    let acks = lose(&mut r);
+    r.receive(N2, &acks);
+    assert!(is_unreachable(&mut r));
+
+    // Acknowledgments of an older retraction do not count.
+    let mut r = start(true);
+    let old = lose(&mut r);
+    r.receive(N2, &[update(net4, 5, 8, 10)]);
+    r.triggered_updates();
+    let new = lose(&mut r);
+    for (acks, result) in [(old, true), (new, false)] {
+        [N2, N3].iter().for_each(|n| r.receive(n, &acks));
+        assert_eq!(is_unreachable(&mut r), result);
+    }
+
+    // After a start of the link, neighbors may have older routes.
+    let mut r = start(true);
+    r.with(|p, core| p.ifaces.iter_mut().for_each(|(_, i)| i.started = core.now()));
+    let acks = lose(&mut r);
+    [N2, N3].iter().for_each(|n| r.receive(n, &acks));
+    assert!(is_unreachable(&mut r));
+
+    // Nobody has ever heard about it.
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    assert_eq!(lose(&mut r), []);
+    assert!(!is_unreachable(&mut r));
 }
 
 /// Neighbors learn about a changed split horizon at once.

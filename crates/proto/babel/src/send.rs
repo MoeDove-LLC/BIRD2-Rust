@@ -213,6 +213,9 @@ impl Horizon {
 pub struct PendingAck {
     nonce: u16,
     entries: Vec<EntryId>,
+    /// Those which nobody on the link uses when all have acknowledged it.
+    retracted: Vec<EntryId>,
+    sent: Btime,
     /// Neighbors which have not acknowledged it yet.
     waiting: Vec<NeighborId>,
     repetitions: u32,
@@ -221,14 +224,6 @@ pub struct PendingAck {
 }
 
 impl BabelIface {
-    /// A neighbor has received a packet.
-    pub fn acknowledge(&mut self, nonce: u16, by: NeighborId) {
-        for p in self.pending.iter_mut().filter(|p| p.nonce == nonce) {
-            p.waiting.retain(|n| *n != by);
-        }
-        self.pending.retain(|p| !p.waiting.is_empty());
-    }
-
     /// Update about an entry, `None` when the next hop is not known.
     fn update(&self, en: &Entry) -> Option<Update> {
         let next_hop = self.next_hop(&en.addr);
@@ -277,6 +272,29 @@ impl BabelIface {
 }
 
 impl Babel {
+    /// A neighbor has received a packet.
+    pub(crate) fn acknowledge(&mut self, core: &mut Core, id: IfaceId, nonce: u16, by: NeighborId) {
+        let BabelIface { pending, told, .. } = &mut self.ifaces[id];
+        let mut is_retracted = false;
+        for p in pending.iter_mut().filter(|p| p.nonce == nonce) {
+            p.waiting.retain(|n| *n != by);
+            if !p.waiting.is_empty() {
+                continue;
+            }
+            // Some may have been advertised again since then.
+            let is_old = |e: &EntryId| self.tables.get(*e).is_none_or(|en| en.updated < p.sent);
+            for e in p.retracted.drain(..).filter(is_old) {
+                told.remove(e);
+                is_retracted = true;
+            }
+        }
+        pending.retain(|p| !p.waiting.is_empty());
+        if is_retracted {
+            // Perhaps an unreachable route is not needed any more.
+            self.check_at(core, core.now());
+        }
+    }
+
     // Queue
 
     /// An acknowledgment is waiting which has to be sent within the time.
@@ -395,7 +413,7 @@ impl Babel {
         let horizon = Horizon::new(i, id, self.router_id);
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
         let mut w = Writer::new(std::mem::take(&mut self.buf), limit, i.local);
-        let (mut urgent, mut repetitions) = (vec![], 0);
+        let (mut urgent, mut retracted, mut repetitions) = (vec![], vec![], 0);
         while let Some(next) = i.queue.front(target) {
             let mut urgent_entry = None;
             let fits = match next {
@@ -419,13 +437,12 @@ impl Babel {
                             let expiry = SOURCE_EXPIRY.max(u.interval * HOLD_TIME_FACTOR);
                             en.note_sent(en.router_id != self.router_id, core.now() + expiry);
                         }
-                        if u.metric < INFINITY {
+                        let is_retraction = u.metric == INFINITY;
+                        if !is_retraction {
                             i.told.insert(id);
-                        } else if !is_real {
-                            i.told.remove(id);
                         }
                         if let Urgency::Urgent(n) = urgency {
-                            urgent_entry = Some((id, n));
+                            urgent_entry = Some((id, n, is_retraction));
                         }
                     }
                     fits
@@ -462,9 +479,13 @@ impl Babel {
                 );
                 break;
             }
-            if let Some((id, n)) = urgent_entry {
+            if let Some((id, n, is_retraction)) = urgent_entry {
                 urgent.push(id);
                 repetitions = n;
+                // Nobody uses the route when all of them have acknowledged this packet.
+                if is_retraction && target.is_none() {
+                    retracted.push(id);
+                }
             }
         }
         if w.is_empty() {
@@ -483,6 +504,11 @@ impl Babel {
                 self.neighbors.get(*n).is_some_and(|n| is_reachable(n) && target.is_none_or(|a| a == n.addr))
             });
             waiting.shrink_to_fit();
+            if waiting.len() < i.neighbors.len() {
+                retracted.clear();
+            } else if waiting.is_empty() {
+                retracted.drain(..).for_each(|e| i.told.remove(e));
+            }
             if !waiting.is_empty() {
                 i.ack_nonce = i.ack_nonce.wrapping_add(1);
                 w.extend_limit(ACK_REQUEST_LENGTH);
@@ -491,6 +517,8 @@ impl Babel {
                 i.pending.push(PendingAck {
                     nonce: i.ack_nonce,
                     entries: urgent,
+                    retracted,
+                    sent: core.now(),
                     waiting,
                     repetitions,
                     expires,

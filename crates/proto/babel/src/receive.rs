@@ -214,7 +214,7 @@ impl Babel {
             Message::Ack { nonce } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK nonce {nonce}");
                 if let Some(n) = self.find_neighbor(id, from) {
-                    self.ifaces[id].acknowledge(nonce, n);
+                    self.acknowledge(core, id, nonce, n);
                 }
             }
             Message::Hello { is_unicast, seqno, interval, timestamp } => {

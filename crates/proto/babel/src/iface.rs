@@ -69,8 +69,10 @@ pub struct BabelIface {
     /// Maximum length of a packet without IP and UDP headers and without data for
     /// authentication.
     pub body_limit: usize,
-    /// Entries which were advertised here and not retracted since then because of the split horizon.
+    /// Entries which were advertised here and whose retraction was not acknowledged by all neighbors.
     pub told: EntrySet,
+    /// When the interface was started, neighbors may have remembered older routes.
+    pub started: Btime,
     /// Urgent updates which were not acknowledged by all neighbors.
     pub pending: Vec<PendingAck>,
     pub ack_nonce: u16,
@@ -309,6 +311,7 @@ impl Babel {
             ),
             body_limit: 0,
             told: EntrySet::default(),
+            started: Btime::ZERO,
             pending: vec![],
             ack_nonce: 0,
             timer: core.timer_new(
@@ -447,7 +450,7 @@ impl Babel {
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
         // There will be a retraction of everything.
-        i.told = EntrySet::default();
+        (i.told, i.started) = (EntrySet::default(), now);
         // Neighbors known before may have forgotten us meanwhile.
         for n in &i.neighbors {
             if let Some(n) = self.neighbors.get_mut(*n) {

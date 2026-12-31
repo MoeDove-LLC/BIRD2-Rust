@@ -8,7 +8,7 @@ import time
 from netlab import check
 
 from ._raw import Udp, wait_ready
-from .babel import GROUP, SLOW, alone, column, expect_tlv, hello, ihu, next_hop, packet, parse, request, router_id, tlv, update
+from .babel import GROUP, SLOW, alone, column, config, expect_tlv, hello, ihu, is_lost, next_hop, packet, parse, request, router_id, tlv, update
 from .rip import has, lacks
 
 QUIET = SLOW + "send timestamps off;"
@@ -147,6 +147,45 @@ def test_hysteresis(lab, a, b):
         check(has(n, "10.7.0.0/16", "via 192.0.3.2" if is_quick else "via 192.0.2.2"), f"{options}: {n.routes('10.7.0.0/16 all')}")
         lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.3.2"), 15, "the better route in the end")
         check(not lacks(n, "10.7.0.0/16"), "loss of the route")
+
+
+def test_lost_link(lab, a, b):
+    """A link is lost after two missing hellos of three (RFC 8966, sections A.2.1 and B), unless the option
+    gives a number of the last 16."""
+    times = []
+    for i, options in enumerate(("", "limit 12;")):
+        n, u = started(lab, a, i, iface=QUIET + options)
+        for k in range(2, 16):
+            u.send(packet(hello(k, 30), ihu(96, 18000), router_id(), next_hop("192.0.2.2"), update("10.7.0.0/16", 10)), GROUP)
+            time.sleep(0.3)
+        check(has(n, "10.7.0.0/16", "via"), "the route")
+        start = time.monotonic()
+        lab.wait(lambda: is_lost(n, "10.7.0.0/16"), 10, "loss of the route")
+        times.append(time.monotonic() - start + 0.3)
+    # They expire after 1.5 intervals and each next one, and are looked at once a second.
+    check(times[0] < 2.3 and times[1] > 1.6 and times[0] < times[1], f"{times}")
+    return ", ".join(f"{t:.1f} s" for t in times)
+
+
+def test_acknowledged_retractions(lab, a, b):
+    """A lost route is not unreachable any more when all neighbors have acknowledged its retraction (RFC
+    8966, section 3.5.4), so a less specific one can be used."""
+    n1, n2, n3 = (lab.node(f"n{i}") for i in (1, 2, 3))
+    lab.link(n1, n2, ("192.0.2.1/30", "192.0.2.2/30"))
+    lab.link(n1, n3, ("192.0.2.5/30", "192.0.2.6/30"))
+    options = "hello interval 500 ms; update interval 2 s;"
+    n1.start(a, config(1, iface=options))
+    n2.start(b, config(2, iface=options, more4="route 10.9.0.0/16 blackhole;"))
+    n3.start(b, config(3, iface=options, more4="route 10.0.0.0/8 blackhole;"))
+    lab.wait(lambda: has(n1, "10.9.0.0/16", "via") and has(n1, "10.0.0.0/8", "via") and has(n3, "10.9.0.0/16", "via"), 10, "routes")
+    # Neighbors might have older routes from the time before the start.
+    time.sleep(8.5)
+    n2.reconfigure(config(2, iface=options))
+    lab.wait(lambda: is_lost(n1, "10.9.0.0/16"), 3, "loss of the route")
+    start = time.monotonic()
+    lab.wait(lambda: lacks(n1, "10.9.0.0/16"), 4, "the end of the unreachable route")
+    check(is_lost(n3, "10.9.0.0/16"), "the neighbor has the route")
+    return f"{time.monotonic() - start:.1f} s"
 
 
 for f in list(globals().values()):

@@ -30,6 +30,8 @@ const MAX_PENALTY: f64 = 4.0;
 /// Routes which have waited are used at so many times in a half-life. Updates about many of them are
 /// sent together so.
 const SMOOTHING_STEPS: i64 = 2;
+/// When unreachable routes are looked at for the first time.
+const RETRACTION_TIME: Btime = Btime::secs(1);
 /// How long feasibility distances are remembered at least.
 pub const SOURCE_EXPIRY: Btime = Btime::secs(300);
 
@@ -788,6 +790,12 @@ impl Babel {
             if en.change_time(|n| self.smoothing(n), now) < Btime::INFINITY {
                 self.select_route(core, id, None);
             }
+            // When no neighbor uses us, packets may follow a less specific route (section 3.5.4).
+            let is_over =
+                |en: &Entry| en.is_unreachable && en.valid == Validity::Stale && !self.may_be_used(id, now);
+            if self.tables.get(id).is_some_and(is_over) {
+                self.tables.get_mut(id).into_iter().for_each(|en| en.valid = Validity::Dummy);
+            }
             let own_id = self.router_id;
             let is_obsolete =
                 |en: &Entry| en.is_unreachable && (en.valid == Validity::Dummy || en.router_id == own_id);
@@ -803,6 +811,11 @@ impl Babel {
             core.many_released(usize::MAX);
         }
         next
+    }
+    /// May some neighbor have a route of ours for the entry?
+    fn may_be_used(&self, id: EntryId, now: Btime) -> bool {
+        let hold_time = self.conf().hold_time;
+        self.ifaces.iter().any(|(_, i)| i.is_up && (i.told.contains(id) || now < i.started + hold_time))
     }
     fn expire_entry(&mut self, core: &mut Core, id: EntryId, now: Btime, hold_time: Btime) {
         self.expire_routes(core, id, now, hold_time);
@@ -884,7 +897,8 @@ impl Babel {
             let Some(en) = self.tables.get_mut(id).filter(|en| en.valid == Validity::Valid) else { return };
             (en.valid, en.metric) = (Validity::Stale, INFINITY);
             (en.updated, en.urgent) = (now, now);
-            self.check_at(core, now + self.conf().hold_time);
+            // Neighbors usually acknowledge the retraction soon.
+            self.check_at(core, now + self.conf().hold_time.min(RETRACTION_TIME));
             return self.trigger_update(core, true);
         };
 
