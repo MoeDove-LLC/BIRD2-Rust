@@ -80,6 +80,9 @@ impl Core {
         }
         if is_refused {
             r.accepted.borrow_mut().clear(r.id);
+            if let Some(ev) = r.retry.filter(|&ev| !self.event_active(ev)) {
+                self.event_schedule(ev);
+            }
         } else {
             r.accepted.borrow_mut().set(r.id);
         }

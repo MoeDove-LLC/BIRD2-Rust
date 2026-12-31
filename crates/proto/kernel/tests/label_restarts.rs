@@ -116,4 +116,24 @@ bird_core::sys::netns_tests! {
         assert_eq!(gateway(500), None);
         assert_eq!(gateway(501).as_deref(), Some("10.0.0.5"));
     }
+
+    /// An explicit MPLS route is subject to the same isolation as a label
+    /// allocated from a pool.
+    fn retired_binding() {
+        if !device() {
+            return;
+        }
+        let mut a = lab();
+        a.configure(&config(500, "", ONE));
+        assert_eq!(gateway(500).as_deref(), Some("10.0.0.2"));
+        a.run(|core| core.mpls_label_advertised(500));
+        a.configure(&config(500, "", ""));
+        assert_eq!(gateway(500), None);
+        let direct = "protocol static given { mpls; route mpls 500 via 10.0.0.6; }";
+        a.configure(&(config(500, "", "") + direct));
+        a.command("reload k");
+        assert_eq!(gateway(500), None);
+        a.configure(&config(500, "", ONE));
+        assert_eq!(gateway(500).as_deref(), Some("10.0.0.2"));
+    }
 }

@@ -10,20 +10,20 @@ mod objects;
 
 use crate::channel::ChannelId;
 use crate::conf::Config;
-use crate::evloop::{Owner, TimerId};
+use crate::evloop::{EventId, Owner, TimerId};
 use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::sock::{SkType, SockHooks, SockParams};
 use crate::{log_err, log_info, log_rl, log_warn, Core};
-use bird_sys::netlink::route::{dump_routes, get_nexthop};
-use bird_sys::netlink::{
-    Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket, Request, Route,
-    RouteError,
-};
-use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use bird_lib::bits::Bmap;
 use bird_lib::{Btime, NetAddr};
+use bird_sys::netlink::route::{dump_routes, get_nexthop};
+use bird_sys::netlink::{
+    Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket,
+    Request, Route, RouteError,
+};
 use hashbrown::HashMap;
+use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
@@ -90,6 +90,8 @@ pub enum Accepted {
     Route(InstalledRoute),
     /// A next hop object with this number is created.
     Object(u32),
+    /// A failed withdrawal needs a fresh scan, even if its RIB entry is gone.
+    RescanOnError(EventId),
     /// The function gets the results in the order of requests. It must not use anything
     /// borrowed when requests are made.
     Hook(Rc<dyn Fn(bool)>),
@@ -103,6 +105,8 @@ pub struct InstalledRoute {
     pub net: NetAddr,
     /// Channel by which the protocol has got it
     pub channel: ChannelId,
+    /// Request a later retry if this export is still current.
+    pub retry: Option<EventId>,
 }
 
 /// Request which waits for others to be sent together.
@@ -119,6 +123,11 @@ impl Queued {
             Some(Accepted::Route(r)) => core.rt_note_installation(&r, error.is_some()),
             Some(Accepted::Object(id)) if error.is_some() => core.krt.objects.refused(id),
             Some(Accepted::Object(_)) => {}
+            Some(Accepted::RescanOnError(ev)) => {
+                if error.is_some() && !core.event_active(ev) {
+                    core.event_schedule(ev);
+                }
+            }
             Some(Accepted::Hook(hook)) => hook(error.is_none()),
             None => {}
         }
@@ -306,7 +315,8 @@ impl Core {
             let retry = match self.krt.join_retry {
                 Some(t) => t,
                 None => {
-                    let t = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::krt_retry_joins));
+                    let t =
+                        self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::krt_retry_joins));
                     self.krt.join_retry = Some(t);
                     t
                 }
@@ -428,7 +438,9 @@ impl Core {
                     let is_free = self.krt.waiting.is_empty() && self.deferred.is_empty();
                     let parsed = if is_free && is_route {
                         Route::parse_to(&m, &mut routes).map(|()| {
-                            routes.drain(..).for_each(|r| self.krt_dispatch_route(m.ty == libc::RTM_NEWROUTE, &r));
+                            routes
+                                .drain(..)
+                                .for_each(|r| self.krt_dispatch_route(m.ty == libc::RTM_NEWROUTE, &r));
                         })
                     } else {
                         Event::parse(&m).map(|event| {
@@ -655,14 +667,16 @@ impl Core {
         // Consume the rest after a bad record. Its absence cannot be used as
         // evidence that an object disappeared, even when DONE says success.
         let mut parsed = Ok(());
-        let r = sock.dump(req, |m| {
-            if parsed.is_ok() {
-                if let Err(e) = hook(self, m) {
-                    log_event_error(e);
-                    parsed = Err(DumpError::Failed(NlError::new(libc::EPROTO)));
+        let r = sock
+            .dump(req, |m| {
+                if parsed.is_ok() {
+                    if let Err(e) = hook(self, m) {
+                        log_event_error(e);
+                        parsed = Err(DumpError::Failed(NlError::new(libc::EPROTO)));
+                    }
                 }
-            }
-        }).and(parsed);
+            })
+            .and(parsed);
         self.krt.dumps = Some(sock);
         self.krt_log_warnings();
         r
@@ -720,8 +734,8 @@ impl Core {
         }
         let Some(Event::Nexthop { obj, .. }) = self.krt_get(get_nexthop(id)).ok()? else { return None };
         // Kept only when the cache is updated by notifications.
-        let is_updated = self.krt.joined.contains(&libc::RTNLGRP_NEXTHOP)
-            && self.krt.joined.contains(&libc::RTNLGRP_LINK);
+        let is_updated =
+            self.krt.joined.contains(&libc::RTNLGRP_NEXTHOP) && self.krt.joined.contains(&libc::RTNLGRP_LINK);
         if let Some(o) = obj.as_ref().filter(|_| is_updated) {
             self.krt.nexthops.insert(id, o.clone());
         }

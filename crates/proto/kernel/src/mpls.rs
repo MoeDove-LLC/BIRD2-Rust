@@ -341,12 +341,16 @@ impl Labels {
 
     /// A protocol number alone does not prove that a previous process
     /// served our routes. Reserve all existing labels before any allocation.
-    pub fn find_old(&mut self, core: &mut Core) {
-        if !self.kernel.present || !core.krt_open() {
-            return;
+    pub fn find_old(&mut self, core: &mut Core) -> bool {
+        if self.known || !self.kernel.present {
+            return true;
+        }
+        if !core.krt_open() {
+            return false;
         }
         for _ in 0..DUMP_ATTEMPTS {
             let mut occupied = Bmap::new();
+            let mut unclaimed = Bmap::new();
             let result = core.krt_dump_routes(Some(LABEL_TABLE), |core, routes| {
                 let previous = core.shared_state::<Handover>();
                 for r in routes {
@@ -359,30 +363,30 @@ impl Labels {
                         {
                             continue;
                         }
-                        previous.unclaimed.set(label);
+                        unclaimed.set(label);
                     }
                     occupied.set(label);
                 }
             });
             if result.is_ok() {
-                core.shared_state::<Handover>().routes.clear();
-                return self.publish(core, occupied);
+                let previous = core.shared_state::<Handover>();
+                previous.routes.clear();
+                unclaimed.iter().for_each(|l| previous.unclaimed.set(l));
+                self.publish(core, occupied);
+                return true;
             }
         }
         log_warn!(
             "{}: Incomplete label scan, blocking allocations until a successful scan",
             core.protos[self.pid].name
         );
+        false
     }
 
     /// Only a complete scan can confirm that a reserved label is gone.
     pub fn keep(&mut self, core: &mut Core, labels: Bmap) {
-        if !self.known {
-            // A normal scan does not distinguish a previous daemon's
-            // routes from other programs' reservations.
-            return self.find_old(core);
-        }
         if self.kernel.present {
+            debug_assert!(self.known);
             self.publish(core, labels);
         }
     }

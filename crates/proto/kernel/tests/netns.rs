@@ -239,6 +239,37 @@ bird_core::sys::netns_tests! {
         assert!(installed(), "the new winner must repair a silent deletion");
     }
 
+    /// Repeated changes to attributes leave the gateway and the RIB unchanged.
+    fn external_mtu_changes() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { learn; scan time 0; ipv4 { export all; }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2 { krt_mtu = 70000; }; }",
+        );
+        // Linux caps RTAX_MTU. A stable readback must not cause a rewrite loop.
+        let installed = || cmd("ip route show proto bird 10.6.0.0/16").contains("mtu 65520");
+        assert!(installed());
+        // Even an identical second change has a fresh notification. A
+        // different change must also be noticed by a scan alone.
+        for (mtu, notified) in [(1300, true), (1300, true), (1200, false)] {
+            if !notified {
+                s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 254));
+            }
+            cmd(&format!("ip route replace 10.6.0.0/16 via 10.0.0.2 proto bird metric 32 mtu {mtu}"));
+            assert!(!installed());
+            if notified {
+                s.lab.wait(Btime::millis(50));
+                s.lab.advance(Btime::secs(2));
+            } else {
+                s.lab.command("reload in k");
+            }
+            assert!(installed(), "MTU {mtu} not repaired");
+        }
+        let mut monitor = Monitor::new();
+        s.lab.command("reload in k");
+        assert!(monitor.changes().is_empty());
+    }
+
     /// Only the last scan tells which routes are missing.
     fn missing_routes_are_installed_again() {
         let mut s = Setup::new();
@@ -267,7 +298,7 @@ bird_core::sys::netns_tests! {
     fn result_of_waiting_requests() {
         let mut s = Setup::new();
         s.lab.configure(
-            "protocol kernel k { learn; scan time 1000; ipv4 { export all; }; }
+            "protocol kernel k { learn; scan time 0; ipv4 { export all; }; }
              protocol static st { disabled; ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }",
         );
         cmd("ip route add 10.7.0.0/16 dev d0 metric 32");
@@ -276,6 +307,19 @@ bird_core::sys::netns_tests! {
         let shown = s.lab.cli("show route protocol st");
         assert!(shown.contains("10.6.0.0/16          unicast [st") && shown.matches(" * (200)").count() == 1, "{shown}");
         assert_eq!(shown.matches(" ! (200)").count(), 1, "the kernel has refused it: {shown}");
+        // Losing the notification about the conflict going away must not
+        // strand a refused route when periodic scans have been disabled.
+        s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 254));
+        cmd("ip route replace unreachable 10.6.0.0/16 proto static metric 32");
+        s.change("st", "10.6.0.0/16", |a| a.nh[0].gw = IpAddr::parse("10.0.0.3").unwrap());
+        assert!(cmd("ip route show proto static").contains("unreachable 10.6.0.0/16"));
+        cmd("ip route del unreachable 10.6.0.0/16 proto static metric 32");
+        cmd("ip route del 10.7.0.0/16 dev d0 metric 32");
+        Lab::skip_time(Btime::secs(10));
+        s.lab.settle();
+        let installed = cmd("ip route show proto bird");
+        assert!(installed.contains("10.6.0.0/16 via 10.0.0.3"));
+        assert!(installed.contains("blackhole 10.7.0.0/16"));
     }
 
     /// Routes of the previous daemon are installed again only when they are different.

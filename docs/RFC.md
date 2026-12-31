@@ -23,7 +23,7 @@ Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
   - Now: Packets are divided by the weights. For the usual module of the kernel, next hops are repeated, at most 16 in sum, so 1 : 256 becomes 1 : 15. The module mpls-router-enhanced is recognized and gets the weights and the MTU of `krt_mtu`, which includes the labels.
 - **Settings of the kernel for labels** (RFC 8402 8.1)
   - Before: When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only.
-  - Now: Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
+  - Now: The kernel protocol reports missing settings and checks them again at each scan. With `mpls setup on;` it can raise `net.mpls.platform_labels` and enable input on `lo` and the interfaces registered by `sr` and `rsvp`. Set `net.mpls.conf.IF.input` by hand on the interfaces which should accept labels from LDP or directly connected BGP neighbors. `show mpls kernel` shows the capabilities of the kernel and which interfaces accept labels.
 
 ```bird
 protocol kernel {
@@ -180,7 +180,7 @@ protocol bgp {
 
 - **Routes refused by the kernel are not announced** (RFC 4271 9.1.3)
   - Before: A route which the kernel had refused had only the mark `!` in `show route` and was announced, so neighbors sent packets to a router which dropped them.
-  - Now: The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. A route which another program has installed already (`File exists`) does not count as refused. The kernel protocol tries again at every scan, when an interface comes up and when an address is added.
+  - Now: The kernel protocol reports a refused network to the table. By default BGP withholds routes to it until installation is confirmed. `File exists` alone proves neither that the right route is installed nor that BIRD owns it. A conflicting route stays untouched and BIRD retries the installation even with `scan time 0`.
   - Old behaviour: `allow uninstalled routes on` (channel option of BGP, default off)
 
 ```bird

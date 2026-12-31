@@ -1677,7 +1677,13 @@ fn late_refusal() {
         let id = w.core.tables[t].fib.find(n).unwrap().routes[0].id;
         let route = Route::new(n.clone(), 254);
         let request = route.install_request(RouteOp::Add);
-        let r = InstalledRoute { accepted: Default::default(), id, net: n.clone(), channel: kernel.ch };
+        let r = InstalledRoute {
+            accepted: Default::default(),
+            id,
+            net: n.clone(),
+            channel: kernel.ch,
+            retry: None,
+        };
         w.core.krt_request_later(request, Some(Accepted::Route(r)), false);
         id
     };
@@ -1697,7 +1703,8 @@ fn late_refusal() {
     assert_eq!([1, 2].map(|i| is_refused(&w, &net(i))), [false, true]);
     // An old success cannot confirm the reused ID, or clear a refusal
     // belonging to the current winner of the same prefix.
-    let stale = InstalledRoute { accepted: Default::default(), id, net: net(1), channel: kernel.ch };
+    let stale =
+        InstalledRoute { accepted: Default::default(), id, net: net(1), channel: kernel.ch, retry: None };
     w.update(a, &net(1), 0, 2);
     let by = w.core.channels[kernel.ch].proto;
     w.core.rt_set_refused(t, &net(1), by, true);

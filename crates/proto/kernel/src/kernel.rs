@@ -239,7 +239,8 @@ struct ScanChanges {
     deletes: Vec<Request>,
     updates: Vec<(NetAddr, Rte, bool)>,
     inherited: Bmap,
-    rewritten: Bmap,
+    rewritten: Vec<Route>,
+    restored: Vec<NetAddr>,
     unrefuse: Vec<NetAddr>,
     metrics: Vec<(NetAddr, u32)>,
     kept_labels: Bmap,
@@ -267,10 +268,11 @@ struct Kernel {
     timer: Option<TimerId>,
     /// A requested resync stays due even if periodic scanning is disabled.
     due: Cell<Option<Btime>>,
-    /// Equivalent exports whose presence could not be checked by a FIB
+    /// Exports whose presence could not be checked by a FIB
     /// lookup. Only the latest version of a network is of interest.
     checking: HashMap<NetAddr, (u32, Route)>,
     check_event: Option<EventId>,
+    retry_event: Option<EventId>,
     /// Interfaces which have lost an address, and when to look at their routes.
     lost_addrs: Vec<u32>,
     lost_timer: Option<TimerId>,
@@ -293,9 +295,9 @@ struct Kernel {
     changes: ScanChanges,
     /// Networks with more routes of this daemon than one, with metrics of the others.
     duplicates: Vec<(NetAddr, u32)>,
-    /// Routes installed again because of their attributes. It is not repeated
-    /// when the kernel shows them differently even then.
-    rewritten: Bmap,
+    /// Attributes that still differed at the last attempted correction.
+    /// The kernel can normalize them in ways we do not know.
+    rewritten: HashMap<NetAddr, Route>,
     /// MTU of routes to egress routers at the last scan
     egress_mtu: Option<u32>,
     /// Kernel metrics of installed routes when they are not configured.
@@ -390,12 +392,10 @@ fn scan(core: &mut Core, pid: ProtoId) {
         core.with_proto::<Kernel, _>(pid, |p, core| p.scan(core));
         return;
     }
-    let group = running(core);
+    let mut group = running(core);
+    group.retain(|(p, _)| core.with_proto::<Kernel, _>(*p, |p, core| p.scan_start(core)).unwrap_or(false));
     let Some((first, _)) = group.first() else { return };
     trace!(core, *first, D_EVENTS, "Scanning routing table");
-    for (p, _) in &group {
-        core.with_proto::<Kernel, _>(*p, |p, core| p.scan_start(core));
-    }
     let result = scan_routes(core, None, |core, routes, unknown| {
         for route in routes {
             let table = route.family().map(|f| (f, route.table));
@@ -436,6 +436,7 @@ impl Kernel {
             due: Cell::default(),
             checking: HashMap::new(),
             check_event: None,
+            retry_event: None,
             lost_addrs: vec![],
             lost_timer: None,
             state: InstallState::Feeding,
@@ -449,7 +450,7 @@ impl Kernel {
             seen: Bmap::new(),
             changes: ScanChanges::default(),
             duplicates: vec![],
-            rewritten: Bmap::new(),
+            rewritten: HashMap::new(),
             egress_mtu: None,
             metrics: HashMap::new(),
             aliens: Aliens::default(),
@@ -567,6 +568,12 @@ impl Kernel {
         self.labels.as_ref().and_then(|l| l.reserved(n)).is_some()
     }
 
+    /// An explicit MPLS route need not have passed through the allocator.
+    /// Withdrawing our own old route must remain possible after retirement.
+    fn can_install(core: &Core, n: &NetAddr) -> bool {
+        !matches!(n, NetAddr::Mpls { label } if !core.mpls_label_usable(*label))
+    }
+
     /// Change what is installed for a network (`krt_replace_rte`).
     fn install(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, old: bool) {
         let Some((family, table)) = self.table else { return };
@@ -580,13 +587,14 @@ impl Kernel {
         }
         let has_room = self.labels.as_mut().is_none_or(|l| l.has_room(core, n));
         let old_metric = self.installed_metric(n);
-        let route = new.filter(|_| has_room).and_then(|r| self.encode(core, n, r));
+        let route =
+            new.filter(|_| has_room && Self::can_install(core, n)).and_then(|r| self.encode(core, n, r));
         let replace = old && route.as_ref().is_some_and(|r| may_replace(family, r, old_metric));
         if old && !replace && has_room {
             let old = Route { priority: old_metric, ..Route::new(n.clone(), table) };
             // It may be missing. The kernel removes routes of an interface
             // which went down, for example.
-            core.krt_request_later(old.delete_request(), None, true);
+            self.request_delete(core, old.delete_request());
             self.metrics.remove(n);
         }
         let Some(new) = new else { return core.rt_set_refused(from, n, self.id, false) };
@@ -605,12 +613,23 @@ impl Kernel {
         }
         self.request_install(core, n, new.id, &mut route, op);
     }
+    /// Do not replay a failed deletion: the prefix may have a new owner.
+    /// The event belongs to this instance and is cancelled at shutdown.
+    fn request_delete(&self, core: &mut Core, req: Request) {
+        core.krt_request_later(req, self.retry_event.map(Accepted::RescanOnError), true);
+    }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &mut Route, op: RouteOp) {
         let Some(channel) = self.main else { return };
         create_object(core, route);
         self.tried.set(id);
         self.sync.borrow_mut().clear(id);
-        let accepted = InstalledRoute { accepted: self.sync.clone(), id, net: n.clone(), channel };
+        let accepted = InstalledRoute {
+            accepted: self.sync.clone(),
+            id,
+            net: n.clone(),
+            channel,
+            retry: self.retry_event,
+        };
         core.krt_request_later(route.install_request(op), Some(Accepted::Route(accepted)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
@@ -628,11 +647,10 @@ impl Kernel {
         false
     }
 
-    /// Do not transfer an old ACK to another winner. A FIB query often
-    /// confirms that forwarding is still identical without changing it.
-    fn verify_equivalent(&mut self, core: &mut Core, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
-        let (a, b) = (&new.attrs, &old.attrs);
-        if self.reserved(n) || a.dest != b.dest || a.nh != b.nh {
+    /// A previous ACK does not identify the route now occupying the
+    /// slot. A FIB query often confirms ownership without changing it.
+    fn update_existing(&mut self, core: &mut Core, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
+        if self.reserved(n) || !Self::can_install(core, n) {
             return false;
         }
         let Some(route) = self.encode(core, n, new) else { return false };
@@ -641,7 +659,9 @@ impl Kernel {
             return false;
         }
         let expected = route.clone().as_reported();
-        if !self.encode(core, n, old).is_some_and(|r| r.as_reported() == expected) {
+        // Different metrics identify separate routes. The old one is
+        // withdrawn by its own metric and the new one added exclusively.
+        if self.installed_metric(n) != expected.priority {
             return false;
         }
         core.krt_flush();
@@ -651,9 +671,13 @@ impl Kernel {
             if let Ok(Some(Event::Route { new: true, route: found })) = core.krt_get(req) {
                 if found.net == expected.net && found.table == expected.table
                     && found.protocol == RTPROT_BIRD && found.priority == expected.priority
-                    && !found.cloned && found.same_dest(&expected) && found.same_attrs(&expected)
+                    && !found.cloned && found.tos == 0 && found.iif.is_none()
                 {
-                    self.confirm(core, new.id, &expected);
+                    if found.same_dest(&expected) && found.same_attrs(&expected) {
+                        self.confirm(core, new.id, &expected);
+                    } else {
+                        self.install(core, n, Some(new), true);
+                    }
                     return true;
                 }
             }
@@ -670,6 +694,7 @@ impl Kernel {
                 }
                 Err(e) if e.errno == libc::EEXIST => {}
                 Err(e) => {
+                    self.tried.set(new.id);
                     log_rl!(&mut self.alien_limit, Warn, "Netlink: {e}");
                     let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
                     core.rt_set_refused(table, n, self.id, true);
@@ -738,7 +763,7 @@ impl Kernel {
             return;
         }
         if let Some(route) = self.encode(core, n, old) {
-            core.krt_request_later(route.as_reported().delete_exact_request(), None, true);
+            self.request_delete(core, route.as_reported().delete_exact_request());
         }
         self.sync.borrow_mut().clear(old.id);
         self.metrics.remove(n);
@@ -776,7 +801,7 @@ impl Kernel {
             });
             if result.is_ok() {
                 for request in deletes {
-                    core.krt_request_later(request, None, true);
+                    self.request_delete(core, request);
                 }
                 break;
             }
@@ -818,7 +843,9 @@ impl Kernel {
     fn scan(&mut self, core: &mut Core) {
         let Some(table) = self.table else { return };
         trace!(core, self.id, D_EVENTS, "Scanning routing table");
-        self.scan_start(core);
+        if !self.scan_start(core) {
+            return;
+        }
         if !self.can_scan() {
             return self.scan_end(core, &Ok(()));
         }
@@ -839,17 +866,24 @@ impl Kernel {
         }
         self.aliens.prefetch(nets(false));
     }
-    fn scan_start(&mut self, core: &mut Core) {
+    fn scan_start(&mut self, core: &mut Core) -> bool {
         self.due.set(None);
         self.scan_started = Btime::now_mono();
         if let Some(l) = &mut self.labels {
             l.check(core);
+            // Establish ownership before classifying any rows. A normal
+            // scan cannot distinguish a handover from another daemon.
+            if !l.find_old(core) {
+                core.update_time();
+                self.scan_within(core, RETRY_DELAY);
+                return false;
+            }
         }
         self.table.into_iter().for_each(|t| core.krt_objects_scan(t));
         let mtu = core.egress_mtu();
         if std::mem::replace(&mut self.egress_mtu, mtu) != mtu {
             // Routes get another value, also those which were installed again for the last one.
-            self.rewritten.reset();
+            self.rewritten.clear();
         }
         self.seen.reset();
         self.duplicates.clear();
@@ -857,6 +891,7 @@ impl Kernel {
         self.last_expected = None;
         self.changes.uses_objects = std::mem::take(&mut self.uses_objects);
         self.changes.has_unusable = std::mem::take(&mut self.has_unusable);
+        true
     }
     /// `krt_got_route`
     fn scan_route(&mut self, core: &mut Core, r: &Route, unknown: &mut Bmap) {
@@ -866,7 +901,11 @@ impl Kernel {
         }
         if let Some(label) = self.labels.as_ref().and_then(|l| l.observe(r)) {
             self.changes.kept_labels.set(label);
-            return;
+            // Reservation forbids writing the label. A route of another
+            // program can still be learned after the reservation commits.
+            if matches!(r.protocol, RTPROT_BIRD | libc::RTPROT_REDIRECT) {
+                return;
+            }
         }
         let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
@@ -926,8 +965,7 @@ impl Kernel {
         let same = is_accepted && same_dest;
         // The previous daemon or protocol has left the same route. A new installation would interrupt traffic,
         // as IPv6 routes are not replaced at once.
-        let may_inherit = !self.tried.test(new.id) || self.state == InstallState::Exclusive;
-        let is_inherited = same_dest && may_inherit && r.same_attrs(expected);
+        let is_inherited = same_dest && r.same_attrs(expected);
         if is_inherited && !is_accepted {
             self.changes.inherited.set(new.id);
             let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
@@ -935,11 +973,18 @@ impl Kernel {
                 self.changes.unrefuse.push(r.net.clone());
             }
         }
-        if is_inherited || same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
+        let previous = self.rewritten.get(&r.net);
+        if is_inherited {
+            if previous.is_some() {
+                self.changes.restored.push(r.net.clone());
+            }
             return self.trace(core, &r.net, "seen");
         }
         if same {
-            self.changes.rewritten.set(new.id);
+            if previous.is_some_and(|old| old.same_attrs(r)) {
+                return self.trace(core, &r.net, "seen");
+            }
+            self.changes.rewritten.push(r.clone());
         }
         self.trace(core, &r.net, "updating");
         // When the kernel has refused to replace the old route, this is the old one, which
@@ -969,7 +1014,7 @@ impl Kernel {
             self.trace(core, n, "updating");
             let old = Route { priority: *metric, ..Route::new(n.clone(), table) };
             for _ in 0..=group.len() {
-                core.krt_request_later(old.delete_request(), None, true);
+                self.request_delete(core, old.delete_request());
             }
             // There may also be one of another program, which has not stopped the installation
             // of the present route before.
@@ -1014,13 +1059,18 @@ impl Kernel {
         let mut sync = self.sync.borrow_mut();
         changes.inherited.iter().for_each(|id| sync.set(id));
         drop(sync);
-        changes.rewritten.iter().for_each(|id| self.rewritten.set(id));
+        for n in changes.restored {
+            self.rewritten.remove(&n);
+        }
+        for r in changes.rewritten {
+            self.rewritten.insert(r.net.clone(), r);
+        }
         let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
         for n in changes.unrefuse {
             core.rt_set_refused(table, &n, self.id, false);
         }
         for request in changes.deletes {
-            core.krt_request_later(request, None, true);
+            self.request_delete(core, request);
         }
         for (n, new, replace) in changes.updates {
             self.install(core, &n, Some(&new), replace);
@@ -1152,6 +1202,7 @@ impl Kernel {
     /// (`krt_got_route_async`).
     fn notified(&mut self, core: &mut Core, new: bool, r: &Route) {
         if self.labels.as_ref().and_then(|l| l.observe(r)).is_some() {
+            // The scan publishes occupied labels before announcing imports.
             self.scan_soon(core);
             return;
         }
@@ -1160,12 +1211,13 @@ impl Kernel {
             // Our own echoes are filtered by socket port. Another writer
             // using RTPROT_BIRD may have removed or changed our route.
             Origin::Bird if !self.is_of_other_daemon(&r) => {
+                self.rewritten.remove(&r.net);
                 self.scan_soon(core);
             }
             Origin::Bird => {}
             Origin::Redirect if new => {
                 self.trace(core, &r.net, "[redirect] deleting");
-                core.krt_request_later(r.delete_exact_request(), None, true);
+                self.request_delete(core, r.delete_exact_request());
             }
             Origin::Redirect => {}
             Origin::Kernel if self.config().learn != Learn::All => {}
@@ -1381,6 +1433,8 @@ impl Kernel {
         self.scan_within(core, SCAN_DELAY);
         let check = proto_hook(id, |p: &mut Kernel, core| p.verify_conflicts(core));
         self.check_event = Some(core.event_new(Owner::Proto(id), check));
+        let retry = proto_hook(id, |p: &mut Kernel, core| p.scan_within(core, RETRY_DELAY));
+        self.retry_event = Some(core.event_new(Owner::Proto(id), retry));
         let check = proto_hook(id, |p: &mut Kernel, core| p.check_lost_addrs(core));
         self.lost_timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), check));
         // New labels have routes at once, as they are announced during the recovery.
@@ -1472,7 +1526,7 @@ impl Proto for Kernel {
             core.timer_free(t);
         }
         self.lost_addrs.clear();
-        if let Some(ev) = self.check_event.take() {
+        for ev in [self.check_event.take(), self.retry_event.take()].into_iter().flatten() {
             core.event_free(ev);
         }
         self.checking.clear();
@@ -1513,7 +1567,7 @@ impl Proto for Kernel {
             core.rt_forget_refused(core.channels[ch].table, self.id);
         }
         self.sync.borrow_mut().reset();
-        self.rewritten.reset();
+        self.rewritten.clear();
         self.tried.reset();
         self.metrics.clear();
         self.aliens.clear();
@@ -1576,8 +1630,8 @@ impl Proto for Kernel {
             return;
         }
         self.checking.remove(n);
+        self.rewritten.remove(n);
         for r in new.iter().chain(&old) {
-            self.rewritten.clear(r.id);
             self.tried.clear(r.id);
         }
         match self.state {
@@ -1589,7 +1643,7 @@ impl Proto for Kernel {
                 self.install(core, n, new, false);
             }
             InstallState::Reconciled => {
-                if new.zip(old).is_some_and(|(new, old)| self.verify_equivalent(core, n, new, old)) {
+                if new.zip(old).is_some_and(|(new, old)| self.update_existing(core, n, new, old)) {
                     return;
                 }
                 let has_old = old.is_some_and(|r| self.is_ours(core, n, r));
@@ -1702,6 +1756,27 @@ mod tests {
     }
 
     bird_core::sys::netns_tests! {
+        /// A withdrawal can fail before the kernel even sees the request.
+        /// The export has gone, so recovery must not rely on a live route ID.
+        fn failed_withdrawal() {
+            use bird_core::sys::testns::cmd;
+
+            let mut lab = Lab::new(&[&KERNEL]);
+            lab.configure("protocol kernel k { scan time 0; ipv4; }");
+            lab.core.krt_unwatch_routes((Family::Ip4, 254));
+            cmd("ip route add blackhole 10.1.0.0/16 proto bird metric 32");
+            let mut old = Route::new(NetAddr::ip4(Ip4::new(10, 1, 0, 0), 16), 254);
+            old.priority = 32;
+            let mut req = old.delete_request();
+            req.attr(libc::RTA_MULTIPATH, &vec![0; 1 << 16]); // too large to encode
+            let id = lab.proto("k").id;
+            lab.core.with_proto::<Kernel, _>(id, |p, core| p.request_delete(core, req)).unwrap();
+            lab.settle();
+            assert!(cmd("ip route show proto bird").contains("10.1.0.0/16"));
+            lab.advance(Btime::secs(10));
+            assert!(cmd("ip route show proto bird").is_empty());
+        }
+
         /// Simulate a failing dump socket with a live request socket. Neither
         /// a conflict nor a retry may overwrite the route of another writer.
         fn exclusive_startup() {

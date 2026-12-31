@@ -120,6 +120,8 @@ def test_routes(lab, a):
     lab.wait(lambda: has(r1, "101 as to 201/202"), 10, "return of a removed route")
     lab.wait(lambda: "701" in r1.show("show route mpls 700 table mtab all"), 10, "import from the kernel")
     r1.stop()
+    external = r1.ip("-f", "mpls", "route", "show", "proto", "99")
+    check("700 as to 701 via inet 192.0.2.2" in external, f"external label changed: {external}")
     for family in ("mpls", "inet", "inet6"):
         left = table(r1, family)
         check(not left, f"routes left after shutdown: {left}")

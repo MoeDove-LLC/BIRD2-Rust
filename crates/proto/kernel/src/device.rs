@@ -133,6 +133,10 @@ impl Device {
     fn scan(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Scanning interfaces");
         self.last_scan = core.now();
+        // The event subscription may have succeeded without a dump socket.
+        if !core.krt_open() {
+            return self.rescan_soon(core);
+        }
         let mut links = vec![];
         for req in [dump_links(), dump_addrs(true), dump_addrs(false)] {
             match core.krt_dump_all(&req) {
@@ -310,6 +314,7 @@ impl Proto for Device {
 
     /// `kif_start`
     fn start(&mut self, core: &mut Core) -> PState {
+        // Give the initial scan priority over notifications if descriptors are scarce.
         core.krt_open();
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| match n {
