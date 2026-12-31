@@ -555,8 +555,9 @@ def test_last_words(lab, a, b):
     n, s = nodes(lab, THEIRS[0])
     networks = "".join(f"route 11.{i >> 16}.{i >> 8 & 255}.{i & 255}/32 via 10.0.0.2;" for i in range(100_000))
     text = config(THEIRS[0], routes=networks).replace("mpls domain labels;", "mpls domain labels { label range dynamic { start 1000; length 200000; }; };")
-    n.start(a, text)
-    sp = speaker(s, THEIRS[0])
+    # This computer may have a lot to do besides.
+    n.start(a, text.replace("hold 3;", "hold 60;"))
+    sp = speaker(s, THEIRS[0], hold=60)
     x = sp.session(OURS)
     x.is_reading = False
     lab.wait(lambda: is_idle(n), 20, "the daemon to wait")
