@@ -216,19 +216,26 @@ class Ldp(Pair):
         for mistake in ldp.MISTAKES:
             with self.subTest(mistake.name):
                 at_a, at_b = a.session(b.id), b.session(a.id)
-                at_a.inbox.clear()
-                at_a.send_raw(mistake.data(at_a))
-                if mistake.status is not None:
-                    answer = at_a.expect(ldp.NOTIFICATION, mistake.name, lambda m: m[ldp.STATUS].code != ldp.END_OF_LIB)
-                    self.assertEqual(hex(answer[ldp.STATUS].code), hex(mistake.status))
-                    # RFC 5561 8
-                    returned = [ldp.Tlv(0x0BAD, b"x")] if mistake.status == ldp.UNKNOWN_TLV else None
-                    self.assertEqual(answer[ldp.RETURNED_TLVS], returned)
-                if mistake.survives:
-                    at_a.send(ldp.request("* ipv4"))
-                    at_a.expect(ldp.NOTIFICATION, "End-of-LIB", lambda m: m[ldp.STATUS].code == ldp.END_OF_LIB)
-                else:
+                answer = ldp.check_mistake(at_a, mistake)
+                # RFC 5561 8
+                returned = [ldp.Tlv(0x0BAD, b"x")] if mistake.status == ldp.UNKNOWN_TLV else None
+                self.assertEqual(answer and answer[ldp.RETURNED_TLVS], returned)
+                if not mistake.survives:
                     at_b.wait_closed(mistake.status)
+
+    def test_unexpected_answers(self):
+        """The check of an answer finds what is wrong with it."""
+        a, b, at_a, _ = self.pair()
+        advisory, fatal = (next(m for m in ldp.MISTAKES if m.name == n) for n in ("an unknown TLV", "another version"))
+        for mistake, reports, text in (
+            (advisory._replace(status=ldp.UNKNOWN_FEC), True, "status 0x6 instead of 0xc"),
+            (advisory._replace(survives=False), True, "the end of the session"),
+            (advisory, False, "the answer to an unknown TLV"),
+            (fatal._replace(survives=True), True, "an answer after another version"),
+        ):
+            b.reports = reports
+            with self.assertRaisesRegex(netlab.Failure, text):
+                ldp.check_mistake(at_a, mistake, timeout=0.5)
 
     def test_refused_sessions(self):
         for name, options, code in ldp.REFUSED:

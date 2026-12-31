@@ -9,7 +9,7 @@
     check(not ldp.problems, ldp.problems)           # what the other side has done wrong
 
 A speaker answers mistakes of the other side as the RFC says. `MISTAKES` and `REFUSED` list them with
-the right answers, for tests of others. Messages are made of functions such as `mapping`; others and
+the right answers, for tests of others; `check_mistake` makes one. Messages are made of functions such as `mapping`; others and
 damaged ones of `Message`, `Tlv` and `pdu`.
 """
 
@@ -21,7 +21,7 @@ import time
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 
-from netlab import Failure
+from netlab import Failure, check
 from scenarios._speaker import IP_MINTTL, IP_PKTINFO, IP_RECVTTL, TCP_MD5SIG, BaseSpeaker
 
 PORT, ALL_ROUTERS = 646, "224.0.0.2"
@@ -954,6 +954,7 @@ class Speaker(BaseSpeaker):
 # Mistakes in an operational session: what a session sends, the status of the answer, and whether
 # the session survives. No status means that nothing is answered.
 Mistake = namedtuple("Mistake", "name data status survives")
+# A network which the tested router does not have
 NET = "198.51.100.0/24"
 
 
@@ -1000,6 +1001,8 @@ MISTAKES = [
     Mistake("another type of FEC", wrong_tlv(MAPPING, fec(b"\x7e\0\5\0"), label(77)), UNKNOWN_FEC, True),
     Mistake("a request for an unknown network", wrong_tlv(REQUEST, fec(NET)), NO_ROUTE, True),
     Mistake("a request which came in a circle", wrong_tlv(REQUEST, fec(NET), hop_count(255)), LOOP_DETECTED, True),
+    # Answered by a Release with the status
+    Mistake("a mapping which came in a circle", wrong_tlv(MAPPING, fec(NET), label(77), hop_count(255)), LOOP_DETECTED, True),
     Mistake("an unknown advisory status", lambda s: pdu(s.speaker.id, notification(0x3BAD)), None, True),
 ]
 # Options of a speaker which make others refuse its session, with the status
@@ -1009,3 +1012,22 @@ REFUSED = [
     ("an unknown capability which is needed", {"capabilities": (capability(0x0BAD, u=False),)}, UNSUPPORTED_CAPABILITY),
     ("the same capability twice", {"capabilities": (capability(TYPED_WILDCARD),) * 2}, MALFORMED_VALUE),
 ]
+
+
+def check_mistake(s, mistake, timeout=10):
+    """Make a mistake in an operational session. Its answer has to be right, which is returned, and only
+    fatal mistakes end the session."""
+    s.inbox.clear()
+    s.send_raw(mistake.data(s))
+    answer = None
+    if mistake.status is not None:
+        is_answer = lambda m: m.tlv(STATUS) and m[STATUS].code != END_OF_LIB
+        answer = s.speaker.expect_in(s.inbox, is_answer, f"the answer to {mistake.name}", timeout)
+        check(answer[STATUS].code == mistake.status, f"{mistake.name}: status {answer[STATUS].code:#x} instead of {mistake.status:#x}")
+    if not mistake.survives:
+        s.wait_closed(mistake.status, timeout)
+        return answer
+    again = request(NET)
+    s.send(again)
+    s.expect(NOTIFICATION, f"an answer after {mistake.name}", lambda m: m[STATUS].message_id == again.id, timeout)
+    return answer

@@ -158,9 +158,10 @@ also follows the stable branch of Y, when there is one, instead of an older one.
 
 ## Release
 
-1. `tools/upstream.py ledger --check`, `tools/ci.sh` with test kernels, `tools/original.py verify` with
-   the base version. The step `load` compares times and memory of both programs, and
-   fails where ours needs more. Run it on a computer which does nothing else.
+1. `tools/upstream.py ledger --check`, `tools/ci.sh` with all four test kernels (see "Tests
+   without the original"), `tools/original.py verify` with the base version. The step `load`
+   compares times and memory of both programs, and fails where ours needs more. Run it on a
+   computer which does nothing else.
 2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
    takes it from there: `bird --version`, `show status`, the greeting of the control
    socket, and `Cargo.lock` with the next `cargo check`. It is the base version. Releases of
@@ -297,10 +298,11 @@ with these, the quickest one which is sufficient first:
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with
-  mpls-router-enhanced, `linux-enhanced`; names of others, for Linux 6.12, are in its head. It takes some
-  minutes, 2 GB and the network. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in
-  one of them. Versions and checksums of the sources are in `build.sh`. The step `mpls` of `tools/ci.sh` is
-  skipped when no kernel was built, and `ci.yml` does not have it, so run it before a release.
+  mpls-router-enhanced, `linux-enhanced`. Linux 6.12 is supported too: `stock-6.12` and `enhanced-6.12` as
+  arguments build it. Each version takes some minutes, 2 GB and the network. Versions and checksums of the
+  sources are in `build.sh`. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in one of
+  them. The step `mpls` of `tools/ci.sh` is skipped when no kernel was built, and `ci.yml` does not have it, so
+  run it before a release.
 
 ## CI
 

@@ -795,7 +795,8 @@ logged with their reason. Single classes and LSPs are not, except by `debug`.
    `tools/original.py verify BIRD load`.
 5. **Namespaces with scripted neighbors** for LDP and RSVP in Python, `new_only`. They have lists of mistakes
    with the right answers (`MISTAKES`), for one test which sends all of them to the daemon. They need no MPLS in the
-   kernel, so they run in CI and cover most rules, also those which FRR breaks.
+   kernel, so they run in CI and cover most rules, also those which FRR breaks. That for LDP has sessions over IPv4
+   only until L3, that for RSVP no MESSAGE_ID, Bundle and INTEGRITY until R3.
 6. **FRR** in `scenarios/others.py` (`OTHERS`): ldpd, ospfd with SR, bgpd with VPN over SRv6. When ldpd
    does not work without MPLS in the kernel, its scenarios run in the test kernels.
 7. **Forwarding.** `tests/mpls/run.py` starts scenarios (`tests/mpls/cases`) in all test kernels: chains with implicit null,
