@@ -1,9 +1,9 @@
-//! Contents of LSAs about our links: router, network, link, prefix, Grace and
-//! router information LSAs, and the decision when to originate them.
+//! Contents of LSAs about our links: router, network, link, prefix and Grace LSAs, and the
+//! decision when to originate them.
 
 use super::NewLsa;
 use crate::body::*;
-use crate::config::{GrMode, IfaceType, StubnetConfig};
+use crate::config::{IfaceType, StubnetConfig};
 use crate::iface::{IfaceId, IfaceState, OspfIface};
 use crate::lsa::*;
 use crate::lsdb::{LsaId, LsaKey, LsaMode};
@@ -14,7 +14,7 @@ use crate::*;
 
 /// Preference of an address of an interface as an address of the router:
 /// addresses of hosts, of stub interfaces and of others.
-fn address_rank(a: &Ifa, is_stub: bool) -> u32 {
+pub fn address_rank(a: &Ifa, is_stub: bool) -> u32 {
     match (a.has(IfFlags::IA_HOST), is_stub) {
         (true, _) => 3,
         (_, true) => 2,
@@ -47,8 +47,8 @@ fn own_prefix(net: &NetAddr, cost: u32) -> Prefix {
 }
 
 /// Links or prefixes of an own LSA with the interfaces they belong to.
-struct Parts<T> {
-    list: Vec<T>,
+pub struct Parts<T> {
+    pub list: Vec<T>,
     owners: Vec<Option<IfaceId>>,
 }
 impl<T> Parts<T> {
@@ -64,7 +64,7 @@ impl<T> Parts<T> {
 impl OspfProto {
     /// The link of a broadcast network leads to a designated router
     /// (`bcast_net_active`).
-    fn has_active_network(&self, ifa: IfaceId) -> bool {
+    pub fn has_active_network(&self, ifa: IfaceId) -> bool {
         let i = &self.ifaces[ifa];
         let is_dr_reached = |n: &OspfNeighbor| n.rid == i.drid || i.state == IfaceState::Dr;
         i.is_multiaccess()
@@ -93,7 +93,7 @@ impl OspfProto {
     }
 
     /// Links to neighbors over an interface (RFC 2328 12.4.1, RFC 5340 4.4.3.2).
-    fn neighbor_links(&self, ifa: IfaceId) -> Vec<RtLink> {
+    pub fn neighbor_links(&self, ifa: IfaceId) -> Vec<RtLink> {
         let i = &self.ifaces[ifa];
         // OSPFv3 clears the R-bit instead.
         let cost = if self.stub_router && self.ospf2 { 0xffff } else { i.cost };
@@ -150,13 +150,13 @@ impl OspfProto {
         }
     }
     /// Interfaces of an area which are up, in the order of LSAs.
-    fn active_ifaces(&self, oa: AreaId) -> impl Iterator<Item = IfaceId> + '_ {
+    pub fn active_ifaces(&self, oa: AreaId) -> impl Iterator<Item = IfaceId> + '_ {
         let is_active =
             move |i: &IfaceId| self.ifaces[*i].oa == oa && self.ifaces[*i].state != IfaceState::Down;
         self.iface_list.iter().copied().filter(is_active)
     }
     /// `prepare_rt2_lsa_body`, `prepare_rt3_lsa_body`
-    fn router_links(&self, oa: AreaId) -> Parts<RtLink> {
+    pub fn router_links(&self, oa: AreaId) -> Parts<RtLink> {
         let mut links = Parts::new();
         for ifa in self.active_ifaces(oa) {
             let list = self.neighbor_links(ifa);
@@ -401,26 +401,6 @@ impl OspfProto {
         self.originate_lsa(core, NewLsa::basic(LsaType::GR, i.iface_id, id, &body))
     }
 
-    /// Router information LSA (RFC 7770), announced only when it is configured.
-    fn update_ri_lsa(&mut self, core: &mut Core, oa: AreaId) {
-        let domain = self.areas[oa].id;
-        if self.config().router_information {
-            // Bits are numbered from the highest one. We always support stub routers.
-            let is_able = self.gr_mode == GrMode::Able;
-            let bits = [(is_able, 0), (self.gr_mode != GrMode::Off, 1), (true, 2)];
-            let bits = bits.iter().filter(|(on, _)| *on).fold(0u32, |sum, (_, bit)| sum | 1 << (31 - bit));
-            let mut body = vec![];
-            put_tlv(&mut body, LSA_RI_RIC, &bits.to_be_bytes());
-            self.originate_lsa(core, NewLsa::basic(LsaType::RI_AREA, domain, 0, &body));
-            return;
-        }
-        let id = if self.ospf2 { (LsaType::RI_AREA.opaque_type() as u32) << 24 } else { 0 };
-        let key = LsaKey { domain, ty: LsaType::RI_AREA, id, rt: self.router_id };
-        if let Some(en) = self.lsdb.find_any(key) {
-            self.flush_lsa(core, en);
-        }
-    }
-
     /// Originate and flush own topology LSAs whose update is wanted
     /// (`ospf_update_topology`).
     pub fn update_topology(&mut self, core: &mut Core) {
@@ -440,6 +420,7 @@ impl OspfProto {
                 self.update_iface_lsas(core, ifa);
             }
         }
+        self.update_opaque_lsas(core);
         self.update_fwaddrs(core);
     }
     fn update_area_lsas(&mut self, core: &mut Core, oa: AreaId) {
@@ -457,7 +438,8 @@ impl OspfProto {
         if !self.ospf2 {
             self.originate_prefix_rt_lsa(core, oa);
         }
-        self.update_ri_lsa(core, oa);
+        // They have the same links.
+        self.ls.own.is_due = true;
         self.areas[oa].update_rt_lsa = false;
     }
     fn update_iface_lsas(&mut self, core: &mut Core, ifa: IfaceId) {

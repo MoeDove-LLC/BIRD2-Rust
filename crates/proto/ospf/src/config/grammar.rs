@@ -5,6 +5,11 @@ use crate::lsa::{LSA_EXT3_EBIT, LSINFINITY};
 use bird_core::damping::parse_damping;
 use bird_core::lib::ip::RouterId;
 use bird_core::lib::mac::MacAlg;
+use bird_te::{parse_groups, parse_numbers};
+
+/// All of them have to fit to one LSA.
+const MAX_SRLG: usize = 256;
+const TE_NEEDS_V2: &str = "Traffic engineering requires OSPFv2";
 
 pub fn parse_start(p: &mut Parser<'_>, cf: &mut ProtoConfig, _: &str) -> CfResult {
     let version = p.one_of(&["v2", "v3"])?;
@@ -32,6 +37,9 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.stub_router = p.bool()?;
     } else if p.eat_kws(&["router", "information"])? {
         c.router_information = p.bool()?;
+    } else if p.eat_kws(&["traffic", "engineering"])? {
+        c.traffic_engineering = p.bool()?;
+        need_v2(p, c, TE_NEEDS_V2)?;
     } else if p.eat_kws(&["graceful", "restart"])? {
         graceful_restart(p, c)?;
     } else if p.eat_kw("ecmp")? {
@@ -411,8 +419,27 @@ fn iface_item(p: &mut Parser<'_>, c: &OspfConfig, i: &mut OspfIfaceConfig) -> Cf
     } else if p.eat_kw("secondary")? {
         i.secondary = p.bool()?;
     } else {
-        return tx_class_item(p, i);
+        return Ok(te_item(p, c, i)? || tx_class_item(p, i)?);
     }
+    Ok(true)
+}
+
+/// Attributes for traffic engineering
+fn te_item(p: &mut Parser<'_>, c: &OspfConfig, i: &mut OspfIfaceConfig) -> CfResult<bool> {
+    if p.eat_kws(&["te", "metric"])? {
+        i.te_metric = Some(p.expr_range(1, u32::MAX, "TE metric must be greater than zero")?);
+    } else if p.eat_kws(&["admin", "group"])? {
+        i.admin_groups = Groups::default();
+        parse_groups(p, &mut i.admin_groups)?;
+    } else if p.eat_kw("srlg")? {
+        i.srlg = parse_numbers(p, |p| p.expr())?;
+        if i.srlg.len() > MAX_SRLG {
+            return p.err(format!("At most {MAX_SRLG} shared risk link groups are possible"));
+        }
+    } else {
+        return Ok(false);
+    }
+    need_v2(p, c, TE_NEEDS_V2)?;
     Ok(true)
 }
 
@@ -535,6 +562,10 @@ fn proto_finish(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     if c.asbr && is_single && c.areas[0].ty == AreaType::Stub {
         return p.err("ASBR must be in non-stub area");
+    }
+    let has_te = |i: &Rc<OspfIfaceConfig>| i.te_metric.is_some() || !i.admin_groups.is_empty() || !i.srlg.is_empty();
+    if !c.traffic_engineering && c.areas.iter().flat_map(|a| &a.ifaces).any(has_te) {
+        p.warn("Metric, groups and SRLG of links do not make sense without option traffic engineering");
     }
     check_prefixes(p, c, net_type);
     check_vlinks(p, c);

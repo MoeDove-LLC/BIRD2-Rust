@@ -53,6 +53,9 @@ pub enum LsaScope {
 const LSA_UBIT: u16 = 0x8000;
 const LSA_SCOPE_MASK: u16 = 0x6000;
 
+/// Opaque types of OSPFv2 with their functions; others have that of `OPAQUE_*`.
+const OPAQUE_TYPES: [(u8, u16); 5] = [(1, 0x000A), (3, 0x000B), (4, 0x000C), (7, 0x1FF7), (8, 0x1FF8)];
+
 impl LsaType {
     pub const RT: LsaType = LsaType(0x2001);
     pub const NET: LsaType = LsaType(0x2002);
@@ -66,6 +69,13 @@ impl LsaType {
     pub const RI_LINK: LsaType = LsaType(0x800C);
     pub const RI_AREA: LsaType = LsaType(0xA00C);
     pub const RI_AS: LsaType = LsaType(0xC00C);
+    /// Traffic engineering (RFC 3630, RFC 4203). OSPFv3 has the number for an LSA with the same meaning.
+    pub const TE_LINK: LsaType = LsaType(0x800A);
+    pub const TE_AREA: LsaType = LsaType(0xA00A);
+    /// Attributes of prefixes and links (RFC 7684), only in OSPFv2. The numbers are not used by OSPFv3.
+    pub const EXT_PREFIX_AREA: LsaType = LsaType(0xBFF7);
+    pub const EXT_PREFIX_AS: LsaType = LsaType(0xDFF7);
+    pub const EXT_LINK_AREA: LsaType = LsaType(0xBFF8);
     pub const OPAQUE_LINK: LsaType = LsaType(0x9FFF);
     pub const OPAQUE_AREA: LsaType = LsaType(0xBFFF);
     pub const OPAQUE_AS: LsaType = LsaType(0xDFFF);
@@ -103,15 +113,11 @@ impl LsaType {
     }
     /// Is it an opaque LSA in OSPFv2? (`lsa_is_opaque`)
     pub fn is_opaque(self) -> bool {
-        matches!(self.function(), 0x000B | 0x000C | 0x1FFF)
+        self.opaque_type() != 0 || self.function() == Self::OPAQUE_LINK.function()
     }
     /// Opaque type in OSPFv2, zero when unknown (`lsa_get_opaque_type`).
     pub fn opaque_type(self) -> u8 {
-        match self.function() {
-            0x000B => 3,
-            0x000C => 4,
-            _ => 0,
-        }
+        OPAQUE_TYPES.iter().find(|(_, function)| *function == self.function()).map_or(0, |(ty, _)| *ty)
     }
     /// `lsa_get_type_domain_` without the domain. For OSPFv2 the result is zero
     /// for unknown types.
@@ -143,11 +149,8 @@ impl LsaType {
             11 => Self::OPAQUE_AS,
             _ => return LsaType(0),
         };
-        let code = match (raw >= 9, id >> 24) {
-            (true, 3) => 0x000B,
-            (true, 4) => 0x000C,
-            _ => return t,
-        };
+        let known = OPAQUE_TYPES.iter().find(|(ty, _)| raw >= 9 && *ty as u32 == id >> 24);
+        let Some((_, code)) = known else { return t };
         let known = LsaType(code | LSA_UBIT | t.0 & LSA_SCOPE_MASK);
         // Grace-LSAs do not have the U-bit.
         if known.0 == Self::GR.0 | LSA_UBIT {
