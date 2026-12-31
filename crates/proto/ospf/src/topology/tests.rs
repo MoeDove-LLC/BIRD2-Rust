@@ -730,3 +730,76 @@ fn acknowledgement_by_description() {
     flood(&mut n, 3);
     assert_eq!((n.proto().neighbors[x].unacked, n.proto().lsdb[id].ret_count), (1, 1));
 }
+
+/// Opaque LSAs, such as those of traffic engineering, may change often. They cannot change routes,
+/// and neither can LSAs of unknown types.
+#[test]
+fn changes_without_influence_on_routes() {
+    let opaque = |ty: LsaType, n: u32| (ty, (ty.opaque_type().max(1) as u32) << 24 | n);
+    let v2 = [LsaType::OPAQUE_LINK, LsaType::OPAQUE_AREA, LsaType::OPAQUE_AS, LsaType::GR, LsaType::RI_AREA];
+    let v3 = [LsaType(0x00ff), LsaType(0xa0ff), LsaType(0xc0ff), LsaType::GR, LsaType::RI_AREA];
+    for (mut n, types) in [
+        (router(), v2.map(|ty| opaque(ty, 0))),
+        (TestNet::v3(r#"area 0 { interface "*" { type ptp; }; };"#), v3.map(|ty| (ty, 0))),
+    ] {
+        n.converge();
+        n.lab.log();
+        let mut ids = vec![];
+        for i in 0..1000u32 {
+            let (ty, id) = types[i as usize % types.len()];
+            // Everything is changed several times.
+            let key = LsaKey { domain: 0, ty, id: id + i % 100, rt: r(2) };
+            let tlv = [LSA_GR_PERIOD as u32 * 0x1_0000 + 4, i].iter().flat_map(|w| w.to_be_bytes()).collect();
+            ids.push(n.lsa(key, OPT_E, tlv));
+            assert_eq!(n.proto().calcrt, proto::CalcRt::No, "{ty:?}");
+            if i % 100 == 99 {
+                n.tick();
+            }
+        }
+        // Our own one
+        let (ty, mode, body) = (LsaType::RI_AREA, LsaMode::Basic, &[0; 4]);
+        n.with(|p, core| p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id: 0, opts: 0, body }));
+        n.withdraw(ids[0]);
+        n.pass(3600);
+        n.with(|p, core| p.update_lsadb(core));
+        n.tick();
+        let log = n.lab.log();
+        assert!(log.iter().filter(|l| l.contains("Installing LSA")).count() > 1000, "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("routing table calculation")), "{log:?}");
+    }
+}
+
+/// All types which the calculation reads
+#[test]
+fn changes_with_influence_on_routes() {
+    let area = |id: &str| format!(r#"area {id} {{ interface "*" {{ type ptp; }}; }};"#);
+    let v3_link = |n: &mut TestNet, x: u32| {
+        let body = [x, 0xfe80_0000, 0, 0, 2, 0];
+        let key = LsaKey { domain: 1, ty: LsaType::LINK, id: 7, rt: r(2) };
+        n.lsa(key, 0, body.iter().flat_map(|w| w.to_be_bytes()).collect())
+    };
+    type Install<'a> = &'a dyn Fn(&mut TestNet, u32) -> LsaId;
+    let v2: [Install; 5] = [
+        &|n, x| n.rt_lsa(0, r(2), 0, &[stub("10.2.0.0/16", x as u16)]),
+        &|n, x| n.net_lsa(0, r(2), "10.3.0.2/24", &[r(2), r(x)]),
+        &|n, x| n.sum_net(0, r(2), "10.4.0.0/16", x),
+        &|n, x| n.sum_rt(0, r(2), r(9), x),
+        &|n, x| n.ext(r(2), ext2("10.5.0.0/16", x)),
+    ];
+    let v3: [Install; 3] = [
+        &|n, x| n.rt_lsa(0, r(2), 0, &[ptp3(r(3), 1, 1, x as u16)]),
+        &|n, x| n.prefixes(0, r(2), &[px("2001:db8:2::/48", x as u16)]),
+        &v3_link,
+    ];
+    for (net, installs) in [(TestNet::v2 as fn(&str) -> TestNet, &v2[..]), (TestNet::v3, &v3)] {
+        let mut n = net(&area("0"));
+        n.converge();
+        for (i, install) in installs.iter().enumerate() {
+            for x in [4, 5] {
+                let id = install(&mut n, x);
+                assert_ne!(n.proto().calcrt, proto::CalcRt::No, "{i} {:?}", n.proto().lsdb[id].ty);
+                n.tick();
+            }
+        }
+    }
+}

@@ -86,6 +86,21 @@ impl LsaType {
     pub fn is_topology(self) -> bool {
         self.function() <= LsaType::NSSA.function()
     }
+    /// Does the calculation of routes use such LSAs? Others are just stored and flooded: opaque
+    /// ones, those about routers and restarts, and unknown types.
+    pub fn affects_routes(self) -> bool {
+        const USED: [LsaType; 8] = [
+            LsaType::RT,
+            LsaType::NET,
+            LsaType::SUM_NET,
+            LsaType::SUM_RT,
+            LsaType::EXT,
+            LsaType::NSSA,
+            LsaType::LINK,
+            LsaType::PREFIX,
+        ];
+        USED.contains(&self)
+    }
     /// Is it an opaque LSA in OSPFv2? (`lsa_is_opaque`)
     pub fn is_opaque(self) -> bool {
         matches!(self.function(), 0x000B | 0x000C | 0x1FFF)
@@ -113,20 +128,7 @@ impl LsaType {
         t
     }
     fn is_known_v3(self) -> bool {
-        const KNOWN: [LsaType; 11] = [
-            LsaType::RT,
-            LsaType::NET,
-            LsaType::SUM_NET,
-            LsaType::SUM_RT,
-            LsaType::EXT,
-            LsaType::NSSA,
-            LsaType::LINK,
-            LsaType::PREFIX,
-            LsaType::RI_LINK,
-            LsaType::RI_AREA,
-            LsaType::RI_AS,
-        ];
-        KNOWN.contains(&self)
+        self.affects_routes() || [LsaType::RI_LINK, LsaType::RI_AREA, LsaType::RI_AS].contains(&self)
     }
     fn from_v2(raw: u8, id: u32) -> LsaType {
         let t = match raw {

@@ -39,7 +39,7 @@ impl OspfProto {
     /// Install a received LSA to an entry (`ospf_install_lsa`). Does not flood it.
     ///
     /// Changes which require a new calculation of routes are described in 13.2 of
-    /// RFC 2328.
+    /// RFC 2328. Opaque LSAs are not among them.
     pub fn install_lsa(&mut self, core: &mut Core, id: LsaId, lsa: &LsaHeader, body: LsaBody) {
         let en = &mut self.lsdb[id];
         let was_max_age = en.is_max_age();
@@ -72,8 +72,11 @@ impl OspfProto {
         }
     }
     fn topology_changed(&mut self, core: &mut Core, id: LsaId) {
+        let ty = self.lsdb[id].ty;
         self.neigh_lsadb_changed(core, id);
-        self.schedule_rtcalc(core);
+        if ty.affects_routes() {
+            self.schedule_rtcalc(core);
+        }
     }
 
     /// Handle a received unexpected self-originated LSA (`ospf_advance_lsa`, 13.4

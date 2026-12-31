@@ -966,6 +966,9 @@ Graceful restart:
   C; here it is announced as soon as there is an address. Changes of the address
   are followed, too. When the only area of a router, an NSSA, is replaced by another one,
   C does not announce exported routes there before the next reload; here it does.
+- Every changed LSA starts a calculation of routes in C; here those which the calculation
+  does not read do not: opaque LSAs, such as those of traffic engineering, which may
+  change often, those with information about routers, and unknown types.
 - Requests for a calculation of routes which appear during the calculation are lost
   in C; here they start another one.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
