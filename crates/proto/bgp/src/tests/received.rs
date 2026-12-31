@@ -502,3 +502,38 @@ fn validation_of_own_routes() {
         assert_eq!(exported, (asn == 65001) as usize);
     }
 }
+
+/// A label stays while the next hop of its route is not resolvable, so neighbors get the same one
+/// when it is again.
+#[test]
+fn labels_of_unresolved_routes() {
+    let config = format!(
+        "{TABLES} protocol static igp1 {{ ipv4 {{ table master4; }}; route 10.9.0.0/16 via 10.0.0.7; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
+           vpn4 mpls {{ table v4; import all; export none; igp table master4; }};
+           mpls {{ table mt; label policy prefix; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    w.lab.command("disable igp1");
+    // 65000:1 10.1.2.0/24 with the label 100
+    let net = "70000641 0000fde800000001 0a0102";
+    let path = "40010100 400200 40050400000064";
+    let msg = update("", &format!("{path}{}", reach("0001 80", "00000000000000000a090001", net)), "");
+    w.receive("b1", &msg).unwrap();
+    let label = |w: &Wire| {
+        let route = w.lab.table("v4").fib.iter().next()?.routes.first()?.clone();
+        Some((route.attrs.eattrs.find(EA_MPLS_LABEL)?.val.int(), route.is_valid()))
+    };
+    let (first, is_valid) = label(&w).unwrap();
+    assert!(!is_valid && w.lab.table("v4").rt_count == 1);
+    for _ in 0..2 {
+        w.lab.command("enable igp1");
+        assert_eq!(label(&w), Some((first, true)));
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 100 [b1]")]);
+        w.lab.command("disable igp1");
+        assert_eq!(label(&w), Some((first, false)));
+    }
+    let gone = update("", &format!("800f{:02x}0001 80{net}", 3 + 15).replace(' ', ""), "");
+    w.receive("b1", &gone).unwrap();
+    assert_eq!((w.lab.routes("v4").len(), w.lab.routes("mt").len()), (0, 0), "{:?}", w.lab.log());
+}

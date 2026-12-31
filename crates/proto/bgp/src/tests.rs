@@ -61,6 +61,7 @@ impl Proto for Offline {
             p.begin_validation(core, i);
         }
         p.publish_info(core);
+        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         PState::Up
     }
     fn rt_notify(
