@@ -342,6 +342,7 @@ fn malformed() {
         (&format!("{INDEX_20} {SRGB}"), '+', '+', '+'),
         (&format!("{INDEX_20} 03 0002 0000"), '+', '-', '+'),
         (&format!("{INDEX_20} 03 0007 0000 003e80 001f"), '+', '-', '+'),
+        (&format!("{INDEX_20} 03 000a 0000 003e80 001f40 0186"), '+', '-', '+'),
         (&format!("{INDEX_20} 03 000e 0000 003e80 001f40 0186a0 0000"), '-', '-', ' '),
         // Services
         (FRR, ' ', '-', '+'),
@@ -507,15 +508,13 @@ fn kinds_of_neighbors() {
             [(PLAIN, &*service, false), (LABELLED, INDEX_20, false), (VPN, INDEX_20, false), (VPN, FRR, true)]
         {
             w.receive("b3", &message(af, nets, true, &attr(tlvs))).unwrap();
-            let sent = w.sent("b2");
-            let found = sent.first().filter(|m| find_attr(m, 14).is_some() || m.len() > 20);
+            let [sent] = &w.sent("b2")[..] else { panic!("{case} {tlvs}") };
             if is_service && !is_allowed {
                 // It was announced with an index, which is withdrawn.
-                assert_eq!(sent.len(), 1);
-                assert!(find_attr(&sent[0], 15).is_some(), "{case} {tlvs}: {:02x?}", sent[0]);
+                assert!(find_attr(sent, BA_MP_UNREACH_NLRI).is_some(), "{case} {tlvs}: {sent:02x?}");
             } else {
-                let found = found.and_then(|m| find_attr(m, 40));
-                assert_eq!(found, is_allowed.then(|| hex(&attr(tlvs))), "{case} {tlvs}");
+                assert!(find_attr(sent, BA_ORIGIN).is_some(), "{case} {tlvs}: {sent:02x?}");
+                assert_eq!(find_attr(sent, 40), is_allowed.then(|| hex(&attr(tlvs))), "{case} {tlvs}");
             }
             assert_eq!(w.lab.log(), [""; 0]);
         }
