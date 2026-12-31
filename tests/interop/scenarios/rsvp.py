@@ -251,7 +251,7 @@ def test_settings_of_linux(lab, a, b):
     for i, (setting, (bad, good, why, command)) in enumerate(obstacles.items()):
         r.run("sh", "-c", f"echo {bad} > /proc/sys/net/ipv4/{setting}")
         r.cli("restart r")
-        lab.wait(lambda: f"r: {why}, so LSPs of others cannot go through this router, run: {command}" in r.log(), 10, "the message")
+        lab.wait(lambda: f"r: {why}, so LSPs of others may not get through this router, run: {command}" in r.log(), 10, "the message")
         check(f"{why}, run: {command}" in r.show("show rsvp interfaces"), r.show("show rsvp interfaces"))
         # Both interfaces need it, and other changes do not repeat it.
         r.ip("link", "add", f"other{i}", "type", "dummy")
@@ -370,7 +370,7 @@ def test_bfd(lab, a, b):
     check(took < 2 and "Neighbor 10.0.2.2 on to-s is lost" in r.log(), f"{took:.1f} s: {r.log()[-500:]}")
     # It gets no new LSPs until BFD says something else.
     time.sleep(3)
-    check("No route to the destination (from 192.0.2.5)" in r.show("show rsvp tunnels"), r.show("show rsvp tunnels"))
+    check("No route to the destination (from 192.0.2.5: router 10.0.2.2 on to-s is down)" in r.show("show rsvp tunnels"), r.show("show rsvp tunnels"))
     s.proc.send_signal(signal.SIGCONT)
     lab.wait(lambda: "192.0.2.9/32" in r.routes("table lsp4"), 20, "the path again")
     # Without the option, there is no BFD session, and nothing happens to the path.
