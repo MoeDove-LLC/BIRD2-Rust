@@ -9,13 +9,14 @@ use std::rc::Rc;
 /// IPv4 addresses of this router outside of VRFs, on interfaces which are up.
 #[derive(Default)]
 pub struct OwnAddresses {
+    /// Neighbors may have them as next hops.
     pub all: BTreeSet<Ip4>,
     /// Those of loopbacks, which are the usual ends of paths.
     pub loopback: BTreeSet<Ip4>,
 }
 
 /// Labels are common to the whole router, so customers in VRFs have nothing to do with them.
-fn is_in_vrf(i: &Iface) -> bool {
+pub fn is_in_vrf(i: &Iface) -> bool {
     i.has(IfFlags::VRF) || i.master.borrow().as_ref().is_some_and(|m| m.has(IfFlags::VRF))
 }
 fn addresses(i: &Iface) -> Vec<Ip4> {
@@ -38,6 +39,10 @@ impl OwnAddresses {
 }
 
 impl Core {
+    /// Packets for this router go there when their label is taken off.
+    pub fn path_loopback(&self) -> Option<&Rc<Iface>> {
+        self.ifaces.list.iter().find(|i| i.is_up() && i.has(IfFlags::LOOPBACK) && !is_in_vrf(i))
+    }
     /// Does an interface outside of VRFs have the address, whatever its state is? Protocols need one which
     /// stays the same when a link fails.
     pub fn has_stable_address(&self, a: Ip4) -> bool {

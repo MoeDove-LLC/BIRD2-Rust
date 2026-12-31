@@ -8,12 +8,14 @@
 //! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
 //! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
 
+mod hop;
 mod own;
 mod tables;
 mod way;
 
-pub use own::OwnAddresses;
-pub use tables::{PathHop, PathTables};
+pub use hop::{PathEntry, PathHop, RouteHop};
+pub use own::{is_in_vrf, OwnAddresses};
+pub use tables::{path_attributes, PathTables};
 pub use way::Way;
 
 use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
@@ -23,7 +25,7 @@ use crate::filter::FilterRef;
 use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
 use crate::table::{RaMode, Rte, TableConfig};
 use crate::Core;
-use bird_lib::{NetAddr, NetType};
+use bird_lib::{Ip4, NetAddr, NetType, Scope};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -86,6 +88,36 @@ pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> Cf
     Ok(true)
 }
 
+/// An address by which other routers know this one or another router.
+pub fn path_address(p: &mut Parser<'_>, what: &str) -> CfResult<Ip4> {
+    let a = p.ipa()?;
+    match a.is_ip4() && a.host_scope().is_some_and(|s| s > Scope::Host) {
+        true => Ok(a.to_ip4()),
+        false => p.err(format!("{what} must be an IPv4 address of one router")),
+    }
+}
+/// What the hook `postconfig` of each path protocol checks first. `false` for a template, where something may
+/// still be missing.
+pub fn path_postconfig(p: &mut Parser<'_>, cf: &ProtoConfig) -> CfResult<bool> {
+    let name = cf.class.template;
+    if cf.vrf.is_some() {
+        return p.err(format!("Protocol {name} works outside of VRFs only, remove the option 'vrf'"));
+    }
+    if cf.is_template {
+        return Ok(false);
+    }
+    let needs = |channel, what| {
+        format!("Protocol {name} needs the channel '{channel} {{ table <name>; }}' for its {what}")
+    };
+    if cf.channel(NetType::Ip4).is_none() {
+        return p.err(needs("ipv4", "paths"));
+    }
+    if cf.mpls_channel().is_none() {
+        return p.err(needs("mpls", "labels"));
+    }
+    Ok(true)
+}
+
 /// Table with the routes which a protocol follows.
 pub fn path_igp_table(cf: &ProtoConfig, ty: NetType) -> Option<&Rc<TableConfig>> {
     PathChannels::configs(cf, ty)?[1].table.as_ref()
@@ -128,7 +160,8 @@ impl Core {
         self.channels[igp].reloadable = true;
         Some(PathChannels { paths, igp })
     }
-    /// The same in the hook `reconfigure`. `false` means that the protocol has to be restarted.
+    /// The same in the hook `reconfigure`, also for the MPLS channel. `false` means that the protocol has to be
+    /// restarted.
     pub fn path_channels_configure(
         &mut self,
         inst: &mut dyn Proto,
@@ -140,6 +173,7 @@ impl Core {
         let pid = inst.id();
         let mut channels = [channels.paths, channels.igp].into_iter().zip(configs);
         channels.all(|(ch, c)| self.proto_configure_channel(inst, pid, &mut Some(ch), Some(c)))
+            && self.proto_configure_channels(inst, pid, cf)
     }
 
     /// The best route of the network among those exported to a channel of the mode `Any`. It is

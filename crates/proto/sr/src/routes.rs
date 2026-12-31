@@ -4,7 +4,7 @@ use crate::options::{Entry, Hop, Route, RouteHop};
 use crate::proto::Sr;
 use bird_core::lib::ip::MPLS_NULL;
 use bird_core::log_rl;
-use bird_core::paths::{OwnAddresses, PathHop, Way};
+use bird_core::paths::{path_attributes, OwnAddresses, Way};
 use bird_core::prelude::*;
 
 /// Router ID of the router to which a network inside of the area belongs, `ospf_router_id`.
@@ -24,7 +24,7 @@ impl Sr {
     /// Entries for packets which end here lead to the loopback.
     fn update_loopback(&mut self, core: &mut Core) {
         let has_sids = !self.conf().prefixes.is_empty();
-        let new = self.tables.local(core).and_then(|a| a.nh[0].iface.clone());
+        let new = core.path_loopback().cloned();
         if self.loopback.as_ref().map(Rc::as_ptr) != new.as_ref().map(Rc::as_ptr) {
             if let Some(old) = std::mem::replace(&mut self.loopback, new) {
                 core.mpls_use_iface(self.id, &old, false);
@@ -61,7 +61,7 @@ impl Sr {
                 let is_inside = r.attrs.source == Rts::Ospf;
                 let origin = r.attrs.eattrs.find(OSPF_ROUTER_ID).filter(|_| is_inside).map(|a| a.val.int());
                 Route::Via {
-                    hops: r.attrs.nh.iter().filter_map(route_hop).collect(),
+                    hops: r.attrs.nh.iter().filter_map(RouteHop::of).collect(),
                     metric: core.rt_get_igp_metric(n, r),
                     origin,
                 }
@@ -80,16 +80,8 @@ impl Sr {
         label: Option<u32>,
         hops: Vec<Hop>,
     ) {
-        let attrs = self.tables.forward(core, hops.into_iter().map(path_hop)).map(|mut a| {
-            if metric != IGP_METRIC_UNKNOWN {
-                a.eattrs.set_int(EA_GEN_IGP_METRIC, 0, EaType::Int, metric);
-            }
-            if let Some(label) = label {
-                a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
-            }
-            a
-        });
-        self.tables.put_path(core, net, attrs);
+        let attrs = self.tables.forward(core, hops);
+        self.tables.put_path(core, net, attrs.map(|a| path_attributes(a, metric, label)));
     }
     /// What to do with packets which have a label of ours. `None` ends the use of the label.
     pub(crate) fn put_entry(&mut self, core: &mut Core, label: u32, entry: Option<Entry>) {
@@ -103,7 +95,7 @@ impl Sr {
             // It may belong to somebody else.
             _ if !is_ours => None,
             Entry::Local => self.local_entry(core, label),
-            Entry::Forward(hops) => self.tables.forward(core, hops.into_iter().map(path_hop)),
+            Entry::Forward(hops) => self.tables.forward(core, hops),
         };
         self.warn_about_label(core, label);
         self.tables.put_entry(core, label, attrs);
@@ -128,15 +120,6 @@ impl Sr {
             "{name}: Label {label} has a route of {other} too, so one of them is not used"
         );
     }
-}
-
-fn route_hop(nh: &Nexthop) -> Option<RouteHop> {
-    let iface = nh.iface.as_ref()?.index.get();
-    Some(RouteHop { gateway: nh.gw, iface, weight: nh.weight, onlink: nh.onlink })
-}
-fn path_hop(h: Hop) -> PathHop {
-    let RouteHop { gateway, iface, weight, onlink } = h.to;
-    PathHop { gateway, iface, onlink, weight, label: h.label }
 }
 
 /// The label which LDP has for a next hop, [`MPLS_NULL`] for none on the packet. It is in the path of LDP, which has

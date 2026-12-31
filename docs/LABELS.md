@@ -779,11 +779,14 @@ impl Parser<'_> {
 /// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP. Without the
 /// option `export`, the filter of the latter is `FilterRef::Undef`, and `preexport` of the protocol decides.
 pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> CfResult<bool>;
+/// First in the hook `postconfig`: both channels are there, and no VRF. `false` for a template.
+pub fn path_postconfig(p: &mut Parser<'_>, cf: &ProtoConfig) -> CfResult<bool>;
+pub fn path_address(p: &mut Parser<'_>, what: &str) -> CfResult<Ip4>;       // of one router
 /// Refuse paths, routes with labels, and routes of BGP.
 pub fn path_preexport(r: &Rte) -> PreExport;
 pub struct PathChannels { pub paths: ChannelId, pub igp: ChannelId }
 impl Core {
-    /// In the hook `init`, and in `reconfigure`.
+    /// In the hook `init`, done by `PathTables::new`, and in `reconfigure`, also for the MPLS channel.
     pub fn path_channels_add(&mut self, pid: ProtoId, cf: &ProtoConfig, ty: NetType) -> Option<PathChannels>;
     pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
     /// The best route of the network among those exported to the channel.
@@ -799,18 +802,27 @@ impl Core {
     pub fn policy_path_set(&mut self, pid: ProtoId, color: u32, endpoint: IpAddr, path: Option<Rc<Rta>>);
 }
 
-// crates/core/src/paths/tables.rs: tables and labels while the protocol is up. Used by rsvp and sr, meant for ldp, too
-pub struct PathTables { .. }                    // new, begin, reconfigure, new_label, free_label, label_usage, check_labels
+// crates/core/src/paths/hop.rs: next hops as state machines know them, which are the same types for ldp and sr
+pub struct RouteHop { pub gateway: IpAddr, pub iface: u32, pub weight: u8, pub onlink: bool }
+pub struct PathHop { pub to: RouteHop, pub label: Option<u32> }             // without a label, ours is removed
+pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // for packets with a label of ours
+
+// crates/core/src/paths/tables.rs: tables and labels while the protocol is up
+pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }
+// new (makes the channels), begin, reconfigure, new_label, free_label, label_usage, has_free_labels, check_labels
 impl PathTables {
     pub fn forward(&self, core: &Core, hops: impl IntoIterator<Item = PathHop>) -> Option<Rta>;
     pub fn local(&self, core: &Core) -> Option<Rta>;                        // packets whose path ends here
+    pub fn entry(&self, core: &Core, entry: PathEntry) -> Option<Rta>;      // one of both
     pub fn put_path(&mut self, core: &mut Core, net: NetAddr, attrs: Option<Rta>);
     pub fn put_entry(&mut self, core: &mut Core, label: u32, attrs: Option<Rta>);
     /// Everything is in the kernel. Before neighbors hear about labels
     pub fn finish(&mut self, core: &mut Core);
 }
+/// Metric of the IGP and our label for a path, in its attributes.
+pub fn path_attributes(a: Rta, metric: u32, label: Option<u32>) -> Rta;
 // crates/core/src/paths/own.rs: addresses of this router outside of VRFs, and those of its loopbacks;
-// `has_stable_address`, `path_links` (interfaces for such protocols)
+// `has_stable_address`, `path_loopback`, `path_links` (interfaces for such protocols), `is_in_vrf`
 pub struct OwnAddresses { pub all: BTreeSet<Ip4>, pub loopback: BTreeSet<Ip4> }
 
 // crates/core/src/egress.rs: labels of `gateway indirect`

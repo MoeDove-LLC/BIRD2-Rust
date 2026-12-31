@@ -10,12 +10,12 @@ use crate::keys;
 use crate::options::ConnId;
 use crate::packet::LDP_PORT;
 use crate::proto::{Ldp, Peer};
-use crate::routes::{is_in_vrf, OwnAddresses};
 use crate::session::Cause;
 use crate::show::no_route;
 use crate::trace;
 use bird_core::conf::TcpAuth;
 use bird_core::log::Level;
+use bird_core::paths::is_in_vrf;
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -103,14 +103,11 @@ fn control_socket(ty: SkType, saddr: Ip4) -> SockParams {
 impl Ldp {
     /// Interfaces where Hellos are exchanged now.
     pub(crate) fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
-        let wanted = |i: &Rc<Iface>| {
-            let is_usable =
-                i.has(IfFlags::UP | IfFlags::LINK_UP) && !i.has(IfFlags::LOOPBACK) && !i.has(IfFlags::IGNORE);
-            let local = i.addr4.borrow().as_ref().filter(|_| is_usable)?.ip.to_ip4();
+        let wanted = |(i, local): (&Rc<Iface>, Ip4)| {
             let cf = self.link_config(i)?.clone();
             Some((i.index.get(), Link { iface: i.clone(), cf, local, sk: None }))
         };
-        core.ifaces.list.iter().filter_map(wanted).collect()
+        core.path_links().filter_map(wanted).collect()
     }
     /// Options of an interface which is one of ours, also while it is down.
     fn link_config(&self, i: &Iface) -> Option<&Rc<IfaceConfig>> {
@@ -126,7 +123,7 @@ impl Ldp {
         let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&self.id));
         let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_ours(i)).collect();
         others.iter().for_each(|i| core.mpls_use_iface(self.id, i, false));
-        let loopback = OwnAddresses::find(core).device.filter(|_| self.conf().explicit_null);
+        let loopback = core.path_loopback().filter(|_| self.conf().explicit_null).cloned();
         for i in links.values().map(|l| &l.iface).chain(&loopback) {
             core.mpls_use_iface(self.id, i, true);
         }

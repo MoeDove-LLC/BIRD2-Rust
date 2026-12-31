@@ -6,7 +6,7 @@ use crate::options::{Entry, Hop, NextHops, Outside, TunnelHop};
 use crate::packet::{Prefix, Sender, Session};
 use crate::proto::Rsvp;
 use crate::sockets::Link;
-use bird_core::paths::{PathHop, PathTables};
+use bird_core::paths::{path_attributes, PathHop, PathTables, RouteHop};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -95,7 +95,7 @@ impl Rsvp {
         let NextHop { iface, address } = h.to;
         // The address of an unnumbered link belongs to another one.
         let onlink = !self.links.get(&iface).is_some_and(|l| l.has_neighbor(address));
-        PathHop { gateway: address.into(), iface, onlink, weight, label: h.label }
+        PathHop { to: RouteHop { gateway: address.into(), iface, weight, onlink }, label: h.label }
     }
 
     /// The tunnels to an egress router have changed.
@@ -122,26 +122,22 @@ impl Rsvp {
     pub(crate) fn put_path(&mut self, core: &mut Core, to: Ip4) {
         let Some(p) = self.paths.get(&to) else { return };
         let net = NetAddr::host(to.into());
-        let mut attrs = self.tables.forward(core, p.hops.iter().map(|h| self.hop(&h.hop, h.weight)));
+        let attrs = self.tables.forward(core, p.hops.iter().map(|h| self.hop(&h.hop, h.weight)));
         let label = p.label;
         if let Some(label) = label {
             self.tables.put_entry(core, label, attrs.clone());
         }
-        if let Some(a) = &mut attrs {
-            let metric =
-                core.rt_way_exported(self.channels.igp, &net).map(|(n, r)| core.rt_get_igp_metric(n, r));
-            if let Some(m) = metric.filter(|m| *m != IGP_METRIC_UNKNOWN) {
-                a.eattrs.set_int(EA_GEN_IGP_METRIC, 0, EaType::Int, m);
-            }
-            if let Some(label) = label {
-                a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
-            }
+        let attrs = attrs.map(|a| {
+            let way = core.rt_way_exported(self.channels.igp, &net);
+            let metric = way.map_or(IGP_METRIC_UNKNOWN, |(n, r)| core.rt_get_igp_metric(n, r));
+            let mut a = path_attributes(a, metric, label);
             // The next interface of this router limits packets anyway.
             let is_known = |h: &&TunnelHop| self.links.get(&h.hop.to.iface).is_some_and(|l| h.mtu < l.mtu);
             if let Some(mtu) = p.hops.iter().filter(is_known).map(|h| h.mtu).min() {
                 a.eattrs.set_int(EA_KRT_MTU, 0, EaType::Int, mtu);
             }
-        }
+            a
+        });
         self.tables.put_path(core, net, attrs);
     }
 

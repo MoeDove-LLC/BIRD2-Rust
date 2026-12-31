@@ -108,21 +108,15 @@ impl Outside for Labels<'_> {
 
 impl Sr {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Sr {
-        // The parser refuses protocols without them.
-        let channels = core.path_channels_add(id, cf, NetType::Ip4).expect("no channel for paths");
-        let mpls = core.proto_add_channel(id, cf.mpls_channel().expect("no channel for labels"));
-        core.channels[mpls].reloadable = true;
-        let slot = &mut core.protos[id];
-        slot.rejects_own = true;
-        slot.any_order = true;
+        let tables = PathTables::new(core, id, cf, Rts::Sr);
         Sr {
             id,
             cf: cf.clone(),
-            channels,
-            mpls,
+            channels: tables.channels,
+            mpls: tables.mpls,
             speaker: idle_speaker(),
-            ranges: Ranges::new(mpls),
-            tables: PathTables::new(Rts::Sr, channels, mpls),
+            ranges: Ranges::new(tables.mpls),
+            tables,
             timer: TimerId::NONE,
             event: EventId::NONE,
             waits_for: None,
@@ -392,10 +386,7 @@ impl Proto for Sr {
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let (id, channels) = (self.id, self.channels);
         let igp = new.spec::<SrConfig>().igp.get();
-        if igp.name != *self.igp_name()
-            || !core.path_channels_configure(self, channels, new, NetType::Ip4)
-            || !core.proto_configure_channels(self, id, new)
-        {
+        if igp.name != *self.igp_name() || !core.path_channels_configure(self, channels, new, NetType::Ip4) {
             return false;
         }
         if core.protos[id].state != PState::Up {

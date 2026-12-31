@@ -4,7 +4,6 @@
 use crate::config::{self, LdpConfig};
 use crate::discovery::Place;
 use crate::options::{Action, ConnId, Options, Report};
-use crate::routes::{has_address, OwnAddresses};
 use crate::session::Cause;
 use crate::show;
 use crate::sockets::{Connection, Ignored, Link};
@@ -13,8 +12,7 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
-use bird_core::mpls::{LabelShortage, RangeId};
-use bird_core::paths::{path_preexport, PathChannels};
+use bird_core::paths::{path_preexport, OwnAddresses, PathChannels, PathTables, PATH_HOOKS};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Arguments, Display, Formatter, Write};
@@ -32,29 +30,11 @@ pub static LDP: ProtoClass = ProtoClass {
     parse_item: config::parse_item,
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(Ldp::new(core, pid, cf)),
-    rte: RteHooks {
-        better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: Some(route_info),
-        attr_text: None,
-    },
+    rte: PATH_HOOKS,
     commands: show::COMMANDS,
     parse_global: None,
     with_copy: None,
 };
-
-fn igp_metric(r: &Rte) -> u32 {
-    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)
-}
-fn route_info(_: &Core, r: &Rte, out: &mut String) {
-    let _ = match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
-        Some(e) => write!(out, " ({}/{})", r.attrs.pref, e.val.int()),
-        None => write!(out, " ({})", r.attrs.pref),
-    };
-}
 
 /// When our own work has taken so long, data of neighbors are waiting, which come before timeouts.
 const LATE: Btime = Btime::millis(100);
@@ -68,8 +48,7 @@ pub(crate) struct Ldp {
     pub id: ProtoId,
     pub cf: Rc<ProtoConfig>,
     pub channels: PathChannels,
-    pub mpls: ChannelId,
-    pub range: Option<RangeId>,
+    pub tables: PathTables,
     /// The number behind our highest label since the last start
     labels_end: u32,
     /// Our end of connections since the last start, or the address which we wait for. The one in the
@@ -114,10 +93,6 @@ pub(crate) struct Ldp {
     /// Adjacencies, sessions or options have changed since the last [`Ldp::update_bfd`].
     bfd_changed: bool,
 
-    /// Tables have changed since protocol `kernel` was told the last time.
-    pub tables_changed: bool,
-    pub labels_changed: bool,
-    pub shortage: LabelShortage,
     /// Limits for messages which neighbors cause.
     pub log_sessions: RateLimit,
     pub log_errors: RateLimit,
@@ -164,19 +139,12 @@ pub(crate) struct Adjacent {
 
 impl Ldp {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Ldp {
-        // The parser refuses protocols without them.
-        let channels = core.path_channels_add(id, cf, NetType::Ip4).expect("no channel for paths");
-        let mpls = core.proto_add_channel(id, cf.mpls_channel().expect("no channel for labels"));
-        core.channels[mpls].reloadable = true;
-        let slot = &mut core.protos[id];
-        slot.rejects_own = true;
-        slot.any_order = true;
+        let tables = PathTables::new(core, id, cf, Rts::Ldp);
         Ldp {
             id,
             cf: cf.clone(),
-            channels,
-            mpls,
-            range: None,
+            channels: tables.channels,
+            tables,
             labels_end: 0,
             transport: Ip4::default(),
             obstacle: None,
@@ -200,9 +168,6 @@ impl Ldp {
             adjacencies: BTreeMap::new(),
             ignored: BTreeMap::new(),
             bfd_changed: false,
-            tables_changed: false,
-            labels_changed: false,
-            shortage: LabelShortage::default(),
             // All neighbors may come up at once.
             log_sessions: RateLimit::new(5, 200),
             log_errors: RateLimit::log_default(),
@@ -240,11 +205,11 @@ impl Ldp {
                 return self.wake(core);
             }
             let Some(conn) = self.writers.pop() else { break };
-            self.finish_entries(core);
+            self.tables.finish(core);
             self.transmit(core, conn);
         }
         self.update_bfd(core);
-        self.check_labels(core);
+        self.tables.check_labels(core);
         self.set_timer(core);
     }
     /// Do what the speaker wants. `false` when others should have their turn before the rest.
@@ -252,8 +217,7 @@ impl Ldp {
         let now = core.now();
         for i in 1.. {
             let mut new_label = || {
-                self.labels_changed = true;
-                let label = core.mpls_label_new(self.mpls, self.range?)?;
+                let label = self.tables.new_label(core)?;
                 self.labels_end = self.labels_end.max(label + 1);
                 Some(label)
             };
@@ -288,12 +252,9 @@ impl Ldp {
                 }
             }
             Action::Close { conn, last } => self.close(core, conn, &last),
-            Action::Path { net, metric, label, hops } => self.put_path(core, net, metric, label, &hops),
+            Action::Path { net, metric, label, hops } => self.put_path(core, net, metric, label, hops),
             Action::Entry { label, entry, .. } => self.put_entry(core, label, entry),
-            Action::FreeLabel { label, rest } => {
-                self.labels_changed = true;
-                core.mpls_label_free(self.mpls, label, rest)
-            }
+            Action::FreeLabel { label, rest } => self.tables.free_label(core, label, rest),
             Action::Report(r) => self.report(core, &r),
         }
     }
@@ -330,7 +291,7 @@ impl Ldp {
         if !core.mpls_can_forward() || has_no_answer {
             return Some(Obstacle::Kernel);
         }
-        (!has_address(core, self.transport)).then_some(Obstacle::Address(self.transport))
+        (!core.has_stable_address(self.transport)).then_some(Obstacle::Address(self.transport))
     }
     /// Why there is nothing to show, unless the protocol is up.
     pub fn why_not_up(&self, core: &Core) -> Option<String> {
@@ -355,13 +316,8 @@ impl Ldp {
             return false;
         }
         self.warn_without_kernel(core);
-        for ch in [self.channels.paths, self.mpls] {
-            // They only import.
-            core.channel_disable_export(ch);
-        }
-        core.proto_notify_state(self.id, PState::Up);
+        self.tables.begin(core);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
-        self.range = core.mpls_range(self.mpls, None);
         self.update_addresses(core);
         self.open_sockets(core);
         for (a, t) in &self.cf.spec::<LdpConfig>().targets {
@@ -414,7 +370,7 @@ impl Ldp {
     }
     /// Take account of changed interfaces and addresses. `false` when we cannot go on.
     fn update_ifaces(&mut self, core: &mut Core) -> bool {
-        if !has_address(core, self.transport) {
+        if !core.has_stable_address(self.transport) {
             log_warn!("{}: Transport address {} was removed", self.name(core), self.transport);
             core.proto_schedule_down(self.id, true, DownCode::None);
             return false;
@@ -443,7 +399,7 @@ impl Ldp {
             Report::Down { router, cause, was_up, delay } => {
                 self.report_down(&name, *router, *cause, *was_up, *delay)
             }
-            Report::NoLabels => match core.mpls_kernel().filter(|_| self.has_free_labels(core)) {
+            Report::NoLabels => match core.mpls_kernel().filter(|_| self.tables.has_free_labels(core)) {
                 Some(k) => log_warn!(
                     "{name}: Kernel accepts only labels below {}, some networks have none. Protocol kernel has logged the \
                      command",
@@ -595,14 +551,11 @@ impl Proto for Ldp {
         self.ignored.clear();
         self.writers.clear();
         self.sockets_retry = None;
-        self.shortage = LabelShortage::default();
     }
 
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let (id, channels) = (self.id, self.channels);
-        if !core.path_channels_configure(self, channels, new, NetType::Ip4)
-            || !core.proto_configure_channels(self, id, new)
-        {
+        if !core.path_channels_configure(self, channels, new, NetType::Ip4) {
             return false;
         }
         if core.protos[id].state != PState::Up {
@@ -610,9 +563,7 @@ impl Proto for Ldp {
             self.try_begin(core);
             return true;
         }
-        // Another range could not take the new bounds.
-        let is_same_range = core.mpls_range(self.mpls, None) == self.range;
-        if !is_same_range || !self.speaker.reconfigure(core.now(), self.options(core, new)) {
+        if !self.tables.reconfigure(core) || !self.speaker.reconfigure(core.now(), self.options(core, new)) {
             return false;
         }
         trace!(core, id, D_EVENTS, "Reconfiguring");

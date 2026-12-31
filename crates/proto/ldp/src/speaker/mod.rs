@@ -7,10 +7,10 @@ mod forwarding;
 mod messages;
 mod transmit;
 
-use crate::database::{ClassRoute, Database, Route, RouteHop, Way};
+use crate::database::{ClassRoute, Database, Route, Way};
 use crate::discovery::{Adjacency, Discovery, HelloTimes, Place};
 use crate::exchange::Exchange;
-use crate::options::{Action, ConnId, Options, Report};
+use crate::options::{Action, ConnId, Options, Report, RouteHop};
 use crate::packet::*;
 use crate::session::{Cause, Proposal, Session, State};
 use bird_lib::bits::Bmap;

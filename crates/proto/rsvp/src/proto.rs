@@ -103,18 +103,12 @@ pub(crate) struct Named {
 
 impl Rsvp {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Rsvp {
-        // The parser refuses protocols without them.
-        let channels = core.path_channels_add(id, cf, NetType::Ip4).expect("no channel for paths");
-        let mpls = core.proto_add_channel(id, cf.mpls_channel().expect("no channel for labels"));
-        core.channels[mpls].reloadable = true;
-        let slot = &mut core.protos[id];
-        slot.rejects_own = true;
-        slot.any_order = true;
+        let tables = PathTables::new(core, id, cf, Rts::Rsvp);
         Rsvp {
             id,
             cf: cf.clone(),
-            channels,
-            tables: PathTables::new(Rts::Rsvp, channels, mpls),
+            channels: tables.channels,
+            tables,
             router: Ip4::NONE,
             speaker: idle_speaker(),
             timer: TimerId::NONE,
@@ -566,9 +560,7 @@ impl Proto for Rsvp {
 
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let (id, channels) = (self.id, self.channels);
-        if !core.path_channels_configure(self, channels, new, NetType::Ip4)
-            || !core.proto_configure_channels(self, id, new)
-        {
+        if !core.path_channels_configure(self, channels, new, NetType::Ip4) {
             return false;
         }
         match core.protos[id].state {

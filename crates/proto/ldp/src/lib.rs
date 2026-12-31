@@ -118,9 +118,9 @@ mod speaker;
 mod tests;
 mod trace;
 
-pub use database::{Route, RouteHop};
+pub use database::Route;
 pub use discovery::{Adjacency, Arrival, HelloTimes, Place};
-pub use options::{Action, ConnId, Entry, Hop, NeighborOptions, Options, Report};
+pub use options::{Action, ConnId, Entry, Hop, NeighborOptions, Options, Report, RouteHop};
 pub use proto::LDP;
 pub use session::{Cause, State};
 pub use speaker::{ClassView, HopState, NeighborView, Speaker};

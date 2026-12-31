@@ -6,6 +6,7 @@ use bird_core::iface::Iface;
 use bird_core::lib::ip::RouterId;
 use bird_core::lib::{Btime, IpAddr, NetAddr};
 use bird_core::linkstate::*;
+pub use bird_core::paths::{PathEntry as Entry, PathHop as Hop, RouteHop};
 use smallvec::SmallVec;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -134,15 +135,6 @@ pub struct NextHop {
     pub address: IpAddr,
 }
 
-/// Next hop of a route, as the routing table has it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct RouteHop {
-    pub gateway: IpAddr,
-    pub iface: u32,
-    pub weight: u8,
-    pub onlink: bool,
-}
-
 /// Where a network is, according to the routing table.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -164,21 +156,6 @@ pub trait Outside {
         let _ = (net, to);
         None
     }
-}
-
-/// Where packets with a label go. Without a label on a next hop, ours is removed: the neighbor has
-/// asked for that.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hop {
-    pub to: RouteHop,
-    pub label: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Entry {
-    /// The packet is for us, or for a network of ours.
-    Local,
-    Forward(Vec<Hop>),
 }
 
 /// What the IGP shall say about us, [`SrWish`] with numbers instead of interfaces. Networks which are not on this

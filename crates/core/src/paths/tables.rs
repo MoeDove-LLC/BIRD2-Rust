@@ -1,35 +1,24 @@
 //! Labels of a path protocol, and its routes in the table of paths and in that for MPLS.
 
-use super::PathChannels;
-use crate::attrs::{nexthops_of, Nexthop, Nexthops, Rta, Rtd, Rts};
+use super::{PathChannels, PathEntry, PathHop};
+use crate::attrs::*;
 use crate::channel::ChannelId;
-use crate::iface::IfFlags;
+use crate::conf::ProtoConfig;
 use crate::mpls::{LabelShortage, RangeId};
-use crate::proto::PState;
+use crate::proto::{PState, ProtoId};
 use crate::table::Rte;
 use crate::Core;
-use bird_lib::{Btime, IpAddr, NetAddr, Scope};
+use bird_lib::{Btime, NetAddr, NetType, Scope};
 
 /// Pause between looks at the number of used labels. Those which rest have to be counted one by one.
 const PAUSE: Btime = Btime::secs(1);
 
-/// Where packets of a path go.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PathHop {
-    pub gateway: IpAddr,
-    pub iface: u32,
-    pub onlink: bool,
-    /// Less one, as in [`Nexthop`].
-    pub weight: u8,
-    /// Label of the next router. Without one, it gets what is below that of the path.
-    pub label: Option<u32>,
-}
-
 /// Tables and labels of a path protocol while it is up.
 pub struct PathTables {
     source: Rts,
-    paths: ChannelId,
-    mpls: ChannelId,
+    pub channels: PathChannels,
+    /// The channel for labels
+    pub mpls: ChannelId,
     range: Option<RangeId>,
     /// There are changes since [`PathTables::finish`].
     has_changed: bool,
@@ -41,11 +30,17 @@ pub struct PathTables {
 }
 
 impl PathTables {
-    pub fn new(source: Rts, channels: PathChannels, mpls: ChannelId) -> PathTables {
-        let paths = channels.paths;
+    /// For the hook `init`: create the channels for IPv4 and for labels, which the parser has seen to.
+    pub fn new(core: &mut Core, pid: ProtoId, cf: &ProtoConfig, source: Rts) -> PathTables {
+        let channels = core.path_channels_add(pid, cf, NetType::Ip4).expect("no channel for paths");
+        let mpls = core.proto_add_channel(pid, cf.mpls_channel().expect("no channel for labels"));
+        core.channels[mpls].reloadable = true;
+        let slot = &mut core.protos[pid];
+        slot.rejects_own = true;
+        slot.any_order = true;
         PathTables {
             source,
-            paths,
+            channels,
             mpls,
             range: None,
             has_changed: false,
@@ -56,7 +51,7 @@ impl PathTables {
     }
     /// The protocol is up from now on.
     pub fn begin(&mut self, core: &mut Core) {
-        for ch in [self.paths, self.mpls] {
+        for ch in [self.channels.paths, self.mpls] {
             // They only import.
             core.channel_disable_export(ch);
         }
@@ -89,6 +84,10 @@ impl PathTables {
     pub fn label_usage(&self, core: &Core) -> Option<(u32, u32)> {
         core.mpls_range_usage(self.mpls, self.range?)
     }
+    /// Are there labels which nobody has, whether the kernel accepts them or not?
+    pub fn has_free_labels(&self, core: &Core) -> bool {
+        self.label_usage(core).is_some_and(|(used, size)| used < size)
+    }
     /// Tell the administrator in time that there will be no labels. To be called after each piece of work.
     pub fn check_labels(&mut self, core: &Core) {
         if self.is_counted || core.now() < self.counted_at + PAUSE {
@@ -102,13 +101,13 @@ impl PathTables {
 
     /// Attributes of a path or an entry with these next hops, `None` when their interfaces are gone.
     pub fn forward(&self, core: &Core, hops: impl IntoIterator<Item = PathHop>) -> Option<Rta> {
-        let nexthop = |h: PathHop| {
+        let nexthop = |PathHop { to, label }: PathHop| {
             Some(Nexthop {
-                gw: h.gateway,
-                iface: Some(core.if_find_by_index(h.iface)?),
-                onlink: h.onlink,
-                weight: h.weight,
-                labels: h.label.into_iter().collect(),
+                gw: to.gateway,
+                iface: Some(core.if_find_by_index(to.iface)?),
+                onlink: to.onlink,
+                weight: to.weight,
+                labels: label.into_iter().collect(),
                 ..Nexthop::default()
             })
         };
@@ -117,13 +116,18 @@ impl PathTables {
     }
     /// Attributes of an entry for packets whose path ends at this router. It looks at what is below the label.
     pub fn local(&self, core: &Core) -> Option<Rta> {
-        let mut ifaces = core.ifaces.list.iter();
-        let lo = ifaces.find(|i| i.is_up() && i.has(IfFlags::LOOPBACK))?.clone();
+        let lo = core.path_loopback()?.clone();
         let nh = Nexthops::from_iter([Nexthop { iface: Some(lo), ..Nexthop::default() }]);
         Some(Rta { nh, ..Rta::new(self.source, Scope::Universe, Rtd::Unicast) })
     }
+    pub fn entry(&self, core: &Core, entry: PathEntry) -> Option<Rta> {
+        match entry {
+            PathEntry::Local => self.local(core),
+            PathEntry::Forward(hops) => self.forward(core, hops),
+        }
+    }
     pub fn put_path(&mut self, core: &mut Core, net: NetAddr, attrs: Option<Rta>) {
-        self.put(core, self.paths, net, attrs);
+        self.put(core, self.channels.paths, net, attrs);
     }
     /// What to do with packets which have a label of ours.
     pub fn put_entry(&mut self, core: &mut Core, label: u32, attrs: Option<Rta>) {
@@ -143,4 +147,16 @@ impl PathTables {
             core.krt_flush();
         }
     }
+}
+
+/// Attributes of the path to a router: those of [`PathTables::forward`] with the metric of the IGP, and with our label
+/// for the path, which others may announce as that of the router.
+pub fn path_attributes(mut a: Rta, metric: u32, label: Option<u32>) -> Rta {
+    if metric != IGP_METRIC_UNKNOWN {
+        a.eattrs.set_int(EA_GEN_IGP_METRIC, 0, EaType::Int, metric);
+    }
+    if let Some(label) = label {
+        a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
+    }
+    a
 }

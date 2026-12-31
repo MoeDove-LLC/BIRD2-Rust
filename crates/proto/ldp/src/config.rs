@@ -4,7 +4,7 @@ use crate::discovery::HelloTimes;
 use crate::options::{NeighborOptions, Options};
 use bird_core::conf::{TcpAuth, TcpAuthOptions};
 use bird_core::lib::ip::RouterId;
-use bird_core::paths::path_channel;
+use bird_core::paths::{path_address, path_channel, path_postconfig};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -140,7 +140,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         return Ok(true);
     }
     if p.eat_kws(&["transport", "address"])? {
-        c.transport = Some(address(p, "Transport address")?);
+        c.transport = Some(path_address(p, "Transport address")?);
     } else if p.eat_kws(&["keepalive", "time"])? {
         c.keepalive = seconds(p, "Keepalive time")?;
     } else if p.eat_kws(&["path", "vector", "limit"])? {
@@ -166,7 +166,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         let n = parse_neighbor(p, c.neighbors.remove(&router))?;
         c.neighbors.insert(router, n);
     } else if p.eat_kw("targeted")? {
-        let a = address(p, "Address of a targeted neighbor")?;
+        let a = path_address(p, "Address of a targeted neighbor")?;
         let t = parse_target(p, c.targets.remove(&a))?;
         c.targets.insert(a, t);
     } else {
@@ -226,13 +226,6 @@ fn seconds(p: &mut Parser<'_>, what: &str) -> CfResult<u16> {
     match u16::try_from(t.to_s()) {
         Ok(s) if s > 0 && Btime::secs(s.into()) == t => Ok(s),
         _ => p.err(format!("{what} must be in range 1-65535 s, without fractions")),
-    }
-}
-fn address(p: &mut Parser<'_>, what: &str) -> CfResult<Ip4> {
-    let a = p.ipa()?;
-    match a.is_ip4() && a.host_scope().is_some_and(|s| s > Scope::Host) {
-        true => Ok(a.to_ip4()),
-        false => p.err(format!("{what} must be an IPv4 address of one router")),
     }
 }
 
@@ -311,17 +304,8 @@ fn parse_target(p: &mut Parser<'_>, before: Option<TargetConfig>) -> CfResult<Ta
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
-    if cf.vrf.is_some() {
-        return p.err("Protocol ldp works outside of VRFs only, remove the option 'vrf'");
-    }
-    if cf.is_template {
+    if !path_postconfig(p, cf)? {
         return Ok(());
-    }
-    if cf.channel(NetType::Ip4).is_none() {
-        return p.err("Protocol ldp needs the channel 'ipv4 { table <name>; }' for its paths");
-    }
-    if cf.mpls_channel().is_none() {
-        return p.err("Protocol ldp needs the channel 'mpls { table <name>; }' for its labels");
     }
     let c = cf.spec::<LdpConfig>();
     if c.password_required {

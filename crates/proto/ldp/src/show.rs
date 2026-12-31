@@ -6,7 +6,6 @@ use crate::proto::Ldp;
 use crate::session::{Cause, State};
 use crate::speaker::{ClassView, HopState, NeighborView};
 use bird_core::lib::ip::RouterId;
-use bird_core::paths::path_preexport;
 use bird_core::prelude::*;
 use std::fmt::Write;
 
@@ -250,23 +249,11 @@ impl Ldp {
         if let Some(why) = self.why_not_up(core) {
             return why;
         }
-        let ch = &core.channels[self.channels.igp];
-        let table = &core.tables[ch.table];
-        if matches!(ch.out_filter, FilterRef::Undef) && n.pxlen() < n.prefix().max_pxlen() {
+        let is_usual = matches!(core.channels[self.channels.igp].out_filter, FilterRef::Undef);
+        if is_usual && n.pxlen() < n.prefix().max_pxlen() {
             return "only hosts have one without the option 'export'".into();
         }
-        let is_foreign = |r: &Rte| r.sender_proto(core) != self.id;
-        let routes = || table.fib.find(n).into_iter().flat_map(|n| n.valid()).filter(|r| is_foreign(r));
-        let why = if routes().next().is_none() {
-            "no route in"
-        } else if core.rt_best_exported(self.channels.igp, n).is_some() {
-            "packets are dropped by the route in"
-        } else if routes().all(|r| path_preexport(r) == PreExport::Reject) {
-            "only routes of BGP or with labels of others are in"
-        } else {
-            "the export filter refuses its routes in"
-        };
-        format!("{why} {}", table.name)
+        core.rt_why_not_exported(self.channels.igp, n)
     }
 
     pub(crate) fn show_info(&self, core: &Core, cli: &CliRef) {
@@ -284,7 +271,7 @@ impl Ldp {
             _ => "as the export filter says",
         };
         row("Networks:", format!("{}, {chosen}", self.speaker.nets().count()));
-        if let Some((used, size)) = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r)) {
+        if let Some((used, size)) = self.tables.label_usage(core) {
             row("Labels:", format!("{used} of {size} used"));
         }
     }

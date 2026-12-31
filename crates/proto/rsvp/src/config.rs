@@ -2,7 +2,7 @@
 
 use crate::options::{EgressLabel, InterfaceOptions, Options, TunnelOptions};
 use crate::packet::{Prefix, Step};
-use bird_core::paths::path_channel;
+use bird_core::paths::{path_address, path_channel, path_postconfig};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -96,7 +96,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         };
         c.igp = Some(igp.name.clone());
     } else if p.eat_kws(&["router", "address"])? {
-        c.router = Some(address(p, "Router address")?);
+        c.router = Some(path_address(p, "Router address")?);
     } else if p.eat_kws(&["explicit", "null"])? {
         c.explicit_null = p.bool()?;
     } else if p.eat_kw("limit")? {
@@ -144,13 +144,6 @@ const NO_AUTHENTICATION: &str =
     "Authentication of RSVP is not supported yet, protect the links by a firewall for IP protocol 46";
 const NO_BANDWIDTH: &str = "Reservation of bandwidth is not supported yet, remove this option";
 
-fn address(p: &mut Parser<'_>, what: &str) -> CfResult<Ip4> {
-    let a = p.ipa()?;
-    match a.is_ip4() && a.host_scope().is_some_and(|s| s > Scope::Host) {
-        true => Ok(a.to_ip4()),
-        false => p.err(format!("{what} must be an IPv4 address of one router")),
-    }
-}
 fn time(p: &mut Parser<'_>, what: &str) -> CfResult<Btime> {
     let t = p.expr_s_or_us()?;
     match (MIN_TIME..=MAX_TIME).contains(&t) {
@@ -192,7 +185,7 @@ fn parse_tunnel(p: &mut Parser<'_>, name: &str, before: Option<TunnelOptions>) -
     let mut paths = vec![];
     p.opt_block(|p| {
         if p.eat_kw("to")? {
-            t.endpoint = address(p, "The end of a tunnel")?;
+            t.endpoint = path_address(p, "The end of a tunnel")?;
         } else if p.eat_kw("path")? {
             paths.push(parse_path(p)?);
         } else if p.eat_kw("priority")? {
@@ -271,17 +264,8 @@ fn parse_path(p: &mut Parser<'_>) -> CfResult<Vec<Step>> {
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
-    if cf.vrf.is_some() {
-        return p.err("Protocol rsvp works outside of VRFs only, remove the option 'vrf'");
-    }
-    if cf.is_template {
+    if !path_postconfig(p, cf)? {
         return Ok(());
-    }
-    if cf.channel(NetType::Ip4).is_none() {
-        return p.err("Protocol rsvp needs the channel 'ipv4 { table <name>; }' for its paths");
-    }
-    if cf.mpls_channel().is_none() {
-        return p.err("Protocol rsvp needs the channel 'mpls { table <name>; }' for its labels");
     }
     if let Some(other) = p.cf.protos.iter().find(|x| x.class.id == cf.class.id) {
         // LSPs go through a router from any interface to any other one, so both would have to know them.

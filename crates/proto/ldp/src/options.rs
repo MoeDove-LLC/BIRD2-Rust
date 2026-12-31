@@ -1,9 +1,9 @@
 //! What is configured, and what the speaker tells to the outside.
 
-use crate::database::RouteHop;
 use crate::discovery::{HelloTimes, Place};
 use crate::packet::Status;
 use crate::session::Cause;
+pub use bird_core::paths::{PathEntry as Entry, PathHop as Hop, RouteHop};
 use bird_lib::ip::RouterId;
 use bird_lib::{Btime, IpAddr, NetAddr};
 use std::collections::HashMap;
@@ -76,21 +76,6 @@ impl Options {
 /// Number of a connection, which is never used again.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ConnId(pub(crate) u64);
-
-/// Where packets with a label go. Without a label on a next hop, ours is removed: the neighbor has
-/// asked for that by an implicit null label, or it does not speak LDP.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hop {
-    pub to: RouteHop,
-    pub label: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Entry {
-    /// The packet is for us, or for a network of ours.
-    Local,
-    Forward(Vec<Hop>),
-}
 
 /// What has to be done outside, in this order.
 #[derive(Clone, PartialEq, Eq, Debug)]

@@ -6,6 +6,7 @@
 //! Each of them knows its neighbor, so a route finds the labels without any search.
 
 use crate::exchange::Extra;
+use crate::options::RouteHop;
 use bird_lib::bits::Bmap;
 use bird_lib::{IpAddr, NetAddr};
 use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
@@ -13,15 +14,6 @@ use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::rc::Rc;
-
-/// Next hop of a route, as the routing table has it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct RouteHop {
-    pub gateway: IpAddr,
-    pub iface: u32,
-    pub weight: u8,
-    pub onlink: bool,
-}
 
 /// Where a network is, according to the routing table.
 #[derive(Clone, PartialEq, Eq, Debug)]

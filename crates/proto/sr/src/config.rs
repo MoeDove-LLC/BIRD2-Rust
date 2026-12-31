@@ -4,7 +4,7 @@ use crate::options::{EgressLabel, Options, OwnPrefix};
 use bird_core::conf::IgpName;
 use bird_core::linkstate::{LabelBlock, LabelBlocks};
 use bird_core::mpls::{MplsChannelSpec, MplsRangeConfig};
-use bird_core::paths::{path_channel, path_igp_table};
+use bird_core::paths::{path_channel, path_igp_table, path_postconfig};
 use bird_core::prelude::*;
 
 /// Usual blocks: name, first label and length. FRR and others have the same ones.
@@ -181,18 +181,10 @@ fn parse_iface(p: &mut Parser<'_>) -> CfResult<IfaceConfig> {
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
-    if cf.vrf.is_some() {
-        return p.err("Protocol sr works outside of VRFs only, remove the option 'vrf'");
-    }
-    if cf.is_template {
+    if !path_postconfig(p, cf)? {
         return Ok(());
     }
-    if cf.channel(NetType::Ip4).is_none() {
-        return p.err("Protocol sr needs the channel 'ipv4 { table <name>; }' for its paths");
-    }
-    let Some(mpls) = cf.mpls_channel() else {
-        return p.err("Protocol sr needs the channel 'mpls { table <name>; }' for its labels");
-    };
+    let mpls = cf.mpls_channel().expect("it was checked");
     let domain = mpls.spec::<MplsChannelSpec>().domain.clone();
     // Paths of LDP are looked at there, whether they are the best ones or not.
     let name = NetType::Ip4.label();
