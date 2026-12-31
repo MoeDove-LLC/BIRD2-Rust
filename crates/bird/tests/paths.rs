@@ -212,32 +212,43 @@ fn command_about_lost_ways() {
     assert_eq!(path(&format!("{next} route 192.0.2.5/32 recursive 192.0.2.9;"), ""), circle);
 }
 
-/// With `export all`, an IGP announces other routes but no paths, also when these are in the main table.
+/// With `export all`, an IGP announces other routes but no paths, also when these are in the main table or
+/// get there through a pipe.
 #[test]
 fn igps_refuse_paths() {
-    let mut l = lab();
-    l.configure(
-        "ipv4 table lsp4;
-         protocol paths ldp1 { ipv4 { table master4; }; path 192.0.2.5/32 via 10.0.0.2 mpls 100; }
-         protocol static s1 { ipv4; route 172.16.0.0/16 via 10.0.1.2; route 192.0.2.5/32 via 10.0.1.2 { preference = 150; }; }
-         protocol pipe p1 { table master4; peer table lsp4; import none; export all; }
-         protocol ospf v2 o1 { ipv4 { import all; export all; }; area 0 { interface \"eth0\"; }; }
-         protocol rip r1 { ipv4 { import all; export all; }; interface \"eth0\"; }
-         protocol babel b1 { ipv4 { import all; export all; }; interface \"eth0\"; }",
-    );
+    let table_of_paths = |main: &str, other: &str| {
+        format!(
+            "ipv4 table lsp4;
+             protocol paths ldp1 {{ ipv4 {{ table {main}; }}; path 192.0.2.5/32 via 10.0.0.2 mpls 100; }}
+             protocol pipe p1 {{ table {main}; peer table {other}; import none; export all; }}
+             protocol static s1 {{ ipv4; route 172.16.0.0/16 via 10.0.1.2; route 192.0.2.5/32 via 10.0.1.2 {{ preference = 150; }}; }}
+             protocol ospf v2 o1 {{ ipv4 {{ import all; export all; }}; area 0 {{ interface \"eth0\"; }}; }}
+             protocol rip r1 {{ ipv4 {{ import all; export all; }}; interface \"eth0\"; }}
+             protocol babel b1 {{ ipv4 {{ import all; export all; }}; interface \"eth0\"; }}"
+        )
+    };
     let nets = |l: &mut Lab, command: &str| -> Vec<String> {
         let text = show(l, command);
         let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_string();
         text.lines().map(first).filter(|n| n.contains('/')).collect()
     };
-    let mut exported = |p: &str| nets(&mut l, &format!("show route export {p}"));
-    for p in ["o1", "r1", "b1"] {
-        assert_eq!(exported(p), ["172.16.0.0/16"], "{p}");
+    for (paths, other) in [("master4", "lsp4"), ("lsp4", "master4")] {
+        let mut l = lab();
+        l.configure(&table_of_paths(paths, other));
+        // The path is the best route there.
+        assert!(l.routes("master4").iter().any(|r| r.contains("mpls 100")));
+        let mut exported = |p: &str| nets(&mut l, &format!("show route export {p}"));
+        for p in ["o1", "r1", "b1"] {
+            assert_eq!(exported(p), ["172.16.0.0/16"], "{p}");
+        }
+        // Others get it.
+        assert!(exported("p1").contains(&"192.0.2.5/32".into()));
+        // They are refused before the filter.
+        let text = l.cli("show protocols all o1");
+        let updates = text.lines().find_map(|s| s.trim().strip_prefix("Export updates:")).unwrap();
+        let counts: Vec<&str> = updates.split_whitespace().skip(1).collect();
+        assert!(counts[0] != "0" && counts[1..] == ["0", "---", "1"], "{updates}");
     }
-    // Others get them.
-    assert_eq!(exported("p1").len(), 2);
-    let text = l.cli("show protocols all o1");
-    assert!(text.contains("Export updates:              2          1          0"), "{text}");
 }
 
 /// A VPN without paths would send packets to routers which do not know its labels, RFC 4364 5.
