@@ -110,11 +110,11 @@ class LdpEncoding(unittest.TestCase):
     def test_refused_values(self):
         for data, code in (
             ("02 0001 21 0a00000000", ldp.MALFORMED_VALUE),
-            ("02 0001 18 0a00", ldp.MALFORMED_VALUE),
+            ("02 0001 18 0a00", ldp.BAD_TLV_LENGTH),
             ("02 0002 81" + "00" * 17, ldp.MALFORMED_VALUE),
             ("02 0003 08 0a", ldp.UNSUPPORTED_FAMILY),
             ("01 02 0001 08 0a", ldp.MALFORMED_VALUE),
-            ("", ldp.MALFORMED_VALUE),
+            ("", ldp.BAD_TLV_LENGTH),
             ("80", ldp.UNKNOWN_FEC),
         ):
             with self.assertRaises(ldp.Refused) as e:

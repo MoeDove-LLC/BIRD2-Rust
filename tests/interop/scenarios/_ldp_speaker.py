@@ -140,22 +140,28 @@ def capability(kind, data=b"", state=True, u=True):
     return Tlv(kind, bytes([state << 7]) + data, u)
 
 
+# A TLV which is too short for its value has a wrong length, see item 11 in section 7 of RFC 5036. A
+# wrong value in the right space is malformed.
+
+
 def exactly(size, data):
     if len(data) != size:
-        raise Refused(MALFORMED_VALUE, f"{len(data)} octets instead of {size}")
+        raise Refused(BAD_TLV_LENGTH, f"{len(data)} octets instead of {size}")
     return data
 
 
 def decode_prefix(data):
     """One prefix element, and what follows it."""
     if len(data) < 4:
-        raise Refused(MALFORMED_VALUE, "short prefix")
+        raise Refused(BAD_TLV_LENGTH, "short prefix")
     _, family, length = struct.unpack_from("!BHB", data)
     if family not in (IPV4, IPV6):
         raise Refused(UNSUPPORTED_FAMILY)
     size, octets = 4 if family == IPV4 else 16, (length + 7) // 8
-    if length > size * 8 or len(data) < 4 + octets:
+    if length > size * 8:
         raise Refused(MALFORMED_VALUE, f"prefix of {length} bits")
+    if len(data) < 4 + octets:
+        raise Refused(BAD_TLV_LENGTH, "short prefix")
     address = ipaddress.ip_address(data[4 : 4 + octets].ljust(size, b"\0"))
     return str(ipaddress.ip_network((address, length), strict=False)), data[4 + octets :]
 
@@ -171,8 +177,10 @@ def decode_fec(data):
                 raise Refused(UNKNOWN_FEC)
             data = data[len(WILDCARDS[element]) :]
         elements.append(element)
-    if not elements or "*" in elements and len(elements) > 1:
-        raise Refused(MALFORMED_VALUE, "wrong number of elements")
+    if not elements:
+        raise Refused(BAD_TLV_LENGTH, "no element")
+    if "*" in elements and len(elements) > 1:
+        raise Refused(MALFORMED_VALUE, "the wildcard is not alone")
     # RFC 5918 4: others beside a typed wildcard are ignored.
     typed = [e for e in elements if e.startswith("* ")]
     return typed[:1] or elements
@@ -187,19 +195,19 @@ def decode_label(data):
 
 def decode_addresses(data):
     if len(data) < 2:
-        raise Refused(MALFORMED_VALUE, "no address family")
+        raise Refused(BAD_TLV_LENGTH, "no address family")
     family, data = struct.unpack_from("!H", data)[0], data[2:]
     if family not in (IPV4, IPV6):
         raise Refused(UNSUPPORTED_FAMILY)
     size = 4 if family == IPV4 else 16
     if len(data) % size:
-        raise Refused(MALFORMED_VALUE, "incomplete address")
+        raise Refused(BAD_TLV_LENGTH, "incomplete address")
     return [str(ipaddress.ip_address(data[i : i + size])) for i in range(0, len(data), size)]
 
 
 def decode_routers(data):
     if not data or len(data) % 4:
-        raise Refused(MALFORMED_VALUE, "incomplete path vector")
+        raise Refused(BAD_TLV_LENGTH, "incomplete path vector")
     return [socket.inet_ntoa(data[i : i + 4]) for i in range(0, len(data), 4)]
 
 
@@ -923,6 +931,11 @@ def wrong_tlv(kind, *tlvs):
     return lambda s: pdu(s.speaker.id, Message(kind, list(tlvs), 77))
 
 
+def filler(size):
+    """A message of this size with nothing but a TLV to be ignored"""
+    return Message(KEEPALIVE, [Tlv(0x0BAD, bytes(size - 12), u=True)], 77)
+
+
 def damaged(message, length, at=2):
     """A message whose length is changed, or that of its first TLV at 10."""
     data = message.encode()
@@ -934,16 +947,17 @@ MISTAKES = [
     Mistake("another label space", lambda s: pdu(s.speaker.id, keepalive(), space=1), BAD_LDP_ID, False),
     Mistake("another version", lambda s: pdu(s.speaker.id, keepalive(), version=2), BAD_VERSION, False),
     Mistake("a PDU without a message", lambda s: pdu(s.speaker.id), BAD_PDU_LENGTH, False),
-    Mistake("a PDU above the limit", lambda s: pdu(s.speaker.id, keepalive(), length=s.max_pdu + 1), BAD_PDU_LENGTH, False),
+    # With all its octets, as some wait for them before they look at the length
+    Mistake("a PDU above the limit", lambda s: pdu(s.speaker.id, filler(s.max_pdu + 1 - 6)), BAD_PDU_LENGTH, False),
     Mistake("a message beyond its PDU", damaged(keepalive(), 5), BAD_MESSAGE_LENGTH, False),
     Mistake("a message without space for its ID", damaged(keepalive(), 3), BAD_MESSAGE_LENGTH, False),
     Mistake("a TLV beyond its message", damaged(address("192.0.2.77"), 7, at=10), BAD_TLV_LENGTH, False),
-    Mistake("a short label", wrong_tlv(MAPPING, fec(NET), Tlv(LABEL, b"\0\0\1")), MALFORMED_VALUE, False),
+    Mistake("a short label", wrong_tlv(MAPPING, fec(NET), Tlv(LABEL, b"\0\0\1")), BAD_TLV_LENGTH, False),
     Mistake("a reserved label", wrong_tlv(MAPPING, fec(NET), label(5)), MALFORMED_VALUE, False),
     Mistake("a label of 21 bits", wrong_tlv(MAPPING, fec(NET), label(1 << 20)), MALFORMED_VALUE, False),
     Mistake("a prefix of 33 bits", wrong_tlv(MAPPING, fec(b"\2\0\1\x21\xc6\x33\x64\0\0"), label(77)), MALFORMED_VALUE, False),
-    Mistake("a prefix without its end", wrong_tlv(MAPPING, fec(b"\2\0\1\x18\xc6\x33"), label(77)), MALFORMED_VALUE, False),
-    Mistake("an incomplete address", wrong_tlv(ADDRESS, Tlv(ADDRESS_LIST, b"\0\1\xc0\0\2")), MALFORMED_VALUE, False),
+    Mistake("a prefix without its end", wrong_tlv(MAPPING, fec(b"\2\0\1\x18\xc6\x33"), label(77)), BAD_TLV_LENGTH, False),
+    Mistake("an incomplete address", wrong_tlv(ADDRESS, Tlv(ADDRESS_LIST, b"\0\1\xc0\0\2")), BAD_TLV_LENGTH, False),
     Mistake("Shutdown", lambda s: pdu(s.speaker.id, notification(SHUTDOWN)), SHUTDOWN, False),
     Mistake("an unknown message", lambda s: pdu(s.speaker.id, Message(0x0BAD, [], 77)), UNKNOWN_MESSAGE, True),
     Mistake("an unknown message with the U-bit", lambda s: pdu(s.speaker.id, Message(0x0BAD, [], 77, u=True)), None, True),
@@ -953,7 +967,7 @@ MISTAKES = [
     Mistake("addresses without a list", wrong_tlv(ADDRESS), MISSING_PARAMETERS, True),
     Mistake("a network of another family", wrong_tlv(MAPPING, fec(b"\2\0\x19\x08\x0a"), label(77)), UNSUPPORTED_FAMILY, True),
     Mistake("an address of another family", wrong_tlv(ADDRESS, Tlv(ADDRESS_LIST, b"\0\x19\1\2\3\4")), UNSUPPORTED_FAMILY, True),
-    Mistake("another type of FEC", wrong_tlv(MAPPING, fec(b"\x80\0\5\0"), label(77)), UNKNOWN_FEC, True),
+    Mistake("another type of FEC", wrong_tlv(MAPPING, fec(b"\x7e\0\5\0"), label(77)), UNKNOWN_FEC, True),
     Mistake("a request for an unknown network", wrong_tlv(REQUEST, fec(NET)), NO_ROUTE, True),
     Mistake("a request which came in a circle", wrong_tlv(REQUEST, fec(NET), hop_count(255)), LOOP_DETECTED, True),
     Mistake("an unknown advisory status", lambda s: pdu(s.speaker.id, notification(0x3BAD)), None, True),
