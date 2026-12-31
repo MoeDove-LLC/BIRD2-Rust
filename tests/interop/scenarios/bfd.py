@@ -451,10 +451,25 @@ def test_strict_bind(lab, a, b):
     n2.start(b, config("2.2.2.2", conf % (1, 1)))
     wait_state(lab, n1, "10.0.0.2")
     wait_state(lab, n2, "10.0.0.1")
+    originals = {n: len(n.log()) for n, impl in ((n1, a), (n2, b)) if impl == "ref"}
+    restarts = 0
     n1.ip("addr", "add", "10.0.1.1/24", "dev", "to-n2")
     n2.ip("addr", "add", "10.0.1.2/24", "dev", "to-n1")
-    wait_state(lab, n1, "10.0.1.2")
-    wait_state(lab, n2, "10.0.1.1")
+
+    def are_up():
+        # The original tries to bind just once, and the address may not be usable yet.
+        nonlocal restarts
+        for n, start in originals.items():
+            log = n.log()
+            if "bind: Cannot assign requested address" in log[start:]:
+                originals[n] = len(log)
+                restarts += 1
+                n.cli("restart bfd1")
+        return sessions(n1).get("10.0.1.2") == sessions(n2).get("10.0.1.1") == "Up"
+
+    lab.wait(are_up, 15, "BFD sessions of the new addresses")
+    if restarts:
+        return f"{restarts} restarts of the original"
 
 
 def test_vrf(lab, a, b):

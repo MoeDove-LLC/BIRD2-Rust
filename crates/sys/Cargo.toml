@@ -17,5 +17,10 @@ mimalloc = ["dep:libmimalloc-sys"]
 # Sockets may belong to a simulated network of a test.
 test-net = []
 
-[lints]
-workspace = true
+# Like the workspace, but `unsafe` is allowed.
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+undocumented_unsafe_blocks = "deny"

@@ -205,19 +205,18 @@ impl Routes {
             *link = node;
         }
     }
-    /// Load attributes of the first route and the second route to the cache of the
-    /// processor, or the third one when it is asked for something `deeper`.
+    /// Load the first routes, then all attributes of the best one.
     #[inline]
-    pub(super) fn prefetch(&self, deeper: bool) {
-        match (&self.first, &self.others) {
-            (Some(r), others) if !deeper => {
+    pub(super) fn prefetch(&self, step: u32) {
+        match (step, &self.first, self.others.as_deref()) {
+            (0, Some(r), others) => {
                 prefetch(Rc::as_ptr(&r.attrs));
-                others.iter().for_each(|n| prefetch(&**n));
+                others.into_iter().for_each(|n| prefetch(n));
             }
-            (_, Some(n)) => match &**n {
-                Node::One { next, .. } => next.iter().for_each(|n| prefetch(&**n)),
-                Node::Array(a) => prefetch(Rc::as_ptr(a)),
-            },
+            (1, _, Some(Node::One { next, .. })) => next.iter().for_each(|n| prefetch(&**n)),
+            (1, _, Some(Node::Array(a))) => prefetch(Rc::as_ptr(a)),
+            (2, Some(r), _) => r.attrs.eattrs.prefetch(),
+            (3, Some(r), _) => r.attrs.eattrs.prefetch_values(),
             _ => {}
         }
     }
