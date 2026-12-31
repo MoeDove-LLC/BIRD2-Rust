@@ -324,7 +324,7 @@ impl Core {
         let mut changes = std::mem::replace(&mut self.batch.changes, unused);
         if self.tables[t].is_watched() {
             for r in changes.list.iter().filter(|r| r.seq > 0) {
-                self.notify_watchers(t, r.about, &r.net, r.change(&changes.routes).new_best);
+                self.notify_watchers(t, r.about, &r.net, &r.change(&changes.routes));
             }
         }
         let listeners = self.rt_listeners(t);

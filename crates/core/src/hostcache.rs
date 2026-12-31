@@ -6,7 +6,8 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::IfFlags;
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, TableId, NETS_PER_RUN,
+    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
+    NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -54,7 +55,7 @@ impl HostEntry {
         let mut entry = (self.addr, self.owner, self.src.borrow().clone());
         for _ in 0..MAX_DEPTH {
             let (addr, owner, Some(way)) = entry else { return false };
-            if (addr, owner) == (host.addr, host.owner) {
+            if (addr, owner) == (host.addr, host.owner) || way.dest == Rtd::Unreachable {
                 return false;
             }
             let Some(e) = next(&way) else { return true };
@@ -179,10 +180,11 @@ impl Core {
         he
     }
 
-    /// Routes to a network have changed, the best one or others.
-    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_best: bool) {
+    /// Routes to a network have changed: the best or a recursive one, or others, which matter only when
+    /// some of them were left out.
+    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_important: bool) {
         let tab = &self.tables[t];
-        let matters = |hc: &HostCache| (is_best || hc.has_loops) && hc.trie.match_net(n);
+        let matters = |hc: &HostCache| (is_important || hc.has_loops) && hc.trie.match_net(n);
         if !tab.hcu_scheduled && tab.hostcache.as_deref().is_some_and(matters) {
             self.schedule_hostcache_update(t);
         }
@@ -208,11 +210,14 @@ impl Core {
                 is_changed = true;
             }
         }
-        // A route left out may not depend on what has changed any more.
-        let is_repeated = is_changed && hc.has_loops;
         self.tables[tab].hostcache = Some(hc);
-        if is_repeated {
-            self.schedule_hostcache_update(tab);
+        if is_changed {
+            // A route left out, here or in another table, may not depend on what has changed any more.
+            let has_loops = |t: &Table| t.hostcache.as_ref().is_some_and(|hc| hc.has_loops);
+            let concerned = self.tables.iter().filter(|(_, t)| has_loops(t)).map(|(id, _)| id);
+            for t in concerned.collect::<Vec<_>>() {
+                self.schedule_hostcache_update(t);
+            }
         }
     }
 
@@ -238,9 +243,10 @@ impl Core {
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
         let t = he.owner;
         // A copy of a route from another table is not a way when it leads to its own next hop, or
-        // when it has just lost it.
-        let is_way =
-            |r: &&Rte| r.attrs.hostentry.as_ref().is_none_or(|x| x.dep == t || x.is_reached_without(he));
+        // when it has none. The copy changes later than the entry, so both have to be reachable.
+        let is_reached =
+            |r: &Rte, x: &HostEntry| r.attrs.dest != Rtd::Unreachable && x.is_reached_without(he);
+        let is_way = |r: &&Rte| r.attrs.hostentry.as_ref().is_none_or(|x| x.dep == t || is_reached(r, x));
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
         // come and go when it leads to its own next hop: RFC 4271 9.1.2 excludes a route which
         // would be unresolvable if it was installed.
@@ -249,15 +255,14 @@ impl Core {
         // The longest match among networks whose routes were left out
         let mut looped = None;
         let found = self.tables[t].longest_match(host, |net| {
-            let Some(best) = net.best() else {
-                return net.routes.iter().find(is_waiting).map(|r| (net, r));
+            let best = if net.valid().all(|r| is_way(&r)) {
+                net.best()
+            } else {
+                looped.get_or_insert(&net.addr);
+                let better = |a, b| if rte_better(self, &net.addr, b, Some(a)) { b } else { a };
+                net.valid().filter(is_way).reduce(better)
             };
-            if net.valid().all(|r| is_way(&r)) {
-                return Some((net, best));
-            }
-            looped.get_or_insert(&net.addr);
-            let better = |a, b| if rte_better(self, &net.addr, b, Some(a)) { b } else { a };
-            Some((net, net.valid().filter(is_way).reduce(better)?))
+            Some((net, best.or_else(|| net.routes.iter().find(is_waiting))?))
         });
         let has_loop = looped.is_some();
         let unreachable = |pxlen| Resolution { pxlen, src: None, linkable: false, igp_metric: 0, has_loop };

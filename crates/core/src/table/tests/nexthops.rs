@@ -513,6 +513,119 @@ fn random_loops_through_pipe() {
     }
 }
 
+/// The same with two tables of routes and two tables for resolution, connected in several ways.
+/// Copies of routes change later than what they depend on, in any order of the tables.
+#[test]
+fn random_loops_between_tables() {
+    // Next hops changed forever in the last ones when copies which were unreachable just for a moment
+    // were taken for ways.
+    random_ways(false, (0..300).chain([6656, 11337]));
+}
+/// Recursive routes in the tables which resolve them, with and without copies from another one.
+#[test]
+fn random_loops_in_common_table() {
+    // Next hops changed forever in the last ones when a route which waits for its next hop was not in
+    // the way because of a copy which was no way.
+    random_ways(true, (0..300).chain([123, 3367, 3746, 4083]));
+}
+fn random_ways(is_common: bool, seeds: impl Iterator<Item = u64>) {
+    const PREFIXES: u32 = 6;
+    for seed in seeds {
+        let mut rnd = Random(seed);
+        let mut w = World::new();
+        w.core.traces_routes = false;
+        let t = ["t1", "t2"].map(|n| w.table(n, NetType::Ip4, |o| o.sorted = seed % 2 == 0));
+        let mut igp = ["igp1", "igp2"].map(|n| w.table(n, NetType::Ip4, |_| {}));
+        if is_common {
+            igp = [t[0], if seed % 3 == 0 { igp[1] } else { t[1] }];
+        }
+        // Tables which resolve next hops of routes in `t`, and pipes
+        type Setup = ([TableId; 2], Vec<(TableId, TableId)>);
+        let (owners, pipes): Setup = match seed / 2 % 5 {
+            0 if is_common => ([t[0]; 2], vec![]),
+            1 if is_common => ([t[0]; 2], vec![(t[1], t[0])]),
+            2 if is_common => (t, vec![(t[1], t[0])]),
+            3 if is_common => ([t[1], t[0]], vec![(t[1], t[0])]),
+            0 => (igp, vec![(t[0], igp[1]), (t[1], igp[0])]),
+            1 => ([igp[0]; 2], vec![(t[0], igp[0]), (t[1], igp[0])]),
+            2 => (igp, vec![(t[0], igp[0]), (t[0], igp[1]), (t[1], igp[0]), (t[1], igp[1])]),
+            3 => ([igp[0], t[0]], vec![(t[0], igp[0]), (t[1], igp[0])]),
+            4 if !is_common => (igp, vec![(t[0], igp[0]), (igp[0], igp[1]), (t[1], igp[0])]),
+            _ => ([t[1], t[0]], vec![]),
+        };
+        pipes.iter().for_each(|(from, to)| pipe(&mut w, *from, *to));
+        let (bgp, ospf) = (t.map(|t| w.source(t, "bgp")), igp.map(|t| w.source(t, "ospf")));
+        for ch in bgp {
+            w.core.channel_set_needs_next_hop(ch, seed % 4 > 1);
+        }
+
+        let all = [t[0], t[1], igp[0], igp[1]];
+        let run = |w: &mut World| {
+            log_capture(|| {
+                for _ in 0..500 {
+                    for t in all {
+                        if seed % 2 == 0 {
+                            w.run_table(t);
+                        } else {
+                            w.core.rt_event(t);
+                        }
+                    }
+                    w.core.run_deferred();
+                    let is_done = |t: &Table| !t.hcu_scheduled && t.nhu.is_idle();
+                    if all.iter().all(|t| is_done(&w.core.tables[*t])) {
+                        return;
+                    }
+                }
+                panic!("seed {seed}: next hops change forever");
+            });
+        };
+        let content = |w: &World| -> BTreeMap<(usize, String, u32), String> {
+            let nets = (0..).zip(all).flat_map(|(i, t)| w.core.tables[t].fib.iter().map(move |n| (i, n)));
+            let text = |r: &Rte| format!("{} {:?} {}", describe(r), r.attrs.dest, r.is_valid());
+            let key = |i: usize, n: &Net, r: &Rte| (i, n.addr.to_string(), r.src.global_id);
+            nets.flat_map(|(i, n)| n.routes.iter().map(move |r| (key(i, n, r), text(r)))).collect()
+        };
+        for _ in 0..40 {
+            for _ in 0..=rnd.below(3) {
+                let i = rnd.below(PREFIXES);
+                let n = hosts(i * 16, 24 + rnd.below(5) as u8);
+                let k = rnd.below(2) as usize;
+                match rnd.below(6) {
+                    0..=2 => {
+                        let src = w.src(bgp[k], rnd.below(2) as u64);
+                        let addr = host(rnd.below(PREFIXES) * 16 + 1);
+                        let he = w.core.rt_get_hostentry(owners[k], addr, IpAddr::NONE, t[k]);
+                        let mut a = route(0, 0);
+                        rta_apply_hostentry(&mut a, &he, &[]);
+                        w.core.rte_update(bgp[k], &n, Some(Rte::new(a, &src)), &src);
+                    }
+                    3 => w.withdraw(bgp[k], &n, rnd.below(2) as u64),
+                    4 => {
+                        let mut a = route(10, 1);
+                        (a.pref, a.nh[0].gw) = (99 + rnd.below(3) as u16, gateway(rnd.below(4)));
+                        let src = w.src(ospf[k], 0);
+                        w.core.rte_update(ospf[k], &n, Some(Rte::new(a, &src)), &src);
+                    }
+                    _ => w.withdraw(ospf[k], &n, 0),
+                }
+            }
+            run(&mut w);
+            // Nothing changes when all next hops are resolved once more.
+            let before = content(&w);
+            all.iter().for_each(|t| w.core.tables[*t].hcu_scheduled = true);
+            run(&mut w);
+            assert_eq!(content(&w), before, "seed {seed}: some change was missed");
+            // Every way ends with a route from another protocol.
+            let routes = |t: &TableId| w.core.tables[*t].fib.iter().flat_map(|n| &n.routes);
+            let ends = igp.iter().flat_map(routes).filter(|r| r.attrs.hostentry.is_none());
+            let known: Vec<IpAddr> = ends.map(|r| r.attrs.nh[0].gw).collect();
+            for r in t.iter().flat_map(routes) {
+                assert!(r.attrs.nh.iter().all(|nh| known.contains(&nh.gw)), "seed {seed}: {}", describe(r));
+            }
+        }
+    }
+}
+
 /// RFC 4271 9.1.2: a route without a resolvable next hop waits until it has one.
 #[test]
 fn unresolved_routes_are_not_used() {
@@ -625,6 +738,33 @@ fn unresolved_in_the_same_table() {
     s.w.withdraw(s.bgp, &hosts(0, 28), 0);
     s.run();
     assert_eq!(l.log(), ["10.0.1.0/24 0 m10 192.0.2.1"]);
+}
+
+/// A recursive route with the same preference could replace the best one, so nothing is resolved
+/// through its network. This ends with the route although the best one does not change.
+#[test]
+fn recursive_route_beside_the_best_one() {
+    let mut s = Setup::new(false);
+    s.igp = s.t;
+    let ospf = s.w.source(s.t, "direct");
+    s.ospf = ospf;
+    s.w.core.channel_set_needs_next_hop(s.bgp, true);
+    s.resolve(&hosts(0, 28), |_| {});
+    s.resolve(&hosts(16, 28), |a| a.igp_metric = 50);
+    s.update(&net(1), 0, HOST);
+    s.run();
+    let is_used = |s: &Setup| s.w.core.tables[s.t].fib.find(&net(1)).unwrap().best().is_some();
+    assert!(is_used(&s));
+    for _ in 0..2 {
+        log_capture(|| {
+            s.update(&hosts(0, 28), 1, 17);
+            s.run();
+        });
+        assert!(!is_used(&s));
+        s.w.withdraw(s.bgp, &hosts(0, 28), 1);
+        s.run();
+        assert!(is_used(&s));
+    }
 }
 
 /// Tables are examined after changes of interfaces only when they have routes which depend on them.

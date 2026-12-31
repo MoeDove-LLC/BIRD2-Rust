@@ -179,7 +179,7 @@ impl Core {
         let tab = &mut self.tables[t];
         let seq = tab.next_seq();
         if tab.is_watched() {
-            self.notify_watchers(t, about, n, c.new_best);
+            self.notify_watchers(t, about, n, &c);
         }
         if listeners.items.is_empty() {
             return;
@@ -345,12 +345,13 @@ impl Core {
     }
     /// Other users of the table than channels.
     #[cold]
-    pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
+    pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, c: &Change<'_>) {
         if about.best {
-            self.trace_best(t, n, best);
+            self.trace_best(t, n, c.new_best);
             self.rt_flowspec_notify(t, n);
         }
-        self.rt_notify_hostcache(t, n, about.best);
+        let is_recursive = |r: Option<&Rte>| r.is_some_and(|r| r.attrs.own_hostentry(t).is_some());
+        self.rt_notify_hostcache(t, n, about.best || is_recursive(c.new) || is_recursive(c.old));
         self.rt_schedule_notify(t);
     }
     #[cold]
