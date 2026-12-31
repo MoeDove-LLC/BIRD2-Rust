@@ -73,7 +73,7 @@ fn run(sorted: bool, mode: RaMode) {
     println!("\nsorted: {sorted}, mode {mode:?}");
     let mut w = World::new();
     let igp = w.table("igp", NetType::Ip4, |_| {});
-    let t = w.table("master4", NetType::Ip4, |o| (o.sorted, o.trie_used) = (sorted, true));
+    let t = w.table("master4", NetType::Ip4, |o| (o.sorted, o.trie) = (sorted, Some(true)));
     let ospf = w.source(igp, "ospf");
     let sources: Vec<ChannelId> = (0..SOURCES).map(|i| w.source(t, &format!("bgp{i}"))).collect();
     let mut b = Bench { w, t, changes: Default::default() };

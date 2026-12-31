@@ -68,7 +68,8 @@ pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
     while *p.peek() != Tok::End {
         p.statement()?;
     }
-    p.tables_postconfig();
+    p.check_table_orders()?;
+    p.tables_postconfig()?;
     if p.cf.protos.is_empty() {
         // The original reports the position before the first token.
         p.last = super::lexer::Pos { line: 1, ..Default::default() };
@@ -358,7 +359,7 @@ impl Parser<'_> {
                 debug: self.cf.table_default_debug,
                 sorted: false,
                 internal: false,
-                trie_used: false,
+                trie: None,
                 trie_needed: false,
                 min_settle_time: Btime::secs(1),
                 max_settle_time: Btime::secs(20),
@@ -384,7 +385,7 @@ impl Parser<'_> {
             if !ty.is_in(TRIE_TYPES) {
                 return self.err(format!("Trie option not supported for {} table", ty.label()));
             }
-            o.trie_used = on;
+            o.trie = Some(on);
         } else if self.eat_kws(&["min", "settle", "time"])? {
             o.min_settle_time = self.expr_us()?;
         } else if self.eat_kws(&["max", "settle", "time"])? {
@@ -401,16 +402,20 @@ impl Parser<'_> {
         }
         Ok(())
     }
-    /// Set default garbage collection period by the number of tables
-    /// (`rt_postconfig`).
-    fn tables_postconfig(&mut self) {
+    /// Check the final table options after all protocol declarations and
+    /// possible redeclarations of master tables (`rt_postconfig`).
+    fn tables_postconfig(&mut self) -> CfResult {
         let period = Btime(400 * MS.0 * self.cf.tables.len() as i64).clamp(Btime::secs(10), Btime::secs(600));
         for t in &self.cf.tables {
             let mut o = t.opts.borrow_mut();
+            if o.trie_needed && o.trie == Some(false) {
+                return self.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
+            }
             if o.gc_period == GC_PERIOD_UNSET {
                 o.gc_period = period;
             }
         }
+        Ok(())
     }
 
     // MPLS domains
@@ -594,9 +599,15 @@ impl Parser<'_> {
         }
         Ok(sym)
     }
+    /// Retain a declaration for `from` before postconfig fills defaults that
+    /// depend on the instance. Only the resolved copy outlives the parser.
+    pub fn preserve_declaration(&mut self, cf: &ProtoConfig) {
+        self.declarations.insert(cf.name.clone(), Rc::new(cf.duplicate(&cf.name)));
+    }
     fn proto_source(&self, s: &SymRef) -> CfResult<Rc<ProtoConfig>> {
         match &*s.class.borrow() {
-            SymClass::Proto(Some(c)) | SymClass::Template(Some(c)) => Ok(c.clone()),
+            SymClass::Proto(Some(c)) => Ok(self.declarations.get(&c.name).unwrap_or(c).clone()),
+            SymClass::Template(Some(c)) => Ok(c.clone()),
             _ => self.err("Template or protocol name expected"),
         }
     }

@@ -424,6 +424,33 @@ fn reflection() {
     assert!(reach.windows(4).any(|x| x == hex("0a000009")), "another next hop: {reach:02x?}");
 }
 
+/// A change of AS may cross the boundary of the AIGP and SR domains.
+#[test]
+fn inherited_attribute_policy() {
+    let (af, nets, table) = LABELLED;
+    let extra = format!("{} 801a0b 01000b 0000000000000005", attr(INDEX_20));
+    for (parent, child, channel, allow) in [
+        (65001, 65002, "", false),
+        (65001, 65002, "prefix sid; aigp;", true),
+        (65002, 65001, "", true),
+        (65002, 65001, "prefix sid off; aigp off;", false),
+    ] {
+        let cfg = session(2, parent, "disabled;", &format!("{channel} next hop keep;"))
+            + &format!("protocol bgp child from b2 {{ disabled off; neighbor as {child}; }}");
+        let mut w = wire(&cfg);
+        w.receive("child", &message(af, nets, child == 65001, &extra)).unwrap();
+        assert_eq!(w.lab.routes(table).len(), 1);
+        assert_eq!(!shown(&mut w, table).is_empty(), allow);
+        assert_eq!(w.show("table l4 all").join("\n").contains("BGP.aigp: 5"), allow);
+
+        let mut w = wire(&(session(3, 65001, "rr client;", "") + &cfg));
+        w.receive("b3", &message(af, nets, true, &extra)).unwrap();
+        let [sent] = &w.sent("child")[..] else { panic!("{cfg}") };
+        assert_eq!(find_attr(sent, BA_PREFIX_SID).is_some(), allow);
+        assert_eq!(find_attr(sent, BA_AIGP).is_some(), allow);
+    }
+}
+
 /// Exterior neighbors do not belong to our domain unless they are allowed, RFC 8669 4, 5.1 and 8.
 #[test]
 fn kinds_of_neighbors() {

@@ -561,6 +561,55 @@ fn flowspec_mixed_table() {
     assert!(w.show("table f4 primary").is_empty());
 }
 
+/// A concrete parent must not pin its default base table to a child which
+/// imports the matching unicast family into another table.
+#[test]
+fn flowspec_base_table() {
+    for (parent, options, selected) in [
+        ("protocol", "", true),
+        ("protocol", "base table red;", false),
+        ("template", "", true),
+        ("template", "base table red;", false),
+    ] {
+        let config = format!(
+            "ipv4 table red; ipv4 table blue; flow4 table f4;
+             {parent} bgp prev {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               flow4 {{ import all; export none; {options} }};
+               ipv4 {{ table red; import all; export none; }}; }}
+             protocol bgp child from prev {{ disabled no; ipv4 {{ table blue; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        w.receive("child", &flow4("0a0102", "40020602010000fdea")).unwrap();
+        assert!(w.show("table f4 primary").is_empty());
+        w.receive("child", &update("", BASE, "100a01")).unwrap();
+        assert_eq!(!w.show("table f4 primary").is_empty(), selected, "{parent} {options}");
+    }
+}
+
+#[test]
+fn flowspec_trie_defaults() {
+    let config = |options: &str| {
+        format!("flow4 table f4;
+            protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+              flow4 {{ import all; export none; base table master4; {options} }};
+              ipv4 {{ import all; export none; }}; }}")
+    };
+    let off = "ipv4 table master4 { trie off; };";
+    let on = "ipv4 table master4 { trie; };";
+    let mut w = Wire::new(&[], &format!("{off} {}", config("validate off;")));
+    for options in ["", "validate;"] {
+        let cf = config(options);
+        for bad in [format!("{off} {cf}"), format!("{on} {cf} {off}")] {
+            let err = w.lab.config_error(&bad);
+            assert!(err.contains("master4") && err.contains("trie"), "{err}");
+        }
+        let mut w = Wire::new(&[], &format!("{off} {cf} {on}"));
+        w.receive("b1", &update("", BASE, "100a01")).unwrap();
+        w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+        assert!(!w.show("table f4 primary").is_empty());
+    }
+}
+
 /// An invalid rule cannot displace a valid one, even with higher preference.
 /// Check the selected route at an independent receiver after each transition.
 #[test]

@@ -208,11 +208,18 @@ pub struct TableOpts {
     pub debug: u32,
     pub sorted: bool,
     pub internal: bool,
-    pub trie_used: bool,
+    /// Only an explicit choice overrides the needs of protocols.
+    pub trie: Option<bool>,
     /// Some protocol needs a trie, although the user has not asked for it.
     pub trie_needed: bool,
     pub min_settle_time: Btime,
     pub max_settle_time: Btime,
+}
+
+impl TableOpts {
+    fn needs_trie(&self) -> bool {
+        self.trie.unwrap_or(self.trie_needed)
+    }
 }
 
 /// Mode of route announcements to a channel.
@@ -640,7 +647,7 @@ impl Core {
             addr_type: cf.addr_type,
             config: cf.clone(),
             fib: Fib::default(),
-            trie: (opts.trie_used || opts.trie_needed).then(Trie::new),
+            trie: opts.needs_trie().then(Trie::new),
             trie_refs: HashMap::new(),
             lengths: LengthIndex::default(),
             channels: vec![],
@@ -769,11 +776,12 @@ impl Core {
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
         let opts = new.opts.borrow();
-        let is_same_trie = tab.config.opts.borrow().trie_used == opts.trie_used;
+        let is_same_trie = tab.config.opts.borrow().trie.unwrap_or(false) == opts.trie.unwrap_or(false);
         if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || !is_same_trie {
             return false;
         }
-        tab.use_trie(opts.trie_used || opts.trie_needed);
+        // Old channels may still validate rules while they are retiring.
+        tab.use_trie(opts.needs_trie() || !tab.flowspec_links.is_empty());
         new.table.set(t);
         tab.name = new.name.clone();
         tab.debug = opts.debug;

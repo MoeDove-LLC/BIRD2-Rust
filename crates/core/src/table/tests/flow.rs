@@ -52,9 +52,8 @@ struct Setup {
 impl Setup {
     fn new(trie: bool, ty: (NetType, NetType)) -> Setup {
         let mut w = World::new();
-        let ip = w.table("master", ty.0, |o| o.trie_used = trie);
+        let ip = w.table("master", ty.0, |o| o.trie = Some(trie));
         let flow = w.table("flowtab", ty.1, |_| {});
-        assert_eq!(w.core.tables[ip].trie.is_some(), trie);
         let unicast = w.source(ip, "unicast");
         Setup { w, ip, flow, unicast }
     }

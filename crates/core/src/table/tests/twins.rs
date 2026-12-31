@@ -91,7 +91,7 @@ fn build(seed: u64, together: bool) -> Twin {
     let sorted = seed % 2 == 1;
     let has_derived = rnd.below(3) == 0;
     let tables: Vec<TableId> = (0..3)
-        .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie_used) = (sorted, i == 1)))
+        .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie) = (sorted, Some(i == 1))))
         .collect();
     let mut twin = Twin { core: w.core, tables, sources: vec![], others: vec![], heard: Default::default() };
     let modes = [RaMode::Optimal, RaMode::Any, RaMode::Merged, RaMode::Accepted];

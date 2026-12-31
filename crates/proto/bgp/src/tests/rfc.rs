@@ -7,6 +7,26 @@ use crate::proto::LabelStacks;
 use bird_core::prelude::*;
 use bird_proto_static::STATIC;
 
+/// RFC 8212. Policies must be configured for the actual neighbor, on every family.
+#[test]
+fn inherited_ebgp_policy() {
+    let config = |policy| {
+        format!(
+            "protocol bgp b0 {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+                ipv4 {{ {policy} }}; ipv6 {{ import none; export all; }}; }}
+             template bgp t from b0 {{ }}
+             protocol bgp b1 from t {{ disabled off; neighbor as 65002; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config("import all; export none;"));
+    for (policy, missing) in [("export none;", "import"), ("import all;", "export")] {
+        let e = w.lab.config_error(&config(policy));
+        assert_eq!(e, format!("EBGP requires explicit {missing} policy"));
+    }
+    w.receive("b1", &update("", "40010100 40020602010000fdea 4003040a000002", "180a0102")).unwrap();
+    assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]"]);
+}
+
 /// Lines of `show route all` about attributes of BGP, without the prefix `BGP.`.
 fn attrs(w: &mut Wire, args: &str) -> Vec<String> {
     let text = w.show(&format!("{args} all"));
@@ -384,9 +404,7 @@ fn flowspec_is_validated() {
         format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004; {} }}", flow4(""));
     let mut w = run(&alone, "", "b3");
     shown(&w, [false, false]);
-    assert!(
-        w.lab.log()[0].contains("b3.flow4: Flow specifications are valid only for networks of the neighbor")
-    );
+    assert!(w.lab.log().iter().any(|line| line.contains("b3.flow4: No matching unicast channel")));
 
     // The first channel comes to a running daemon, whose routes stay.
     w = run("", "", "b1");

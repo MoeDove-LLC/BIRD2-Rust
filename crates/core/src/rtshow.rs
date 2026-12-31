@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn table_changes_during_listing() {
         for sorted in [false, true] {
-            let mut w = World::new(|o| o.trie_used = sorted);
+            let mut w = World::new(|o| o.trie = Some(sorted));
             (0..1200).filter(|i| i % 3 != 2).for_each(|i| w.update(i, true));
             let cli = w.show(|d| {
                 if sorted {

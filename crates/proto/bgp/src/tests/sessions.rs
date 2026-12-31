@@ -449,7 +449,11 @@ fn disabled_after_cease() {
 fn route_limit_with_a_restart() {
     let limit = "receive limit 1 action restart;";
     let two = update("", ATTRS, &format!("{NET} 10 0a03"));
-    let mut net = Net::passive("", limit);
+    // The parent's option changes how it handles the limit, not the
+    // configured action inherited by the child.
+    let parent = passive("disabled; disable after error;", limit).replace("bgp b1", "bgp b0");
+    let mut net =
+        Net::new(&format!("{parent} protocol bgp b1 from b0 {{ disabled off; disable after error off; }}"));
     let mut p = net.establish(&standard_open());
     p.expect(&mut net.lab, UPDATE);
     p.send(UPDATE, &two);
@@ -1195,7 +1199,7 @@ fn flowspec_validation() {
         let flow4 = format!("flow4 {{ table f4; import all; export none; validate; {import_table} }};");
         // There is no way to the next hop of unicast routes.
         let ipv4 = format!("{flow4} ipv4 {{ allow unresolved next hop; import all");
-        let config = passive("", "").replace("ipv4 { import all", &ipv4);
+        let config = passive("graceful restart off;", "").replace("ipv4 { import all", &ipv4);
         let mut net = Net::new(&format!("ipv4 table master4 {{ trie; }}; flow4 table f4; {config}"));
         let flows = |net: &mut Net| -> Vec<bool> {
             let mut rules: Vec<_> = net.lab.table("f4").fib.iter().collect();
@@ -1218,7 +1222,19 @@ fn flowspec_validation() {
         p.send(UPDATE, &update("", ATTRS, "10 0a03"));
         p.send(UPDATE, &update(NET, "", ""));
         wait(&mut net, &[false, true]);
-        net.lab.command("reload in b1.flow4");
+        assert!(net.lab.command("reload in b1").contains("reloading"));
+        // The unicast channel always asks its neighbor. The FlowSpec
+        // channel can replay locally only when it retained the input.
+        let mut refresh = vec![p.expect(&mut net.lab, ROUTE_REFRESH)];
+        if import_table.is_empty() {
+            refresh.push(p.expect(&mut net.lab, ROUTE_REFRESH));
+            refresh.sort();
+            assert_eq!(refresh, [[0, 1, 0, 1], [0, 1, 0, 133]]);
+            p.send(UPDATE, &flow("0a0201"));
+            p.send(UPDATE, &flow("0a0301"));
+        } else {
+            assert_eq!(refresh, [[0, 1, 0, 1]]);
+        }
         net.lab.settle();
         assert_eq!(flows(&mut net), [false, true]);
     }

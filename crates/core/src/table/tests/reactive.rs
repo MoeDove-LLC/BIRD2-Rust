@@ -301,7 +301,7 @@ impl Stage {
         PIPES.take();
         let mut w = World::new();
         let tables = (0..3)
-            .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie_used) = (sorted, i == 0)))
+            .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie) = (sorted, Some(i == 0))))
             .collect();
         let igp = w.table("igp", NetType::Ip4, |_| {});
         let igp_source = w.source(igp, "igp");

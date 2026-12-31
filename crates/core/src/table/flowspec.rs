@@ -140,6 +140,9 @@ impl Core {
         links[i].1 -= 1;
         if links[i].1 == 0 {
             links.remove(i);
+            if links.is_empty() && !self.tables[src].config.opts.borrow().needs_trie() {
+                self.tables[src].use_trie(false);
+            }
             self.rt_unlock_table(src);
             self.rt_unlock_table(dst);
         }

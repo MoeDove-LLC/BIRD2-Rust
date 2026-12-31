@@ -105,7 +105,7 @@ fn global_options() {
     assert_eq!((p.debug, p.mrtdump, &*p.name), (D_STATES | D_EVENTS, !0, "dummy1"));
     assert_eq!(cf.tables.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["master4", "master6", "t4"]);
     let o = cf.tables[2].opts.borrow();
-    assert_eq!((o.trie_used, o.gc_threshold, o.gc_period), (true, 5, Btime::secs(7)));
+    assert_eq!((o.trie, o.gc_threshold, o.gc_period), (Some(true), 5, Btime::secs(7)));
     // The period depends on the number of tables, but it is at least 10 s.
     assert_eq!(cf.tables[0].opts.borrow().gc_period, Btime::secs(10));
 }

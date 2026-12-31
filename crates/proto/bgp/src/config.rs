@@ -707,18 +707,14 @@ pub struct BgpChannelConfig {
     given: Given,
 }
 
-/// Options whose default depends on the others, as far as they are known. After
-/// [`postconfig`] they all are, so a protocol which is used as a template passes
-/// its values on.
+/// Explicit settings for options whose defaults depend on the session.
 #[derive(Clone, Debug, Default)]
 struct Given {
     next_hop_keep: Option<NhMode>,
     next_hop_prefer: Option<NhPrefer>,
     gw_mode: Option<GwMode>,
     gr_able: Option<bool>,
-    llgr_able: Option<bool>,
-    /// The long-lived restart is wanted by the channel itself.
-    llgr_aware: bool,
+    llgr_mode: Option<GrMode>,
     llgr_time: Option<u32>,
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
@@ -790,7 +786,10 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if cf.is_template {
         return Ok(());
     }
-    let has_llgr = bgp_channels(cf).any(|(_, c)| c.given.llgr_aware);
+    // Resolve each concrete instance from the declaration, including the
+    // original filters, limit actions and damping settings of its channels.
+    p.preserve_declaration(cf);
+    let has_llgr = bgp_channels(cf).any(|(_, c)| c.given.llgr_mode.is_some_and(GrMode::is_on));
     let c = Rc::make_mut(cf.spec_mut::<Rc<BgpConfig>>());
     c.set_defaults(has_llgr);
     c.check(p)?;
@@ -825,14 +824,14 @@ impl BgpConfig {
             self.remote_as = self.local_as;
         }
         // EBGP is direct by default, IBGP is not.
-        if !std::mem::replace(&mut self.multihop_is_set, true) {
+        if !self.multihop_is_set {
             self.multihop = self.is_internal().then_some(DEFAULT_MULTIHOP);
         }
         // It must not be enabled by default, RFC 9494 5.
         if !self.llgr_mode_is_set {
             self.llgr_mode = if has_llgr && self.gr_mode.is_on() { GrMode::Aware } else { GrMode::Off };
         }
-        if !std::mem::replace(&mut self.check_link_is_set, true) {
+        if !self.check_link_is_set {
             self.check_link = self.multihop.is_none();
         }
         self.ipv4 = if self.remote_ip.is_zero() {
@@ -1008,7 +1007,7 @@ fn check_llgr_range(p: &Parser<'_>, min: u32, max: u32) -> CfResult {
 }
 
 /// Defaults and checks of the channel at the given position.
-fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: usize) -> CfResult {
+fn finish_channel(p: &mut Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: usize) -> CfResult {
     let mut ch = (*cf.channels[index]).clone();
     let mut cc = (**ch.spec::<Rc<BgpChannelConfig>>()).clone();
     let interior = c.is_interior();
@@ -1077,28 +1076,30 @@ impl BgpChannelConfig {
         self.igp_tables.vias(self.gw_mode == GwMode::Indirect)
     }
     fn set_defaults(&mut self, c: &BgpConfig) {
-        let g = &mut self.given;
+        let g = &self.given;
         self.next_hop_keep = g.next_hop_keep.unwrap_or(match (c.rr_client, c.rs_client) {
             (true, _) => NhMode::Ibgp,
             (_, true) => NhMode::RsClient,
             _ => NhMode::No,
         });
         let by_distance = if c.multihop.is_some() { GwMode::Recursive } else { GwMode::Direct };
-        self.gw_mode = *g.gw_mode.get_or_insert(by_distance);
-        self.next_hop_prefer = *g.next_hop_prefer.get_or_insert(match self.gw_mode {
+        self.gw_mode = g.gw_mode.unwrap_or(by_distance);
+        self.next_hop_prefer = g.next_hop_prefer.unwrap_or(match self.gw_mode {
             GwMode::Direct => NhPrefer::Global,
             GwMode::Recursive | GwMode::Indirect => NhPrefer::Local,
         });
-        self.gr_able = *g.gr_able.get_or_insert(c.gr_mode == GrMode::Able);
-        self.llgr_able = *g.llgr_able.get_or_insert(c.llgr_mode == GrMode::Able);
-        self.llgr_aware = c.llgr_mode.is_on() && (c.llgr_mode_is_set || g.llgr_aware);
-        self.llgr_time = *g.llgr_time.get_or_insert(c.llgr_time);
-        self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
-        self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);
-        self.aigp = *g.aigp.get_or_insert(c.is_interior());
+        self.gr_able = g.gr_able.unwrap_or(c.gr_mode == GrMode::Able);
+        // An implicit session capability is for requesting channels only.
+        let llgr = g.llgr_mode.unwrap_or(if c.llgr_mode_is_set { c.llgr_mode } else { GrMode::Off });
+        self.llgr_aware = c.llgr_mode.is_on() && llgr.is_on();
+        self.llgr_able = self.llgr_aware && llgr == GrMode::Able;
+        self.llgr_time = g.llgr_time.unwrap_or(c.llgr_time);
+        self.min_llgr_time = g.min_llgr_time.unwrap_or(c.min_llgr_time);
+        self.max_llgr_time = g.max_llgr_time.unwrap_or(c.max_llgr_time);
+        self.aigp = g.aigp.unwrap_or(c.is_interior());
         // RFC 8669 4, 5.1 and 8. A confederation is one AS with one administration.
-        self.prefix_sid = *g.prefix_sid.get_or_insert(c.is_interior());
-        // RFC 8955 6. It is not a part of the given ones, see `set_tables`.
+        self.prefix_sid = g.prefix_sid.unwrap_or(c.is_interior());
+        // RFC 8955 6.
         self.validate = self.afi.is_flow() && g.validate.unwrap_or(!c.is_interior());
     }
 
@@ -1119,28 +1120,25 @@ impl BgpChannelConfig {
                 return p.err("Mismatched IGP table type");
             }
         }
-        if self.validate {
-            if self.base_table.is_none() {
-                self.base_table = Some(self.default_base_table(p, cf)?);
-            }
-            if self.given.validate.is_none() {
-                self.validate_by_default(p, cf, ch);
-            }
+        if !self.validate {
+            self.base_table = None;
+            return Ok(());
         }
-        Ok(())
-    }
-    /// The user may not know about the validation, so the base table gets what is needed.
-    fn validate_by_default(&self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) {
-        let Some(t) = &self.base_table else { return };
+        let t = match self.base_table.take() {
+            Some(t) => t,
+            None => self.default_base_table(p, cf)?,
+        };
         t.opts.borrow_mut().trie_needed = true;
         let unicast = if self.afi == Afi::FLOW4 { Afi::IPV4 } else { Afi::IPV6 };
         let is_receiving = !matches!(ch.in_filter, FilterRef::Reject);
         if is_receiving && !bgp_channels(cf).any(|c| c.1.afi == unicast) {
             p.warn(format!(
-                "{}.{}: Flow specifications are valid only for networks of the neighbor in table {}, see option validate",
+                "{}.{}: No matching unicast channel, validating flow specifications against table {}",
                 cf.name, ch.name, t.name
             ));
         }
+        self.base_table = Some(t);
+        Ok(())
     }
     fn default_igp_tables(
         &self,
@@ -1180,14 +1178,9 @@ impl BgpChannelConfig {
         }
     }
 
-    fn check(&self, p: &Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
+    fn check(&self, p: &mut Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
         if self.ignore_otc && self.afi.is_role_applicable() && c.local_role.is_some() {
             return p.err("Cannot ignore OTC on a unicast channel with a BGP role");
-        }
-        let is_sorted = ch.table.as_ref().is_some_and(|t| t.opts.borrow().sorted);
-        let has_trie = |t: &TableConfig| t.opts.borrow().trie_used || t.opts.borrow().trie_needed;
-        if let Some(t) = self.base_table.as_ref().filter(|t| !has_trie(t)) {
-            return p.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
         }
         if c.multihop.is_some() && self.gw_mode == GwMode::Direct {
             return p.err("Multihop BGP cannot use direct gateway mode");
@@ -1195,14 +1188,16 @@ impl BgpChannelConfig {
         if self.gw_mode == GwMode::Indirect && (self.desc.no_igp || self.afi == Afi::EVPN) {
             return p.err("Indirect gateway mode limited to IP, VPN and labelled channels");
         }
-        if self.gw_mode.is_recursive() && is_sorted {
-            return p.err("BGP in recursive mode prohibits sorted table");
-        }
-        if c.deterministic_med && c.deterministic_med_is_set && is_sorted {
-            return p.err("BGP with deterministic MED prohibits sorted table");
-        }
-        if self.secondary && !is_sorted {
-            return p.err("BGP with secondary option requires sorted table");
+        if let Some(t) = &ch.table {
+            if self.gw_mode.is_recursive() {
+                p.require_table_order(t, false, "BGP in recursive mode prohibits sorted table");
+            }
+            if c.deterministic_med && c.deterministic_med_is_set {
+                p.require_table_order(t, false, "BGP with deterministic MED prohibits sorted table");
+            }
+            if self.secondary {
+                p.require_table_order(t, true, "BGP with secondary option requires sorted table");
+            }
         }
         if self.require_ext_next_hop && !self.ext_next_hop {
             p.warn("Extended next hop required but not enabled");

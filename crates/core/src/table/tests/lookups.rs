@@ -21,7 +21,7 @@ fn addr6(text: &str) -> Ip6 {
 fn both(ty: NetType, f: impl Fn(&mut World, TableId, ChannelId)) {
     for trie_used in [false, true] {
         let mut w = World::new();
-        let t = w.table("t", ty, |o| o.trie_used = trie_used);
+        let t = w.table("t", ty, |o| o.trie = Some(trie_used));
         let ch = w.source(t, "source");
         f(&mut w, t, ch);
     }
@@ -106,7 +106,7 @@ fn longest_match_vpn_and_sadr() {
 #[test]
 fn trie_with_shared_prefixes() {
     let mut w = World::new();
-    let t = w.table("roa", NetType::Roa4, |o| o.trie_used = true);
+    let t = w.table("roa", NetType::Roa4, |o| o.trie = Some(true));
     let ch = w.source(t, "source");
     let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 8, asn };
     add(&mut w, ch, &roa(1), Rtd::None);
@@ -422,8 +422,8 @@ fn trie_needed_later() {
             Some(std::iter::from_fn(|| trie.walk_next(&mut walk)).map(|n| n.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(walk(&w), None);
-        let with = |used, needed| table_config("t", ty, |o| (o.trie_used, o.trie_needed) = (used, needed));
-        assert!(w.core.rt_reconfigure(t, &with(false, true)));
+        let with = |trie, needed| table_config("t", ty, |o| (o.trie, o.trie_needed) = (trie, needed));
+        assert!(w.core.rt_reconfigure(t, &with(None, true)));
         assert_eq!(walk(&w).unwrap(), nets[..2]);
         // It is kept up to date.
         for rd in [1, 2] {
@@ -431,9 +431,27 @@ fn trie_needed_later() {
             w.core.run_deferred();
         }
         assert_eq!(walk(&w).unwrap(), nets[..1]);
-        assert!(w.core.rt_reconfigure(t, &with(false, false)));
+        // A reconfiguration can drop a requirement before old validating
+        // channels have left. Keep the index until the last user retires.
+        if ty == NetType::Ip4 {
+            let flow = w.table("flows", NetType::Flow4, |_| {});
+            w.core.rt_flowspec_link(t, flow);
+            w.core.rt_flowspec_link(t, flow);
+            assert!(w.core.rt_reconfigure(t, &with(None, false)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w).unwrap(), nets[..1]);
+            // Rollback restores the requirement while the old user is leaving.
+            assert!(w.core.rt_reconfigure(t, &with(None, true)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w).unwrap(), nets[..1]);
+            w.core.rt_flowspec_link(t, flow);
+            assert!(w.core.rt_reconfigure(t, &with(None, false)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w), None);
+        }
+        assert!(w.core.rt_reconfigure(t, &with(None, false)));
         assert_eq!(walk(&w), None);
         // As in the original, the table is created again when the user changes his mind.
-        assert!(!w.core.rt_reconfigure(t, &with(true, false)));
+        assert!(!w.core.rt_reconfigure(t, &with(Some(true), false)));
     }
 }

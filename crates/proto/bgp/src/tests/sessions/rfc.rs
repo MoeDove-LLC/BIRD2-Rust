@@ -252,21 +252,22 @@ fn long_lived_restart_is_configured() {
 #[test]
 fn long_lived_restart_of_one_family() {
     let aware = "long lived graceful restart aware;";
-    let two = passive("disabled;", aware)
-        .replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {")
-        .replace("b1", "b0")
-        .replace("PORT", "1");
-    // A copy of a protocol gets nothing more than the original has.
-    let mut net = Net::new(&format!("{two} protocol bgp b1 from b0 {{ disabled off; local port PORT; }}"));
+    let off = "long lived graceful restart off;";
     let caps = "0104 0002 0001 400a 0001 0001 01 80 0002 01 80 470e 0001 01 80 000100 0002 01 80 000100";
-    let p = net.establish(&open_with(caps));
-    drop(p);
-    net.wait_state("start");
-    Lab::skip_time(Btime::secs(2));
-    net.wait_log("Neighbor graceful restart timeout");
-    let s = net.show();
-    let channels: Vec<_> = s.lines().filter(|l| l.contains("Neighbor GR:")).map(str::trim).collect();
-    assert_eq!(channels, ["Neighbor GR:    None", "Neighbor GR:    Long-lived"], "{s}");
+    for (session, ipv6) in [("", ""), (aware, off)] {
+        let two = passive("disabled;", aware)
+            .replace("ipv4 {", &format!("ipv6 {{ import all; export none; {ipv6} }}; ipv4 {{"))
+            .replace("b1", "b0");
+        let mut net = Net::new(&format!("{two} protocol bgp b1 from b0 {{ disabled off; {session} }}"));
+        let p = net.establish(&open_with(caps));
+        drop(p);
+        net.wait_state("start");
+        Lab::skip_time(Btime::secs(2));
+        net.wait_log("Neighbor graceful restart timeout");
+        let s = net.show();
+        let channels: Vec<_> = s.lines().filter(|l| l.contains("Neighbor GR:")).map(str::trim).collect();
+        assert_eq!(channels, ["Neighbor GR:    None", "Neighbor GR:    Long-lived"], "{s}");
+    }
 }
 
 fn wait_stale(net: &mut Net, expected: bool) {
@@ -290,6 +291,8 @@ fn changes_of_long_lived_restart() {
         (("", ""), ("", off), false),
         (("", aware), (aware, aware), false),
         ((aware, ""), (aware, aware), false),
+        ((aware, ""), (aware, off), true),
+        ((aware, off), (aware, ""), true),
         ((on, ""), (on, on), false),
         ((on, ""), (on, off), true),
     ] {

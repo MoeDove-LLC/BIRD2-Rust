@@ -1041,7 +1041,7 @@ fn garbage_collection_timer() {
 #[test]
 fn deserted_table() {
     let mut w = World::new();
-    let t = w.table("t", NetType::Ip4, |o| (o.gc_period, o.trie_used) = (Btime::secs(100), true));
+    let t = w.table("t", NetType::Ip4, |o| (o.gc_period, o.trie) = (Btime::secs(100), Some(true)));
     let a = w.source(t, "a");
     let update = |w: &mut World, range: std::ops::Range<u32>| range.for_each(|i| w.update(a, &net(i), 0, 1));
     let memory = |w: &World| {

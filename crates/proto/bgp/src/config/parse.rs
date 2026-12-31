@@ -611,8 +611,7 @@ fn restart_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResul
     if p.eat_kws(&["graceful", "restart"])? {
         g.gr_able = Some(p.bool()?);
     } else if p.eat_kws(&["long", "lived", "graceful", "restart"])? {
-        let mode = restart_mode(p)?;
-        (g.llgr_able, g.llgr_aware) = (Some(mode == GrMode::Able), mode.is_on());
+        g.llgr_mode = Some(restart_mode(p)?);
     } else if p.eat_kws(&["long", "lived", "stale", "time"])? {
         g.llgr_time = Some(p.expr_range(0, LLGR_TIME_MAX, "Long-lived stale time must be less than 2^24")?);
     } else if p.eat_kws(&["min", "long", "lived", "stale", "time"])? {

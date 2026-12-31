@@ -21,7 +21,7 @@
 use super::keywords::{meaning, AttrNames, Word};
 use super::lexer::{is_same, Lexer, Pos, Tok};
 use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
-use super::{CfError, CfResult, Config};
+use super::{CfError, CfResult, Config, ProtoConfig};
 use crate::filter::block::Block;
 use crate::filter::{AttrDef, Line, Ty, Val};
 use crate::iface::Iface;
@@ -42,6 +42,8 @@ pub struct Parser<'a> {
     /// Options made by `parse_start` for the current protocol, when they were
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
+    pub(super) declarations: HashMap<Rc<str>, Rc<ProtoConfig>>,
+    table_orders: Vec<TableOrder>,
     pub(super) labelled: Vec<super::igp::Labelled>,
     pub(super) vpn_imports: Vec<(Rc<str>, Rc<TableConfig>)>,
     pub(super) earlier_mrtdumps: Vec<String>,
@@ -67,6 +69,14 @@ pub struct Parser<'a> {
 
 type EndCheck = Box<dyn FnOnce(&mut Parser<'_>) -> CfResult>;
 
+/// A requirement on the final table options, with the protocol's source position.
+struct TableOrder {
+    table: Rc<TableConfig>,
+    sorted: bool,
+    error: &'static str,
+    pos: Pos,
+}
+
 /// The longest incomplete match of a sequence of keywords.
 struct Partial {
     /// Number of matching words.
@@ -86,6 +96,8 @@ impl<'a> Parser<'a> {
             cf,
             scope,
             replaced_spec: None,
+            declarations: HashMap::new(),
+            table_orders: vec![],
             labelled: vec![],
             vpn_imports: vec![],
             earlier_mrtdumps: vec![],
@@ -677,6 +689,18 @@ impl<'a> Parser<'a> {
             Some(t) => Ok(t),
             None => self.err("Table name required"),
         }
+    }
+    /// The master table may be declared or changed after the protocol.
+    pub fn require_table_order(&mut self, table: &Rc<TableConfig>, sorted: bool, error: &'static str) {
+        self.table_orders.push(TableOrder { table: table.clone(), sorted, error, pos: self.last });
+    }
+    pub(super) fn check_table_orders(&self) -> CfResult {
+        for r in &self.table_orders {
+            if r.table.opts.borrow().sorted != r.sorted {
+                return Err(self.error_at(r.pos, r.error.into()));
+            }
+        }
+        Ok(())
     }
     /// Commands of the filter language in braces, such as those setting attributes
     /// of a static route.

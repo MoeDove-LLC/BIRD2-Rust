@@ -529,7 +529,7 @@ impl Core {
                 debug: 0,
                 sorted: false,
                 internal: true,
-                trie_used: false,
+                trie: None,
                 trie_needed: false,
                 min_settle_time: Btime::ZERO,
                 max_settle_time: Btime::ZERO,

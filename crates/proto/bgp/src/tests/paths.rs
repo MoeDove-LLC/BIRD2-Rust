@@ -11,6 +11,42 @@ const TABLES: &str =
     "ipv4 table lsp4; ipv4 table igp4; ipv4 table t1; ipv4 table t2; vpn4 table v4; ipv6 table lsp6;
     mpls domain md; mpls table mt;";
 
+#[test]
+fn final_table_order() {
+    let sorted = "ipv4 table master4 sorted;";
+    let plain = "ipv4 table master4 { sorted off; };";
+    for (session, channel, needs_sorted) in
+        [("", "secondary;", true), ("deterministic med;", "", false), ("", "gateway recursive;", false)]
+    {
+        let bgp = format!(
+            "protocol bgp b1 {{ disabled; local as 1; neighbor 10.0.0.2 as 2; {session}
+                ipv4 {{ import all; export none; {channel} }}; }}"
+        );
+        let (ok, bad) = if needs_sorted { (sorted, plain) } else { (plain, sorted) };
+        let mut w = Wire::new(&[], &format!("{bad} {bgp} {ok}"));
+        let e = w.lab.config_error(&format!("{ok} {bgp} {bad}"));
+        assert!(e.contains("sorted table"), "{e}");
+    }
+}
+
+#[test]
+fn inherited_igp_tables() {
+    let body = update("", "40010100 40020602010000fdea 4003040a090002", "180a0102");
+    for (igp, hop) in [("", 12), ("igp table red, blue;", 11), ("igp table blue, red;", 12)] {
+        let config = format!(
+            "ipv4 table red; ipv4 table blue;
+            protocol static r1 {{ ipv4 {{ table red; }}; route 10.9.0.2/32 via 10.0.0.11; }}
+            protocol static r2 {{ ipv4 {{ table blue; }}; route 10.9.0.2/32 via 10.0.0.12; }}
+            protocol bgp b0 {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+                ipv4 {{ table red; import all; export none; gateway recursive; {igp} }}; }}
+            protocol bgp b1 from b0 {{ disabled off; ipv4 {{ table blue; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC], &config);
+        w.receive("b1", &body).unwrap();
+        assert!(w.lab.routes("blue").contains(&format!("10.1.2.0/24 unicast 10.0.0.{hop}%eth0 [b1]")));
+    }
+}
+
 /// Plain routes go to the next hop with labels, or without them when there is no path. Those of a
 /// VPN need a path.
 #[test]
