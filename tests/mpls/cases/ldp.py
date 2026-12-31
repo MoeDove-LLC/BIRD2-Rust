@@ -97,13 +97,13 @@ class Network:
         want = {f"{LOOPBACK.format(i)}/32" for i in self.routers}
         return all(want - {f"{LOOPBACK.format(i)}/32"} <= set(n.routes("table lsp4")) for i, n in self.routers.items())
 
-    def stop(self, restarted=()):
-        """End all daemons. Nothing is left of them, but those which were started with `-R` do not know the old settings."""
+    def stop(self, others=()):
+        """End all daemons. Nothing is left of them, but `others` have not made their settings, or do not know that."""
         for n in self.routers.values():
             before = accepting(n)
             n.stop()
             check(label_routes(n) == {}, f"{n.name} left {label_routes(n)}")
-            check(accepting(n) == (before if n in restarted else (0, set())), f"{n.name} left the settings {accepting(n)}")
+            check(accepting(n) == (before if n in others else (0, set())), f"{n.name} left the settings {accepting(n)}")
             check(not refused(n), f"{n.name}: {refused(n)}")
 
 
@@ -159,6 +159,14 @@ def test_vpn(lab):
             expected[f"r{b}", net.names[k, b], stack] = COUNT
     found = counts.read()
     check(found == expected, f"packets on links are {found} instead of {expected}")
+
+    # Protocol kernel alone starts again, with all routes and settings. LDP goes on.
+    r3 = net.routers[3]
+    r3.cli("restart klabels")
+    lab.wait(lambda: exchange(5, 0.3) == [5, 5], 10, "packets after a restart of protocol kernel")
+    net.wait_for_settings({"lo"})
+    log = r3.log()
+    check("klabels: sysctl -w net.mpls.platform_labels=0" in log and "is down" not in log and "l: Kernel" not in log and "l: Packets" not in log, log)
 
     # A router in the middle starts again: its neighbors take the path back, and nothing goes to a wrong place.
     net.routers[2].stop()
@@ -343,6 +351,29 @@ def test_late_module(lab):
     return f"a path {after:.1f} s after the module"
 
 
+def test_read_only_settings(lab):
+    """With `mpls setup`, it turns out with the first label that the daemon may not change settings, as in a container. The
+    labels are withdrawn, and the commands in the log are enough."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    net.start({i: config(i, table="master4") for i in (1, 3)})
+    fake(lab, r2, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    net.start({2: config(2, table="master4")})
+    lab.wait(lambda: "Kernel does not accept labels any more" in r2.log(), 30, "the first label")
+    # Some scans
+    time.sleep(3)
+    want = {f"sysctl -w net.mpls.conf.{x}.input=1" for x in net.links_of(2) | {"lo"}} | {"sysctl -w net.mpls.platform_labels=10000"}
+    check(sorted(commands(r2)) == sorted(want), f"commands are {commands(r2)}")
+    check(status(r2)[-1] == "Kernel has no MPLS" and "encap" not in r1.kernel_routes(), f"{status(r2)} {r1.kernel_routes()}")
+    for c in commands(r2):
+        enter(r2, c)
+    lab.wait(lambda: "encap mpls" in r1.ip("route", "show", LOOPBACK.format(3)), 15, "a path")
+    time.sleep(3)
+    check(len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)) == COUNT, "packets were lost")
+    check(r2.log().count("does not accept labels any more") == 1, r2.log())
+    net.stop(others=(r2,))
+
+
 def test_foreign_labels(lab):
     """Labels are accepted from links of LDP only. A customer who knows a label does not get anywhere with it."""
     net = Network(lab, 3, [(1, 2), (2, 3)])
@@ -436,7 +467,7 @@ def test_restart(lab):
     check(min(kept) > 60, f"old labels were there for {kept} s")
     pause = lambda first, last: max(sum(first - 1 <= i < last for i in x) for x in lost) * duration / sent
     texts = [f"{pause(first, last):.1f} s while {n.name} restarts" for n, *_, first, last in done]
-    net.stop(restarted=(r2, r3))
+    net.stop(others=(r2, r3))
     return f"no paths for {' and '.join(texts)}, old labels gone after {min(kept):.0f} s"
 
 
