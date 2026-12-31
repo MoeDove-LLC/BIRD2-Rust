@@ -160,10 +160,13 @@ impl BgpProto {
             }
             b => b,
         };
-        // The session ends with its interface, but nobody would tell us about another one.
+        // Only the peer itself is watched by the session. A third party
+        // can lose its subnet even on the same interface.
         let session_iface = self.neigh.as_ref().and_then(|n| n.iface());
-        let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
-        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
+        let needs_watch = |nh: &Nexthop| {
+            nh.gw != self.remote_ip || !same_iface(nh.iface.as_ref(), session_iface.as_ref())
+        };
+        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(needs_watch));
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;

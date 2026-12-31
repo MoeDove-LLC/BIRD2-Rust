@@ -282,23 +282,25 @@ impl Static {
         let Some(ch) = core.protos[self.id].main_channel else { return };
         let attrs = self.shared_attributes(core, i, r);
         let state = &mut self.routes[i].state;
-        let new = match attrs {
+        let (new, missing) = match attrs {
             Some(a) => {
                 *state = State::Clean;
-                run_commands(core, r, Rte::new(a, &src))
+                core.track_policy(|| run_commands(core, r, Rte::new(a, &src)))
             }
             None if *state == State::Down => return,
             None => {
                 *state = State::Down;
-                None
+                (None, None)
             }
         };
+        core.policy_wait(ch, &r.net, &src, missing);
         core.rte_update_later(ch, r.net.clone(), new, src);
     }
     /// `static_remove_rte`
     fn withdraw(&self, core: &mut Core, r: &StaticRoute) {
         let ch = core.protos[self.id].main_channel;
         if let (Some(ch), Some(src)) = (ch, self.source(core, r)) {
+            core.policy_wait(ch, &r.net, &src, None);
             core.rte_update_later(ch, r.net.clone(), None, src);
         }
     }
@@ -650,6 +652,14 @@ impl Proto for Static {
             self.update_bfd(core, place);
             if self.decide(core, place) {
                 self.mark(core, place.0 as usize);
+            }
+        }
+    }
+    fn retry_routes(&mut self, core: &mut Core, paths: &dyn Fn(&NetAddr, u64) -> bool) {
+        let cf = self.cf.clone();
+        for (i, r) in cf.spec::<StaticConfig>().routes.iter().enumerate() {
+            if self.routes[i].state == State::Clean && paths(&r.net, r.index.into()) {
+                self.mark(core, i);
             }
         }
     }

@@ -19,6 +19,125 @@ fn configure(l: &mut Lab, text: &str) {
 }
 
 #[test]
+fn policy_recovery_uses_the_opposite_input_in_each_direction() {
+    let mut l = lab(r#"protocol pipe p {
+        table t1; peer table t2;
+        import filter { ifname = "exit0"; accept; };
+        export filter { gw = 192.0.2.2; accept; };
+    }"#);
+    let a = "10.1.0.0/16 blackhole [s1]";
+    let b = "10.2.0.0/16 unreachable [s1]";
+    let c = "10.3.0.0/16 blackhole [s2]";
+    assert_eq!(l.routes("t1"), [a, b]);
+    assert_eq!(l.routes("t2"), [c]);
+    for index in [1, 2] {
+        l.iface("exit0", index, &["192.0.2.1/24"]);
+        assert_eq!(l.routes("t1"), [a, b, "10.3.0.0/16 unicast %exit0 [s2]"]);
+        assert_eq!(
+            l.routes("t2"),
+            ["10.1.0.0/16 unicast 192.0.2.2%exit0 [s1]", "10.2.0.0/16 unicast 192.0.2.2%exit0 [s1]", c,]
+        );
+        l.iface_delete("exit0");
+        // Re-evaluation now fails although these routes were previously exported.
+        l.command("reload out p");
+        assert_eq!(l.routes("t1"), [a, b]);
+        assert_eq!(l.routes("t2"), [c]);
+    }
+}
+
+#[test]
+fn policy_recovery_runs_the_current_filter_only_for_waiting_paths() {
+    use bird_core::conf::Reconfig;
+
+    let config = |extra, gw, other| {
+        format!(
+            "ipv4 table t;
+        protocol static s {{ ipv4; route 192.0.2.0/24 blackhole; route 10.1.0.0/16 blackhole; {extra} }}
+        protocol pipe p {{ table master4; peer table t; import none;
+            export filter {{ if net.len = 16 then {{ gw = {gw}; accept; }} {other}; }};
+        }}"
+        )
+    };
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    let control = "192.0.2.0/24 blackhole [s]";
+    l.configure(&config("route 10.2.0.0/16 blackhole;", "192.0.2.2", "accept"));
+    assert_eq!(l.routes("t"), [control]);
+    l.configure(&config("", "192.0.2.2", "accept"));
+    // A broad refeed would also rewrite the control route. Inspecting it
+    // while its new gateway is missing must not subscribe it to recovery.
+    l.commit(&config("", "192.0.2.3", "gw = 192.0.2.4; accept"), Reconfig::Soft);
+    l.settle();
+    let shown = l.cli("show route table master4 noexport p");
+    assert!(shown.contains("192.0.2.0/24"), "{shown}");
+    l.iface("exit0", 1, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("t"), ["10.1.0.0/16 unicast 192.0.2.3%exit0 [s]", control]);
+    l.command("reload out p");
+    assert_eq!(
+        l.routes("t"),
+        ["10.1.0.0/16 unicast 192.0.2.3%exit0 [s]", "192.0.2.0/24 unicast 192.0.2.4%exit0 [s]",]
+    );
+}
+
+#[test]
+fn policy_recovery_of_a_backup_keeps_the_existing_quota_occupant() {
+    let expected = ["10.1.0.0/16 unreachable [s2]", "10.1.0.0/16 unicast 192.0.2.2%exit0 [s1]"];
+    for limit in [1, 2] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.configure(&format!(
+            "ipv4 table t;
+            protocol static s1 {{ ipv4 {{ preference 150; }}; route 10.1.0.0/16 blackhole; }}
+            protocol static s2 {{ ipv4 {{ preference 200; }}; route 10.1.0.0/16 unreachable; }}
+            protocol pipe p {{ table master4; peer table t; import none;
+                export limit {limit} action block;
+                export filter {{ if preference = 150 then gw = 192.0.2.2; accept; }};
+            }}"
+        ));
+        assert_eq!(l.routes("t"), expected[..1]);
+        l.iface("exit0", 1, &["192.0.2.1/24"]);
+        assert_eq!(l.routes("t"), expected[..limit]);
+    }
+}
+
+#[test]
+fn policy_recovery_rechecks_the_new_egress_before_forwarding() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("exit0", 1, &["192.0.2.1/24"]);
+    l.configure(
+        r#"ipv4 table t;
+        protocol static s { ipv4; route 10.1.0.0/16 blackhole; }
+        protocol pipe p { table master4; peer table t; import none;
+            export filter { gw = 192.0.2.2; if ifname = "exit0" then accept; reject; };
+        }"#,
+    );
+    assert_eq!(l.routes("t"), ["10.1.0.0/16 unicast 192.0.2.2%exit0 [s]"]);
+    l.iface_delete("exit0");
+    l.iface("exit1", 2, &["192.0.2.1/24"]);
+    assert!(l.routes("t").is_empty(), "{:?}", l.routes("t"));
+}
+
+#[test]
+fn inherited_next_hop_changes_only_with_the_source() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("good", 4, &["192.0.2.1/24"]);
+    let config = r#"ipv4 table a; ipv4 table b; ipv4 table c;
+        protocol static s { ipv4 { table a; import filter {
+            gw = 192.0.2.9;
+            if ifname = "bad" then reject;
+            accept;
+        }; }; route 10.1.0.0/16 blackhole; }
+        protocol pipe copy1 { table a; peer table b; import none; export all; }
+        protocol pipe probe { table b; peer table c; import none; export where ifname = "bad"; }"#;
+    l.configure(config);
+    assert_eq!(l.routes("b"), ["10.1.0.0/16 unicast 192.0.2.9%good [s]"]);
+    l.iface("bad", 5, &["192.0.2.2/28"]);
+    assert!(l.routes("b").is_empty());
+    // A transient export followed by immediate withdrawal is a leak too.
+    assert_eq!(l.channel("probe").stats.exp_updates_accepted, 0);
+    l.configure(&config.replace("then reject", "then accept"));
+    assert_eq!(l.routes("c"), ["10.1.0.0/16 unicast 192.0.2.9%bad [s]"]);
+}
+
+#[test]
 fn both_directions() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; import all; export all; }");
     assert_eq!(l.state("p"), "up");
@@ -367,6 +486,15 @@ fn next_hops_of_filters() {
         assert_eq!(used(l, "t3"), if is_lost { &all[..0] } else { &all[2..3] });
     };
     check(&mut l, false);
+    // A more specific prefix wins while the first one is still present.
+    // The pipe's filter uses the original protocol's lookup context.
+    l.iface("eth2", 3, &["192.168.1.5/28"]);
+    assert!(l.routes("t1")[0].contains("192.168.1.2%eth2"));
+    assert!(l.routes("t2")[0].contains("192.168.1.2%eth2"));
+    assert!(l.routes("t3")[0].contains("192.168.1.3%eth2"));
+    assert!(l.routes("t1")[1].contains("%eth1"));
+    l.iface_delete("eth2");
+    assert!(l.routes("t3")[0].contains("192.168.1.3%eth1"));
     // The interface disappears, fails, loses its link or its address.
     l.iface_delete("eth1");
     check(&mut l, true);

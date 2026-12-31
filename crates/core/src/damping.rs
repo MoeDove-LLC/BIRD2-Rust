@@ -694,19 +694,24 @@ impl Core {
         Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs) })
     }
     /// Account an announcement of a route by the protocol and mark the route
-    /// when it is to be suppressed. Repeated import of the same route, as during
-    /// a reload, has no effect on the history. Routes rejected by the filter are
-    /// accounted too, as the neighbor announces them, but never marked.
-    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, event: FlapEvent) {
+    /// when it is to be suppressed. A local replay has no event and must
+    /// not restore an announcement cleared on restart or refresh.
+    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, event: Option<FlapEvent>) {
         let now = self.now();
         let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
         // `damping = false` in the import filter.
         if r.attrs.eattrs.get_int(EA_DAMPING, 1) == 0 {
             d.exempt(n, &r.src);
         } else {
-            // An unreachable route has to be used if the lost one was.
-            let may_suppress = event != FlapEvent::Withdraw || d.is_suppressed(n, &r.src);
-            if d.update(now, n, &r.src, event) && may_suppress && !r.is_filtered() {
+            let suppressed = match event {
+                Some(event) => {
+                    // An unreachable route has to be used if the lost one was.
+                    let may_suppress = event != FlapEvent::Withdraw || d.is_suppressed(n, &r.src);
+                    d.update(now, n, &r.src, event) && may_suppress
+                }
+                None => d.is_suppressed(n, &r.src),
+            };
+            if suppressed && !r.is_filtered() {
                 r.flags |= RteFlags::DAMPED;
             }
         }

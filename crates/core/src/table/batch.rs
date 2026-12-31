@@ -468,6 +468,7 @@ impl Core {
             let (new, old) = if mode == RaMode::Any { (r.new, r.old) } else { (r.new_best, r.old_best) };
             let (new, old) = (routes.get(new as usize), routes.get(old as usize));
             if !is_late && new.is_none() && self.channels[l.ch].is_unknown_removal(None, old) {
+                self.forget_pipe_input(l.ch, &r.net, old);
                 continue;
             }
             match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {

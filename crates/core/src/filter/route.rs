@@ -5,7 +5,7 @@ use super::{DynAttr, Ty, Val};
 use crate::attrs::{Adata, EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
 use crate::neighbor::NeighFlags;
 use crate::sets;
-use crate::table::{Rte, RteFlags};
+use crate::table::{MissingHop, Rte, RteFlags};
 use crate::Core;
 use bird_lib::ip::MPLS_NULL;
 use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
@@ -148,7 +148,12 @@ impl StaticAttr {
                 let flags = if onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
                 let iface = match core.neigh_lookup(proto, gw, iface.as_ref(), flags) {
                     Some((scope, iface)) if scope != Scope::Host => iface,
-                    _ => return Err("Invalid gw address".into()),
+                    _ => {
+                        if Core::valid_neighbor(gw, iface.as_ref(), flags) {
+                            core.missing_hop(MissingHop::Gateway(gw, iface, flags));
+                        }
+                        return Err("Invalid gw address".into());
+                    }
                 };
                 let keep = old.map_or((0, 0), |n| (n.weight, n.labels_orig));
                 a.nh = [Nexthop {
@@ -177,7 +182,10 @@ impl StaticAttr {
                 r.flags -= RteFlags::WATCHED;
             }
             (StaticAttr::Ifname, Val::String(name)) => {
-                let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
+                let Some(iface) = core.if_find_by_name(&name) else {
+                    core.missing_hop(MissingHop::Interface(name));
+                    return Err("Invalid iface name".into());
+                };
                 let keep = a.nh.first().map_or((false, 0, 0), |n| (n.onlink, n.weight, n.labels_orig));
                 a.nh = [Nexthop {
                     gw: IpAddr::NONE,

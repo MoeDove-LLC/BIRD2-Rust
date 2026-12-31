@@ -1,12 +1,12 @@
 //! Next hops which no protocol watches: those chosen by filters (`gw`, `ifname`), and those of
-//! BGP which are not on the link of the session. RFC 1812 5.3.12.3 wants routes through an
+//! BGP other than the session peer. RFC 1812 5.3.12.3 wants routes through an
 //! interface which has failed to be removed, so the table watches these interfaces. The routes
 //! are marked, and after a change they are examined by the walk which updates recursive next
 //! hops. A route which cannot be used waits for the interface as other unresolved ones.
 
 use super::{Rte, TableId};
 use crate::attrs::{nexthop_sort, Nexthop, Rta};
-use crate::iface::Iface;
+use crate::iface::{Ifa, Iface};
 use crate::neighbor::NeighFlags;
 use crate::proto::ProtoId;
 use crate::Core;
@@ -19,13 +19,14 @@ use std::rc::Rc;
 pub(crate) struct WatchedHops {
     /// Interfaces by the address of the object. Routes hold them.
     ifaces: HashSet<*const Iface>,
+    /// Interfaces selected by an unbound gateway, which can move to
+    /// a better matching network on another interface.
+    unbound: HashSet<*const Iface>,
     /// Some of the routes are not used now. Any interface may help them.
     has_lost: bool,
 }
-impl WatchedHops {
-    fn concerns(&self, i: &Rc<Iface>) -> bool {
-        self.has_lost || self.ifaces.contains(&Rc::as_ptr(i))
-    }
+fn is_unbound(nh: &Nexthop) -> bool {
+    !nh.gw.is_zero() && !nh.onlink && !nh.gw.is_link_local()
 }
 
 impl Core {
@@ -40,8 +41,25 @@ impl Core {
         }
     }
     /// An interface, its link or its addresses have changed.
-    pub(crate) fn rt_iface_changed(&mut self, i: &Rc<Iface>) {
-        let concerned = self.tables.iter().filter(|(_, t)| t.watched.concerns(i));
+    pub(crate) fn rt_iface_changed(&mut self, i: &Rc<Iface>, added: &[Rc<Ifa>]) {
+        self.policy_changed();
+        // A more specific match can only displace a covering one. Use
+        // the connected networks index once for all tables instead of
+        // keeping a second index of every gateway received from peers.
+        let mut covering = None;
+        let concerned = self.tables.iter().filter(|(_, t)| {
+            let w = &t.watched;
+            if w.has_lost || w.ifaces.contains(&Rc::as_ptr(i)) {
+                return true;
+            }
+            if added.is_empty() || w.unbound.is_empty() {
+                return false;
+            }
+            let overlaps = covering.get_or_insert_with(|| {
+                added.iter().flat_map(|a| self.ifaces.covering(a)).map(Rc::as_ptr).collect()
+            });
+            !w.unbound.is_disjoint(overlaps)
+        });
         for t in concerned.map(|(id, _)| id).collect::<Vec<_>>() {
             self.rt_schedule_nhu(t);
         }
@@ -50,6 +68,21 @@ impl Core {
     /// whether it can be used, and gives new attributes when the gateway is connected to another
     /// interface now. One from an import table may have been received long ago.
     pub(crate) fn watch_next_hops(&mut self, t: TableId, r: &Rte) -> (Option<Rc<Rta>>, bool) {
+        let (attrs, is_ok) = self.resolve_watched(r);
+        let watched = &mut self.tables[t].watched;
+        for nh in attrs.as_ref().unwrap_or(&r.attrs).nh.iter() {
+            let Some(i) = nh.iface.as_ref().map(Rc::as_ptr) else { continue };
+            watched.ifaces.insert(i);
+            if is_unbound(nh) {
+                watched.unbound.insert(i);
+            }
+        }
+        watched.has_lost |= !is_ok;
+        (attrs, is_ok)
+    }
+    /// Refresh the raw input before running policy without subscribing
+    /// to a next hop which the policy may replace.
+    pub(super) fn resolve_watched(&mut self, r: &Rte) -> (Option<Rc<Rta>>, bool) {
         // A copy made by a pipe may stay for a while longer than the protocol.
         let has_proto = self.protos.contains(r.src.proto);
         let mut moved = None;
@@ -67,10 +100,6 @@ impl Core {
             nexthop_sort(&mut a.nh);
             self.rta_lookup(Rc::new(a))
         });
-        let watched = &mut self.tables[t].watched;
-        let ifaces = attrs.as_ref().unwrap_or(&r.attrs).nh.iter().filter_map(|nh| nh.iface.as_ref());
-        watched.ifaces.extend(ifaces.map(Rc::as_ptr));
-        watched.has_lost |= !is_ok;
         (attrs, is_ok)
     }
     /// Interface which leads to a next hop, as when a filter sets it.
@@ -80,7 +109,7 @@ impl Core {
             known.filter(|i| i.is_up()).cloned()
         } else {
             let flags = if nh.onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
-            let on = known.filter(|_| nh.onlink || nh.gw.is_link_local());
+            let on = known.filter(|_| !is_unbound(nh));
             self.neigh_lookup(r.src.proto, nh.gw, on, flags).filter(|(s, _)| *s != Scope::Host)?.1
         };
         found.filter(|i| self.if_has_link(i) || !self.protos[r.src.proto].checks_link)

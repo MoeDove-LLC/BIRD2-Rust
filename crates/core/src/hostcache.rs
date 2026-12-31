@@ -613,6 +613,7 @@ impl Core {
                     D_EVENTS,
                     format_args!("Next hops updated, {} routes changed", tab.nhu.changed),
                 );
+                self.policy_recheck_done();
                 return;
             };
             let count = self.rt_next_hop_update_net(t, slot);
@@ -650,6 +651,12 @@ impl Core {
         for (i, old) in before.iter().enumerate() {
             let (attrs, is_lacking) = if old.flags.contains(RteFlags::WATCHED) {
                 let (attrs, is_usable) = self.watch_next_hops(t, old);
+                // A lost route stays unresolved for diagnostics and limits.
+                // Its previous policy decision cannot authorize a new exit.
+                let changed = attrs.is_some() || old.flags.contains(RteFlags::UNRESOLVED);
+                if is_usable && changed && self.policy_recheck(t, &n, old) {
+                    continue;
+                }
                 (attrs, !is_usable)
             } else {
                 let attrs = self.rte_updated_attrs(t, old);

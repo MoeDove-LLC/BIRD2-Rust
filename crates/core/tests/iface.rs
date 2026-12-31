@@ -90,6 +90,86 @@ fn changes_of_addresses() {
 }
 
 #[test]
+fn neighbor_loses_its_longest_prefix() {
+    let mut l = lab("protocol fake f { ipv4; vrf default; }");
+    let pid = l.proto("f").id;
+    let eth0 = l.iface("eth0", 1, &["10.0.0.1/28", "10.0.0.129/24"]);
+    l.iface("eth1", 2, &["10.0.0.33/26"]);
+    l.iface_flags("red", 10, UP | IfFlags::VRF, &["10.0.0.6/29"]);
+    let gateway = IpAddr::parse("10.0.0.2").unwrap();
+    let sticky = l.core.neigh_find(pid, gateway, None, NeighFlags::STICKY).unwrap();
+    let pinned = l.core.neigh_find(pid, gateway, Some(&eth0), NeighFlags::STICKY).unwrap();
+    let transient = |l: &mut Lab| {
+        l.core.neigh_find(pid, IpAddr::parse("10.0.0.3").unwrap(), None, NeighFlags::empty()).unwrap()
+    };
+    let old = transient(&mut l);
+    assert_eq!(sticky.iface().unwrap().name, "eth0");
+    assert_eq!(old.iface().unwrap().name, "eth0");
+
+    // The gateway is still on eth0, but eth1 now has a better match.
+    l.iface("eth0", 1, &["10.0.0.129/24"]);
+    assert_eq!(sticky.iface().unwrap().name, "eth1");
+    assert_eq!(pinned.iface().unwrap().name, "eth0");
+    assert!(!old.is_reachable());
+    assert_eq!(transient(&mut l).iface().unwrap().name, "eth1");
+
+    // Our own address takes precedence even on the shorter prefix.
+    l.iface("eth0", 1, &["10.0.0.129/24", "10.0.0.2/24"]);
+    assert_eq!(sticky.scope.get(), Some(Scope::Host));
+    l.iface("eth0", 1, &["10.0.0.129/24"]);
+    assert_eq!(sticky.iface().unwrap().name, "eth1");
+    device(&mut l, "eth1", 2, UP, 10);
+    assert_eq!(sticky.iface().unwrap().name, "eth0");
+}
+
+#[test]
+fn neighbors_on_overlapping_subnets() {
+    let subnet = "10.0.3.2/24";
+    // Only the second endpoint is reserved by the /24 broadcast route.
+    let endpoints = [("10.0.3.0", "10.0.3.1/31", true), ("10.0.3.255", "10.0.3.254/31", false)];
+    for (host, link, reachable) in endpoints {
+        for addrs in [[subnet, link], [link, subnet]] {
+            let mut l = lab("protocol fake f { ipv4; }");
+            let pid = l.proto("f").id;
+            l.iface("eth0", 1, &addrs);
+            let addr = IpAddr::parse(host).unwrap();
+            let n = l.core.neigh_find(pid, addr, None, NeighFlags::STICKY).unwrap();
+            assert_eq!(n.is_reachable(), reachable, "{host} on {addrs:?}");
+            l.iface("eth0", 1, &[link]);
+            assert!(n.is_reachable());
+            l.iface("eth0", 1, &[link, subnet]);
+            assert_eq!(n.is_reachable(), reachable);
+            l.iface("eth0", 1, &[subnet, "10.0.3.3/24", "10.0.2.1/16"]);
+            assert!(!n.is_reachable());
+            l.iface("eth0", 1, &["10.0.3.3/24", "10.0.2.1/16"]);
+            assert!(!n.is_reachable());
+            l.iface("eth0", 1, &["10.0.2.1/16"]);
+            assert!(n.is_reachable());
+        }
+    }
+}
+
+#[test]
+fn own_address_follows_vrf_while_down() {
+    let mut l = lab("protocol fake f { ipv4; vrf default; }");
+    let pid = l.proto("f").id;
+    let gateway = IpAddr::parse("10.0.0.2").unwrap();
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.iface_flags("eth1", 2, IfFlags::empty(), &["10.0.0.2/32"]);
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    let sticky = l.core.neigh_find(pid, gateway, None, NeighFlags::STICKY).unwrap();
+    assert_eq!(sticky.scope.get(), Some(Scope::Host));
+    device(&mut l, "eth1", 2, IfFlags::empty(), 10);
+    assert_eq!(sticky.iface().unwrap().name, "eth0");
+    device(&mut l, "eth1", 2, IfFlags::empty(), 0);
+    assert_eq!(sticky.scope.get(), Some(Scope::Host));
+    l.iface_flags("eth1", 2, IfFlags::empty(), &[]);
+    assert_eq!(sticky.iface().unwrap().name, "eth0");
+    l.iface_flags("eth1", 2, IfFlags::empty(), &["10.0.0.2/32"]);
+    assert_eq!(sticky.scope.get(), Some(Scope::Host));
+}
+
+#[test]
 fn neighbors_of_a_starting_protocol() {
     let mut l = Lab::new(&[&FAKE]);
     l.iface("eth0", 1, &["10.0.0.1/24", "fe80::1/64"]);

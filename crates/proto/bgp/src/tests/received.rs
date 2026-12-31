@@ -835,6 +835,16 @@ fn next_hop_elsewhere(option: &str) {
     reload(&mut w);
     assert_eq!(used(&mut w), 2);
     assert!(w.lab.routes("master4")[0].contains("10.0.1.5%eth2"), "{:?}", w.lab.routes("master4"));
+
+    // The third party can also use the session interface. Losing just
+    // its subnet must leave the session and the route via the peer up.
+    w.lab.iface("eth0", 1, &["10.0.0.1/24", "10.0.2.1/24"]);
+    w.receive("b1", &update("", &BASE.replace("0a000002", "0a000205"), "180a0102")).unwrap();
+    assert_eq!(used(&mut w), 2);
+    w.lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    assert_eq!(used(&mut w), 1);
+    w.lab.iface("eth0", 1, &["10.0.0.1/24", "10.0.2.1/24"]);
+    assert_eq!(used(&mut w), 2);
 }
 
 /// The option `check link` concerns the link of any next hop. It is not for sessions with `multihop`.

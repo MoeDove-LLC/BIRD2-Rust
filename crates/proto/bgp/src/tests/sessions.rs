@@ -1061,6 +1061,82 @@ fn refresh_before_end_of_rib() {
     net.wait_log("BEGIN-OF-RR received before END-OF-RIB, ignoring");
 }
 
+/// A local replay must not count as the first announcement of a new
+/// session, otherwise the real one can be mistaken for an attribute flap.
+#[test]
+fn restart_replay_preserves_damping_history() {
+    let damping = "import table; import damping { suppress 1500; change penalty 1800; };";
+    let mut net = Net::passive("", damping);
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    assert!(net.lab.command("reload in b1").contains("reloading"));
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", &format!("{ATTRS} 80040400000004"), NET));
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    let routes = net.lab.routes("master4");
+    assert_eq!(routes.len(), 1);
+    assert!(!routes[0].contains("damped"), "{routes:?}");
+    // A subsequent genuine change still has its configured penalty.
+    p.announce();
+    net.lab.run_until("attribute flap", |core| {
+        core.tables.iter().any(|(_, t)| {
+            t.name == "master4" && t.fib.iter().any(|n| n.routes.iter().any(|r| r.is_damped()))
+        })
+    });
+}
+
+/// An initially unreachable policy gateway becomes available during a
+/// restart. Replaying the filter must neither confirm nor resurrect a path.
+#[test]
+fn retained_import_retries_policy_gateway() {
+    for mode in ["import table;", ""] {
+        let policy = "import filter {
+            if roa_check(r, net, 65002) = ROA_INVALID then reject;
+            gw = 192.0.2.9; accept;
+        };";
+        let bgp = passive("", mode).replace("import all;", policy);
+        let mut net = Net::new(&format!("roa4 table r; {bgp}"));
+        let mut p = net.establish(&open_with(GR));
+        let t = net.lab.channel("b1").in_table.unwrap();
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03 10 0a04")));
+        p.end_of_rib();
+        net.lab.run_until("retained inputs", |core| core.tables[t].rt_count == 3);
+        assert_eq!(net.lab.table("master4").rt_count, 0);
+        drop(p);
+        net.wait_state("start");
+
+        net.lab.iface("exit0", 1, &["192.0.2.1/24"]);
+        let routes = net.lab.routes("master4");
+        assert_eq!(routes.len(), 3, "{routes:?}");
+        assert!(routes.iter().all(|line| line.contains("192.0.2.9%exit0")), "{routes:?}");
+        net.lab.iface_delete("exit0");
+        assert!(net.lab.table("master4").fib.iter().all(|n| n.best().is_none()));
+
+        let mut p = net.establish(&open_with(GR));
+        p.expect(&mut net.lab, UPDATE);
+        p.announce();
+        p.send(UPDATE, &update("10 0a03", "", ""));
+        net.lab.run_until("one withdrawn", |core| core.tables[t].rt_count == 2);
+        net.lab.iface("exit0", 2, &["192.0.2.1/24"]);
+        assert_eq!(net.lab.table("master4").rt_count, 2);
+        net.lab.iface_delete("exit0");
+        p.end_of_rib();
+        net.lab.run_until("one confirmed", |core| core.tables[t].rt_count == 1);
+        net.lab.iface("exit0", 3, &["192.0.2.1/24"]);
+        let routes = net.lab.routes("master4");
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert!(routes[0].contains("10.2.0.0/16") && routes[0].contains("192.0.2.9%exit0"));
+        net.lab.command("disable b1");
+        // A policy retry must not send a ROUTE-REFRESH.
+        p.expect(&mut net.lab, NOTIFICATION);
+    }
+}
+
 #[test]
 fn next_hop_follows_the_session() {
     // The neighbor comes back without support of IPv6 next hops.

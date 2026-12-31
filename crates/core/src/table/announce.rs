@@ -5,11 +5,11 @@
 
 use super::targets::Unwanted;
 use super::{
-    table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
+    table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, RteFlags, TableId,
 };
 use crate::arena::ShortId;
-use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd};
-use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
+use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd, RteSrc};
+use crate::channel::{ChState, Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::{Depth, FibCursor};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
@@ -665,8 +665,19 @@ impl Core {
         }
         self.rt_notify_basic(to, new, old)
     }
+    /// A failed pipe filter may be waiting for an interface even when there
+    /// is no exported route. The source withdrawal cancels that wait.
+    pub(super) fn forget_pipe_input(&mut self, ch: ChannelId, n: &NetAddr, old: Option<&Rte>) {
+        if let (Some(old), Some(dst)) = (old, self.pipe_peer(ch)) {
+            self.policy_wait(dst, n, &old.src, None);
+        }
+    }
+
     /// `rt_notify_basic`
     fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
+        if new.is_none() {
+            self.forget_pipe_input(to.ch, to.net, old);
+        }
         let c = &mut self.channels[to.ch];
         if c.is_unknown_removal(new, old) {
             return;
@@ -834,12 +845,25 @@ impl Core {
             }
         }
         let mut r = Cow::Borrowed(r);
-        let is_accepted = match &self.channels[ch].out_filter {
+        // A copied gateway changes only when its source exports a new
+        // decision. A gateway chosen by this pipe's filter is watched here.
+        let dst = if silent { None } else { self.pipe_peer(ch) };
+        if dst.is_some() && r.flags.contains(RteFlags::WATCHED) {
+            r.to_mut().flags.remove(RteFlags::WATCHED);
+        }
+        let mut run = || match &self.channels[ch].out_filter {
             FilterRef::Accept => true,
             // BGP replaces an undefined filter while reading the configuration. If
             // one got here, nothing may leak.
             FilterRef::Reject | FilterRef::Undef => false,
             f => self.f_with_export(ch, |core| core.f_run_shared(f, n, &mut r, silent)) == FilterResult::Accept,
+        };
+        let is_accepted = if let Some(dst) = dst {
+            let (accepted, missing) = self.track_policy(run);
+            self.policy_wait(dst, n, &r.src, missing);
+            accepted
+        } else {
+            run()
         };
         if !is_accepted {
             if !silent {
@@ -979,6 +1003,33 @@ impl Core {
             },
             _ => false,
         }
+    }
+
+    /// The dependency belongs to the importing channel. Repeat the real export
+    /// of just its source path, without starting a feed or resetting limits.
+    pub(crate) fn replay_pipe_input(&mut self, dst: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) {
+        let Some(ch) = self.pipe_peer(dst) else { return };
+        let c = &self.channels[ch];
+        if c.export_state == ExportState::Down || self.channels[dst].state != ChState::Up {
+            return;
+        }
+        let (t, pid) = (c.table, c.proto);
+        let current = self.tables[t].fib.find(n).and_then(|net| net.find_src(src));
+        let Some(r) = current.filter(|r| r.is_valid() && r.sender_proto(self) != pid).cloned() else {
+            return;
+        };
+        let Some(with_copy) = self.protos[pid].class.with_copy else { return };
+        let was_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
+        let source = self.rt.source.replace(t);
+        with_copy(self, pid, &mut |inst, core| {
+            // rt_notify_basic checks the export map before using the old value.
+            core.notify_basic(inst, ch, RaMode::Any, n, Some(&r), Some(&r));
+            core.rte_updates_done();
+        });
+        self.rt.source = source;
+        let tab = &mut self.tables[t];
+        tab.announcing = was_announcing;
+        tab.reuse_released_ids();
     }
 
     /// Announce present routes of a network to a channel, which did not get them, or withdraw them

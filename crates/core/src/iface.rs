@@ -206,6 +206,11 @@ impl ConnectedNets {
         };
         [host(a.ip), net]
     }
+    fn covering(&self, (ip, len): (Ip6, u8)) -> impl Iterator<Item = &Rc<Iface>> {
+        self.lens.range(..=len)
+            .filter_map(move |(&len, _)| self.ifaces.get(&(ip.and(Ip6::mkmask(len)), len)))
+            .flatten()
+    }
     fn add(&mut self, i: &Rc<Iface>, a: &Ifa) {
         for (ip, len) in Self::keys(a) {
             self.ifaces.entry((ip, len)).or_default().push(i.clone());
@@ -235,12 +240,15 @@ impl IfaceTable {
     /// Interfaces with an address or a network which contains the given one, in the order
     /// of the list.
     pub(crate) fn connected_to(&self, a: IpAddr) -> Vec<Rc<Iface>> {
-        let nets = &self.nets;
-        let at = |len: &u8| nets.ifaces.get(&(a.to_ip6().and(Ip6::mkmask(*len)), *len));
-        let mut list: Vec<_> = nets.lens.keys().filter_map(at).flatten().cloned().collect();
+        let mut list: Vec<_> = self.nets.covering((a.to_ip6(), 128)).cloned().collect();
         list.sort_unstable_by_key(|i| i.order.get());
         list.dedup_by_key(|i| i.order.get());
         list
+    }
+    /// Interfaces on which a newly connected address or network may
+    /// have a less specific match, including point-to-point peers.
+    pub(crate) fn covering(&self, a: &Ifa) -> impl Iterator<Item = &Rc<Iface>> {
+        ConnectedNets::keys(a).into_iter().flat_map(|key| self.nets.covering(key))
     }
     fn next_order(&mut self) -> u64 {
         self.last_order += 1;
@@ -499,10 +507,10 @@ impl Core {
     /// `if_notify_change`. For an interface going down, neighbors hear first,
     /// then addresses, then the interface; the reverse when it comes up.
     fn if_notify_change(&mut self, c: IfChange, i: &Rc<Iface>) {
-        if c.intersects(IfChange::UPDOWN | IfChange::LINK) {
-            self.rt_iface_changed(i);
-        }
         let addrs = i.addrs.borrow().clone();
+        if c.intersects(IfChange::UPDOWN | IfChange::LINK) {
+            self.rt_iface_changed(i, if c.contains(IfChange::UP) { &addrs } else { &[] });
+        }
         if c.contains(IfChange::DOWN) {
             self.neigh_if_down(i);
             addrs.iter().for_each(|a| self.ifa_notify_protos(IfChange::DOWN, i, a));
@@ -655,9 +663,11 @@ impl Core {
         i.addrs.borrow_mut().push(a.clone());
         self.ifaces.nets.add(i, &a);
         i.flags.set(i.flags.get() | IfFlags::NEEDS_RECALC);
-        if i.is_up() {
-            self.rt_iface_changed(i);
-            self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
+        if !i.has(IfFlags::TMP_DOWN) {
+            self.rt_iface_changed(i, std::slice::from_ref(&a));
+            if i.is_up() {
+                self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
+            }
             self.neigh_ifa_up(i, &a);
         }
         a
@@ -681,7 +691,7 @@ impl Core {
                 i.flags.set(i.flags.get() | lost | IfFlags::NEEDS_RECALC);
             }
         }
-        self.rt_iface_changed(i);
+        self.rt_iface_changed(i, &[]);
         // Own addresses are neighbors even when the interface is down.
         self.neigh_ifa_down(i, &a);
         if i.is_up() {
@@ -709,6 +719,15 @@ impl Core {
         }
         if i.has(IfFlags::TMP_DOWN) {
             self.if_change_flags(i, i.flags.get() - IfFlags::TMP_DOWN);
+            // No UP notification when the interface stays down. Its own
+            // addresses may still have appeared or changed VRF.
+            if !i.is_up() && !i.addrs.borrow().is_empty() {
+                let addrs = i.addrs.borrow().clone();
+                self.rt_iface_changed(i, &addrs);
+                for a in addrs {
+                    self.neigh_ifa_up(i, &a);
+                }
+            }
         }
     }
     pub fn if_end_update(&mut self) {

@@ -290,6 +290,8 @@ pub trait Proto: Any {
     ///
     /// [`Channel::reloadable`]: crate::channel::Channel::reloadable
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {}
+    /// Recompute selected configured routes whose policy can now set a next hop.
+    fn retry_routes(&mut self, core: &mut Core, paths: &dyn Fn(&NetAddr, u64) -> bool) {}
     /// The route was exported to this kernel protocol, but it is missing in the
     /// kernel (`krt_get_sync_error`). Asked by `show route` for protocols listed
     /// in `TableConfig::krt_attached`.

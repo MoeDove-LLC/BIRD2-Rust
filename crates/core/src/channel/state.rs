@@ -237,6 +237,7 @@ impl Core {
         self.damping_channel_down(ch);
     }
     pub(crate) fn channel_discard_input(&mut self, ch: ChannelId) {
+        self.policy_wait_clear(ch);
         self.channels[ch].input_state = InputState::Retired;
         self.channel_abort_reload(ch);
         self.channel_roa_unsubscribe(ch);

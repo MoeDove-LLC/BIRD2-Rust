@@ -5,6 +5,7 @@ use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
 use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, ChannelId, ChannelLimit, ChannelStats, InputState, LimitAction, LimitDir, LimitState};
+use crate::damping::FlapEvent;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{
     rte_better, GroupSelection, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS,
@@ -147,31 +148,35 @@ impl Core {
         };
         self.channels[ch].stats.imp_updates_received += 1;
         // A rejected update removes the previous version of the route.
-        let new = self.rte_process(ch, n, new).and_then(|mut r| {
-            // A retained path can become eligible for the first time during
-            // a long-lived restart. Apply the hook after the current policy.
-            if r.flags.contains(RteFlags::MODIFY) {
-                r.flags -= RteFlags::MODIFY;
-                if let Some(modify) = src.class.rte.modify.filter(|_| !r.is_filtered()) {
-                    let result = modify(self, &r);
-                    if result.is_none() {
-                        if let Some(t) = self.channels[ch].in_table {
-                            let _ = self.rte_update_in(ch, t, n, None, src);
-                        }
-                    }
-                    return result;
-                }
-            }
-            Some(r)
-        });
+        let new = self.rte_process(ch, n, new);
         self.rte_recalculate(ch, n, new, src, Reason::Update)
     }
 
     /// Check a received route, run the import filter and account flaps.
-    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
+    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, new: Rte) -> Option<Rte> {
+        let event = self.damping_event(ch, &new);
+        self.filter_input(ch, n, new, event)
+    }
+
+    fn filter_input(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        mut new: Rte,
+        event: Option<FlapEvent>,
+    ) -> Option<Rte> {
         new.sender = ch.into();
 
+        let c = &self.channels[ch];
+        let replayable = match self.protos[c.proto].class.id {
+            ProtoClassId::Static => true,
+            ProtoClassId::Bgp => c.can_replay(),
+            _ => false,
+        };
         if !self.rte_validate(n, &new) {
+            if replayable {
+                self.policy_wait(ch, n, &new.src, None);
+            }
             self.channels[ch].stats.imp_updates_invalid += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "invalid");
             return None;
@@ -181,18 +186,24 @@ impl Core {
         if n.net_type().is_flow() && self.rt_flowspec_invalid(self.channels[ch].table, n, &new) {
             new.flags.insert(RteFlags::FLOW_INVALID);
         }
-        let event = self.damping_event(ch, &new);
-        let accepted = match &self.channels[ch].in_filter {
+        let mut run = || match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
             f => self.f_run(f, n, &mut new, false) == FilterResult::Accept,
+        };
+        let accepted = if replayable {
+            let (accepted, missing) = self.track_policy(run);
+            self.policy_wait(ch, n, &new.src, missing);
+            accepted
+        } else {
+            run()
         };
         if !accepted {
             new.flags |= RteFlags::FILTERED;
             self.channels[ch].stats.imp_updates_filtered += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "filtered out");
         }
-        if let Some(event) = event {
+        if self.channels[ch].damping.is_some() {
             self.damping_import(ch, n, &mut new, event);
             if new.is_damped() {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
@@ -1066,11 +1077,19 @@ impl Core {
             (None, _) => {}
         }
         self.store_routes(t, slot, n, routes);
-        let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
+        let released = old.as_ref().filter(|_| new.is_none());
+        if let Some(r) = released {
+            // A pending retry belongs to the raw path, even when the
+            // policy result disappeared while its gateway was unavailable.
+            let ch = r.sender(self);
+            if self.channels.get(ch).is_some_and(|c| c.in_table == Some(t)) {
+                self.policy_wait(ch, n, &r.src, None);
+            }
+        }
         let change = Change { new: new.as_ref(), old: old.as_ref(), ..Change::default() };
         self.rte_announce(t, RaMode::Any, n, &change);
-        if let Some(id) = released {
-            self.tables[t].release_id(id);
+        if let Some(r) = released {
+            self.tables[t].release_id(r.id);
         }
     }
 
@@ -1146,6 +1165,57 @@ impl Core {
         self.tables[t].fib.compact();
     }
 
+    /// Retry a retained BGP path after a policy-selected exit changed.
+    /// The callback belongs to a specific channel and import table.
+    pub(crate) fn replay_bgp_input(
+        &mut self,
+        ch: ChannelId,
+        input: TableId,
+        n: &NetAddr,
+        src: &Rc<RteSrc>,
+    ) {
+        self.rte_updates_done();
+        let Some(c) = self.channels.get(ch) else { return };
+        if !c.can_replay() || c.in_table != Some(input) || self.protos[c.proto].class.id != ProtoClassId::Bgp {
+            return;
+        }
+        let Some(net) = self.tables[input].fib.find(n) else { return };
+        let Some(r) = net.find_src(src).filter(|r| r.sender == ch) else { return };
+        self.replay_import(ch, n, r.clone());
+    }
+
+    fn replay_import(&mut self, ch: ChannelId, n: &NetAddr, mut r: Rte) {
+        // The next hop follows current reachability. Only a peer update can
+        // confirm a retained path or remove its long-lived restart status.
+        if let Some(a) = self.rte_updated_attrs(self.channels[ch].table, &r) {
+            r.attrs = a;
+        }
+        // A directly connected third-party gateway can move to a new
+        // interface. A policy reading ifname must see that move too.
+        if r.flags.contains(RteFlags::WATCHED) && matches!(self.channels[ch].in_filter, FilterRef::Filter(_)) {
+            if let (Some(a), _) = self.resolve_watched(&r) {
+                r.attrs = a;
+            }
+        }
+        let modified = r.flags.contains(RteFlags::MODIFY);
+        r.flags &= RteFlags::WATCHED | RteFlags::STALE;
+        let src = r.src.clone();
+        self.channels[ch].stats.imp_updates_received += 1;
+        let mut new = self.filter_input(ch, n, r, None);
+        // Reapply LLGR after policy, even on first admission. Discarding the
+        // path here also invalidates its input for any subsequent replay.
+        let eligible = new.as_ref().filter(|r| modified && !r.is_filtered());
+        if let (Some(modify), Some(r)) = (src.class.rte.modify, eligible) {
+            new = modify(self, r);
+            if new.is_none() {
+                if let Some(t) = self.channels[ch].in_table {
+                    let _ = self.rte_update_in(ch, t, n, None, &src);
+                }
+            }
+        }
+        self.rte_recalculate(ch, n, new, &src, Reason::Update);
+    }
+
     /// Reload a part of the import table, returning `true` at the end. The
     /// position is in `Channel::reload_active`.
     pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
@@ -1168,14 +1238,8 @@ impl Core {
             for (id, src) in paths {
                 let Some(net) = self.tables[t].fib.slot(slot).filter(|net| net.addr == n) else { break };
                 let same_path = |r: &&Rte| r.id == id && Rc::ptr_eq(&r.src, &src);
-                let Some(mut r) = net.routes.iter().find(same_path).cloned() else { continue };
-                // Its next hop may have changed since it was received.
-                if let Some(a) = self.rte_updated_attrs(main, &r) {
-                    r.attrs = a;
-                }
-                // Policy replay cannot confirm a path on the peer's behalf.
-                r.flags &= RteFlags::WATCHED | RteFlags::STALE | RteFlags::MODIFY;
-                self.rte_update2(ch, &n, Some(r), &src);
+                let Some(r) = net.routes.iter().find(same_path).cloned() else { continue };
+                self.replay_import(ch, &n, r);
                 self.run_deferred();
                 let Some(c) = self.channels.get(ch) else { return true };
                 if !c.can_replay() || c.table != main || c.in_table != Some(t) {

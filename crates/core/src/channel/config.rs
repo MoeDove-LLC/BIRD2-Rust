@@ -4,7 +4,7 @@ use super::state::channel_trace;
 use super::*;
 use crate::cli::CliRef;
 use crate::mpls::MplsChannelSpec;
-use crate::proto::DownCode;
+use crate::proto::{DownCode, ProtoClassId};
 use crate::{log_info, log_warn};
 
 impl LimitAction {
@@ -65,6 +65,15 @@ impl ChannelLimit {
 
 /// Limits.
 impl Core {
+    /// Pipe exports are imported through the opposite channel.
+    pub(crate) fn pipe_peer(&self, ch: ChannelId) -> Option<ChannelId> {
+        let p = self.protos.get(self.channels.get(ch)?.proto)?;
+        if p.class.id != ProtoClassId::Pipe {
+            return None;
+        }
+        p.channels.iter().copied().find(|id| *id != ch && self.channels.contains(*id))
+    }
+
     /// Take action of a limit which was reached (`channel_notify_limit`).
     pub fn channel_notify_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) {
         let c = &mut self.channels[ch];

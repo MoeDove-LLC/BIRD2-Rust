@@ -12,6 +12,7 @@ mod flowspec;
 mod lengths;
 mod lookup;
 mod maintenance;
+mod policy;
 mod refused;
 mod routes;
 mod targets;
@@ -20,6 +21,7 @@ mod tests;
 mod update;
 mod watched;
 
+pub use policy::MissingHop;
 pub use routes::Routes;
 pub use targets::WantedTargets;
 pub(crate) use update::groups_of;
@@ -351,6 +353,7 @@ pub struct FlowValidation {
 
 /// State of the module.
 pub(crate) struct RtState {
+    policy: policy::Policy,
     /// Table whose change is being announced or fed to a protocol now.
     source: Option<TableId>,
     /// Number of nested announcements.
@@ -369,6 +372,7 @@ pub(crate) struct RtState {
 impl Default for RtState {
     fn default() -> Self {
         RtState {
+            policy: policy::Policy::default(),
             source: None,
             depth: 0,
             trail: PipeTrail::Empty,

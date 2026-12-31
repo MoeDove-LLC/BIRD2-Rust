@@ -90,6 +90,67 @@ fn types_of_networks() {
 }
 
 #[test]
+fn policy_retries_only_missing_inputs() {
+    let config = r#"protocol static s {
+        ipv4 { import filter {
+            if net = 10.1.0.0/16 then gw = 192.0.2.9;
+            if ifname = "detour" then reject;
+            accept;
+        }; };
+        route 10.1.0.0/16 blackhole;
+        route 10.2.0.0/16 blackhole { ifname = "exit0"; };
+        route 10.3.0.0/16 blackhole { reject; };
+        route 10.4.0.0/16 prohibit;
+    }"#;
+    let mut l = lab(config);
+    let unaffected = "10.4.0.0/16 prohibited [s]";
+    let through = [
+        "10.1.0.0/16 unicast 192.0.2.9%exit0 [s]",
+        "10.2.0.0/16 unicast %exit0 [s]",
+        unaffected,
+    ];
+    assert_eq!(l.routes("master4"), [unaffected]);
+    l.iface("exit0", 2, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), through);
+    // Recovery on a different link must run the rest of the filter.
+    l.iface("exit0", 2, &[]);
+    l.iface("detour", 5, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), [through[1], unaffected]);
+    l.iface_delete("detour");
+    l.iface("exit0", 2, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), [through[1], unaffected]);
+    l.iface_delete("exit0");
+    l.command("reload in s");
+    l.iface("exit0", 3, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), through);
+    l.iface_delete("exit0");
+    l.command("reload in s");
+    l.configure(&config.replace("route 10.1.0.0/16 blackhole;", "")
+        .replace("ifname = \"exit0\"", "dest = RTD_UNREACHABLE"));
+    l.iface("exit0", 4, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), ["10.2.0.0/16 unreachable [s]", unaffected]);
+}
+
+#[test]
+fn policy_gateway_follows_the_best_ipv6_prefix() {
+    let mut l = Lab::new(&[&STATIC]);
+    l.iface("eth0", 1, &["2001:db8::1/64"]);
+    l.configure("protocol static s { vrf default;
+        ipv6 { import filter { gw = 2001:db8::9; accept; }; };
+        route 2001:db8:1::/48 blackhole;
+    }");
+    let through = |l: &Lab, iface: &str| {
+        assert_eq!(l.routes("master6"), [format!("2001:db8:1::/48 unicast 2001:db8::9%{iface} [s]")]);
+    };
+    l.iface_flags("red", 3, UP | IfFlags::VRF, &["2001:db8::3/112"]);
+    through(&l, "eth0");
+    l.iface("eth1", 2, &["2001:db8::2/80"]);
+    through(&l, "eth1");
+    l.iface("eth1", 2, &[]);
+    through(&l, "eth0");
+}
+
+#[test]
 fn next_hops_follow_interfaces() {
     let mut l = lab(&v4("check link off;
         route 10.1.0.0/16 via 10.0.0.2;
