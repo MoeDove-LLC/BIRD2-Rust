@@ -8,6 +8,7 @@ from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
 
 from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
+from cases.rsvp import tunnel
 
 COMMON = """
 router id 192.0.2.{i};
@@ -451,3 +452,46 @@ def test_frr(lab):
         c.nodes[i].stop()
         check(not refused(c.nodes[i]) and label_routes(c.nodes[i]) == {}, f"{refused(c.nodes[i])}")
     return f"{sum(want.values())} packets with ospfd"
+
+
+def test_beside_rsvp(lab):
+    """All in one daemon: a VPN with `gateway indirect` over a tunnel of RSVP, whose traffic goes over segment routing while there
+    is no tunnel. The route of the VPN stays the same."""
+    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (3, 4), (4, 1)])
+    r1, r3 = net.routers[1], net.routers[3]
+    rsvp = 'protocol rsvp r {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface "to-*" {{ refresh 2; hello 1; }}; {} }}\n'
+    # The long way, so that both can be told apart
+    more = {1: rsvp.format(tunnel("t", 3, "10.0.3.4", "10.0.2.3")), 2: "", 3: rsvp.format(tunnel("back", 1)), 4: rsvp.format("")}
+    ends = {1: 3, 3: 1}
+    for i, j in ends.items():
+        add_site(net.routers[i], i)
+        vpn = VPN.format(i=i, j=j).replace("igp table lsp4;", "igp table lsp4; gateway indirect;")
+        more[i] += vpn + "protocol indirect i { mpls { table mtab; }; }\n"
+    cost = 'interface "to-r4-*" { type ptp; hello 1; dead 3; cost 50; }; interface "to-*"'
+    net.start({i: config(i, more=text).replace('interface "to-*"', cost, 1 if i == 1 else 0) for i, text in more.items()})
+    route = lambda n, to: n.ip("route", "show", "table", "100", f"10.{to}.0.0/24")
+    lab.wait(lambda: "dev lo" in route(r1, 3) and "dev lo" in route(r3, 1), 40, "routes of the VPN")
+    source = lambda: r1.routes("table lsp4 primary").get("192.0.2.3/32", [""])[0]
+    lab.wait(lambda: "[r " in source(), 40, "the tunnel")
+    before = route(r1, 3)
+    counts = Capture((net.routers[2], net.names[0, 2]), (net.routers[4], net.names[3, 4]))
+
+    def wait_for(way):
+        def is_there():
+            time.sleep(0.2)
+            return {n for n, _, _ in counts.read()} == {way}
+
+        lab.wait(is_there, 20, f"packets over {way}")
+
+    stream = Stream((r1, r3, "10.1.0.1", "10.3.0.1", "red"))
+    wait_for("r4")
+    for _ in range(2):
+        r1.cli("disable r")
+        wait_for("r2")
+        check("[s " in source(), source())
+        r1.cli("enable r")
+        wait_for("r4")
+    sent = stream.stop(allowed=10)
+    check(route(r1, 3) == before, f"the route of the VPN has changed: {route(r1, 3)}")
+    net.stop()
+    return f"{sent} packets of a VPN, whose path changed four times between a tunnel and segment routing"
