@@ -5,6 +5,7 @@ import random
 import re
 import socket
 import time
+from unittest import SkipTest
 
 from netlab import check
 from scenarios._raw import inside
@@ -111,12 +112,12 @@ def test_mtu(lab):
 def test_wrong_version(lab):
     """The module says that it is the enhanced one, but refuses weights and MTU."""
     if "enhanced" in lab.kernel:
-        return "only for the usual module"
+        raise SkipTest("only for the usual module")
     p = one_router(lab)
     # The daemon sees another description of the module than there is.
-    fake(lab, p, "mount -t tmpfs tmp /sys/module", "mkdir /sys/module/mpls_router", "echo 9.9 > /sys/module/mpls_router/version")
+    setup = fake("mount -t tmpfs tmp /sys/module", "mkdir /sys/module/mpls_router", "echo 9.9 > /sys/module/mpls_router/version")
     swaps = "route mpls 100 via 10.0.1.2 mpls 200 weight 3 via 10.0.1.3 mpls 300; route mpls 101 via 10.0.1.2;"
-    p.start("new", conf(1, swaps=swaps, export="export filter { krt_mtu = 1400; accept; };"))
+    p.start("new", conf(1, swaps=swaps, export="export filter { krt_mtu = 1400; accept; };"), before=setup)
     lab.wait(lambda: len(label_routes(p)) == 2, 10, "label routes")
     route = label_routes(p)[100]
     check(route.count("as to 200") == 3 and route.count("as to 300") == 1, f"the route is {route}")
@@ -150,12 +151,9 @@ def test_mtu_of_packets(lab):
     return f"packets by their size: {came}"
 
 
-def fake(lab, node, *commands):
-    """Change what the daemon sees of the system by commands before its start."""
-    with open(node.path("bird"), "w") as f:
-        f.write("\n".join(["#!/bin/sh", "set -e", *commands, f'exec {lab.binaries["new"]} "$@"', ""]))
-    os.chmod(node.path("bird"), 0o755)
-    lab.binaries["new"] = node.path("bird")
+def fake(*commands):
+    """Change this daemon's mounts, then exec the actual binary."""
+    return "sh", "-ec", "\n".join((*commands, 'exec "$@"')), "setup"
 
 
 def one_router(lab):
@@ -280,9 +278,9 @@ def warnings(node):
 def test_late_module(lab):
     """The module is loaded after the start of the daemon."""
     p = one_router(lab)
-    fake(lab, p, "mount -t tmpfs tmp /proc/sys/net/mpls")
+    setup = fake("mount -t tmpfs tmp /proc/sys/net/mpls")
     setting(p, "platform_labels", 0)
-    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"))
+    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"), before=setup)
     lab.wait(lambda: scans(p) > 2, 10, "scans")
     check(warnings(p) == ["Kernel has no MPLS, run: modprobe mpls_router"], f"messages are {warnings(p)}")
     check("!" in p.show("show route table mtab") and not refused(p), f"{p.show('show route table mtab')} {refused(p)}")
@@ -297,10 +295,10 @@ def test_late_module(lab):
 def test_read_only_settings(lab):
     """The daemon has to change settings, but may not do that. This is usual in containers."""
     p = one_router(lab)
-    fake(lab, p, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    setup = fake("mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
     setting(p, "platform_labels", 0)
     setting(p, "conf/lo/input", 0)
-    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"))
+    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"), before=setup)
     lab.wait(lambda: scans(p) > 2, 10, "scans")
     why = " and does not let us change that (Read-only file system), run: "
     found = [w.split(why) for w in warnings(p)]

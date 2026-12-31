@@ -1,12 +1,14 @@
 #!/bin/sh
 # Steps of continuous integration. Usage: tools/ci.sh [STEP...]
-# Nothing is published. Tests with namespaces need `unshare -Urnm` for users.
+# Nothing is published. Rust namespace tests need `timeout` and
+# `unshare -Urnm -p --mount-proc --kill-child` for users.
 set -eu
 cd "$(dirname "$0")/.."
 
 build() { cargo build --workspace --all-targets --locked; }
 lint() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 tests() { cargo test --workspace --locked --no-fail-fast; }
+    python3 tests/mpls/test_traffic.py
 # cargo test succeeds even when the filter matches nothing.
 miri_tests() {
     status=0

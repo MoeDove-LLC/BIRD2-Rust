@@ -35,8 +35,16 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 impl Daemon {
     /// Directory with a configuration.
     fn new(name: &str) -> Daemon {
-        let dir = std::env::temp_dir().join(format!("bird-daemon-{}-{name}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        // Each namespace starts at PID 1. Keep failed runs for inspection.
+        let mut id = std::process::id();
+        let dir = loop {
+            let dir = std::env::temp_dir().join(format!("bird-daemon-{id}-{name}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => id += 1,
+                Err(e) => panic!("{}: {e}", dir.display()),
+            }
+        };
         std::fs::write(dir.join("bird.conf"), CONFIG).unwrap();
         Daemon { dir, child: None }
     }

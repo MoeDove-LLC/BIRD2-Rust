@@ -112,7 +112,7 @@ class Node:
             f.write(text)
         return self.path(name)
 
-    def start(self, impl, config, *opts):
+    def start(self, impl, config, *opts, before=()):
         """Start the daemon `impl` ("ref" or "new") with a configuration."""
         self.impl = impl
         conf = self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
@@ -121,7 +121,7 @@ class Node:
         env = dict(os.environ)
         if impl == "ref" and self.lab.ref_libs:
             env["LD_LIBRARY_PATH"] = self.lab.ref_libs
-        self.proc = self.popen(binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
+        self.proc = self.popen(*before, binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
         self.lab.wait(lambda: self.proc.poll() is not None or self.is_listening(), 10, f"{self.name} to start")
         if self.proc.poll() is not None:
             raise Failure(f"{self.name} ({impl}) exited at start:\n" + open(self.path("stderr")).read()[-2000:])

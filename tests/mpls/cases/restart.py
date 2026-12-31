@@ -26,21 +26,24 @@ def set_up(node):
     node.run("sh", "-c", "cd /proc/sys/net/mpls; echo 0 > platform_labels; echo 0 > conf/lo/input")
 
 
-def restart(lab, node, config, how, slow):
+def restart(lab, node, config, how, slow, stream):
     """Restart the daemon and wait until neighbors have new labels and the old ones are gone. Meanwhile
     old routes must not change. The recovery waits for the neighbor `slow`."""
     old = label_routes(node)
     changes = Changes(node)
+    stream.checkpoint(lab)
     slow.proc.send_signal(signal.SIGSTOP)
     how()
     node.proc.wait(10)
     node.stop()
     check(label_routes(node) == old, f"{old} became {label_routes(node)} without the daemon")
+    stream.checkpoint(lab)
     node.start("new", config, "-R")
     began = time.monotonic()
     is_done = lambda: "Graceful restart done" in node.log().rsplit("Graceful restart started", 1)[-1]
     lab.wait(lambda: len(label_routes(node)) > len(old), 10, "new labels before the end of the recovery")
     check(not is_done(), "the recovery did not wait")
+    stream.checkpoint(lab)
     slow.proc.send_signal(signal.SIGCONT)
     lab.wait(is_done, 60, "the recovery")
     lab.wait(lambda: len(label_routes(node)) >= 2 * len(old), 20, "new labels")
@@ -48,6 +51,7 @@ def restart(lab, node, config, how, slow):
     check(both | old == both, f"{old} became {both}")
     lab.wait(lambda: label_routes(node).keys().isdisjoint(old), 80, "old labels to be removed")
     kept = time.monotonic() - began
+    stream.checkpoint(lab)
     # Each label had one meaning, from its first use to its removal.
     meanings = {**old}
     for line in changes.read():
@@ -91,9 +95,8 @@ def test_labelled_bgp(lab):
 
     flows = [(a, n, "198.51.1.1", f"198.51.{net}.{x}", None) for n, net in ((c, 2), (d, 3)) for x in (1, 2, 3)]
     stream = Stream(*flows)
-    time.sleep(1)
     # The networks of c are the last ones now. Without the marks, others would get their labels.
-    kept, new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c)
+    kept, new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c, stream=stream)
     lab.wait(lambda: not any(f" {label} " in a.kernel_routes() for label in old), 5, "other labels at a")
     count = stream.stop()
     check(kept > 60, f"old labels were there for {kept:.0f} s")
@@ -148,8 +151,7 @@ def test_l3vpn(lab):
     # Both directions, and the same addresses in both VPNs
     flows = [(a, b, f"10.{i}.0.1", f"10.{3 - i}.0.1", v) for a, b, i in ((pe1, pe2, 1), (pe2, pe1, 2)) for v in ("red", "blue")]
     stream = Stream(*flows)
-    time.sleep(1)
-    kept, new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1)
+    kept, new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1, stream=stream)
     lab.wait(lambda: not any(f" {label} " in r for label in old for r in path(pe1, "10.2.0.0/24")), 5, "other labels at pe1")
     count = stream.stop()
     check(kept > 60, f"old labels were there for {kept:.0f} s")

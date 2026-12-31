@@ -9,13 +9,19 @@ const INSIDE: &str = "BIRD_TEST_IN_NETNS";
 /// Options of the program `unshare`. In a test kernel, where the user is root and nobody else is
 /// there, it is `-nm`: the root of a new user namespace has no access to files of the user.
 const OPTIONS: &str = "BIRD_TEST_UNSHARE";
-fn options() -> String {
-    std::env::var(OPTIONS).unwrap_or("-Urnm".into())
+fn unshare(seconds: &str) -> Command {
+    // Kill the whole PID namespace on timeout. A descendant could
+    // otherwise keep an output pipe open after the test exits.
+    let options = std::env::var(OPTIONS).unwrap_or("-Urnm".into());
+    let mut cmd = Command::new("timeout");
+    cmd.args(["-s", "KILL", seconds, "unshare", &options, "-p", "--mount-proc", "--kill-child"]);
+    cmd
 }
 
 /// Define tests running inside new namespaces for the network and for mounts, where they are root and
 /// may change anything. Each is executed in a separate process. They are
-/// skipped with a message when the system does not allow it.
+/// skipped with a message when the system does not allow it, unless the
+/// runner explicitly requested a namespace with `BIRD_TEST_UNSHARE`.
 #[macro_export]
 macro_rules! netns_tests {
     ($($(#[$m:meta])* fn $name:ident() $body:block)*) => {$(
@@ -30,10 +36,11 @@ macro_rules! netns_tests {
 /// Implementation of [`netns_tests!`]: runs the current test program again for
 /// just this test.
 pub fn run(module: &str, name: &str, test: impl FnOnce()) {
-    if std::env::var_os(INSIDE).is_some() {
+    if std::process::id() == 1 && std::env::var_os(INSIDE).is_some() {
         return test();
     }
     if let Err(reason) = available() {
+        assert!(std::env::var_os(OPTIONS).is_none(), "{name}: required namespace unavailable: {reason}");
         // Written directly, as the output of successful tests is not shown.
         let _ = writeln!(std::io::stderr().lock(), "SKIPPED {name}: no network namespace: {reason}");
         return;
@@ -43,20 +50,33 @@ pub fn run(module: &str, name: &str, test: impl FnOnce()) {
         None => name.to_owned(),
     };
     let exe = std::env::current_exe().expect("path of the test program");
-    let out = Command::new("unshare")
-        .arg(options())
+    let out = unshare("180")
         .arg(exe)
         .args(["--exact", &path, "--nocapture"])
         .env(INSIDE, "1")
         .output()
         .expect("unshare");
     // A test which was not found would be a success too.
-    assert!(out.status.success() && text(&out).contains("1 passed"), "in the namespace:\n{}", text(&out));
+    assert!(
+        out.status.success() && text(&out).contains("1 passed"),
+        "in the namespace ({}):\n{}",
+        out.status,
+        text(&out)
+    );
+    // The kernel may lack a feature even when namespaces work.
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        if let Some(reason) = line.strip_prefix("SKIPPED: ") {
+            let _ = writeln!(std::io::stderr().lock(), "SKIPPED {path}: {reason}");
+        }
+    }
 }
 
 fn available() -> Result<(), String> {
-    match Command::new("unshare").args([&options(), "ip", "link", "set", "lo", "up"]).output() {
+    match unshare("10").args(["ip", "link", "set", "lo", "up"]).output() {
         Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if matches!(o.status.code(), None | Some(124 | 137)) => {
+            panic!("namespace probe failed: {}", o.status)
+        }
         Ok(o) => Err(text(&o).trim().to_owned()),
         Err(e) => Err(e.to_string()),
     }
