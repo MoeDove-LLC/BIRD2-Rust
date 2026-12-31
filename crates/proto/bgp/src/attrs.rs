@@ -55,8 +55,9 @@ pub const ORIGIN_IGP: u32 = 0;
 pub const ORIGIN_INCOMPLETE: u32 = 2;
 
 // Well-known communities.
-pub use bird_core::attrs::{COMM_LLGR_STALE, COMM_NO_ADVERTISE, COMM_NO_EXPORT, COMM_NO_EXPORT_SUBCONFED};
-pub const COMM_NO_LLGR: u32 = 0xffff_0007;
+pub use bird_core::attrs::{
+    COMM_LLGR_STALE, COMM_NO_ADVERTISE, COMM_NO_EXPORT, COMM_NO_EXPORT_SUBCONFED, COMM_NO_LLGR,
+};
 
 /// Code of an attribute of BGP in routes.
 pub const fn bgp_ea(code: u8) -> EaCode {

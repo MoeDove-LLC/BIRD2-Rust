@@ -15,7 +15,6 @@ impl BgpProto {
         trace!(core, self.id, D_EVENTS, "BGP session established");
         self.last_established = core.now();
         self.stats.established_transitions += 1;
-        self.remember_neighbor(core);
 
         if let Some(s) = self.conns[side].sk.and_then(|sk| core.socks.get_mut(sk)) {
             s.par.fast_rx = false;
@@ -104,15 +103,14 @@ impl BgpProto {
         // Can the neighbor handle ours? Not if it has restarted too.
         let handles_ours = remote.gr_aware && remote.gr_flags & GRF_RESTART == 0;
         let (is_active, id) = (c.active, c.id);
-        if core.protos[self.id].gr_recovery {
-            if !is_active || !handles_ours {
-                core.channel_graceful_restart_unlock(id);
-            }
-            if loc.gr_able && handles_ours {
-                core.channels[id].gr_wait = true;
-            }
+        let recovering = core.protos[self.id].gr_recovery;
+        if recovering && (!is_active || !handles_ours) {
+            core.channel_graceful_restart_unlock(id);
         }
         let ch = &mut core.channels[id];
+        // An inactive family never opens or flushes. Recompute the export
+        // gate on each session, including a return after a local disable.
+        ch.gr_wait = recovering && is_active && loc.gr_able && handles_ours;
         ch.disabled = !is_active;
         ch.reloadable = self.route_refresh || cf.import_table || ch.in_table.is_some();
         ch.ra_mode = ra_mode(c.add_path_tx, cf.secondary);
@@ -133,7 +131,10 @@ impl BgpProto {
                 let max = c.labels.rx;
                 if max < old_labels && c.desc.is_labelled() {
                     core.rt_discard_stale(id, |raw, _| {
-                        raw.attrs.eattrs.get_data(crate::attrs::EA_LABEL_STACK).is_some_and(|b| b.len() / 4 > max)
+                        raw.attrs
+                            .eattrs
+                            .get_data(crate::attrs::EA_LABEL_STACK)
+                            .is_some_and(|b| b.len() / 4 > max)
                     });
                 }
                 self.limit_stale(core, i);
@@ -151,11 +152,8 @@ impl BgpProto {
         if ch.in_table.is_some() {
             // An initial feed without GR has no missing history if the
             // table has been attached since before the first UPDATE.
-            ch.input_state = if c.load_state == FeedState::Loading {
-                InputState::Filling
-            } else {
-                InputState::Complete
-            };
+            ch.input_state =
+                if c.load_state == FeedState::Loading { InputState::Filling } else { InputState::Complete };
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;

@@ -25,6 +25,15 @@ class Forwarding(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "missing"):
             check_deliveries(1, [[(0, 0)], []])
 
+    def test_only_an_unsent_sequence_can_be_absent(self):
+        blocked = [{1}]
+        packets = [(0, 0), (0, 2)]
+        self.assertEqual(check_deliveries(3, [packets], blocked), 2)
+        with self.assertRaisesRegex(Failure, "unexpected sequence"):
+            check_deliveries(3, [packets + [(0, 1)]], blocked)
+        with self.assertRaisesRegex(Failure, "missing"):
+            check_deliveries(3, [packets[:1]], blocked)
+
 
 if __name__ == "__main__":
     unittest.main()

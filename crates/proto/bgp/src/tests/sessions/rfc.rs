@@ -18,8 +18,8 @@ fn forwarding(open: &[u8]) -> (u8, u8) {
     (capability(open, 64).unwrap()[5], capability(open, 71).unwrap()[3])
 }
 
-/// RFC 8538 4, RFC 4724 4.2: routes are still used for forwarding when only the session has
-/// ended, so the neighbor does not have to remove them.
+/// Neither reconnecting to the same address nor replacing the protocol
+/// is evidence that a family's entire forwarding state was preserved.
 #[test]
 fn forwarding_flag_after_a_session() {
     let opts = "graceful restart; long lived graceful restart;";
@@ -28,32 +28,18 @@ fn forwarding_flag_after_a_session() {
         let mut p = net.connect();
         let open = p.handshake(&mut net.lab, &open_with(GR));
         net.wait_state("up");
-        (p, forwarding(&open))
+        assert_eq!(capability(&open, 64).unwrap()[0] & 0x80, 0);
+        assert_eq!(forwarding(&open), (0, 0));
+        p
     };
-    // Nobody knows what was before the start of the daemon.
-    let (p, flags) = connect(&mut net);
-    assert_eq!(flags, (0, 0));
-    drop(p);
+    drop(connect(&mut net));
     net.wait_state("start");
-    let (p, flags) = connect(&mut net);
-    assert_eq!(flags, (0x80, 0x80));
-    // A new instance after a change of options
+    let p = connect(&mut net);
     net.configure(&passive(&format!("{opts} hold time 100;"), ""));
     net.wait_state("start");
     net.lab.settle();
     drop(p);
-    let (_p, flags) = connect(&mut net);
-    assert_eq!(flags, (0x80, 0x80));
-    // We have not restarted.
-    let open = net.lab.core.proto_ref::<crate::proto::BgpProto>(net.lab.proto("b1").id).unwrap();
-    assert_eq!(open.established().unwrap().local_caps.gr_flags, 0);
-
-    // Another neighbor is not concerned.
-    net.listener = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
-    net.listener.set_nonblocking(true).unwrap();
-    net.configure(&active(opts).replace("neighbor 127.0.0.1", "neighbor 127.0.0.2"));
-    let mut p = net.accept();
-    assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
+    connect(&mut net);
 }
 
 /// Before the first connection the channel is still down, but it holds a
@@ -66,9 +52,16 @@ fn recovery_before_the_first_connection() {
     }";
     let mut net = Net { lab: Lab::new(&[&BGP]), port: free_port(), listener: listen() };
     net.lab.core.params.graceful_recovery = true;
-    let config = format!("graceful restart wait 100; {} {down}", passive("graceful restart;", ""));
+    let sibling = down.replace("b2", "b3").replace("192.0.2.2", "192.0.2.3");
+    let config = format!(
+        "graceful restart wait 100; {} {down} {sibling}",
+        passive("graceful restart; long lived graceful restart;", "")
+    );
     net.configure(&config);
     let waits = |net: &mut Net, n| net.lab.cli("show status").contains(&format!("Waiting for {n} channels"));
+    assert!(waits(&mut net, 3));
+    net.lab.cli("restart b3");
+    net.lab.command("disable b3");
     assert!(waits(&mut net, 2));
     net.lab.command("restart b1");
     assert!(waits(&mut net, 2));
@@ -77,15 +70,47 @@ fn recovery_before_the_first_connection() {
     let mut peer = net.connect();
     let open = peer.handshake(&mut net.lab, &open_with(GR));
     assert_ne!(capability(&open, 64).unwrap()[0] & 0x80, 0);
+    assert_eq!(forwarding(&open), (0, 0));
     net.wait_state("up");
     assert!(waits(&mut net, 1));
+    // Even a channel that has received routes still owes its End-of-RIB.
+    peer.announce();
+    net.wait_route(true);
+    net.lab.command("restart b1");
+    drop(peer);
+    net.wait_state("start");
+    net.lab.settle();
+    assert!(waits(&mut net, 1));
+    let mut peer = net.establish(&open_with(GR));
     peer.end_of_rib();
     assert_eq!(peer.expect(&mut net.lab, UPDATE), [0; 4]);
     assert!(!net.lab.cli("show status").contains("recovery in progress"));
 }
 
+/// A family not negotiated before a disable can participate after enable.
+#[test]
+fn recovery_after_a_change_of_families() {
+    let mut net = Net { lab: Lab::new(&[&BGP]), port: free_port(), listener: listen() };
+    net.lab.core.params.graceful_recovery = true;
+    let config =
+        passive("graceful restart;", "").replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {");
+    net.configure(&config);
+    let peer = net.establish(&open_with(GR));
+    assert!(net.lab.cli("show status").contains("Waiting for 1 channels"));
+    net.lab.command("disable b1");
+    drop(peer);
+    net.wait_state("down");
+    net.lab.settle();
+    assert!(!net.lab.cli("show status").contains("recovery in progress"));
+    net.lab.command("enable b1");
+    let mut peer = net.establish(&open_with("0104 0002 0001 400a 0078 0001 01 80 0002 01 80"));
+    let mut marks = [peer.expect(&mut net.lab, UPDATE), peer.expect(&mut net.lab, UPDATE)];
+    marks.sort();
+    assert_eq!(marks, [vec![0; 4], hex("0000 0006 800f03 0002 01")]);
+}
+
 /// RFC 4724 4.1: after a restart, routes are announced when those of all neighbors are known,
-/// and the end of them after that. Until then, neighbors keep what they have.
+/// followed by End-of-RIB.
 #[test]
 fn spawned_instances_wait_for_the_recovery() {
     let mut net = Net { lab: Lab::new(&[&BGP]), port: free_port(), listener: listen() };
@@ -95,7 +120,7 @@ fn spawned_instances_wait_for_the_recovery() {
     let status = |net: &mut Net| net.lab.cli("show status").contains("recovery in progress");
     let mut p = net.connect();
     let open = p.handshake(&mut net.lab, &open_with(GR));
-    assert_eq!(capability(&open, 64).unwrap(), [0x80, 40, 0, 1, 1, 0x80]);
+    assert_eq!(capability(&open, 64).unwrap(), [0x80, 40, 0, 1, 1, 0]);
     net.wait_state("up");
     p.announce();
     net.wait_route(true);
@@ -116,7 +141,7 @@ fn spawned_instances_wait_for_the_recovery() {
     net.wait_state("start");
     let mut p = net.connect();
     let open = p.handshake(&mut net.lab, &open_with(GR));
-    assert_eq!(capability(&open, 64).unwrap(), [0, 40, 0, 1, 1, 0x80]);
+    assert_eq!(capability(&open, 64).unwrap(), [0, 40, 0, 1, 1, 0]);
     assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
 }
 
@@ -468,6 +493,42 @@ fn repeated_restarts_do_not_extend_the_limit() {
     Lab::skip_time(Btime::secs(170));
     net.lab.settle();
     assert!(is_stale(&net));
+}
+
+/// Reconfiguring the stale limit cannot turn an existing expiry into
+/// promotion to LLGR, or make an existing LLGR transition discard the path.
+#[test]
+fn changing_stale_time_during_recovery() {
+    let caps = "4006 0078 0001 01 80 4707 0001 01 80 000100";
+    let opts = "long lived graceful restart aware;";
+    let explicit = "graceful restart stale time 2;";
+    for (initial, next, reconnect, retained) in [
+        (explicit, "", false, false),
+        ("", explicit, false, true),
+        // Another restart may shorten the limit, but cannot reinterpret it.
+        (explicit, "", true, false),
+        ("", explicit, true, false),
+    ] {
+        let (mut net, p, open) = without_end_of_rib(&format!("{opts} {initial}"), caps);
+        net.configure(&passive(&format!("hold time 1000; {opts} {next}"), ""));
+        let _peer = if reconnect {
+            drop(p);
+            net.wait_state("start");
+            net.establish(&open)
+        } else {
+            p
+        };
+        Lab::skip_time(Btime::secs(3));
+        net.lab.settle();
+        assert_eq!(net.lab.state("b1"), "up");
+        assert_eq!(net.lab.table("master4").rt_count, u32::from(retained), "{initial} {reconnect}");
+        if retained {
+            assert!(!net.lab.cli("show route all").contains("(65535,6)"));
+            Lab::skip_time(Btime::secs(178));
+            net.lab.settle();
+            assert!(net.lab.cli("show route all").contains("(65535,6)"));
+        }
+    }
 }
 
 /// With the long-lived restart, its time is the limit (RFC 9494 4.2).
@@ -873,22 +934,6 @@ fn long_lived_time_of_a_flushed_family() {
     net.wait_state("start");
     net.lab.settle();
     assert!(is_stale(&net));
-}
-
-/// RFC 4724 4.1: the first session with a neighbor says nothing about another one with it.
-#[test]
-fn forwarding_flag_of_two_sessions() {
-    let other = listen();
-    let port = other.local_addr().unwrap().port().to_string();
-    let one = active("graceful restart; long lived graceful restart;");
-    let two = one.replace("b1", "b2").replace("PEER", &port).replace("PORT", &free_port().to_string());
-    let mut net = Net::new(&format!("{one} {two}"));
-    let mut p = net.accept();
-    assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
-    net.wait_state("up");
-    net.listener = other;
-    let mut p = net.accept();
-    assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
 }
 
 /// Routes which wait for the neighbor are found in the import table, too, and paths are

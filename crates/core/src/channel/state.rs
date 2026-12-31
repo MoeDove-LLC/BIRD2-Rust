@@ -252,7 +252,10 @@ impl Core {
             self.rt_schedule_prune(c.table);
         }
         self.channels[ch].gr_wait = false;
-        self.channel_graceful_restart_unlock(ch);
+        // Flushing routes on a local restart does not complete recovery.
+        if !self.protos[self.channels[ch].proto].is_restarting {
+            self.channel_graceful_restart_unlock(ch);
+        }
         if self.channels[ch].mpls.is_none() {
             self.channel_hook(ch, move |p, core| p.channel_shutdown(core, ch));
         }

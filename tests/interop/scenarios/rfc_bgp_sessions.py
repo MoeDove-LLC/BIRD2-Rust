@@ -1,7 +1,8 @@
 """Sessions of BGP where the RFC asks for something else than the original does."""
 
+import os
+import re
 import signal
-import time
 
 from netlab import check
 from scenarios import bgp
@@ -9,14 +10,9 @@ from scenarios.bgp_combined import GR, is_restarting
 from scenarios.bgp_state import edited, is_down, restart, start, up, wait_log
 
 
-def removed(n):
-    """Networks which have been removed from tables. The option `debug` is needed."""
-    return [line for line in n.log().splitlines() if " removed " in line]
-
-
 def test_dynamic_restart_with_a_slow_neighbor(lab, a, b):
-    """RFC 4724 4.1: a restarted router with a dynamic BGP learns the route of one neighbor later
-    than the session with the other one comes up. That one must not lose the route."""
+    """RFC 4724 4.1: a dynamic peer advertises recovery and waits for the slow neighbor.
+    Without proof of forwarding, the early neighbor drops the old routes before the new feed."""
     n1, n2, n3 = (lab.node(f"n{i}") for i in (1, 2, 3))
     lab.link(n1, n2, ("192.0.2.1/25", "192.0.2.2/25"))
     lab.link(n1, n3, ("192.0.2.129/25", "192.0.2.130/25"))
@@ -26,54 +22,33 @@ router id {i}.{i}.{i}.{i};
 protocol device {{ scan time 1; }}
 protocol static s4 {{ ipv4; route 10.{i}.0.0/16 blackhole; }}
 protocol bgp b1 {{
-  debug {{ routes, events }}; local {own} as 6500{i}; neighbor {other} as 65001; connect delay time {delay}; graceful restart on; hold time 30;
+  debug {{ routes, events }}; local {own} as 6500{i}; neighbor {other} as 65001; connect delay time 1; graceful restart on; hold time 30;
   ipv4 {{ import all; export where source = RTS_STATIC; }};
 }}
 """
     n1.start(a, c1)
-    n2.start(b, conf.format(i=2, own="192.0.2.2", other="192.0.2.1", delay=1))
-    n3.start(b, conf.format(i=3, own="192.0.2.130", other="192.0.2.129", delay=5))
+    n2.start(b, conf.format(i=2, own="192.0.2.2", other="192.0.2.1"))
+    n3.start(b, conf.format(i=3, own="192.0.2.130", other="192.0.2.129"))
     up(lab, n2, n3)
     nets = {"10.1.0.0/16", "10.3.0.0/16"}
     lab.wait(lambda: set(n2.routes("protocol b1")) == nets, 10, "routes")
-    restart(n1, a, c1, "-R")
+    n1.stop(signal.SIGKILL)
+    os.unlink(n1.path("ctl"))
+    n3.cli("disable b1")
+    lab.wait(lambda: is_down(n2), 10, "first session down")
+    check(set(n2.routes("protocol b1")) == nets, "routes lost before OPEN")
+    n1.start(a, c1, "-R")
     up(lab, n2)
-    check(is_restarting(n2), "End-of-RIB before the routes")
+    caps = n2.show("show protocols all b1").split("Neighbor capabilities")[1]
+    check("Restart recovery" in caps and re.search(r"(?m)^ +AF preserved: *$", caps), caps)
+    check(not n2.routes("protocol b1"), n2.show("show route"))
+    n3.cli("enable b1")
     up(lab, n3)
-    lab.wait(lambda: not is_restarting(n2), 15, "end of the restart")
-    check(set(n2.routes("protocol b1")) == nets, n2.show("show route"))
-    check(not removed(n2), n2.log())
-
-
-def test_routes_survive_a_notification(lab, a, b):
-    """RFC 8538 4: the session ends by a notification and comes back. Both sides still have the
-    routes and say so, so no route is removed at any time."""
-    if b != "new":
-        return "nothing to test in this pair"
-    opts = "hold time 3; graceful restart on; graceful restart notification; debug { routes, events };"
-    n1, n2, c1, _ = start(lab, a, b, opts1=opts, opts2=opts)
-    up(lab, n1, n2)
-    bgp.exchange(lab, n1, n2)
-    n2.proc.send_signal(signal.SIGSTOP)
-    try:
-        wait_log(lab, n1, "b1: Error: Hold timer expired", 15)
-    finally:
-        n2.proc.send_signal(signal.SIGCONT)
-    up(lab, n1, n2)
-    # A change of options, too
-    n1.reconfigure(edited(c1, ("hold time 3;", "hold time 4;")))
-    wait_log(lab, n2, "Received: Other configuration change")
-    up(lab, n1, n2)
-    for n in (n1, n2):
-        lab.wait(lambda: not is_restarting(n), 10, "end of the restart")
-    bgp.exchange(lab, n1, n2)
-    # The instance with the changed configuration is a new one, but its neighbor keeps the routes.
-    check(not removed(n2), "\n".join(removed(n2)))
+    lab.wait(lambda: set(n2.routes("protocol b1")) == nets, 15, "complete feed after both peers")
 
 
 def test_repeated_long_lived_restart(lab, a, b):
-    """RFC 9494 4.2: routes stay when the neighbor restarts again before it has announced them,
-    and their time is not longer because of that."""
+    """Only a peer advertising F may keep old routes through a repeated restart."""
     opts = "graceful restart on; graceful restart time 60; long lived graceful restart on; long lived stale time 60;"
     n1, n2, c1, c2 = start(lab, a, b, opts1=opts + " passive; debug { routes };", opts2=opts)
     up(lab, n1, n2)
@@ -84,13 +59,12 @@ def test_repeated_long_lived_restart(lab, a, b):
     for _ in range(3):
         restart(n2, b, wait + c2, "-R")
         up(lab, n1, n2)
-        check(is_restarting(n1), "restart is over")
-        check(set(n1.routes("protocol b1")) == nets, n1.show("show route"))
+        check(is_restarting(n1) == (b == "ref"), n1.show("show protocols all b1"))
+        check(set(n1.routes("protocol b1")) == (nets if b == "ref" else set()), n1.show("show route"))
     restart(n2, b, c2, "-R")
     up(lab, n1, n2)
     lab.wait(lambda: not is_restarting(n1), 10, "end of the restart")
     bgp.exchange(lab, n1, n2)
-    check(not removed(n1), n1.log())
 
 
 def test_missing_capability(lab, a, b):
@@ -128,7 +102,6 @@ NEW = (
     test_dynamic_restart_with_a_slow_neighbor,
     test_missing_capability,
     test_repeated_long_lived_restart,
-    test_routes_survive_a_notification,
 )
 for t in NEW:
     t.new_only = True

@@ -349,11 +349,11 @@ pub fn recalculate(routes: &mut Routes, new: Option<usize>) -> bool {
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
 /// (`bgp_rte_modify_stale`).
 pub fn modify(_: &Core, r: &Rte) -> Option<Rte> {
-    let old = r.attrs.eattrs.find(bgp_ea(BA_COMMUNITY));
-    let list = old.map_or(&[][..], |a| a.val.data());
-    if sets::contains(list, COMM_NO_LLGR) {
+    if r.attrs.eattrs.no_llgr() {
         return None;
     }
+    let old = r.attrs.eattrs.find(bgp_ea(BA_COMMUNITY));
+    let list = old.map_or(&[][..], |a| a.val.data());
     let mut r = r.clone();
     if !sets::contains(list, COMM_LLGR_STALE) {
         let flags = old.map_or(BAF_PARTIAL, |a| a.flags);

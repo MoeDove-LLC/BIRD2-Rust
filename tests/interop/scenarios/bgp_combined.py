@@ -95,9 +95,9 @@ def test_same_link_local_addresses(lab, a, b):
     # The restart of one neighbor does not touch the other one either.
     restart(n3, b, conf(3, "second"), "-R")
     lab.wait(lambda: is_restarting(n1, "b3") or not is_down(n1, "b3"), 5, "restart")
-    check(not is_restarting(n1, "b2") and "10.3.0.0/16" in n1.routes("protocol b3"), n1.show("show protocols all"))
+    check(not is_restarting(n1, "b2") and "10.2.0.0/16" in n1.routes("protocol b2"), n1.show("show protocols all"))
     up(lab, n1, proto="b3")
-    lab.wait(lambda: not is_restarting(n1, "b3"), 10, "end of the restart")
+    lab.wait(lambda: not is_restarting(n1, "b3") and "10.3.0.0/16" in n1.routes("protocol b3"), 10, "end of the restart")
 
 
 def test_restart_at_a_limit(lab, a, b):
@@ -118,8 +118,13 @@ def test_restart_at_a_limit(lab, a, b):
         lab.wait(lambda: not is_restarting(n1), 10, "end of the restart")
         time.sleep(0.5)
         check(len(nets()) == 4 and not is_down(n1), n1.show("show protocols all b1"))
-    # Another route is too much, as the old ones are there until the end of the restart.
+    # Only the original sender claims preserved forwarding. Without
+    # that flag the old routes are gone before the new feed.
     restart(n2, b, c2.replace("10.2.3.0/24", "10.2.4.0/24"), "-R")
+    if b == "new":
+        up(lab, n1, n2)
+        lab.wait(lambda: nets() == {"10.2.0.0/16", "10.2.1.0/24", "10.2.2.0/24", "10.2.4.0/24"}, 10, "updated feed")
+        return
     lab.wait(lambda: n1.proto_state("b1")[0] == "down", 15, "disabled protocol")
     check("Route limit exceeded" in n1.show("show protocols all b1"), n1.show("show protocols all b1"))
     check(not nets(), "routes stay after a limit")
@@ -266,28 +271,6 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
     lab.wait(has, 10, "routes")
 
 
-def test_restart_with_spawned_protocols(lab, a, b):
-    """The restarted router has a dynamic BGP. Its neighbor keeps the routes until they come
-    again."""
-    n1, n2, _, c2 = bgp.pair(lab, a, b, start=False)
-    # Who does not come in the restart time is not waited for.
-    c1 = bgp.DYNAMIC.format(opts=GR.replace("time 60", "time 3"))
-    c2 = edited(c2, ("hold time 9;", "hold time 9; debug { routes, events }; " + GR))
-    n1.start(a, c1)
-    n2.start(b, c2)
-    up(lab, n2)
-    nets = {"10.1.0.0/16"}
-    lab.wait(lambda: set(n2.routes("protocol b1")) == nets, 10, "routes")
-    for _ in range(2):
-        restart(n1, a, c1, "-R")
-        up(lab, n2)
-        lab.wait(lambda: not is_restarting(n2), 10, "end of the restart")
-        s = n2.show("show protocols all b1").split("Neighbor capabilities")[1]
-        check("Restart recovery" in s and re.search(r"AF preserved: +ipv4", s), s)
-    check(set(n2.routes("protocol b1")) == nets, "routes")
-    check(" removed " not in n2.log(), n2.log())
-
-
 def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
     """The spawned protocol is removed in the end."""
     n1, n2 = lab.node("n1"), lab.node("n2")
@@ -310,7 +293,6 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
 
 
 test_groups_of_interfaces.new_only = True
-test_restart_with_spawned_protocols.new_only = True
 test_restart_of_a_neighbor_which_does_not_return.new_only = True
 
 

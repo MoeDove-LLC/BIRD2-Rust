@@ -203,6 +203,13 @@ pub enum GrActive {
     LongLived,
 }
 
+/// What happens to unconfirmed routes at the scheduled refresh deadline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StaleAction {
+    Discard,
+    LongLived,
+}
+
 /// Progress of the initial and repeated exchange of all routes in one direction
 /// (`BFS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -295,6 +302,7 @@ pub struct BgpChannel {
     pub(crate) stale_timer: TimerId,
     /// Limit of the time without End-of-RIB or EoRR.
     pub(crate) refresh_timer: TimerId,
+    pub(crate) refresh_action: StaleAction,
     /// That time has passed before the neighbor has announced everything again.
     pub(crate) is_overdue: bool,
     /// Tables are locked and flowspec routes linked.
@@ -339,6 +347,7 @@ impl BgpChannel {
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,
+            refresh_action: StaleAction::Discard,
             is_overdue: false,
             is_prepared: false,
         }

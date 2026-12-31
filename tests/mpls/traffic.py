@@ -179,17 +179,21 @@ class Changes:
         return self.file.read().replace("\n\t", " ").splitlines()
 
 
-def missing_deliveries(rounds, received):
+def delivery_report(rounds, received, unreachable=None):
     """Check per-receiver (flow, sequence) records. Reordering alone is legal."""
     check(rounds > 0 and received, "no forwarding samples")
     missing = []
-    problems, reordered = Counter(), 0
+    problems, reordered, sent = Counter(), 0, 0
     for endpoint, packets in enumerate(received):
+        blocked = unreachable[endpoint] if unreachable else set()
+        expected = rounds - len(blocked)
+        check(expected > 0, f"no forwarding samples on flow {endpoint}")
+        sent += expected
         seen, highest = set(), -1
         for flow, number in packets:
             if flow != endpoint:
                 problems[f"flow {flow} at wrong receiver {endpoint}"] += 1
-            elif not 0 <= number < rounds:
+            elif not 0 <= number < rounds or number in blocked:
                 problems[f"flow {flow} unexpected sequence"] += 1
             elif number in seen:
                 problems[f"flow {flow} duplicate"] += 1
@@ -197,30 +201,32 @@ def missing_deliveries(rounds, received):
                 reordered += number < highest
                 seen.add(number)
                 highest = max(number, highest)
-        missing.append([n for n in range(rounds) if n not in seen] if len(seen) < rounds else [])
+        missing.append([n for n in range(rounds) if n not in seen and n not in blocked] if len(seen) < expected else [])
     check(not problems, f"{rounds} rounds, {reordered} reordered: {dict(problems)}")
-    return missing
+    return sent, missing
 
 
-def check_deliveries(rounds, received, *, allowed=0):
-    missing = missing_deliveries(rounds, received)
+def check_deliveries(rounds, received, unreachable=None, *, allowed=0):
+    sent, missing = delivery_report(rounds, received, unreachable)
     text = "; ".join(f"flow {i} missing {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(missing) if len(x) > allowed)
     check(not text, f"{rounds} rounds: {text}")
-    return rounds * len(received)
+    return sent
 
 
 class Stream(threading.Thread):
     """Datagrams of some flows all the time, to see whether any of them gets lost."""
 
-    def __init__(self, *flows):
+    def __init__(self, *flows, port=PORT):
         """A flow is `(from, to, source, target, vrf)`, nodes and addresses. Both ends may be in different VRFs."""
         super().__init__(daemon=True)
         self.is_running, self.sent, self.pairs, self.errors = True, 0, [], Counter()
         self.came = [[] for _ in flows]
+        self.unreachable = [set() for _ in flows]
+        self.withdrawing = {}  # expected sendto errno by flow during peer recovery
         for a, b, source, target, vrf in flows:
             pair = []
             vrfs = vrf if isinstance(vrf, tuple) else (vrf, vrf)
-            for node, address, vrf in ((a, (source, 0), vrfs[0]), (b, (target, PORT), vrfs[1])):
+            for node, address, vrf in ((a, (source, 0), vrfs[0]), (b, (target, port), vrfs[1])):
                 with inside(node):
                     s = socket.socket(socket.AF_INET6 if ":" in source else socket.AF_INET, socket.SOCK_DGRAM)
                 bind_to_vrf(s, vrf)
@@ -229,16 +235,19 @@ class Stream(threading.Thread):
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
                 s.bind(address)
                 pair.append(s)
-            self.pairs.append((*pair, target))
+            self.pairs.append((*pair, (target, port)))
         self.start()
 
     def run(self):
         while self.is_running:
             for i, (sender, _, target) in enumerate(self.pairs):
                 try:
-                    sender.sendto(struct.pack("!II", i, self.sent), (target, PORT))
+                    sender.sendto(struct.pack("!II", i, self.sent), target)
                 except OSError as e:
-                    self.errors[f"flow {i}: {e}"] += 1  # and the datagram is lost
+                    if e.errno and e.errno == self.withdrawing.get(i):
+                        self.unreachable[i].add(self.sent)
+                    else:
+                        self.errors[f"flow {i}: {e}"] += 1
             self.sent += 1
             self.receive()
             time.sleep(0.004)
@@ -248,9 +257,12 @@ class Stream(threading.Thread):
             while select.select([receiver], [], [], 0)[0]:
                 self.came[i].append(struct.unpack("!II", receiver.recv(100)))
 
-    def checkpoint(self, lab):
+    def checkpoint(self, lab, withdrawn=False):
         """Hold the current restart phase until it has carried a fresh round."""
         number = self.sent + 1  # the current round might already be in flight
+        if withdrawn:
+            lab.wait(lambda: all(number in blocked for blocked in self.unreachable), 5, "ENETUNREACH on every flow")
+            return
         lab.wait(lambda: all((i, number) in packets for i, packets in enumerate(self.came)),
                  5, "a new forwarding sample on every flow")
 
@@ -271,14 +283,15 @@ class Stream(threading.Thread):
     def finish(self):
         """Return the missing sequence numbers of each flow."""
         self._close()
-        return missing_deliveries(self.sent, self.came)
+        return delivery_report(self.sent, self.came, self.unreachable)[1]
 
     def end(self):
         """Return how many datagrams were sent and how many were lost."""
-        lost = self.finish()
-        return self.sent * len(self.pairs), sum(map(len, lost))
+        self._close()
+        sent, lost = delivery_report(self.sent, self.came, self.unreachable)
+        return sent, sum(map(len, lost))
 
     def stop(self, allowed=0):
         """Require exactly one copy at the correct endpoint, within the per-flow loss budget."""
         self._close()
-        return check_deliveries(self.sent, self.came, allowed=allowed)
+        return check_deliveries(self.sent, self.came, self.unreachable, allowed=allowed)

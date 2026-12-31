@@ -670,7 +670,8 @@ fn restart_with_an_import_table() {
     let mut net = Net::new(&format!(
         "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
          protocol static roas {{ roa4 {{ table r; }}; route 10.3.0.0/16 max 16 as 65099; }}
-         {}", passive("", policy)
+         {}",
+        passive("", policy)
     ));
     let mut p = net.establish(&open_with(GR));
     p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
@@ -790,28 +791,33 @@ fn long_lived_restart() {
 #[test]
 fn long_lived_restart_replays_only_eligible_inputs() {
     let caps = open_with(&llgr("80"));
-    let conf = |filter: &str| {
-        passive("long lived graceful restart aware;", "import table;").replace("import all;", filter)
-    };
-    let mut net = Net::new(&conf("import filter {
+    let opts = "long lived graceful restart aware;";
+    let policy = "import filter {
         if net = 10.2.0.0/16 then reject;
         if defined(bgp_community) then bgp_community.empty;
         if net = 10.4.0.0/16 then bgp_community.add((65535,7));
         accept;
-    };"));
-    let mut p = net.establish(&caps);
-    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a04")));
-    p.send(UPDATE, &update("", &format!("{ATTRS} c00804ffff0007"), "10 0a03"));
-    p.end_of_rib();
+    };";
+    let restart = |channel: &str| {
+        let mut net = Net::new(&passive(opts, channel).replace("import all;", policy));
+        let mut p = net.establish(&caps);
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a04")));
+        p.send(UPDATE, &update("", &format!("{ATTRS} c00804ffff0007"), "10 0a03"));
+        p.end_of_rib();
+        net.lab.run_until("both eligible during GR", |core| {
+            core.tables.iter().any(|(_, t)| t.name == "master4" && t.rt_count == 2)
+        });
+        drop(p);
+        net.wait_state("start");
+        Lab::skip_time(Btime::secs(10));
+        net.lab.settle();
+        assert_eq!(net.lab.table("master4").rt_count, 0, "channel options {channel:?}");
+        net
+    };
+    let mut net = restart("import table;");
     let input = net.lab.channel("b1").in_table.unwrap();
-    net.lab.run_until("original inputs", |core| core.tables[input].rt_count == 3);
-    assert_eq!(net.lab.table("master4").rt_count, 2);
-    drop(p);
-    net.wait_state("start");
-    Lab::skip_time(Btime::secs(10));
-    net.wait_route(false);
     assert_eq!(net.lab.core.tables[input].rt_count, 1);
-    net.configure(&conf("import all;"));
+    net.configure(&passive(opts, "import table;"));
     net.wait_route(true);
     net.lab.settle();
     assert_eq!(net.lab.table("master4").rt_count, 1);
@@ -822,6 +828,7 @@ fn long_lived_restart_replays_only_eligible_inputs() {
     p.end_of_rib();
     net.wait_log("Neighbor graceful restart done");
     assert!(!net.lab.cli("show route all").contains("(65535,6)"));
+    restart("");
 }
 
 #[test]
@@ -955,8 +962,11 @@ fn ordinary_refresh_ignores_the_reserved_octet() {
 /// Only the confirmed path survives the actual EoRR.
 #[test]
 fn reload_during_a_refresh() {
-    let bgp = passive("", "import table; rpki reload off;
-        import where roa_check(r, net, 65002) != ROA_INVALID;");
+    let bgp = passive(
+        "",
+        "import table; rpki reload off;
+        import where roa_check(r, net, 65002) != ROA_INVALID;",
+    );
     let mut net = Net::new(&format!(
         "roa4 table r;
          protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.0.0.0/8 max 16 as 65099; }}
@@ -970,7 +980,7 @@ fn reload_during_a_refresh() {
     p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
     p.announce();
     p.end_of_rib(); // Not an EoRR.
-    // Wait for the peer's request to have been processed too.
+                    // Wait for the peer's request to have been processed too.
     p.send(ROUTE_REFRESH, &[0, 1, 0, 1]);
     assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 1, 1]);
     assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 2, 1]);
@@ -1088,9 +1098,9 @@ fn restart_replay_preserves_damping_history() {
     // A subsequent genuine change still has its configured penalty.
     p.announce();
     net.lab.run_until("attribute flap", |core| {
-        core.tables.iter().any(|(_, t)| {
-            t.name == "master4" && t.fib.iter().any(|n| n.routes.iter().any(|r| r.is_damped()))
-        })
+        core.tables
+            .iter()
+            .any(|(_, t)| t.name == "master4" && t.fib.iter().any(|n| n.routes.iter().any(|r| r.is_damped())))
     });
 }
 
@@ -1704,7 +1714,9 @@ fn rpki_changes() {
         let _p = net.establish(&standard_open());
         assert_eq!(has_table(&net), expected, "{options}");
     }
-    let off = config("import where is_valid(); import table off;").replace("PORT", "10001").replace("PEER", "10002");
+    let off = config("import where is_valid(); import table off;")
+        .replace("PORT", "10001")
+        .replace("PEER", "10002");
     assert!(net.lab.config_error(&off).contains("import table off"));
 }
 
@@ -1841,7 +1853,8 @@ fn rpki_used_from_the_next_session() {
 fn soft_validation_requires_retained_input() {
     use bird_core::conf::{CommitResult, Reconfig};
     let config = |checked: bool| {
-        let policy = if checked { "import where roa_check(r, net, bgp_path.last) != ROA_INVALID;" } else { "" };
+        let policy =
+            if checked { "import where roa_check(r, net, bgp_path.last) != ROA_INVALID;" } else { "" };
         format!("roa4 table r; {}", passive("", policy))
     };
     let mut net = Net::new(&config(false));

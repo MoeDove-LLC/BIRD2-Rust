@@ -1,7 +1,7 @@
 //! OPEN messages: capabilities announced to the neighbor, checks of what it has
 //! sent, and resolution of collisions.
 
-use crate::caps::{AfCaps, CapError, Caps, GRF_FORWARDING, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
+use crate::caps::{AfCaps, CapError, Caps, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
 use crate::config::{AddPath, BgpConfig, CapMode};
 use crate::error::*;
 use crate::proto::*;
@@ -120,9 +120,10 @@ impl BgpProto {
             caps.hostname = Some(self.hostname.clone());
             caps.domain = cf.domain.as_deref().map(String::from);
         }
-        // RFC 8538 4: also when just the session has ended.
-        let is_kept = is_recovery || self.is_known_neighbor(core);
-        let forwarding = if is_kept { GRF_FORWARDING } else { 0 };
+        // R describes our restart. F needs independent evidence for
+        // every path of the family, including its forwarding bindings.
+        // We have no such record across sessions, so leave both GR and
+        // LLGR forwarding flags clear (RFC 4724 §3, RFC 9494 §3).
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
             f.ready = true;
@@ -130,10 +131,10 @@ impl BgpProto {
             f.add_path = c.conf.add_path;
             f.labels = c.conf.multiple_labels.count();
             if c.conf.gr_able {
-                (f.gr_able, f.gr_flags) = (true, forwarding);
+                f.gr_able = true;
             }
             if c.conf.llgr_able {
-                (f.llgr_able, f.llgr_flags, f.llgr_time) = (true, forwarding, c.conf.llgr_time);
+                (f.llgr_able, f.llgr_time) = (true, c.conf.llgr_time);
             }
         }
         caps.multiple_labels = caps.families.iter().any(|f| f.labels > 0);

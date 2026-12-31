@@ -226,12 +226,12 @@ files = ["crates/core/src/conf/parser.rs", "crates/core/src/conf/grammar.rs", "c
 tests = ["inherited_ebgp_policy", "inherited_attribute_policy", "inherited_igp_tables", "final_table_order", "route_limit_with_a_restart", "long_lived_restart_of_one_family", "connection_to_the_neighbor"]
 
 [["BGP: sessions"]]
-title = "Forwarding continues when only the session has ended"
-rfc = "RFC 8538 4, RFC 4724 4.2"
+title = "A restart needs separate evidence of preserved forwarding"
+rfc = "RFC 4724 3, 4.2, RFC 8538 4, RFC 9494 4.2"
 before = "The forwarding flag in the capabilities for graceful and long-lived restarts was set only after a start with `-R`. When just the session had ended, the neighbor removed our routes as soon as the session came back."
-now = "The flag is set in every session which has been up before since the start of the daemon, also when the protocol was replaced by a reconfiguration or spawned again. The first session after a start without `-R` still has no flag."
+now = "The restart bit (R) reports local recovery. BIRD cannot verify that forwarding for every exported path of an address family survived an interruption. It leaves the forwarding bit (F) clear for both graceful and long-lived restarts, even with `-R` and when reconnecting to the same address. Neighbors can remove our old routes on reconnection, so traffic may be interrupted until the new announcements arrive."
 files = ["crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/open.rs", "crates/proto/bgp/src/session.rs"]
-tests = ["forwarding_flag_after_a_session", "forwarding_flag_of_two_sessions", "routes_survive_a_notification"]
+tests = ["forwarding_flag_after_a_session", "recovery_before_the_first_connection", "graceful_notification", "repeated_long_lived_restart"]
 
 [["BGP: sessions"]]
 title = "Dynamic neighbors wait for the end of a planned restart"
@@ -239,7 +239,7 @@ rfc = "RFC 4724 4.1"
 before = "Protocols spawned after a start with `-R` announced routes and End-of-RIB at once, so neighbors removed routes which we had not learned again yet. The protocol with the range kept the recovery of the whole daemon open for the whole `graceful restart wait`."
 now = "Spawned protocols take part in the recovery like others. The protocol with the range waits for `graceful restart time`: who comes later has removed our routes anyway."
 files = ["crates/core/src/proto/recovery.rs", "crates/core/src/proto/state.rs", "crates/proto/bgp/src/fsm.rs", "crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/open.rs"]
-tests = ["spawned_instances_wait_for_the_recovery", "dynamic_restart_with_a_slow_neighbor", "restart_with_spawned_protocols"]
+tests = ["spawned_instances_wait_for_the_recovery", "dynamic_restart_with_a_slow_neighbor"]
 
 [["BGP: sessions"]]
 title = "Stale routes stay when the neighbor restarts again"

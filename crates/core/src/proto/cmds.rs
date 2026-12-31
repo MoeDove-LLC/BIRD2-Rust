@@ -1,8 +1,8 @@
 //! Commands of the CLI for protocols.
 
 use super::*;
-use crate::dump::Dump;
 use crate::channel::{ChState, InputState};
+use crate::dump::Dump;
 use crate::{cli_msg, log_info};
 use std::fmt::Write;
 
@@ -191,16 +191,10 @@ impl Core {
             return;
         }
         log_info!("Restarting protocol {}", p.name);
-        p.disabled = true;
         p.down_code = DownCode::CmdRestart;
         cli_msg!(cli, -12, "{}: restarted", p.name);
         self.proto_set_message(pid, msg.clone());
-        self.proto_rethink_goal(pid);
-        // The start follows after all channels are flushed.
-        if let Some(p) = self.protos.get_mut(pid) {
-            p.disabled = false;
-            self.proto_rethink_goal(pid);
-        }
+        self.proto_restart(pid);
     }
     fn proto_cmd_reload(&mut self, cli: &CliRef, pid: ProtoId, dir: ReloadDir) {
         let p = &self.protos[pid];

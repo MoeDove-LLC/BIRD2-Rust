@@ -379,7 +379,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Origin of aggregates | 4271 9.2.2.2 |  |
 | **[BGP: sessions](RFC.md#bgp-sessions)**, 17 | | |
 | BGP defaults in derived protocols | 8212 3, 7311 3.3, 8669 5.1 and 8 |  |
-| Forwarding continues when only the session has ended | 8538 4, 4724 4.2 |  |
+| A restart needs separate evidence of preserved forwarding | 4724 3, 4.2, 8538 4, 9494 4.2 |  |
 | Dynamic neighbors wait for the end of a planned restart | 4724 4.1 |  |
 | Stale routes stay when the neighbor restarts again | 9494 4.2, 8538 4.1 |  |
 | Address families with the long-lived restart only | 9494 4.2 |  |

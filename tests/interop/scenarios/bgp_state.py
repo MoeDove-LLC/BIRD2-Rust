@@ -466,11 +466,12 @@ def test_repeated_restart(lab, a, b):
     is_active = lambda: "Neighbor graceful restart active" in n1.show("show protocols all b1")
     # Another protocol keeps End-of-RIB away for the whole recovery time.
     wait = "graceful restart wait 60;\nprotocol bgp b9 { local 192.0.2.2 as 65002; neighbor 192.0.2.9 as 65009; graceful restart on; ipv4 { import all; export none; }; }\n"
-    # Routes which were not announced after the first restart do not survive the second.
-    for kept in (nets, set()):
+    # The original advertises preserved forwarding with -R. Without
+    # that claim the old routes expire at the first reconnection.
+    for kept in (nets if b == "ref" else set(), set()):
         restart(n2, b, wait + c2, "-R")
         up(lab, n1, n2)
-        check(is_active(), "restart is over")
+        check(is_active() == (b == "ref"), n1.show("show protocols all b1"))
         check(set(n1.routes("protocol b1")) == kept, f"{n1.routes('protocol b1')} instead of {kept}")
     # The restart without recovery ends it.
     restart(n2, b, c2)
@@ -927,12 +928,10 @@ def test_flowspec_validation(lab, a, b):
     lab.wait(lambda: flows() == {"10.2.1.0/24": False, "10.3.1.0/24": True}, 10, "repeated validation")
 
 
-def test_graceful_notification(lab, a, b):
-    """A notification does not end a graceful restart, if both sides know RFC 8538."""
-    if b != "new":
-        return "nothing to test in this pair"
+def test_graceful_notification(lab, a):
+    """Both sides retain routes during the interruption under RFC 8538."""
     opts = "hold time 3; graceful restart on; graceful restart notification; graceful restart time 60;"
-    n1, n2, *_ = start(lab, a, b, opts1=opts, opts2=opts)
+    n1, n2, c1, _ = start(lab, a, a, opts1=opts, opts2=opts)
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
     n2.proc.send_signal(signal.SIGSTOP)
@@ -946,6 +945,13 @@ def test_graceful_notification(lab, a, b):
     check("10.1.0.0/16" in n2.routes("protocol b1"), "routes were not kept")
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
+    # The new instance must not infer F from the previous session.
+    n1.reconfigure(edited(c1, ("hold time 3;", "hold time 4;")))
+    wait_log(lab, n2, "Received: Other configuration change")
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    caps = n2.show("show protocols all b1").split("Neighbor capabilities")[1]
+    check("Restart recovery" not in caps and re.search(r"(?m)^ +AF preserved: *$", caps), caps)
     # Shutdown is final.
     n2.cli("disable b1")
     wait_log(lab, n1, r"b1: Received: Hard reset \(Administrative shutdown\)")

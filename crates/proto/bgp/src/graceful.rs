@@ -11,7 +11,6 @@ use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
 use bird_core::log::Level;
 use bird_core::prelude::*;
-use std::collections::HashSet;
 
 /// Default time for End-of-RIB after the end of a session in seconds, RFC 8538 4.1.
 const STALE_TIME: u32 = 180;
@@ -19,33 +18,15 @@ const STALE_TIME: u32 = 180;
 /// neighbors before it announces its own (RFC 4724 4.1), in BIRD for up to 240 s.
 const RESTARTED_STALE_TIME: u32 = 360;
 
-/// Neighbors which have had a session since the start of the daemon.
-#[derive(Default)]
-struct KnownNeighbors(HashSet<NeighborKey>);
-/// Address and port of the neighbor, our configured address, and an interface: a link-local
-/// address belongs to one, others to a VRF. There may be several sessions with one neighbor.
-type NeighborKey = (IpAddr, u16, IpAddr, u32);
+/// The earlier deadline keeps its action across reconfiguration and reconnects.
+fn set_stale_limit(core: &mut Core, c: &mut BgpChannel, deadline: Btime, action: StaleAction) {
+    if !core.timer_active(c.refresh_timer) || deadline < core.timer_expires(c.refresh_timer) {
+        c.refresh_action = action;
+        core.timer_set(c.refresh_timer, deadline);
+    }
+}
 
 impl BgpProto {
-    fn neighbor_key(&self, core: &Core) -> NeighborKey {
-        let place = match self.remote_ip.is_link_local() {
-            true => self.conf.iface.clone(),
-            false => core.protos[self.id].vrf.clone(),
-        };
-        (self.remote_ip, self.conf.remote_port, self.conf.local_ip, place.map_or(0, |i| i.index.get()))
-    }
-    /// All routes which the neighbor may have from us were announced by this daemon, which has
-    /// not stopped forwarding since then. Before the first session, they may be from a previous
-    /// one, whose state is gone. This outlives the instance, which may be replaced.
-    pub(crate) fn is_known_neighbor(&self, core: &mut Core) -> bool {
-        let key = self.neighbor_key(core);
-        core.shared_state::<KnownNeighbors>().0.contains(&key)
-    }
-    pub(crate) fn remember_neighbor(&self, core: &mut Core) {
-        let key = self.neighbor_key(core);
-        core.shared_state::<KnownNeighbors>().0.insert(key);
-    }
-
     /// Does any channel keep routes of a restarted neighbor?
     pub(crate) fn is_restarting(&self) -> bool {
         self.channels.iter().any(|c| c.gr_active != GrActive::None)
@@ -87,7 +68,8 @@ impl BgpProto {
                     // We do not yet know the R bit of the next session. Start
                     // with the longer bound and only shorten it on return.
                     if !c.llgr_pending && self.conf.stale_time.is_none() {
-                        core.timer_set_min(c.refresh_timer, c.gr_started + Btime::secs(RESTARTED_STALE_TIME.into()));
+                        let deadline = c.gr_started + Btime::secs(RESTARTED_STALE_TIME.into());
+                        set_stale_limit(core, c, deadline, StaleAction::Discard);
                     }
                 } else {
                     begin_long_lived(core, c);
@@ -183,33 +165,36 @@ impl BgpProto {
     /// After a restart, RFC 8538 4.1 wants a limit. A neighbor which restarts again and again
     /// does not extend it. The long-lived restart has one of its own, and there is none for a
     /// refresh, as a whole table may take long and RFC 7313 4 does not ask for it.
-    pub(crate) fn limit_stale(&self, core: &mut Core, i: usize) {
+    pub(crate) fn limit_stale(&mut self, core: &mut Core, i: usize) {
         let c = &self.channels[i];
         if c.gr_active == GrActive::LongLived {
             return;
         }
         let since = core.now();
-        let deadline = match self.conf.stale_time {
+        let (deadline, action) = match self.conf.stale_time {
             Some(0) => return,
-            Some(seconds) => since + Btime::secs(seconds.into()),
+            Some(seconds) => (since + Btime::secs(seconds.into()), StaleAction::Discard),
             None if c.gr_active == GrActive::None => return,
             None => {
                 let restarted = self.established().is_some_and(|c| c.remote_caps.gr_flags & GRF_RESTART != 0);
                 let wait = if restarted { RESTARTED_STALE_TIME } else { STALE_TIME };
                 // With LLGR the ordinary timeout changes the route's status.
                 // Otherwise it bounds the whole period of stale forwarding.
-                let start = if c.llgr_pending { since } else { c.gr_started };
-                start + Btime::secs(wait.into())
+                if c.llgr_pending {
+                    (since + Btime::secs(wait.into()), StaleAction::LongLived)
+                } else {
+                    (c.gr_started + Btime::secs(wait.into()), StaleAction::Discard)
+                }
             }
         };
-        core.timer_set_min(c.refresh_timer, deadline);
+        set_stale_limit(core, &mut self.channels[i], deadline, action);
     }
     fn stale_limit(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         finish_input(core, c.id, false);
         let (name, channel) = (&core.protos[self.id].name, &core.channels[c.id].name);
         let mark = if c.load_state == FeedState::Refreshing { "END-OF-RR" } else { "END-OF-RIB" };
-        if c.gr_active == GrActive::Regular && c.llgr_pending && self.conf.stale_time.is_none() {
+        if c.gr_active == GrActive::Regular && c.llgr_pending && c.refresh_action == StaleAction::LongLived {
             log_warn!("{name}.{channel}: No {mark} received in time, stale routes are long-lived now");
             return begin_long_lived(core, c);
         }
@@ -360,10 +345,7 @@ fn begin_long_lived(core: &mut Core, c: &mut BgpChannel) {
     }
     // NO_LLGR on either side of policy excludes the path from retention.
     // Later changes of policy must not bring it back.
-    let no_llgr = |r: &Rte| {
-        use crate::attrs::{bgp_ea, BA_COMMUNITY, COMM_NO_LLGR};
-        r.attrs.eattrs.get_data(bgp_ea(BA_COMMUNITY)).is_some_and(|c| bird_core::sets::contains(c, COMM_NO_LLGR))
-    };
+    let no_llgr = |r: &Rte| r.attrs.eattrs.no_llgr();
     core.rt_discard_stale(c.id, |raw, imported| no_llgr(raw) || imported.is_some_and(no_llgr));
     core.rt_modify_stale(core.channels[c.id].table, c.id);
 }

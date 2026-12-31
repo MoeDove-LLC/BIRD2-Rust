@@ -5,6 +5,7 @@ use super::*;
 pub const COMM_NO_EXPORT: u32 = 0xffff_ff01;
 pub const COMM_NO_ADVERTISE: u32 = 0xffff_ff02;
 pub const COMM_NO_EXPORT_SUBCONFED: u32 = 0xffff_ff03;
+pub const COMM_NO_LLGR: u32 = 0xffff_0007;
 pub const EA_BGP_MED: EaCode = ea_code(ProtoClassId::Bgp, 4);
 pub const EA_BGP_OTC: EaCode = ea_code(ProtoClassId::Bgp, 35);
 
@@ -29,6 +30,7 @@ impl Propagation {
             COMM_NO_ADVERTISE => 2,
             COMM_NO_EXPORT_SUBCONFED => 4,
             COMM_LLGR_STALE => 8,
+            COMM_NO_LLGR => 16,
             _ => 0,
         }
     }
@@ -48,7 +50,8 @@ impl Propagation {
     /// Restore inherited restrictions without dropping other policy decisions.
     pub fn save(self, attrs: &mut EaList) {
         let present = attrs.community_restrictions();
-        let missing = Self(self.0 & !present.0);
+        // NO_LLGR limits retention by this helper, not export policy.
+        let missing = Self(self.0 & !present.0 & !Self::bit(COMM_NO_LLGR));
         if missing.0 == 0 {
             return;
         }
@@ -79,9 +82,19 @@ impl EaList {
         limits.save(self);
     }
 
+    fn has_restriction(&self, community: u32) -> bool {
+        Propagation(self.get_int(EA_PROPAGATION, 0)).contains(community)
+            || self.get_data(EA_BGP_COMMUNITY).is_some_and(|list| sets::contains(list, community))
+    }
+
     pub fn llgr_stale(&self) -> bool {
-        Propagation(self.get_int(EA_PROPAGATION, 0)).contains(COMM_LLGR_STALE)
-            || self.get_data(EA_BGP_COMMUNITY).is_some_and(|list| sets::contains(list, COMM_LLGR_STALE))
+        self.has_restriction(COMM_LLGR_STALE)
+    }
+
+    /// RFC 9494 section 4.2 applies to both received and locally marked
+    /// routes, including when there is no separate import table.
+    pub fn no_llgr(&self) -> bool {
+        self.has_restriction(COMM_NO_LLGR)
     }
 
     /// A policy can supply an output MED but cannot turn differing

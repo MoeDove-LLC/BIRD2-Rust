@@ -1,12 +1,13 @@
-"""Forwarding by labels while a router restarts with `-R`: no packet is lost, and no label gets another
-meaning before the neighbors have new ones (RFC 4781 5)."""
+"""Preserve existing label bindings across a restart (RFC 4781 §5).
+Peers withdraw unconfirmed routes at OPEN (RFC 4724 §4.2)."""
 
+import errno
 import re
 import signal
 import time
 
 from netlab import check
-from traffic import Changes, Stream, label_routes, link, refused, router
+from traffic import PORT, Changes, Stream, label_routes, link, refused, router
 
 BASE = """
 router id 192.0.2.{number};
@@ -15,7 +16,7 @@ mpls table mtab;
 protocol device {{ scan time 1; }}
 protocol kernel {{ mpls {{ table mtab; export all; }}; graceful restart; scan time 5; debug {{ events, packets }}; mpls setup; }}
 template bgp session {{
-    connect delay time 1; connect retry time 2; error wait time 1, 2; graceful restart; direct;
+    connect delay time 1; connect retry time 2; error wait time 1, 2; graceful restart; long lived graceful restart; direct;
     mpls {{ table mtab; label policy {policy}; }};
 }}
 """
@@ -26,7 +27,7 @@ def set_up(node):
     node.run("sh", "-c", "cd /proc/sys/net/mpls; echo 0 > platform_labels; echo 0 > conf/lo/input")
 
 
-def restart(lab, node, config, how, slow, stream):
+def restart(lab, node, config, *, how, slow, stream, withdrawals, on_open=None):
     """The new process cannot prove ownership of old labels. Recovery
     must leave them intact while peers switch to fresh bindings."""
     old = label_routes(node)
@@ -38,17 +39,23 @@ def restart(lab, node, config, how, slow, stream):
     node.stop()
     check(label_routes(node) == old, f"{old} became {label_routes(node)} without the daemon")
     stream.checkpoint(lab)
+    if on_open:
+        stream.withdrawing = withdrawals
     node.start("new", config, "-R")
     is_done = lambda: "Graceful restart done" in node.log().rsplit("Graceful restart started", 1)[-1]
     lab.wait(lambda: len(label_routes(node)) > len(old), 10, "new labels before the end of the recovery")
     check(not is_done(), "the recovery did not wait")
-    stream.checkpoint(lab)
+    if on_open:
+        on_open()
+    else:
+        # The only peer is still stopped and cannot process OPEN yet.
+        stream.checkpoint(lab)
+        stream.withdrawing = withdrawals
     slow.proc.send_signal(signal.SIGCONT)
     lab.wait(is_done, 60, "the recovery")
     lab.wait(lambda: len(label_routes(node)) >= 2 * len(old), 20, "new labels")
     both = label_routes(node)
     check(both | old == both, f"{old} became {both}")
-    stream.checkpoint(lab)
     # Each label had one meaning, from its first use to its removal.
     meanings = {**old}
     for line in changes.read():
@@ -84,7 +91,7 @@ def test_labelled_bgp(lab):
         routes = "".join(f'route 198.51.{net}.{x}/32 via "lo";' for x in (1, 2, 3))
         return BASE.format(number=number, policy="prefix") + f"""{kernel}
             protocol static {{ ipv4; mpls {{ table mtab; label policy prefix; }}; {routes} }}
-            protocol bgp from session {{ local 10.0.{i}.2 as 6500{number}; neighbor 10.0.{i}.1 as 65002; {channel} }}"""
+            protocol bgp upstream from session {{ local 10.0.{i}.2 as 6500{number}; neighbor 10.0.{i}.1 as 65002; {channel} }}"""
 
     a.start("new", edge(1, 1, 1))
     c.start("new", edge(3, 2, 2))
@@ -94,20 +101,50 @@ def test_labelled_bgp(lab):
     set_up(p)
     p.start("new", config)
     lab.wait(lambda: len(label_routes(p)) == 9, 30, "labels of p")
-    old = label_routes(p)
     lab.wait(lambda: len(a.kernel_routes().splitlines()) == 6, 20, "routes of a")
     check(p.run("cat", "/proc/sys/net/mpls/platform_labels").strip() == "10000", "the limit of p")
 
     flows = [(a, n, "198.51.1.1", f"198.51.{net}.{x}", None) for n, net in ((c, 2), (d, 3)) for x in (1, 2, 3)]
+    # Label delivery uses lo, which predates netlab's default rp_filter
+    # setting. A withdrawal of the return route must not drop the probe.
+    for node in (c, d):
+        node.run("sh", "-c", "echo 0 > /proc/sys/net/ipv4/conf/lo/rp_filter")
+    # A second source keeps sending the original labels even when the
+    # helper must withdraw the corresponding BGP routes from the main table.
+    original = a.kernel_routes()
+    for route in original.splitlines():
+        a.ip("route", "add", "table", "77", *route.split())
+    a.ip("rule", "add", "from", "198.51.1.2", "table", "77")
     stream = Stream(*flows)
-    # The networks of c are the last ones now. Without the marks, others would get their labels.
-    new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c, stream=stream)
+    pinned = Stream(*[(a, n, "198.51.1.2", dst, None) for _, n, _, dst, _ in flows], port=PORT + 1)
+
+    def on_open():
+        lab.wait(lambda: not a.kernel_routes(), 10, "old routes withdrawn before the new feed")
+        paths = a.routes("table master4 protocol upstream")
+        check(not paths, f"old paths left in the RIB: {paths}")
+        caps = a.show("show protocols all upstream").partition("Neighbor capabilities")[2]
+        flags = re.findall(r"AF preserved: *([^\n]*)", caps)
+        check("Restart recovery" in caps and flags == ["", ""], caps)
+        stream.checkpoint(lab, withdrawn=True)
+        pinned.checkpoint(lab)
+
+    # The new process requests a label still in use towards c for a
+    # different next hop at d. It must not redirect even one old packet.
+    old = re.search(r"(?m)^198\.51\.2\.1\s+encap mpls\s+(\d+)", original)[1]
+    config += f"protocol static taken {{ mpls {{ table mtab; }}; route mpls {old} via 10.0.3.2; }}"
+    withdrawals = dict.fromkeys(range(len(flows)), errno.ENETUNREACH)
+    new = restart(lab, p, config, how=lambda: p.cli("graceful restart"), slow=c,
+                  stream=stream, withdrawals=withdrawals, on_open=on_open)
+    check(p.proto_state("taken")[0] == "up", "conflicting static protocol did not start")
     lab.wait(lambda: using_new_labels(a.kernel_routes(), new, 6), 5, "fresh labels at a")
+    stream.withdrawing = {}
     stream.checkpoint(lab)
+    pinned.checkpoint(lab)
     count = stream.stop()
+    old_count = pinned.stop()
     for n in (a, c, d, p):
         n.stop()
-    return f"{count} packets, {len(new)} new labels"
+    return f"{count} packets, {sum(map(len, stream.unreachable))} ENETUNREACH, {old_count} pinned, {len(new)} new labels"
 
 
 VPN = """
@@ -156,13 +193,17 @@ def test_l3vpn(lab):
     # Both directions, and the same addresses in both VPNs
     flows = [(a, b, f"10.{i}.0.1", f"10.{3 - i}.0.1", v) for a, b, i in ((pe1, pe2, 1), (pe2, pe1, 2)) for v in ("red", "blue")]
     stream = Stream(*flows)
-    new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1, stream=stream)
+    # The VRF's explicit unreachable default reports EHOSTUNREACH at the helper.
+    withdrawals = {i: errno.EHOSTUNREACH for i, flow in enumerate(flows) if flow[0] is pe1}
+    new = restart(lab, pe2, config(2, "blue", "red"), how=lambda: pe2.proc.send_signal(signal.SIGKILL),
+                  slow=pe1, stream=stream, withdrawals=withdrawals)
     lab.wait(lambda: all(using_new_labels(r, new, 1) for r in path(pe1, "10.2.0.0/24")), 5, "fresh labels at pe1")
+    stream.withdrawing = {}
     stream.checkpoint(lab)
     count = stream.stop()
     for n in routers:
         n.stop()
-    return f"{count} packets, {len(new)} new labels"
+    return f"{count} packets, {sum(map(len, stream.unreachable))} EHOSTUNREACH, {len(new)} new labels"
 
 
 def restarted_router(lab):

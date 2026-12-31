@@ -268,12 +268,12 @@ class Conn:
             self.got.append((self.data[18], self.data[19:size]))
             self.data = self.data[size:]
 
-    def summary(self):
+    def summary(self, impl):
         """What has come: announced routes, and other messages in their order."""
         routes, others = {}, []
         for ty, body in self.got:
-            if ty == OPEN:
-                body = without_forwarding(body)
+            if ty == OPEN and impl == "ref":
+                body = reference_open(body)
             if ty == NOTIFICATION:
                 # Data which the original does not send: missing capabilities (RFC 5492 5) and the
                 # type of an unexpected message (RFC 6608 4). It does not tell the reason either
@@ -316,9 +316,9 @@ class Conn:
         self.end = self.end or "by us"
 
 
-def without_forwarding(body):
-    """The flag which says that forwarding continues is set by the original only after a planned
-    restart, here after the end of a session too (RFC 8538 4)."""
+def reference_open(body):
+    """The original always advertises F after a planned restart.
+    Normalize only its recovery OPEN and compare the candidate verbatim."""
     body, pos, has_restarted = bytearray(body), 12, False
     while pos + 1 < len(body):
         code, size = body[pos], body[pos + 1]
@@ -327,7 +327,9 @@ def without_forwarding(body):
             has_restarted = body[start] & 0x80
         first, step = {64: (start + 5, 4), 71: (start + 3, 7)}.get(code, (end, 1))
         for i in range(first, end, step):
-            body[i] &= 0xFF if has_restarted else 0x7F
+            if has_restarted:
+                check(body[i] & 0x80, f"expected F on reference recovery: {body.hex()}")
+                body[i] &= 0x7F
         pos = end
     return bytes(body)
 
@@ -451,13 +453,13 @@ class Side:
     def state(self):
         self.pump()
         try:
-            protocols = shown(self.dut.show("show protocols all b1"))
+            protocols = shown(self.dut.show("show protocols all b1"), self.impl)
             routes = re.sub(r" \d\d:\d\d:\d\d\.\d+", "", self.dut.show("show route all protocol b1"))
         except (Failure, OSError) as e:
             protocols = routes = f"{e} {self.dut.proc.poll()}"
         # The daemon may have tried to connect once more, instead of an old connection too.
         is_repeated = lambda c: not c.sent or (c.end and self.listener)
-        used = {n: c.summary() for n, c in self.conns.items() if n != "out" or not is_repeated(c)}
+        used = {n: c.summary(self.impl) for n, c in self.conns.items() if n != "out" or not is_repeated(c)}
         return protocols, routes, used, self.events()
 
     def add_neighbors(self, count):
@@ -512,14 +514,14 @@ class Side:
         out = {}
         for part in re.split(r"\n(?=o\d+ )", self.dut.show("show protocols all")):
             if m := re.match(r"o(\d+) ", part):
-                out[int(m[1])] = shown(part).splitlines()
+                out[int(m[1])] = shown(part, self.impl).splitlines()
         logs = {}
         for x in self.dut.log().splitlines():
             if (m := re.search(r"> o(\d+)(?:\.\w+)?: (.*)", x)) and not re.search(PERIODIC, x):
                 logs.setdefault(int(m[1]), []).append(comparable(m[2]))
         for i in range(count):
             c = self.conns.get(i)
-            out.setdefault(i, []).extend([str(c and c.summary()), *map(str, sorted(Counter(logs.get(i, [])).items()))])
+            out.setdefault(i, []).extend([str(c and c.summary(self.impl)), *map(str, sorted(Counter(logs.get(i, [])).items()))])
         return out
 
     @staticmethod
@@ -547,16 +549,18 @@ def comparable(line):
     return re.sub(r"(Error: Required capability missing|Error: Unexpected message in \w+ state)[: ].*", r"\1", line)
 
 
-def shown(text):
+def shown(text, impl):
     text = re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", text)
     text = re.sub(r" +(Socket: Connection refused|Error: Link down|Error: Neighbor lost)", "", text)
     text = re.sub(r"\n +Last error:\n", "\n", text)
     text = re.sub(r"\d+\.\d{3}/(\d+|-)", r"N/\1", text)
     text = re.sub(r"\n +(Export|Import) (updates|withdraws): .*", "", text)
     text = re.sub(r"\n +(Connect delay|Error wait):.*", "", text)
-    # See `without_forwarding`.
+    # Only the new daemon reports completeness of the retained input.
+    text = re.sub(r"\n +Import table: +(Retired|Filling|Complete|Incomplete( \(receive limit\))?)(?=\n|$)", "", text)
+    # See `reference_open`.
     local = text.split("Local capabilities")[-1].split("Neighbor capabilities")[0]
-    if "Restart recovery" not in local:
+    if impl == "ref" and "Restart recovery" in local:
         text = text.replace(local, re.sub(r"(AF preserved:).*", r"\1", local))
     # The original still shows a restart which is over.
     if "BGP state:          Down" in text:
@@ -907,3 +911,6 @@ def test_random_opens(lab, a, b):
 
 
 test_random_opens.weight = 2
+
+
+test_random_sessions.differential = test_changed_options.differential = test_random_opens.differential = True
