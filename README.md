@@ -9,16 +9,16 @@ same configuration files, answers the same commands and speaks the same protocol
 **This is the branch `bird5`, on which BIRD Rust 5.0 is developed.** Unlike BIRD Rust 2.20, the branch `main`, it does
 not always behave as BIRD 2: it follows the RFC where BIRD does not, and it has protocols for label switched paths
 which BIRD does not have. The number 5 is ours: this is not a version of the original by CZ.NIC. Read
-[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. There is no release of 5.0 yet, though programs of this branch say `5.0.0` already: the
-[packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of 2.20.
+[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. There is no release of 5.0 yet, though programs of this
+branch say `5.0.0` already: the [packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of 2.20.
 
 ## What is in 5.0
 
 | | State |
 |---|---|
-| Behaviour as the RFCs say, 124 changes from 2.20 | ready, each with its RFC and tests in [docs/RFC.md](docs/RFC.md); many have an option for the old behaviour |
-| LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md) |
-| Labels in the kernel: weights, MTU, settings, restarts without lost packets | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| Behaviour as the RFCs say, more than 120 changes from 2.20 | ready, see [docs/RFC.md](docs/RFC.md); about a third have an option for the old behaviour, and [upstream/bird5.toml](upstream/bird5.toml) names the tests of each |
+| LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md). Paths through a router are lost while its daemon restarts |
+| Labels in the kernel: weights, MTU, settings, and restarts without lost packets for labels of BGP and L3VPN | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
 | OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
 | SRv6 | BGP knows and reflects VPN routes with SIDs of SRv6, but no packet is sent by them |
@@ -27,7 +27,7 @@ which BIRD does not have. The number 5 is ours: this is not a version of the ori
 
 Which version to use:
 
-- **BIRD Rust 2.20** (`main`), to replace BIRD 2 without any change in the network.
+- **BIRD Rust 2.20** (`main`), to replace BIRD 2: networks behave as before, except for repaired defects.
 - **BIRD Rust 5.0** (`bird5`), to follow the RFCs, or for LDP.
 
 Repairs of security, crashes and speed are made in `main` and merged into `bird5` again and again, never the other way
@@ -50,8 +50,8 @@ device, kernel, pipe, aggregator, L3VPN, EVPN, bridge, perf and LDP.
 
 ## In place of bird2 on Debian and Ubuntu
 
-The packages of the releases are BIRD Rust 2.20. A package of 5.0 is built by `tools/package.sh` from a clone with
-its tags, and is installed in the same way.
+The packages of the releases are BIRD Rust 2.20. For 5.0, clone the branch `bird5` and run `tools/package.sh`. The package is
+in `target/dist` then, and is installed in the same way.
 
 Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
 its SHA-256 and install it:
@@ -74,7 +74,7 @@ This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.
 ## Build and install
 
 Linux only. Needed are Rust (the version tested is in `.github/workflows/ci.yml`) and a
-C compiler (GCC) for the memory allocator and the unwinder.
+C compiler (GCC) for the memory allocator, the unwinder and the cryptography of RPKI over SSH and TLS.
 
     cargo build --release --locked
 
@@ -88,7 +88,7 @@ set by environment variables of the build:
 | `BIRD_VERSION` | `5.0.0`; `$(tools/version.sh)` tells the exact one, as in packages |
 
 `cargo build --release -p bird --no-default-features` builds the daemon with the
-allocator of the C library, then no C compiler is needed.
+allocator of the C library.
 
 Check a configuration before the replacement of a running daemon:
 
@@ -120,7 +120,7 @@ In addition:
 | File | For |
 |---|---|
 | [docs/MIGRATION.md](docs/MIGRATION.md) | operators: from BIRD 2 or `main` to `bird5`: what can change in a network, and the way back |
-| [docs/RFC.md](docs/RFC.md) | operators and reviewers: every change of `bird5` with its RFC, option and tests |
+| [docs/RFC.md](docs/RFC.md) | operators and reviewers: every change of `bird5` with its RFC and option |
 | [docs/INSTALL.md](docs/INSTALL.md) | operators: taking the place of the package bird2, going back, making a release |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
@@ -220,8 +220,9 @@ of the original. The others are:
 
 ### BIRD Rust 5.0 and 2.20, BIRD 2 and BIRD 3
 
-Two loads of BGP, measured on 2026-12-31 before LDP was merged. In the chart, `bird5` is BIRD Rust 5.0 and `main` is 2.20. BIRD 3.4.1 ran with its default threads and with
-`threads 8;`.
+Two loads of BGP, measured on 2026-12-31 before LDP was merged. In the chart, `bird5` is BIRD Rust 5.0 and `main` is 2.20.
+BIRD 3.4.1 ran with its default threads and with `threads 8;`. The computer had other work while the time to completion of the
+route server was measured, so take this figure as approximate.
 
 ![Seven figures relative to the better result of BIRD 3.4.1. For the large table, bird5 needs 38% of the CPU time, 54% of the time and 40% of the memory. For the route server it needs 39%, 77%, 3.4 times the peak of memory, and 64% of the memory afterwards](docs/images/bird3.png)
 
@@ -229,12 +230,15 @@ Two loads of BGP, measured on 2026-12-31 before LDP was merged. In the chart, `b
 - BIRD 3 is better in one figure: its peak of memory is 56 MB when 10 thousand routes are sent to 300 sessions at once,
   ours is 188 MB. Afterwards ours is 35 MB and that of BIRD 3 is 55 MB.
 - With 8 threads BIRD 3 finishes the route server in 3.1 s instead of 5.0 s, `bird5` in 2.4 s with one thread.
+- Not in the chart: with `roa_check` or `aspa_check` in an import filter, `bird5` keeps all received routes, about 15 MB for
+  200 thousand of them. `import table off;` avoids that.
 - Other loads were not compared with BIRD 3.
 
 ## Limits
 
 - Other systems than Linux are not supported.
-- LDP is for IPv4 and works outside of VRFs only.
+- LDP is for IPv4 and works outside of VRFs only. It does not keep its labels over a restart of this router, and OSPF uses a new
+  link before LDP is ready there.
 - Not included, as in the original: IS-IS, BGP-LS, BGPsec. RSVP-TE and segment routing are not ready, see above.
 
 ## Licence

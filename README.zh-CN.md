@@ -7,16 +7,16 @@ English: [README.md](README.md)
 
 **这里是 `bird5` 分支，也就是开发中的 BIRD Rust 5.0。** 和 `main` 分支的 BIRD Rust 2.20 不同，它的行为不完全
 等同于 BIRD 2：BIRD 不符合 RFC 的地方，按 RFC 来；还增加了 BIRD 没有的标签转发协议。5.0 是本项目自己的版本号，
-不是 CZ.NIC 原版的 BIRD 5。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。5.0 还没有发布（虽然这个分支编译出来已显示 5.0.0），
-[Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包都是 2.20。
+不是 CZ.NIC 原版的 BIRD 5。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。
+5.0 还没有正式发布，虽然这个分支编译出来的程序已经显示 `5.0.0`；[Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包都是 2.20。
 
 ## 5.0 有什么
 
 | | 状态 |
 |---|---|
-| 按 RFC 修正行为，与 2.20 相差 124 处 | 可用。每处都写明了 RFC 依据和对应的测试，很多可以用选项退回旧行为，见 [docs/RFC.md](docs/RFC.md) |
-| LDP（IPv4），以及承载在上面的 VPN | 可用。和 FRR 互通过，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md) |
-| 内核里的标签路由：权重、MTU、内核设置、重启不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| 按 RFC 修正行为，与 2.20 相差 120 多处 | 可用，见 [docs/RFC.md](docs/RFC.md)。约三分之一可以用选项退回旧行为，每处对应的测试写在 [upstream/bird5.toml](upstream/bird5.toml) |
+| LDP（IPv4），以及承载在上面的 VPN | 可用。已和 FRR 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md)。本机守护进程重启期间，经过本机的标签路径会中断 |
+| 内核里的标签路由：权重、MTU、内核设置，以及 BGP 和 L3VPN 的标签在重启时不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | 依次在多张表里解析下一跳（`igp table lsp4, master4`） | 可用 |
 | OSPFv2 的流量工程信息 | 能通告、能查看，还没有功能用它计算路径 |
 | SRv6 | BGP 能识别并反射带 SRv6 SID 的 VPN 路由，还不能用来转发 |
@@ -25,10 +25,10 @@ English: [README.md](README.md)
 
 怎么选：
 
-- **BIRD Rust 2.20**（`main` 分支）：直接替换 BIRD 2，网络行为完全不变。
+- **BIRD Rust 2.20**（`main` 分支）：直接替换 BIRD 2，除了修掉的缺陷，网络行为不变。
 - **BIRD Rust 5.0**（`bird5` 分支）：按 RFC 工作，或者需要 LDP。
 
-安全、崩溃和性能方面的修复先进 `main`，再不断合并进 `bird5`，反过来则不会。其他文档里用分支名来称呼这两个版本。
+安全、崩溃和性能方面的修复先进 `main`，再合并到 `bird5`，不会反向合并。其他文档里用分支名来称呼这两个版本。
 
 ## 与原版的不同
 
@@ -45,7 +45,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 ## 替换 Debian、Ubuntu 上的 bird2
 
-Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签），用 `tools/package.sh` 自己打包，安装方法相同。
+Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行 `tools/package.sh` 自己打包，安装包在 `target/dist` 里，安装方法相同。
 
 下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
 
@@ -65,7 +65,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 ## 编译和安装
 
 只支持 Linux。需要 Rust（测试过的版本写在 `.github/workflows/ci.yml` 里）和 C 编译器 GCC
-（内存分配器和栈展开库要用）。
+（内存分配器、栈展开库，以及 RPKI 的 SSH、TLS 加密库要用）。
 
     cargo build --release --locked
 
@@ -77,7 +77,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 | `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
 | `BIRD_VERSION` | `5.0.0`；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
 
-如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
+想用 C 库自带的内存分配器，可以这样编译守护进程：
 `cargo build --release -p bird --no-default-features`。
 
 替换正在运行的守护进程之前，先检查配置：
@@ -108,7 +108,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 | 文件 | 内容 |
 |---|---|
 | [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md) | 从 BIRD 2 或 `main` 换到 `bird5`：网络里可能有什么变化，怎样退回（中文） |
-| [docs/RFC.md](docs/RFC.md) | `bird5` 的每一处行为变化，附 RFC、选项和测试 |
+| [docs/RFC.md](docs/RFC.md) | `bird5` 的每一处行为变化，附 RFC 和选项 |
 | [docs/INSTALL.md](docs/INSTALL.md) | 替换 bird2 软件包、退回原版、发布新版本 |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
@@ -199,7 +199,8 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 
 ### BIRD Rust 5.0、2.20 与 BIRD 2、BIRD 3
 
-两种 BGP 负载，2026-12-31 在合并 LDP 之前测量。图里的 `bird5` 是 BIRD Rust 5.0，`main` 是 2.20。BIRD 3.4.1 分别用默认线程和 `threads 8;` 运行。
+两种 BGP 负载，2026-12-31 在合并 LDP 之前测量。图里的 `bird5` 是 BIRD Rust 5.0，`main` 是 2.20。BIRD 3.4.1 分别用默认线程和
+`threads 8;` 运行。测路由服务器的完成时间时，机器上还有其他任务，这一项只能作参考。
 
 ![七项指标，以 BIRD 3.4.1 的较好成绩为 100%。大表负载下 bird5 的 CPU 时间是 38%，完成时间 54%，内存 40%；路由服务器负载下分别是 39%、77%，内存峰值是 3.4 倍，发完后的内存是 64%](docs/images/bird3.zh-CN.png)
 
@@ -207,12 +208,14 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 - BIRD 3 有一项更好：把 1 万条路由同时发给 300 个会话时，它的内存峰值是 56 MB，我们是 188 MB。发完以后我们占
   35 MB，BIRD 3 占 55 MB。
 - 开 8 线程时，BIRD 3 完成路由服务器负载的时间从 5.0 秒降到 3.1 秒；`bird5` 用一个线程是 2.4 秒。
+- 图里没有体现的一点：导入过滤器用了 `roa_check` 或 `aspa_check` 时，`bird5` 会保存收到的全部路由，20 万条约占 15 MB。
+  可以用 `import table off;` 关掉。
 - 其他负载没有和 BIRD 3 比过。
 
 ## 限制
 
 - 只支持 Linux。
-- LDP 只支持 IPv4，也不支持在 VRF 里使用。
+- LDP 只支持 IPv4，也不支持在 VRF 里使用。本机重启时不能保留自己的标签；链路刚恢复时，OSPF 不会等 LDP 就绪，会先用上这条链路。
 - 和原版一样不包含：IS-IS、BGP-LS、BGPsec。RSVP-TE 和 segment routing 还没完成，见上文。
 
 ## 许可证
