@@ -77,7 +77,8 @@ def has(n, prefix, family="mpls"):
 
 @requires(probe)
 def test_multipath(lab, a, b):
-    """The original 2.20.1 fails to install the two next hops of label 105."""
+    """The original 2.20.1 fails to install the two next hops of label 105. The usual module of the kernel has no weights,
+    so the second one is there three times (docs/RFC.md). The enhanced one has a version, and weights, which iproute2 does not show."""
     r1, _ = routes(lab, a, MULTI)
 
     def both():
@@ -85,7 +86,8 @@ def test_multipath(lab, a, b):
         if len(rows) != 1:
             return False
         hops = re.findall(r"\bnexthop as to (\d+) via inet ([\d.]+)", rows[0])
-        return sorted(hops) == [("200", "192.0.2.2"), ("205", "198.51.100.2")]
+        times = 1 if Path("/sys/module/mpls_router/version").exists() else 3
+        return sorted(hops) == [("200", "192.0.2.2")] + times * [("205", "198.51.100.2")]
 
     lab.wait(both, 10, "both next hops of label 105")
 
