@@ -16,6 +16,8 @@ use std::cmp::Ordering;
 /// Paths to forwarding addresses of external LSAs, which are often the same.
 #[derive(Default)]
 struct ForwardingPaths {
+    /// Area with the best boundary routers, `None` when there are no external LSAs in it.
+    main: Option<AreaId>,
     known: HashMap<IpAddr, Option<OspfRoute>>,
     /// Lengths of networks with internal routes, which do not change meanwhile. They are
     /// found when they are needed.
@@ -33,11 +35,14 @@ impl OspfProto {
     /// `ospf_ext_spf`
     pub(super) fn calc_externals(&mut self, core: &Core, externals: &[LsaId]) {
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for ext routes");
-        let mut paths = ForwardingPaths::default();
+        // There are no external LSAs in stub areas and NSSAs, but some may be left when a border
+        // router has lost the backbone.
+        let main = self.main_area().filter(|oa| self.areas[*oa].is_ext());
+        let mut paths = ForwardingPaths { main, ..ForwardingPaths::default() };
         let mut defaults = vec![];
         for id in externals {
             let Some((net, route)) = self.external_route(*id, &mut paths) else { continue };
-            if route.is_nssa() && net.pxlen() == 0 && self.is_abr() {
+            if net.pxlen() == 0 && route.is_nssa() && self.is_abr() {
                 defaults.push((*id, net, route));
                 continue;
             }
@@ -85,12 +90,10 @@ impl OspfProto {
         if lsa.metric == LSINFINITY || is_ignored {
             return None;
         }
-        // 16.4 (3): the best boundary routers of all areas are in the backbone. NSSA-LSAs
-        // belong to one area, and there are no external LSAs in stub areas and NSSAs, but some may
-        // be left when a border router has lost the backbone.
+        // 16.4 (3): the best boundary routers of all areas are in the backbone. NSSA-LSAs belong
+        // to one area.
         let is_nssa = en.ty == LsaType::NSSA;
-        let main = || self.main_area().filter(|oa| self.areas[*oa].is_ext());
-        let oa = if is_nssa { self.find_area(en.domain) } else { main() }?;
+        let oa = if is_nssa { self.find_area(en.domain) } else { paths.main }?;
         let area = &self.areas[oa];
         let asbr = area.rt.routers.get(&en.lsa.rt).filter(|r| r.is_boundary_router())?;
         // A border router uses a default route only when summary LSAs are imported (RFC 3101 2.5
@@ -141,7 +144,7 @@ impl OspfProto {
     }
     /// Internal route to a forwarding address with next hops leading to it.
     fn forwarding_path(&self, addr: IpAddr, paths: &mut ForwardingPaths) -> Option<OspfRoute> {
-        let ForwardingPaths { known, lengths } = paths;
+        let ForwardingPaths { known, lengths, .. } = paths;
         let find = || {
             let is_internal = |r: &Ort| r.route.as_ref().is_some_and(|n| n.kind.is_internal());
             let nets = self.rt.routes.nodes().filter(|r| is_internal(r)).map(|r| &r.net);
