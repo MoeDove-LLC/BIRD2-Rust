@@ -110,7 +110,8 @@ impl fmt::Display for HopState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let id = |router: &u32| RouterId(*router);
         match self {
-            HopState::Labelled { router, label: MPLS_NULL } => write!(f, "{} removes the label", id(router)),
+            HopState::Labelled { router, label: MPLS_NULL } => write!(f, "implicit null of {}", id(router)),
+            HopState::Labelled { router, label: 0 | 2 } => write!(f, "explicit null of {}", id(router)),
             HopState::Labelled { router, label } => write!(f, "label {label} of {}", id(router)),
             HopState::Ldp { label } => write!(f, "label {label} of LDP, for packets with labels"),
             HopState::NoSegments { router } => write!(f, "{} does not do segment routing", id(router)),

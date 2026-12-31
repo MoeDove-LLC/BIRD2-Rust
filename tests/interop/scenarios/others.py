@@ -626,9 +626,9 @@ class SrChain(RouterChain):
         if self.kinds[i] == "bird":
             text = self.nodes[i].show("show sr sids")
             for net, own, rest in re.findall(r"^(\S+/32): label (\d+)\n((?:\t.*\n?)*)", text, re.M):
-                out = re.search(r"via .*: (?:label (\d+) of|.* removes the label)", rest)
+                out = re.search(r"via .*: (?:label (\d+)|(implicit|explicit) null) of", rest)
                 if out:
-                    labels[net] = int(own), int(out[1] or 3)
+                    labels[net] = int(own), int(out[1]) if out[1] else {"implicit": 3, "explicit": 0}[out[2]]
             for part in self.nodes[i].show("show te topology").split("\n\trouter ")[1:]:
                 adjacencies[part.split()[0]] |= {int(x) for x in re.findall(r"adjacency \S+ label (\d+)", part)}
             return labels, adjacencies

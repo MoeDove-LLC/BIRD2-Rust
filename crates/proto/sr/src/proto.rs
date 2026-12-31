@@ -10,6 +10,7 @@ use crate::show;
 use crate::speaker::Speaker;
 use bird_core::linkstate::LabelBlocks;
 use bird_core::log::RateLimit;
+use bird_core::log_rl;
 use bird_core::paths::{path_preexport, OwnAddresses, PathChannels, PathTables, PATH_HOOKS};
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{command, LABEL_LIMIT};
@@ -34,6 +35,8 @@ pub static SR: ProtoClass = ProtoClass {
     with_copy: None,
 };
 
+/// Longest time for the first records of the IGP
+const FIRST_RECORDS: Btime = Btime::secs(1);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 /// How often we look whether the IGP has recovered, and the time in which services find their new paths after
@@ -63,6 +66,9 @@ pub(crate) struct Sr {
     /// Channels which have not told all of their routes yet. Neighbors must not hear of our blocks before, as
     /// entries would be missing.
     unfed: BTreeSet<ChannelId>,
+    /// The same for records of the IGP, which it makes when somebody begins to read. It may have none, so we do not wait
+    /// longer than this.
+    pub records_due: Option<Btime>,
 
     pub own: OwnAddresses,
     ifaces_changed: bool,
@@ -115,6 +121,7 @@ impl Sr {
             lacks_labels: false,
             recovered: None,
             unfed: BTreeSet::new(),
+            records_due: None,
             own: OwnAddresses::default(),
             ifaces_changed: false,
             loopback: None,
@@ -147,6 +154,10 @@ impl Sr {
         if core.protos[self.id].state != PState::Up || !self.unfed.is_empty() {
             return;
         }
+        if let Some(t) = self.records_due.filter(|t| *t > core.now()) {
+            return core.timer_set(self.timer, t);
+        }
+        self.records_due = None;
         if std::mem::take(&mut self.ifaces_changed) {
             self.update_ifaces(core);
         }
@@ -180,10 +191,11 @@ impl Sr {
             Action::Report(r) => self.report(core, &r),
         }
     }
-    fn report(&self, core: &Core, r: &Report) {
-        let name = self.name(core);
+    fn report(&mut self, core: &Core, r: &Report) {
+        let name = &core.protos[self.id].name;
         match r {
-            Report::Unused { .. } => log_warn!("{name}: {r}, see show sr conflicts"),
+            // Any router of the area can cause them again and again.
+            Report::Unused { .. } => log_rl!(&mut self.log, Warn, "{name}: {r}, see show sr conflicts"),
             Report::NewBlock { .. } => log_warn!("{name}: {r}"),
             Report::NoLabels => log_warn!("{name}: No free labels, some adjacencies have none"),
         }
@@ -243,6 +255,7 @@ impl Sr {
     }
     fn begin(&mut self, core: &mut Core) {
         self.unfed = BTreeSet::from([self.channels.igp, self.channels.paths]);
+        self.records_due = Some(core.now() + FIRST_RECORDS);
         self.tables.begin(core);
         // Paths of LDP have its labels.
         core.channel_enable_export(self.channels.paths);

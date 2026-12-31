@@ -234,7 +234,7 @@ fn check_all(p: &mut Parser<'_>, cf: &ProtoConfig) -> CfResult {
         ));
     }
     [&c.global, &c.local].into_iter().flatten().try_for_each(|r| p.check_own_mpls_range(cf, r))?;
-    for other in p.cf.protos.iter().filter(|o| o.class.id == cf.class.id && o.name != cf.name) {
+    for other in p.cf.protos.iter().filter(|o| std::ptr::eq(o.class, cf.class) && o.name != cf.name) {
         let o = other.spec::<SrConfig>();
         if cf.disabled || other.disabled {
             continue;
@@ -271,5 +271,41 @@ fn warn_about_tables(p: &Parser<'_>, cf: &ProtoConfig, igp: &ProtoConfig) {
             "No protocol 'kernel' has a channel 'mpls', so packets with labels of protocol {} are lost here",
             cf.name
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_testkit::Lab;
+
+    #[test]
+    fn options_from_a_template() {
+        let mut lab = Lab::new(&[&crate::SR, &bird_proto_ospf::OSPF]);
+        lab.configure(
+            "ipv4 table lsp4; mpls domain d { label range far { start 50000; length 500; }; } mpls table mtab;
+             protocol ospf v2 o { ipv4; area 0 { }; }
+             template sr t {
+                 ipv4 { table lsp4; }; mpls { table mtab; }; global block far;
+                 prefix sid 192.0.2.1/32 index 1 { anycast; };
+                 prefix sid 192.0.2.2/32 index 2;
+                 interface \"a\" { adjacency sid 15001; };
+             }
+             protocol sr s from t { prefix sid 192.0.2.1/32 index 7 { php off; }; prefix sid 192.0.2.3/32 index 3; }",
+        );
+        let c = lab.proto("s").cf.spec::<SrConfig>();
+        let own = |i: u8, index, egress_label| OwnPrefix {
+            net: NetAddr::host(Ip4::new(192, 0, 2, i).into()),
+            index,
+            egress_label,
+            anycast: false,
+        };
+        let expected =
+            [own(1, 7, EgressLabel::Own), own(2, 2, EgressLabel::Implicit), own(3, 3, EgressLabel::Implicit)];
+        assert_eq!(c.prefixes, expected);
+        assert!(c.ifaces.is_empty());
+        let options = c.options(0);
+        assert_eq!((options.global, options.local), (block_of((50000, 50500)), block_of((15000, 16000))));
+        assert_eq!((c.igp.get().name.as_ref(), c.end_of_blocks()), ("o", 50500));
     }
 }

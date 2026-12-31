@@ -1,5 +1,5 @@
 //! The daemon with just what OSPF needs and the protocol `segments` ([`bird_testkit::segments`]), for
-//! tests with other programs while no real protocol reads link states.
+//! tests with other programs while no real protocol announces bandwidth.
 //!
 //! Usage: `segments -f -c CONFIG -s SOCKET`
 

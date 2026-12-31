@@ -3,11 +3,13 @@
 //!
 //! `SEED`, `COUNT` and `ROUNDS` are for longer runs of the random tests, `TRACE=1` prints events and logs.
 
+use bird_core::conf::Reconfig;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_testkit::kernel::FORWARDER;
 use bird_testkit::net::{FaultKind, Net, NodeId, Random};
-use bird_testkit::show_route;
+use bird_testkit::segments::SEGMENTS;
+use bird_testkit::{show_route, Lab};
 
 const SR: &ProtoClass = &bird_proto_sr::SR;
 const LDP: &ProtoClass = &bird_proto_ldp::LDP;
@@ -60,7 +62,7 @@ impl Options {
     fn text(&self) -> String {
         let Options { ranges, ospf, ifaces, channel, sr, more } = self;
         format!(
-            "ipv4 table lsp4; mpls domain labels {{ {ranges} }} mpls table mtab;
+            "ipv4 table lsp4; mpls domain all_labels {{ {ranges} }} mpls table mtab;
              protocol ospf v2 o {{ {ospf} ipv4 {{ import all; }}; area 0 {{ interface \"lo\" {{ stub; }};
                  {ifaces} interface \"l*\" {{ type ptp; hello 2; dead 8; }}; }}; }}
              protocol sr s {{ ipv4 {{ {channel} }}; mpls {{ table mtab; }}; {sr} }} {more}"
@@ -209,7 +211,7 @@ fn chain() {
     let text = c.cli(1, "show sr sids");
     assert!(text.contains("s: 4 networks") && text.contains("192.0.2.2/32: label 18002"), "{text}");
     assert!(text.contains("from 192.0.2.2\n \tends at this router"), "{text}");
-    assert!(text.contains("via 10.0.0.1 on l0: 192.0.2.1 removes the label"), "{text}");
+    assert!(text.contains("via 10.0.0.1 on l0: implicit null of 192.0.2.1"), "{text}");
     assert!(text.contains("adjacency to 192.0.2.3 via 10.0.1.3 on l1: label 100"), "{text}");
     let text = c.cli(1, "show sr sids 192.0.2.77 s");
     assert!(text.contains("192.0.2.77/32: no label\n \tno router announces a SID"), "{text}");
@@ -239,7 +241,8 @@ fn chain() {
     let text = c.cli(1, "show mpls path 192.0.2.4 table lsp4");
     assert!(text.contains("path in table lsp4"), "{text}");
     assert!(text.contains("s: 192.0.2.4/32: via 10.0.1.3 on l1: label 19004 of 192.0.2.3"), "{text}");
-    // Labels are accepted from links with neighbors, and from ourselves.
+    // Labels are accepted from links with neighbors, and from ourselves, as long as they are there.
+    c.net.run(secs(60));
     let core = &c.net.lab(1).core;
     let mut names: Vec<_> = core.mpls_used_ifaces().map(|(i, _)| i.name.clone()).collect();
     names.sort();
@@ -705,6 +708,16 @@ fn reconfiguration() {
     let dynamic: Vec<u32> = labels(&mut c.net, 1).into_iter().filter(|l| *l < 16000 || *l >= 50000).collect();
     assert_eq!(dynamic, [50000, 50001]);
     c.check_paths();
+    // Entries come back when a filter takes them again.
+    let entries = labels(&mut c.net, 1);
+    let text = extend("label range dynamic { start 50000; length 100; };").text();
+    c.net.configure(
+        1,
+        &text.replace("mpls { table mtab; }; prefix", "mpls { table mtab; import none; }; prefix"),
+    );
+    assert!(c.routes(1, "mtab").is_empty() && labels(&mut c.net, 1) == entries);
+    c.net.configure(1, &text);
+    assert_eq!(c.routes(1, "mtab").len(), entries.len());
     // The preference is applied by a reload, and so is a filter.
     c.configure(
         1,
@@ -807,6 +820,112 @@ fn blocks_of_others() {
     c.check_paths();
 }
 
+/// A block is free for another instance when the first one does not need it any more.
+#[test]
+fn returned_blocks() {
+    let mut c = Chain::new(2);
+    let ranges = "label range g5 { start 30000; length 100; }; label range l5 { start 31000; length 100; };";
+    let usual = c.usual(1);
+    let o = Options { ranges: format!("{} {ranges}", usual.ranges), ..usual };
+    let first = o.clone().with_sr(&format!("{} global block g5; local block l5;", o.sr));
+    c.configure(1, first);
+    c.net.run(secs(40));
+    assert_eq!(c.path(0, 1), "unicast 10.0.0.2%l0 [s]");
+    assert!(c.cli(0, "show sr nodes").contains("192.0.2.2       30000-30099   31000-31099"));
+    let second = "ipv4 table igp5; protocol ospf v2 o5 { ipv4 { table igp5; }; area 0 { interface \"none\"; }; }
+        protocol sr s5 { igp o5; ipv4 { table lsp4; igp table igp5; }; mpls { table mtab; }; global block g5; local block l5; }";
+    let o = o.with_more(second);
+    let sr = format!("igp o; {}", o.sr);
+    c.configure(1, o.with_sr(&sr));
+    let state = |c: &Chain| (c.net.lab(1).state("s"), c.net.lab(1).state("s5"));
+    assert_eq!(state(&c), ("up", "start"));
+    assert!(c.cli(1, "show protocols s5").contains("Label range g5 is used by s"));
+    c.net.run(secs(80));
+    assert_eq!(state(&c), ("up", "up"));
+}
+
+/// The block changes twice in a short time while no label is used, so the domain does not know the labels before the
+/// first change any more. Entries for them come when they are ours again.
+#[test]
+fn two_changes_at_once() {
+    let mut c = Chain::new(3);
+    let options = |c: &Chain, start: u32, export: &str| {
+        let ranges = format!("label range srgb {{ start {start}; length 1000; }};");
+        Options { ranges, channel: format!("table lsp4; {export}"), ..c.usual(1).with_sr("") }
+    };
+    for (start, export) in [(30000, "export none;"), (20000, "export none;"), (20000, "")] {
+        let o = options(&c, start, export);
+        c.configure(1, o);
+        c.net.run(if start == 30000 { secs(80) } else { secs(1) });
+    }
+    // Labels of the first block are somewhere else for all we know.
+    let entries = |c: &Chain| {
+        let labels = c.routes(1, "mtab").into_iter().filter_map(|r| r.split(' ').next()?.parse().ok());
+        let mut labels: Vec<u32> = labels.filter(|l| *l >= 16000).collect();
+        labels.sort_unstable();
+        labels
+    };
+    assert_eq!(entries(&c), [20001, 20003]);
+    let o = options(&c, 30000, "");
+    c.configure(1, o);
+    c.net.run(secs(80));
+    assert_eq!(entries(&c), [30001, 30003]);
+}
+
+/// Two next hops, of which one has a label of segment routing and the other one a label of LDP. The path of LDP is not
+/// the best one, but its label is needed for packets which come with a label.
+#[test]
+fn next_hops_of_two_kinds() {
+    let mut net = Net::new(1);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+    for members in [[0, 1], [1, 3], [0, 2], [2, 3]] {
+        net.link(&members);
+    }
+    for n in &nodes {
+        let o = Options { channel: "table lsp4; preference 165;".into(), ..Options::new(&net, *n) };
+        let text = match n {
+            1 => o.text(),
+            2 => without_sr(&o.with_more(WITH_LDP).text()),
+            _ => o.with_more(WITH_LDP).text(),
+        };
+        net.configure(*n, &text);
+    }
+    net.run(secs(40));
+    let entry = |net: &Net| net.lab(0).routes("mtab").into_iter().find(|r| r.starts_with("17004 ")).unwrap();
+    let path =
+        |net: &Net| net.lab(0).routes("lsp4").into_iter().find(|r| r.starts_with("192.0.2.4/32")).unwrap();
+    assert_eq!(path(&net), "192.0.2.4/32 unicast 10.0.0.2%l0 mpls 18004 [s]");
+    let label = |net: &Net| {
+        let (first, second) =
+            entry(net).split_once("10.0.2.3%l2 mpls ").map(|(a, b)| (a.to_string(), b.to_string())).unwrap();
+        assert!(first.contains("10.0.0.2%l0 mpls 18004"), "{first}");
+        second.split(' ').next().unwrap().parse::<u32>().unwrap()
+    };
+    let before = label(&net);
+    net.lab_mut(2).command("restart l");
+    net.run(secs(20));
+    assert!(before < 16000 && label(&net) != before, "{before}");
+    assert_eq!(net.walk(0, &[17004], net.addr(3)), Ok(3));
+}
+
+/// Routes with labels of others and those which drop packets are not followed, however good they are.
+#[test]
+fn followed_routes() {
+    let mut c = Chain::new(3);
+    let statics = |route: &str| format!(" protocol static t {{ ipv4; route 192.0.2.3/32 {route}; }}");
+    let path = c.path(0, 2);
+    let o = c.usual(0).with_more(&statics("via 10.0.0.2 mpls 77"));
+    c.configure(0, o);
+    assert_eq!(c.path(0, 2), path);
+    assert!(c.cli(0, "show route table lsp4").contains("(155/20)"));
+    let o = c.usual(0).with_more(&statics("blackhole"));
+    c.configure(0, o);
+    assert_eq!(c.path(0, 2), "");
+    let o = c.usual(0).with_more(&statics("via 10.0.0.2"));
+    c.configure(0, o);
+    assert_eq!(c.path(0, 2), path);
+}
+
 /// The kernel does not take labels, or not enough of them. Nobody hears of our SIDs before it does.
 #[test]
 fn limits_of_the_kernel() {
@@ -853,6 +972,24 @@ fn limits_of_the_kernel() {
     assert!(c.cli(2, "show sr sids 192.0.2.2").contains("index 22 from 192.0.2.2"));
 }
 
+/// Log what the IGP is asked to announce, from now on.
+fn log_wishes(c: &mut Chain, i: usize) {
+    let igp = c.net.lab(i).proto("o").id;
+    c.net.lab_mut(i).run(|core| {
+        let hook = move |core: &mut Core| {
+            let count = core.ls_wish(igp).map(|w| w.prefixes.len());
+            log_info!("wish: {count:?}");
+        };
+        core.ls_watch_wishes(igp, Rc::new(hook));
+    });
+    c.log(i);
+}
+/// The log before the first wish with so many prefixes
+fn before_wish(log: &[String], prefixes: usize) -> &[String] {
+    let wish = format!("wish: Some({prefixes})");
+    &log[..log.iter().position(|m| *m == wish).unwrap_or_else(|| panic!("no {wish} in {log:?}"))]
+}
+
 /// Everybody uses our labels as soon as they are announced, so their entries are in the kernel before.
 #[test]
 fn entries_come_before_announcements() {
@@ -860,7 +997,7 @@ fn entries_come_before_announcements() {
     for (table, more) in [("lsp4", ""), ("master4", ""), ("lsp4", pipe)] {
         let mut c = Chain::new(2);
         c.net.run(secs(10));
-        c.log(0);
+        log_wishes(&mut c, 0);
         let o = c.usual(0);
         let nets: Vec<u8> = (1..=50).collect();
         let sids: String =
@@ -868,7 +1005,6 @@ fn entries_come_before_announcements() {
         let stubs: String = nets.iter().map(|i| format!("stubnet 198.51.100.{i}/32; ")).collect();
         let o = Options {
             channel: format!("table {table};"),
-            ospf: "debug { events };".into(),
             ifaces: stubs,
             sr: o.sr.clone() + &sids,
             ..o.with_more(more)
@@ -880,15 +1016,27 @@ fn entries_come_before_announcements() {
         c.net.lab_mut(0).iface_flags("lo", 1, flags, &own.iter().map(String::as_str).collect::<Vec<_>>());
         c.net.run_until("paths", secs(30), |net| net.lab(1).routes("lsp4").len() == 51);
         let log = c.log(0);
-        // LSAs of extended prefixes have the type 7.
-        let first = log.iter().position(|m| m.contains("Originating LSA: Type: bff7")).expect("an LSA");
+        let before = before_wish(&log, 51);
         for i in &nets {
             let entry = format!("installed label {}", 17100 + u32::from(*i));
-            assert!(
-                log[..first].contains(&entry),
-                "{table}: {entry} is missing before the first LSA: {log:?}"
-            );
+            assert!(before.contains(&entry), "{table}: {entry} comes later: {log:?}");
         }
+    }
+    // After a start, nobody hears of our block before we know what to do with labels of others.
+    let mut c = Chain::new(3);
+    let statics: String =
+        (0..2000).map(|i| format!("route 11.0.{}.{}/32 blackhole; ", i >> 8, i & 255)).collect();
+    let o = c.usual(1).with_more(&format!(" protocol static t {{ ipv4; {statics} }}"));
+    c.configure(1, o);
+    c.net.lab_mut(1).command("disable s");
+    log_wishes(&mut c, 1);
+    c.net.lab_mut(1).command("enable s");
+    // The IGP makes its records in a short time.
+    c.net.run(Btime::millis(300));
+    let log = c.log(1);
+    for label in [18001, 18002, 18003] {
+        let entry = format!("installed label {label}");
+        assert!(before_wish(&log, 1).contains(&entry), "{entry} comes later: {log:?}");
     }
 }
 
@@ -913,8 +1061,14 @@ fn restarts_of_the_igp() {
     );
     c.net.lab_mut(1).command("enable o");
     c.wait_for_paths();
-    // The interface accepts labels again.
+    // The interface accepts labels again, and that does not end.
     let used = |c: &Chain| c.net.lab(1).core.mpls_used_ifaces().count();
+    assert_eq!(used(&c), 3);
+    c.net.run(secs(60));
+    assert_eq!(used(&c), 3);
+    c.net.lab_mut(1).command("restart o");
+    c.wait_for_paths();
+    c.net.run(secs(60));
     assert_eq!(used(&c), 3);
     // It stops to do that some time after the neighbor is lost.
     c.net.cut(1, true);
@@ -986,6 +1140,7 @@ fn end_and_beginning() {
     let after = labels(&mut c.net, 1);
     let of_block = |l: &[u32]| l.iter().copied().filter(|l| *l >= 16000).collect::<Vec<_>>();
     assert_eq!(of_block(&before), of_block(&after));
+    assert_eq!(c.net.lab(1).core.mpls_used_ifaces().count(), 3);
     // Those of adjacencies are other ones, as they do not say what they are for.
     assert!(before[..2].iter().all(|l| !after.contains(l)), "{before:?} {after:?}");
     c.net.lab_mut(1).command("restart s");
@@ -1107,12 +1262,13 @@ fn two_instances() {
     };
     let text = format!(
         "ipv4 table lsp4; ipv4 table igp5;
-         mpls domain labels {{ label range g5 {{ start 30000; length 100; }}; label range l5 {{ start 31000; length 100; }}; }}
+         mpls domain all_labels {{ label range g5 {{ start 30000; length 100; }}; label range l5 {{ start 31000; length 100; }}; }}
          mpls table mtab; protocol forwarder f {{ mpls {{ table mtab; export all; }}; }} {} {}",
         instance(0, "master4", ""),
         instance(1, "igp5", "global block g5; local block l5;")
     );
-    net.configure(b, &text);
+    let config = text;
+    net.configure(b, &config);
     net.run(secs(30));
     let paths = net.lab(b).routes("lsp4");
     assert!(
@@ -1125,6 +1281,104 @@ fn two_instances() {
     assert!(!net.cli(b, "show sr nodes s1").contains("s0:"));
     net.lab_mut(b).command("disable s0");
     assert_eq!(net.lab(b).routes("lsp4").len(), 1);
+    // The second one gets the IGP of the first one, whose routes are in another table.
+    let other = config.replace("protocol sr s0 { igp o0;", "protocol sr s0 { disabled; igp o0;");
+    let other = other.replace("igp o1; ipv4 { table lsp4; igp table igp5; }", "igp o0; ipv4 { table lsp4; }");
+    net.configure(b, &other);
+    net.run(secs(10));
+    let paths = net.lab(b).routes("lsp4");
+    assert!(paths.len() == 1 && paths[0].starts_with("192.0.2.1/32"), "{paths:?}");
+    assert!(net.cli(a, "show sr nodes").contains("192.0.2.2       30000-30099"));
+    assert!(net.cli(d, "show sr nodes").contains("neighbor on l1, no segment routing"));
+}
+
+/// The option `igp` names another protocol, whose routes are in the same table.
+#[test]
+fn another_igp() {
+    let mut net = Net::new(3);
+    let [a, b, d] = [(); 3].map(|()| net.node(CLASSES));
+    net.link(&[b, a]);
+    net.link(&[b, d]);
+    for n in [a, d] {
+        let text = Options::new(&net, n).text();
+        net.configure(n, &text);
+    }
+    let usual = Options::new(&net, b);
+    let second = "protocol ospf v2 o1 { ipv4; area 0 { interface \"lo\" { stub; }; interface \"l1\" { type ptp; hello 2; }; }; }";
+    let text = usual.clone().with_more(second).with_sr(&format!("igp o; {}", usual.sr)).text();
+    let text = text.replace("interface \"l*\" { type ptp; hello 2", "interface \"l0\" { type ptp; hello 2");
+    for (igp, neighbor) in [("o", a), ("o1", d), ("o", a)] {
+        net.configure(b, &text.replace("igp o;", &format!("igp {igp};")));
+        net.run(secs(30));
+        let paths = net.lab(b).routes("lsp4");
+        assert!(
+            paths.len() == 1 && paths[0].starts_with(&net.addr(neighbor).to_string()),
+            "{igp}: {paths:?}"
+        );
+        assert_eq!(status(&net, b), "1 neighbor");
+        assert!(net.cli(neighbor, "show sr nodes").contains("18000-18999"));
+    }
+}
+
+/// The first announcement of a daemon which was started by `-R` is that of the previous one, before the IGP speaks.
+#[test]
+fn first_wish_of_a_recovery() {
+    for is_graceful in [true, false] {
+        let mut lab = Lab::new(&[SR, OSPF]);
+        lab.core.params.graceful_recovery = is_graceful;
+        lab.commit(
+            "ipv4 table lsp4; mpls domain all_labels; mpls table mtab; protocol ospf v2 o { ipv4; area 0 { }; graceful restart; }
+             protocol sr s { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 1; }",
+            Reconfig::Hard,
+        );
+        let igp = lab.proto("o").id;
+        let wish = lab.core.ls_wish(igp).map(|w| (w.prefixes.len(), w.caps.global.to_string()));
+        assert_eq!(wish, is_graceful.then(|| (1, "16000-23999".to_string())));
+    }
+}
+
+/// It takes a while until all routes of a large table are known. Before that, entries for others are missing.
+#[test]
+fn slow_table() {
+    let mut c = Chain::new(3);
+    let igp = c.net.lab(1).proto("o").id;
+    c.net.lab_mut(1).command("disable s");
+    let channel = c.net.lab(1).proto("s").channels[1];
+    c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, true));
+    c.net.lab_mut(1).command("enable s");
+    c.net.run(secs(5));
+    assert!(c.net.lab(1).core.ls_wish(igp).is_none() && !has_path(&c.net, 1, 0));
+    c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, false));
+    c.net.run(secs(1));
+    assert!(c.net.lab(1).core.ls_wish(igp).is_some() && has_path(&c.net, 1, 0));
+}
+
+/// Another program is a mapping server for a router without segment routing. That one gets packets without a label, as
+/// OSPF says that the prefix is its own one.
+#[test]
+fn foreign_mapping_server() {
+    let mut net = Net::new(3);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(&[SR, OSPF, STATIC, &FORWARDER, &SEGMENTS])).collect();
+    nodes.windows(2).for_each(|w| _ = net.link(w));
+    for n in &nodes {
+        let text = Options::new(&net, *n).text();
+        let without = without_sr(&text);
+        let server =
+            "protocol segments m { igp \"o\"; global labels 16000 size 1000; mapping 192.0.2.3/32 index 33;
+            mapping 192.0.2.4/32 index 34; }";
+        // The last two do no segment routing, and the first one is the server, too.
+        net.configure(*n, &[format!("{without} {server}"), text, without.clone(), without][*n]);
+    }
+    net.run(secs(40));
+    let routes = net.lab(1).routes("lsp4");
+    assert_eq!(routes, ["192.0.2.3/32 unicast 10.0.1.3%l1 [s]"]);
+    let text = net.cli(1, "show sr sids 192.0.2.3");
+    assert!(
+        text.contains("index 33 from 192.0.2.1, from a mapping server\n \tvia 10.0.1.3 on l1: implicit null"),
+        "{text}"
+    );
+    let text = net.cli(1, "show sr sids 192.0.2.4");
+    assert!(text.contains("via 10.0.1.3 on l1: 192.0.2.3 does not do segment routing"), "{text}");
 }
 
 fn ip(s: &str) -> IpAddr {

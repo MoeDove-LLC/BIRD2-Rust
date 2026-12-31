@@ -39,6 +39,9 @@ impl Sr {
         if c.neighbors {
             self.update_neighbors(core);
         }
+        if !c.nodes.is_empty() {
+            self.records_due = None;
+        }
         self.wake(core);
     }
     fn update_neighbors(&mut self, core: &mut Core) {
@@ -112,6 +115,18 @@ impl Sr {
     /// Neighbors may use our labels from now on, so all entries have to be in the kernel.
     pub(crate) fn announce(&mut self, core: &mut Core, a: Option<Announcement>) {
         self.tables.finish(core);
+        match &a {
+            Some(a) => trace!(
+                core,
+                self.id,
+                D_EVENTS,
+                "Announcing global labels {}, {} prefixes and {} adjacencies",
+                a.caps.global,
+                a.prefixes.len(),
+                a.adjacencies.len()
+            ),
+            None => trace!(core, self.id, D_EVENTS, "Announcing nothing"),
+        }
         let wish = a.map(|a| Rc::new(a.into_wish(|i| core.if_find_by_index(i))));
         core.ls_set_wish(self.id, self.igp_name(), wish);
     }
