@@ -350,8 +350,11 @@ impl Core {
             self.trace_best(t, n, c.new_best);
             self.rt_flowspec_notify(t, n);
         }
+        // A recursive route beside the best one matters unless that is recursive, too.
         let is_recursive = |r: Option<&Rte>| r.is_some_and(|r| r.attrs.own_hostentry(t).is_some());
-        self.rt_notify_hostcache(t, n, about.best || is_recursive(c.new) || is_recursive(c.old));
+        let is_important =
+            about.best || !is_recursive(c.new_best) && (is_recursive(c.new) || is_recursive(c.old));
+        self.rt_notify_hostcache(t, n, is_important);
         self.rt_schedule_notify(t);
     }
     #[cold]
