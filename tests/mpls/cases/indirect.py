@@ -550,7 +550,6 @@ def test_bgp_over_ldp(lab):
 
     def config(cost, gateway="gateway indirect;"):
         text = ldp_config(1, more=BGP.format(i=1, j=4, gateway=gateway) + INDIRECT)
-        text = text.replace("protocol kernel { mpls { table mtab; export all; }; }", "protocol kernel { mpls { table mtab; export all; }; mpls setup; }")
         return text.replace('interface "to-*" {{ type ptp;'.replace("{{", "{"), f'interface "to-r2-*" {{ cost {cost}; type ptp; hello 1; dead 3; }}; interface "to-*" {{ type ptp;')
 
     net.start({1: config(1), 2: ldp_config(2), 3: ldp_config(3), 4: ldp_config(4, more=BGP.format(i=4, j=1, gateway=""))})
@@ -611,8 +610,7 @@ def test_vpn_over_rsvp(lab):
     vpn = INDIRECT + vpns[1].replace("igp table lsp4;", "igp table lsp4; gateway indirect;")
 
     def config(*hops):
-        text = rsvp_config(1, tunnel("t", 3, *hops, more="switch delay 200 ms;"), more=vpn)
-        return text.replace("protocol kernel { mpls { table mtab; export all; }; }", "protocol kernel { mpls { table mtab; export all; }; mpls setup; }")
+        return rsvp_config(1, tunnel("t", 3, *hops, more="switch delay 200 ms;"), more=vpn)
 
     left, right = ("10.0.0.2", "10.0.1.3"), ("10.0.3.4", "10.0.2.3")
     net.start({1: config(*left), 2: rsvp_config(2), 3: rsvp_config(3, tunnel("back", 1), more=vpns[3]), 4: rsvp_config(4)})

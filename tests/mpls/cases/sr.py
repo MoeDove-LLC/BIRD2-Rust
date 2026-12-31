@@ -7,7 +7,7 @@ import time
 from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
 
-from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
+from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site, chapters, documented_vpn, end_of_documented
 from cases.rsvp import tunnel
 
 COMMON = """
@@ -43,23 +43,6 @@ def config(i, block=None, flag="", options="", table="lsp4", restart="", more=""
     return text + (SR.format(i=i, table=table, flag=flag, options=options) if has_sr else "") + more
 
 
-class SrNetwork(Network):
-    """Labels are accepted only when the daemon says so."""
-
-    def __init__(self, lab, count, links):
-        super().__init__(lab, count, links)
-        for n in self.routers.values():
-            n.run("sh", "-c", "cd /proc/sys/net/mpls; echo 0 > platform_labels; for i in conf/*/input; do echo 0 > $i; done")
-        self.places = [(self.routers[i], self.names[k, i]) for k, i in self.names]
-
-    def stop(self, *kept):
-        """Everything is as before, except for settings of some routers."""
-        super().stop()
-        for n in (n for n in self.routers.values() if n not in kept):
-            left = n.run("sh", "-c", "cd /proc/sys/net/mpls; cat platform_labels conf/*/input").split()
-            check(set(left) == {"0"}, f"settings of {n.name} were not restored: {left}")
-
-
 def wait_for_vpn(lab, a, b):
     routed = lambda n, to: "encap mpls" in n.ip("route", "show", "table", "100", to)
     lab.wait(lambda: routed(a, "10.4.0.0/24") and routed(b, "10.1.0.0/24"), 40, "routes of the VPN")
@@ -72,7 +55,7 @@ def service_label(n):
 
 def test_vpn(lab):
     """Site 1 - r1 - r2 - r3 - r4 - site 4: each router has other labels, and the last one says what it wants to see."""
-    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (3, 4)])
+    net = Network(lab, 4, [(1, 2), (2, 3), (3, 4)])
     r1, r4 = net.routers[1], net.routers[4]
     for i, n in ((1, r1), (4, r4)):
         add_site(n, i)
@@ -129,13 +112,15 @@ def test_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md, where the daemon changes the settings of the kernel itself."""
-    return documented_vpn(lab, chapters()[1], 0)
+    nodes, _, _ = documented_vpn(lab, chapters()[1])
+    end_of_documented(nodes)
+    return f"{2 * COUNT} packets between customers"
 
 
 def test_equal_paths(lab):
     """Two ways to the last router, which divide behind the first one, with a VPN over them. One of them fails and comes back
     while packets flow."""
-    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (2, 3), (3, 4)])
+    net = Network(lab, 4, [(1, 2), (2, 3), (2, 3), (3, 4)])
     r1, r2, r4 = (net.routers[i] for i in (1, 2, 4))
     for i, n in ((1, r1), (4, r4)):
         add_site(n, i)
@@ -176,7 +161,7 @@ def test_equal_paths(lab):
 def test_adjacencies(lab):
     """Labels of links lead over them and nowhere else. Two of the links between r2 and r3 have no addresses of their own, so the
     neighbor has the same address on both."""
-    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (2, 3), (2, 3), (3, 4)])
+    net = Network(lab, 4, [(1, 2), (2, 3), (2, 3), (2, 3), (3, 4)])
     r1, r2, _, r4 = net.routers.values()
     for k in (1, 2):
         for i in (2, 3):
@@ -220,12 +205,10 @@ def test_adjacencies(lab):
 def test_beside_ldp(lab):
     """r1 does segment routing only, r2 both, r3 LDP only, r4 both: labels of LDP carry packets with SIDs through r3,
     and a VPN between r1 and r4 works."""
-    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (3, 4)])
+    net = Network(lab, 4, [(1, 2), (2, 3), (3, 4)])
     r1, r2, r3, r4 = net.routers.values()
     for i, n in ((1, r1), (4, r4)):
         add_site(n, i)
-    # LDP does not tell protocol `kernel` where it uses labels yet.
-    r3.run("sh", "-c", "for i in /proc/sys/net/mpls/conf/to-*/input; do echo 1 > $i; done")
     net.start(
         {
             1: config(1, more=VPN.format(i=1, j=4)),
@@ -248,19 +231,17 @@ def test_beside_ldp(lab):
     expected = {("r2", net.names[0, 2], (label, service)): COUNT, ("r3", net.names[1, 3], (to_r3, service)): COUNT, ("r4", net.names[2, 4], (service,)): COUNT}
     found = counts.read()
     check(found == expected, f"packets on links are {found} instead of {expected}")
-    net.stop(r3)
+    net.stop()
     return f"{COUNT} packets over SIDs and LDP"
 
 
 def test_migration(lab):
     """A network with a VPN changes from LDP to segment routing in the steps of docs/MPLS.md, router by router. No packet is
     lost."""
-    net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
+    net = Network(lab, 3, [(1, 2), (2, 3)])
     r1, r2, r3 = net.routers.values()
     for i, n in ((1, r1), (4, r3)):
         add_site(n, i)
-    for n, name in net.places:
-        n.run("sh", "-c", f"echo 1 > /proc/sys/net/mpls/conf/{name}/input")
     vpn = lambda i: "" if i == 2 else VPN.format(i=i, j=4 - i)
     beside = lambda i: config(i, more=LDP + vpn(i))
     steps = [lambda i: beside(i).replace("preference 165; ", ""), beside, lambda i: config(i, more=vpn(i))]
@@ -286,15 +267,13 @@ def test_migration(lab):
     for n in net.routers.values():
         paths = n.show("show route table lsp4")
         check(paths.count("[s ") == 2 and "[l " not in paths, f"paths of {n.name}: {paths}")
-    for n, name in net.places:
-        n.run("sh", "-c", f"echo 0 > /proc/sys/net/mpls/conf/{name}/input")
     net.stop()
     return f"{total} packets while three routers change"
 
 
 def test_restart(lab):
     """The daemon in the middle of a VPN and that at one end are upgraded one after the other. No packet is lost."""
-    net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
+    net = Network(lab, 3, [(1, 2), (2, 3)])
     r1, r2, r3 = net.routers.values()
     for i, n in ((1, r1), (4, r3)):
         add_site(n, i)
@@ -323,7 +302,7 @@ def test_restart(lab):
     lab.wait(lambda: all(len(label_routes(n)) == len(old[n]) for n in (r1, r2)), 80, "the end of old labels")
     check(all(first_label(i) + j in label_routes(n) for i, n in ((1, r1), (2, r2)) for j in (1, 2, 3)), "labels of SIDs changed")
     # A new daemon does not know the settings from before the old one.
-    net.stop(r1, r2)
+    net.stop(others=(r1, r2))
     return f"{total} packets"
 
 
@@ -339,7 +318,7 @@ def longest_gap(lost):
 def test_protocol_restart(lab):
     """The protocol in the middle of a VPN is started again some times. OSPF, which looks once a second at what it has to
     announce, does not withdraw anything, so packets get lost for a moment only."""
-    net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
+    net = Network(lab, 3, [(1, 2), (2, 3)])
     r1, r2, r3 = net.routers.values()
     for i, n in ((1, r1), (4, r3)):
         add_site(n, i)
@@ -362,7 +341,7 @@ def test_protocol_restart(lab):
 def test_renamed_interface(lab):
     """An interface gets a name which OSPF does not use, as a port which is for somebody else now. It does not accept labels any
     more, although the daemon has allowed that under the old name. Then it comes back."""
-    net = SrNetwork(lab, 2, [(1, 2)])
+    net = Network(lab, 2, [(1, 2)])
     r1, _ = net.routers.values()
     net.start({i: config(i) for i in net.routers})
     lab.wait(net.has_paths, 30, "paths")
@@ -382,7 +361,7 @@ def test_renamed_interface(lab):
 
 def test_settings(lab):
     """Without `mpls setup`, the protocol waits for the administrator, and says what he has to do."""
-    net = SrNetwork(lab, 2, [(1, 2)])
+    net = Network(lab, 2, [(1, 2)])
     r1, r2 = net.routers.values()
     by_hand = config(1).replace("mpls setup on;", "")
     net.start({1: by_hand, 2: config(2)})
@@ -457,7 +436,7 @@ def test_frr(lab):
 def test_beside_rsvp(lab):
     """All in one daemon: a VPN with `gateway indirect` over a tunnel of RSVP, whose traffic goes over segment routing while there
     is no tunnel. The route of the VPN stays the same."""
-    net = SrNetwork(lab, 4, [(1, 2), (2, 3), (3, 4), (4, 1)])
+    net = Network(lab, 4, [(1, 2), (2, 3), (3, 4), (4, 1)])
     r1, r3 = net.routers[1], net.routers[3]
     rsvp = 'protocol rsvp r {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface "to-*" {{ refresh 2; hello 1; }}; {} }}\n'
     # The long way, so that both can be told apart

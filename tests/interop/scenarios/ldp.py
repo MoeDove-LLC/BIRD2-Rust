@@ -227,6 +227,59 @@ def test_no_answer(lab, a, b):
     end(n, sp)
 
 
+def test_short_failure(lab, a, b):
+    """The link has no carrier or no address for a moment, and the neighbor does not know that. The session goes on, as its
+    end could not be told to the neighbor, which would wait for us until TCP finds a way again."""
+    n, sp = pair(lab, a, {"hold": 15}, iface="hold 15;", routes="route 198.51.100.7/32 via 10.0.0.2;")
+    s = sp.session(OURS)
+    for down, up in (("down", "up"), ("del", "add")):
+        interrupt(lab, n, s, down, up, THEIRS[0])
+    s.send(ldp.mapping("198.51.100.8/32", 800))
+    lab.wait(lambda: "label 800" in n.show("show ldp bindings"), 5, "another label")
+    check((n.log().count("is up"), len(sp.sessions)) == (1, 1), f"another session: {n.log()[-1000:]}")
+    # Another configuration is no failure.
+    n.reconfigure(config(THEIRS[0]).replace('interface "to-*"', 'interface "none"'))
+    s.wait_closed(ldp.SHUTDOWN)
+    lab.wait(lambda: "its interface is down or not used any more" in n.log(), 5, "the reason")
+    end(n, sp)
+
+
+def test_short_failure_when_active(lab, a, b):
+    """The same where we connect. The neighbor may have noticed the lost carrier and ended the session, as ldpd does, and
+    then it waits for us. So there is a new one. It cannot have noticed a lost address."""
+    n, s = nodes(lab, THEIRS[1])
+    n.start(a, config(THEIRS[1], iface="hold 15;", routes="route 198.51.100.7/32 via 10.0.0.2;"))
+    sp = speaker(s, THEIRS[1], hold=15)
+    first = sp.session(OURS)
+    interrupt(lab, n, first, "del", "add", THEIRS[1])
+    check(len(sp.sessions) == 1, "another session after the address was gone")
+    n.ip("link", "set", "to-s", "down")
+    time.sleep(1)
+    n.ip("link", "set", "to-s", "up")
+    s.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", THEIRS[1])
+    new = lambda: [x for x in sp.sessions if x is not first and x.state == ldp.OPERATIONAL]
+    lab.wait(new, 5, "a new session")
+    new()[0].send(ldp.mapping("198.51.100.7/32", 701))
+    lab.wait(lambda: "mpls 701" in path(n, "198.51.100.7/32"), 5, "the path again")
+    n.stop()
+    sp.stop()
+
+
+def interrupt(lab, n, session, down, up, router):
+    """The interface goes down and up, or its address is deleted and added. The path is gone just as long."""
+    session.send(ldp.mapping("198.51.100.7/32", 700))
+    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
+    lab.wait(has_path, 5, "a path")
+    change = lambda x: n.ip("link", "set", "to-s", x) if x in ("up", "down") else n.ip("addr", x, "10.0.0.1/24", "dev", "to-s")
+    change(down)
+    lab.wait(lambda: not has_path(), 5, "the end of the path")
+    time.sleep(1)
+    change(up)
+    # The kernel removes routes of others with the interface.
+    session.speaker.node.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", router)
+    lab.wait(has_path, 5, "the path again")
+
+
 def test_late_route(lab, a, b):
     """When both have a route to each other, they connect at once: packets of VPNs are lost until then."""
     n, s = nodes(lab, THEIRS[1])
@@ -238,8 +291,8 @@ def test_late_route(lab, a, b):
     for late in (n, s):
         times = []
         for i in range(7):
-            late.show("restart l")
-            late.show("disable static1")
+            for command in "disable l", "disable static1", "enable l":
+                late.show(command)
             # Not in step with anything that is repeated each second
             time.sleep(2 + 0.13 * i)
             check(not is_up(), "a session without a route")
@@ -358,6 +411,125 @@ def test_ttl_security(lab, a, b):
         s.send(ldp.mapping("198.51.100.3/32", 103), ldp.request("198.51.100.0/24"))
         s.expect(ldp.NOTIFICATION, "an answer to a segment with a low TTL", lambda m: m[ldp.STATUS].code == ldp.NO_ROUTE)
     end(n, sp)
+
+
+def test_no_route_for_a_while(lab, a, b):
+    """The IGP loses the way to a neighbor for longer than it takes TCP to become slow. The session goes on at once when
+    the route is back. When the neighbor was restarted meanwhile and could not tell us, it ends long before the KeepAlive
+    timer: the system of the neighbor refuses our data, but we do not hear that because of TTL security."""
+    routes = lambda way, more="": config("198.51.100.9" if way is None else THEIRS[1], gateway=way or "10.0.0.2", routes=more)
+    n, s = nodes(lab, THEIRS[1])
+    s.ip("route", "del", f"{OURS}/32")
+    n.start(a, routes("10.0.0.2"))
+    s.start(a, config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    is_up = lambda: all(" Up " in x.show("show ldp neighbors") for x in (n, s))
+    lab.wait(is_up, 10, "a session")
+
+    # Labels which are new meanwhile come without a delay, and those which are gone and back again are no news.
+    ours = lambda: s.show("show ldp bindings 198.51.100.7")
+    n.reconfigure(routes(None, "route 198.51.100.6/32 via 10.0.0.2;"))
+    time.sleep(1)
+    n.reconfigure(routes(None, "route 198.51.100.7/32 via 10.0.0.2;"))
+    # TCP would send again after 3 and 6 s.
+    time.sleep(2.6)
+    check("label" not in ours() and is_up(), f"something came without a route: {ours()}")
+    n.reconfigure(routes("10.0.0.2", "route 198.51.100.7/32 via 10.0.0.2;"))
+    lab.wait(lambda: f"from {OURS}: label" in ours(), 1, "the new label")
+    check(n.log().count("is up") == 1, "another session")
+
+    # The neighbor dies, and its system cannot tell it to us either.
+    s.reconfigure(config("198.51.100.9", own=THEIRS[1]))
+    n.reconfigure(routes(None))
+    s.stop(signal.SIGKILL)
+    os.unlink(s.path("ctl"))
+    s.start(a, config("198.51.100.9", own=THEIRS[1]))
+    time.sleep(5)
+    check(" Up " in n.show("show ldp neighbors"), "we have noticed the end")
+    s.reconfigure(config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    n.reconfigure(routes("10.0.0.2"))
+    lab.wait(lambda: n.log().count("is up") == 2 and is_up(), 20, "a new session")
+    check("no answer to what we have sent" in n.log(), n.log()[-1000:])
+
+
+def test_silent_link(lab, a, b):
+    """One of two links to a neighbor fails, but keeps its carrier, and the IGP needs 40 s to notice that. The session, whose
+    packets go there in one direction, waits for the IGP, as the labels of the neighbor are in use on the other link."""
+    n, s = nodes(lab, THEIRS[1])
+    sw = lab.node("sw")
+    sw.ip("link", "add", "br0", "type", "bridge", "mcast_snooping", "0")
+    sw.ip("link", "set", "br0", "up")
+    for x, name, port, address in ((n, "to-s2", "p1", "10.0.1.1/24"), (s, "to-n2", "p2", "10.0.1.2/24")):
+        lab.link(x, sw, names=(name, port))
+        x.ip("addr", "add", address, "dev", name)
+        sw.ip("link", "set", port, "master", "br0")
+    text = lambda link, *nets: config(THEIRS[1], gateway=f"10.0.{link}.2", routes=" ".join(f"route {x}/32 via 10.0.0.2;" for x in ("198.51.100.7", *nets)))
+    way_back = lambda link: s.ip("route", "replace", f"{OURS}/32", "via", f"10.0.{link}.1", "src", THEIRS[1])
+    n.start(a, text(1))
+    sp = ldp.Speaker(THEIRS[1], s, ["to-n", "to-n2"], addresses=["10.0.0.2", "10.0.1.2"], hold=3, pause=0.2, retry=0.2)
+    session = sp.session(OURS)
+    check(not session.is_active, "the neighbor has connected")
+    session.send(ldp.mapping("198.51.100.7/32", 700))
+    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
+    lab.wait(has_path, 5, "a path")
+    lab.wait(lambda: len(sp.adjacencies) == 2, 5, "Hellos on both links")
+
+    for net, ours, theirs in (("198.51.100.8", 1, 0), ("198.51.100.9", 0, 1)):
+        n.reconfigure(text(ours))
+        way_back(theirs)
+        sw.ip("link", "set", "p1", "down")
+        time.sleep(0.5)
+        n.reconfigure(text(ours, net))
+        for _ in range(20):
+            time.sleep(1)
+            check(has_path() and session.state == ldp.OPERATIONAL, f"the session has ended: {n.log()[-500:]}")
+        # The IGP uses the other link. TCP notices that when it repeats what it has sent the next time.
+        n.reconfigure(text(0, net))
+        way_back(0)
+        sp.wait(lambda: f"{net}/32" in session.labels, "the new label", 30)
+        session.send(ldp.keepalive())
+        sw.ip("link", "set", "p1", "up")
+        lab.wait(lambda: len(sp.adjacencies) == 2, 5, "Hellos on both links")
+        time.sleep(1)
+    check(n.log().count("is up") == 1, f"another session: {n.log()[-500:]}")
+    end(n, sp)
+
+
+def test_end_without_a_route(lab, a, b):
+    """The failure which ends a session takes the route, too, so the neighbor does not hear about the end at first. It does when
+    the route is back, although it has sent something meanwhile. Until then it would not begin another session."""
+    n, sp = pair(lab, a)
+    s = sp.session(OURS)
+    n.show("disable static1")
+    sp.sends_hellos = False
+    lab.wait(lambda: "Hold timer expired" in n.log(), 5, "the end")
+    s.send(ldp.keepalive())
+    time.sleep(2)
+    check(s.state == ldp.OPERATIONAL, f"the neighbor has heard something: {s.reason}")
+    n.show("enable static1")
+    # TCP would try again after another second.
+    s.wait_closed(ldp.HOLD_EXPIRED, 0.5)
+    sp.sends_hellos = True
+    lab.wait(lambda: " Up " in n.show("show ldp neighbors"), 5, "a new session")
+    end(n, sp)
+
+
+def test_restart(lab, a, b):
+    """The session is back at once after a restart, whoever connects, as all paths through this router are gone."""
+    n, s = nodes(lab, THEIRS[1])
+    n.start(a, config(THEIRS[1]))
+    s.start(a, config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    count = lambda: [x.log().count("is up") for x in (n, s)]
+    lab.wait(lambda: count() == [1, 1], 10, "a session")
+    for node in n, s:
+        times = []
+        for _ in range(5):
+            # The number of the configuration in Hellos, which shows that it is another instance, is a time in seconds.
+            time.sleep(1.5)
+            before, began = count(), time.monotonic()
+            node.show("restart l")
+            lab.wait(lambda: count() == [c + 1 for c in before], 5, "a session")
+            times.append(time.monotonic() - began)
+        check(sorted(times)[2] < 0.3, f"{node.name}: sessions after {[round(t, 2) for t in times]} s")
 
 
 def test_long_way(lab, a, b):
@@ -480,6 +652,17 @@ def test_floods(lab, a, b):
     for c in conns:
         c.close()
 
+    # Connections which are refused, but never closed by the other side. The last words wait for that.
+    conns = []
+    for _ in range(600):
+        conns.append(connect(s))
+        conns[-1].sendall(b"\xff" * 20)
+    time.sleep(1)
+    waiting = len(os.listdir(f"/proc/{n.pid}/fd"))
+    check(waiting < 300, f"{waiting} open files")
+    for c in conns:
+        c.close()
+
     # Labels: far more than there may be networks, and addresses
     sp = speaker(s, THEIRS[0], keepalive=30)
     session = sp.session(OURS)
@@ -499,7 +682,7 @@ def test_floods(lab, a, b):
     lab.wait(lambda: "192.0.2.3/32" in n.routes("table lsp4") and "3 networks" in n.show("show ldp bindings 192.0.2.3"), 20, "the end of all this")
     log = good.log()
     check(log.count("is up") == 1 and "is down" not in log, f"the other neighbor has lost its session: {log[-1000:]}")
-    return f"{count} Hellos, {known} neighbors, {files} files, {used - before:.0f} MB for 262144 networks"
+    return f"{count} Hellos, {known} neighbors, {files} and {waiting} files, {used - before:.0f} MB for 262144 networks"
 
 
 def test_bfd(lab, a, b):

@@ -10,15 +10,15 @@ use crate::keys;
 use crate::options::ConnId;
 use crate::packet::LDP_PORT;
 use crate::proto::{Ldp, Peer};
-use crate::routes::is_in_vrf;
+use crate::routes::{is_in_vrf, OwnAddresses};
+use crate::session::Cause;
 use crate::show::no_route;
 use crate::trace;
 use bird_core::conf::TcpAuth;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// All routers on a link (RFC 5036 3.10.1)
 const ALL_ROUTERS: Ip4 = Ip4(0xe000_0002);
@@ -30,9 +30,6 @@ const TTL: u8 = 255;
 const MIN_TTL: u8 = 254;
 /// Pause between attempts to open a socket.
 const RETRY: Btime = Btime::secs(10);
-/// The last words of a session wait so long for a neighbor which does not read.
-const LINGER: Btime = Btime::secs(5);
-
 /// So many senders of Hellos which are ignored are remembered, each for a minute after its last one.
 const MAX_IGNORED: usize = 64;
 const IGNORED_TIME: Btime = Btime::secs(60);
@@ -64,7 +61,24 @@ pub(crate) struct Connection {
     router: Option<u32>,
     /// We wait for the other side to accept it.
     is_opening: bool,
+    /// The TTL of segments was checked from the beginning.
+    by_ttl: bool,
+    test: Test,
 }
+
+/// Does the neighbor answer to another connection? See [`Ldp::check_connections`].
+#[derive(Default)]
+enum Test {
+    #[default]
+    None,
+    Open(SockId),
+    /// It did at that time.
+    Passed(Btime),
+}
+/// TCP has to repeat our data so often before we ask that, which takes 3 s. Before, just some packets may be lost.
+const REPETITIONS: u8 = 4;
+/// Time for an answer to what TCP has repeated after that.
+const ANSWER_TIME: Btime = Btime::secs(1);
 
 /// Listening sockets of all instances.
 #[derive(Default)]
@@ -88,17 +102,34 @@ fn control_socket(ty: SkType, saddr: Ip4) -> SockParams {
 /// Interfaces and Hellos.
 impl Ldp {
     /// Interfaces where Hellos are exchanged now.
-    fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
+    pub(crate) fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
         let wanted = |i: &Rc<Iface>| {
-            let is_usable = i.has(IfFlags::UP | IfFlags::LINK_UP)
-                && !i.has(IfFlags::LOOPBACK)
-                && !i.has(IfFlags::IGNORE)
-                && !is_in_vrf(i);
+            let is_usable =
+                i.has(IfFlags::UP | IfFlags::LINK_UP) && !i.has(IfFlags::LOOPBACK) && !i.has(IfFlags::IGNORE);
             let local = i.addr4.borrow().as_ref().filter(|_| is_usable)?.ip.to_ip4();
-            let cf = iface_patt_find(&self.conf().ifaces, i, None)?.clone();
+            let cf = self.link_config(i)?.clone();
             Some((i.index.get(), Link { iface: i.clone(), cf, local, sk: None }))
         };
         core.ifaces.list.iter().filter_map(wanted).collect()
+    }
+    /// Options of an interface which is one of ours, also while it is down.
+    fn link_config(&self, i: &Iface) -> Option<&Rc<IfaceConfig>> {
+        iface_patt_find(&self.conf().ifaces, i, None).filter(|_| !is_in_vrf(i))
+    }
+    /// Neighbors on links send packets with labels. Nobody else may do that: who can, gets to any VPN (RFC 8402 8.1).
+    ///
+    /// An interface which is down for a moment remains, as its neighbors keep our labels. The loopback gets packets
+    /// again whose label explicit null was above that of a service.
+    pub(crate) fn update_label_ifaces(&self, core: &mut Core, links: &BTreeMap<u32, Link>) {
+        // Another value of `explicit null` restarts the protocol, which ends all of its wishes.
+        let is_ours = |i: &Rc<Iface>| i.has(IfFlags::LOOPBACK) || self.link_config(i).is_some();
+        let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&self.id));
+        let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_ours(i)).collect();
+        others.iter().for_each(|i| core.mpls_use_iface(self.id, i, false));
+        let loopback = OwnAddresses::find(core).device.filter(|_| self.conf().explicit_null);
+        for i in links.values().map(|l| &l.iface).chain(&loopback) {
+            core.mpls_use_iface(self.id, i, true);
+        }
     }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
         let now = core.now();
@@ -125,8 +156,14 @@ impl Ldp {
             if let Some(sk) = link.sk {
                 core.sk_close(sk);
             }
-            self.speaker.set_interface(now, index, None);
+            let has_carrier = link.iface.has(IfFlags::UP | IfFlags::LINK_UP);
+            match self.link_config(&link.iface).is_some() {
+                true => self.speaker.interface_down(now, index, has_carrier),
+                false => self.speaker.set_interface(now, index, None),
+            }
         }
+        self.update_label_ifaces(core, &self.links);
+        repeat_farewells(core);
         self.open_sockets(core);
     }
 
@@ -176,7 +213,11 @@ impl Ldp {
     pub(crate) fn close_sockets(&mut self, core: &mut Core) {
         let links = self.links.values_mut().filter_map(|l| l.sk.take());
         links.chain(self.targeted.take()).for_each(|sk| core.sk_close(sk));
-        self.conns.drain().for_each(|(_, c)| core.sk_close(c.sk));
+        for conn in self.conns.keys().copied().collect::<Vec<_>>() {
+            if let Some(c) = self.forget_connection(core, conn) {
+                core.sk_close(c.sk);
+            }
+        }
         self.keys.clear();
         if std::mem::take(&mut self.is_listening) {
             close_listener(core, self.transport);
@@ -243,17 +284,28 @@ impl Ldp {
     }
     /// After changes of routes, tell the speaker which neighbors are concerned. A session should come up as soon as
     /// the IGP sends packets to a neighbor, as those of VPNs are lost until then.
-    pub(crate) fn update_ways(&mut self, core: &Core) {
+    ///
+    /// Those with a session get something: TCP repeats later and later what it could not send without a route, but
+    /// sends all of it with new data. And the neighbor may have been restarted meanwhile and not know the session.
+    pub(crate) fn update_ways(&mut self, core: &mut Core) {
         if !std::mem::take(&mut self.routes_changed) {
             return;
         }
+        // The system needs these routes for what follows.
+        core.krt_flush();
+        // Neighbors should hear about the end of a session before they get a new connection.
+        repeat_farewells(core);
         let is_new = |p: &Peer| self.way(core, p.transport) != p.way.as_ref();
         for router in self.peers.iter().filter(|(_, p)| is_new(p)).map(|(r, _)| *r).collect::<Vec<_>>() {
             let way = self.peers.get(&router).and_then(|p| self.way(core, p.transport)).cloned();
+            let has_way = way.is_some();
             if let Some(p) = self.peers.get_mut(&router) {
                 p.way = way;
             }
             self.speaker.way_changed(core.now(), router);
+            if has_way {
+                self.speaker.probe(router);
+            }
         }
     }
 }
@@ -363,7 +415,8 @@ impl Ldp {
 
     /// A neighbor was found, has another transport address, or is gone.
     pub(crate) fn neighbor_changed(&mut self, core: &mut Core, router: u32, transport: Option<IpAddr>) {
-        let new = transport.map(|transport| Peer { transport, ..Peer::default() });
+        let way = transport.and_then(|a| self.way(core, a)).cloned();
+        let new = transport.map(|transport| Peer { transport, way, ..Peer::default() });
         let old = match new {
             Some(p) => self.peers.insert(router, p),
             None => self.peers.remove(&router),
@@ -438,22 +491,33 @@ impl Ldp {
         if !self.has_way(core, to) {
             return self.lost(core, conn, no_route(to));
         }
-        let mut par = control_socket(SkType::TcpActive, self.transport);
-        (par.daddr, par.dport) = (to, LDP_PORT);
-        (par.rbsize, par.fast_rx) = (BUFFER, true);
-        par.min_ttl = by_ttl.then_some(MIN_TTL);
-        par.hooks = self.conn_hooks(conn);
-        let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
-        let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));
-        keys::for_connecting(self.conf().auth(router, to), attempt).apply(&mut par);
         trace!(core, self.id, D_EVENTS, "Connecting to {to}");
-        match core.sk_open(Owner::Proto(self.id), par) {
+        match self.open_connection(core, router, to, by_ttl, self.conn_hooks(conn)) {
             Ok(sk) => {
-                let c = Connection { sk, remote: to, router: Some(router), is_opening: true };
+                let router = Some(router);
+                let c = Connection { sk, remote: to, router, is_opening: true, by_ttl, test: Test::None };
                 self.conns.insert(conn, c);
             }
             Err(e) => self.lost(core, conn, e.to_string()),
         }
+    }
+    fn open_connection(
+        &mut self,
+        core: &mut Core,
+        router: u32,
+        to: IpAddr,
+        by_ttl: bool,
+        hooks: SockHooks,
+    ) -> SkResult<SockId> {
+        let mut par = control_socket(SkType::TcpActive, self.transport);
+        (par.daddr, par.dport) = (to, LDP_PORT);
+        (par.rbsize, par.fast_rx) = (BUFFER, true);
+        par.min_ttl = by_ttl.then_some(MIN_TTL);
+        par.hooks = hooks;
+        let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
+        let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));
+        keys::for_connecting(self.conf().auth(router, to), attempt).apply(&mut par);
+        core.sk_open(Owner::Proto(self.id), par)
     }
     /// `None` when the connection has to be closed.
     fn accept(&mut self, core: &mut Core, sk: SockId, remote: IpAddr) -> Option<()> {
@@ -480,7 +544,8 @@ impl Ldp {
         if let Some(s) = core.socks.get_mut(sk) {
             s.par.fast_rx = true;
         }
-        self.conns.insert(conn, Connection { sk, remote, router: None, is_opening: false });
+        let c = Connection { sk, remote, router: None, is_opening: false, by_ttl: false, test: Test::None };
+        self.conns.insert(conn, c);
         self.wake(core);
         Some(())
     }
@@ -537,9 +602,61 @@ impl Ldp {
         }
     }
 
+    /// A neighbor which was restarted, but could not tell us, does not know our connection. Its system says so in vain,
+    /// because of TTL security, and the KeepAlive timer needs minutes. So another connection is tried when nothing answers
+    /// to our data. When there is an answer to it, but still none to what TCP repeats after that, the session has ended.
+    ///
+    /// Otherwise the way is broken in one direction, and the session waits for the IGP, as the labels may be in use on
+    /// other links. Where the neighbor connects, nothing is needed: it does so after a restart.
+    pub(crate) fn check_connections(&mut self, core: &mut Core) {
+        let now = core.now();
+        for conn in self.conns.keys().copied().collect::<Vec<_>>() {
+            let opened_by_us = |c: &&Connection| c.router.is_some() && !c.is_opening;
+            let Some(c) = self.conns.get(&conn).filter(opened_by_us) else { continue };
+            let unanswered = core.sk_unanswered(c.sk).ok().filter(|u| u.repetitions >= REPETITIONS);
+            match (unanswered, &c.test) {
+                (Some(u), Test::Passed(t)) => {
+                    if now - u.age > *t && u.age >= ANSWER_TIME {
+                        self.speaker.stop_because(now, conn, Cause::Silent);
+                    }
+                }
+                (Some(_), _) => self.begin_test(core, conn),
+                (None, _) => self.set_test(core, conn, Test::None),
+            }
+        }
+    }
+    fn begin_test(&mut self, core: &mut Core, conn: ConnId) {
+        let Some((router, remote, by_ttl)) =
+            self.conns.get(&conn).and_then(|c| Some((c.router?, c.remote, c.by_ttl)))
+        else {
+            return;
+        };
+        trace!(core, self.id, D_EVENTS, "No answer from {remote}, trying another connection");
+        let id = self.id;
+        let hooks = SockHooks {
+            tx: proto_tx(id, move |p: &mut Ldp, core, _| p.set_test(core, conn, Test::Passed(core.now()))),
+            err: proto_err(id, move |p: &mut Ldp, core, _, _| p.set_test(core, conn, Test::None)),
+            ..SockHooks::default()
+        };
+        let opened =
+            self.has_way(core, remote).then(|| self.open_connection(core, router, remote, by_ttl, hooks));
+        let test = opened.and_then(Result::ok).map_or(Test::None, Test::Open);
+        self.set_test(core, conn, test);
+    }
+    fn set_test(&mut self, core: &mut Core, conn: ConnId, test: Test) {
+        let old = self.conns.get_mut(&conn).map(|c| std::mem::replace(&mut c.test, test));
+        if let Some(Test::Open(sk)) = old {
+            core.sk_close(sk);
+        }
+    }
+    fn forget_connection(&mut self, core: &mut Core, conn: ConnId) -> Option<Connection> {
+        self.set_test(core, conn, Test::None);
+        self.conns.remove(&conn)
+    }
+
     /// The connection is gone, or there was none.
-    fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
-        if let Some(c) = self.conns.remove(&conn) {
+    pub(crate) fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
+        if let Some(c) = self.forget_connection(core, conn) {
             core.sk_close(c.sk);
         }
         let router = self.speaker.router_of(conn);
@@ -551,42 +668,80 @@ impl Ldp {
     }
     /// Close a connection after the last words.
     pub(crate) fn close(&mut self, core: &mut Core, conn: ConnId, last: &[u8]) {
-        let Some(c) = self.conns.remove(&conn) else { return };
+        let Some(c) = self.forget_connection(core, conn) else { return };
         self.writers.retain(|w| *w != conn);
-        if !last.is_empty() {
-            trace::pdus(core, self.id, "Sending to", c.remote, last);
-            core.sk_send(c.sk, last);
+        if last.is_empty() {
+            return core.sk_close(c.sk);
         }
-        close_later(core, c.sk);
+        trace::pdus(core, self.id, "Sending to", c.remote, last);
+        core.sk_send(c.sk, last);
+        begin_farewell(core, c.sk);
     }
 }
 
-/// Close a socket when it has sent everything, but do not wait for ever.
-fn close_later(core: &mut Core, sk: SockId) {
-    if core.sk_tx_buffer_empty(sk) || !core.sk_can_send(sk) {
+/// Connections of which only the last words are left, the oldest first. They are common to all instances and stay when one
+/// goes down.
+///
+/// The neighbor has to hear the end: otherwise it keeps the session for minutes, and refuses another one when we connect.
+/// Often there is no route just then, as the same failure has ended the session. TCP goes on trying, but not for a closed
+/// socket to which the neighbor still sends something: the system forgets that one, and says so in vain because of TTL
+/// security. So just our direction is closed, until the neighbor closes the other one.
+#[derive(Default)]
+struct Farewells(VecDeque<Farewell>);
+struct Farewell {
+    sk: SockId,
+    timer: TimerId,
+}
+/// So long at most, as the IGP may need its time to find a way, and so many, as strangers get last words, too.
+const FAREWELL_TIME: Btime = Btime::secs(60);
+const MAX_FAREWELLS: usize = 256;
+
+fn begin_farewell(core: &mut Core, sk: SockId) {
+    if !core.sk_can_send(sk) {
         return core.sk_close(sk);
     }
-    let close = |core: &mut Core, sk: SockId| core.sk_close(sk);
     core.sk_set_owner(sk, Owner::Core);
     core.sk_set_hooks(
         sk,
         SockHooks {
-            tx: Some(Rc::new(close)),
-            err: Some(Rc::new(move |core, sk, _| close(core, sk))),
-            ..SockHooks::default()
+            rx: Some(Rc::new(|_, _, data, _| data.len())),
+            tx: Some(Rc::new(end_our_direction)),
+            // It is also called when the neighbor closes the connection.
+            err: Some(Rc::new(|core, sk, _| end_farewell(core, sk))),
+            accept: None,
         },
     );
-    let own = Rc::new(Cell::new(TimerId::NONE));
-    let id = own.clone();
-    let timer = core.timer_new(
-        Owner::Core,
-        Btime::ZERO,
-        Btime::ZERO,
-        Rc::new(move |core| {
-            core.sk_close(sk);
-            core.timer_free(id.get());
-        }),
-    );
-    own.set(timer);
-    core.timer_start(timer, LINGER);
+    core.sk_pause_rx(sk, false);
+    let end = Rc::new(move |core: &mut Core| end_farewell(core, sk));
+    let timer = core.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, end);
+    core.timer_start(timer, FAREWELL_TIME);
+    let list = &mut core.shared_state::<Farewells>().0;
+    list.push_back(Farewell { sk, timer });
+    let oldest = list.front().filter(|_| list.len() > MAX_FAREWELLS).map(|f| f.sk);
+    if let Some(oldest) = oldest {
+        end_farewell(core, oldest);
+    }
+    if core.sk_tx_buffer_empty(sk) {
+        end_our_direction(core, sk);
+    }
+}
+fn end_our_direction(core: &mut Core, sk: SockId) {
+    if core.sk_shutdown(sk).is_err() {
+        end_farewell(core, sk);
+    }
+}
+fn end_farewell(core: &mut Core, sk: SockId) {
+    let list = &mut core.shared_state::<Farewells>().0;
+    if let Some(f) = list.iter().position(|f| f.sk == sk).and_then(|i| list.remove(i)) {
+        core.timer_free(f.timer);
+    }
+    core.sk_close(sk);
+}
+/// There are other routes or interfaces, so neighbors may be reachable now.
+fn repeat_farewells(core: &mut Core) {
+    let list: Vec<_> = core.shared_state::<Farewells>().0.iter().map(|f| f.sk).collect();
+    for sk in list {
+        // What the neighbor has refused is noticed by the hooks.
+        let _ = core.sk_push(sk);
+    }
 }

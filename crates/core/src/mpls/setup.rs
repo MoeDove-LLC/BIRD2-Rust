@@ -5,10 +5,12 @@
 //! [`Core::mpls_use_iface`]. Labels must not be accepted from others (RFC 8402 8.1): who can send
 //! them gets to any VPN.
 
+use crate::conf::ProtoConfig;
 use crate::evloop::Hook;
 use crate::iface::Iface;
-use crate::proto::ProtoId;
+use crate::proto::{PState, ProtoClassId, ProtoId, ProtoSlot};
 use crate::Core;
+use bird_lib::NetType;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -36,6 +38,9 @@ pub struct MplsKernel {
 pub enum MplsNotice {
     /// Somebody has begun or ceased to use labels on the interface.
     Iface(Rc<Iface>),
+    /// Somebody begins to take labels from a range, and has to hear whether the kernel accepts them before
+    /// neighbors get any.
+    Range,
     /// Neighbors have new labels now. Routes of the previous daemon have to be removed at once, as
     /// others may get their labels after the hook.
     Relabelled,
@@ -74,6 +79,22 @@ impl Core {
         self.mpls_setup.watchers.retain(|w| w.0 != pid);
         self.mpls_setup.watchers.push((pid, hook));
     }
+    /// The answer of [`Core::mpls_kernel`] is `None` just for a moment, as protocol `kernel` for label routes is
+    /// restarting, or another one takes its place.
+    pub fn mpls_kernel_restarts(&self) -> bool {
+        let has_labels =
+            |c: &Rc<ProtoConfig>| c.class.id == ProtoClassId::Kernel && c.channel(NetType::Mpls).is_some();
+        let is_coming = |p: &ProtoSlot| {
+            let cf = if p.reconfiguring { p.cf_new.as_ref() } else { Some(&p.cf) };
+            // One which is up without an answer has another table, which Linux does not have for labels.
+            !p.disabled && p.state != PState::Up && cf.is_some_and(has_labels)
+        };
+        // During a reconfiguration, old protocols end before new ones are there.
+        let mut configs = self.config.iter().flat_map(|c| &c.protos);
+        let is_new = |c: &Rc<ProtoConfig>| !c.disabled && !self.protos.contains(c.proto.get());
+        self.mpls_kernel().is_none()
+            && (self.protos_iter().any(is_coming) || configs.any(|c| is_new(c) && has_labels(c)))
+    }
     /// The protocol needs, or does not need any more, that packets with labels are accepted from an
     /// interface. All of its wishes end with it. When the interface is deleted, one stays for
     /// another interface of the same name.
@@ -90,7 +111,7 @@ impl Core {
             None => list.push((i.clone(), SmallVec::from_iter([pid]))),
         }
         list.retain(|(_, users)| !users.is_empty());
-        self.mpls_tell_server(i);
+        self.mpls_tell_server(MplsNotice::Iface(i.clone()));
     }
     /// Interfaces from which labels have to be accepted, with those who want it
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])> {
@@ -122,6 +143,12 @@ impl Core {
             self.mpls_set_server(None);
         }
     }
+    /// For one which begins, but cannot install label routes. Others may wait for it, see [`Core::mpls_kernel_restarts`].
+    pub fn mpls_serve_nobody(&mut self) {
+        if self.mpls_kernel().is_none() {
+            self.mpls_call_watchers();
+        }
+    }
     fn mpls_set_server(&mut self, new: Option<Server>) {
         let old = self.mpls_kernel();
         self.mpls_setup.kernel = new;
@@ -141,9 +168,9 @@ impl Core {
             });
         }
     }
-    fn mpls_tell_server(&mut self, i: &Rc<Iface>) {
+    pub(super) fn mpls_tell_server(&mut self, notice: MplsNotice) {
         if let Some(k) = &self.mpls_setup.kernel {
-            let (hook, notice) = (k.hook.clone(), MplsNotice::Iface(i.clone()));
+            let hook = k.hook.clone();
             self.defer_for(k.pid, move |core| hook(core, &notice));
         }
     }

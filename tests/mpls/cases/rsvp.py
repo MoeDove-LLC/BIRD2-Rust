@@ -4,7 +4,7 @@ import os
 import signal
 import time
 
-from cases.ldp import LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
+from cases.ldp import LOOPBACK, VPN, Network, add_site, chapters, documented_vpn, end_of_documented
 from netlab import check
 from traffic import Capture, Stream, fill_in_checksums, label_routes, link, refused, router, send
 
@@ -15,7 +15,7 @@ mpls domain labels;
 mpls table mtab;
 protocol device {{ scan time 1; }}
 protocol kernel {{ ipv4 {{ export all; }}; merge paths on; }}
-protocol kernel {{ mpls {{ table mtab; export all; }}; }}
+protocol kernel klabels {{ mpls {{ table mtab; export all; }}; mpls setup; scan time 1; }}
 protocol ospf v2 {{
   ipv4 {{ import all; }};
   area 0 {{ interface "lo" {{ stub; }}; interface "to-*" {{ type ptp; hello 1; dead 3; }}; }};
@@ -403,4 +403,6 @@ def test_freertr_in_a_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md for RSVP-TE with its settings of the kernel."""
-    return documented_vpn(lab, chapters()[0], 3, "```bird complete rsvp\n")
+    nodes, _, _ = documented_vpn(lab, chapters()[0], mark="```bird complete rsvp\n")
+    end_of_documented(nodes)
+    return f"{2 * COUNT} packets between customers"

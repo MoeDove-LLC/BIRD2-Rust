@@ -17,7 +17,7 @@ use bird_core::mpls::RangeId;
 use bird_core::paths::{path_preexport, PathChannels};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::{Arguments, Write};
+use std::fmt::{self, Arguments, Display, Formatter, Write};
 
 /// Class to be registered in the core.
 pub static LDP: ProtoClass = ProtoClass {
@@ -59,6 +59,8 @@ fn route_info(_: &Core, r: &Rte, out: &mut String) {
 /// When our own work has taken so long, data of neighbors are waiting, which come before timeouts.
 const LATE: Btime = Btime::millis(100);
 const FIRST_DATA: Btime = Btime::millis(10);
+/// How often connections are looked at.
+const CHECK_TIME: Btime = Btime::secs(5);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 
@@ -68,9 +70,13 @@ pub(crate) struct Ldp {
     pub channels: PathChannels,
     pub mpls: ChannelId,
     pub range: Option<RangeId>,
+    /// The number behind our highest label since the last start
+    labels_end: u32,
     /// Our end of connections since the last start, or the address which we wait for. The one in the
     /// configuration may be the router ID, which changes with that of the daemon.
     pub transport: Ip4,
+    /// What the protocol waits for in the state `start`, as the log has said.
+    obstacle: Option<Obstacle>,
     /// A new one at every start.
     pub speaker: Speaker,
     /// Fires at the next time when the speaker or sockets have something to do.
@@ -93,6 +99,8 @@ pub(crate) struct Ldp {
     /// When to open sockets again which could not be opened.
     pub sockets_retry: Option<Btime>,
     pub conns: HashMap<ConnId, Connection>,
+    /// When [`Ldp::check_connections`] is called.
+    next_check: Btime,
     /// Keys on the listening socket by the addresses of neighbors.
     pub keys: BTreeMap<IpAddr, TcpAuth>,
     /// Connections with something to send.
@@ -114,6 +122,23 @@ pub(crate) struct Ldp {
     /// Limits for messages which neighbors cause.
     pub log_sessions: RateLimit,
     pub log_errors: RateLimit,
+}
+
+/// Why the protocol cannot begin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    /// The kernel would drop packets with our labels.
+    Kernel,
+    Address(Ip4),
+}
+impl Display for Obstacle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            // Protocol `kernel` logs the command which changes that.
+            Obstacle::Kernel => f.write_str("Kernel has no MPLS"),
+            Obstacle::Address(a) => write!(f, "Waiting for address {a}"),
+        }
+    }
 }
 
 /// A neighbor, from its first Hello.
@@ -153,7 +178,9 @@ impl Ldp {
             channels,
             mpls,
             range: None,
+            labels_end: 0,
             transport: Ip4::default(),
+            obstacle: None,
             speaker: idle_speaker(),
             timer: TimerId::NONE,
             next_event: Btime::ZERO,
@@ -167,6 +194,7 @@ impl Ldp {
             is_listening: false,
             sockets_retry: None,
             conns: HashMap::new(),
+            next_check: Btime::ZERO,
             keys: BTreeMap::new(),
             writers: vec![],
             peers: BTreeMap::new(),
@@ -199,6 +227,11 @@ impl Ldp {
         }
     }
     fn run(&mut self, core: &mut Core) {
+        if core.protos[self.id].state == PState::Start {
+            // Something may be there which we wait for.
+            self.try_begin(core);
+            return;
+        }
         if std::mem::take(&mut self.ifaces_changed) && !self.update_ifaces(core) {
             return;
         }
@@ -221,7 +254,9 @@ impl Ldp {
         for i in 1.. {
             let mut new_label = || {
                 self.labels_changed = true;
-                core.mpls_label_new(self.mpls, self.range?)
+                let label = core.mpls_label_new(self.mpls, self.range?)?;
+                self.labels_end = self.labels_end.max(label + 1);
+                Some(label)
             };
             let Some(action) = self.speaker.next_action(now, &mut new_label) else { break };
             self.act(core, action);
@@ -281,24 +316,46 @@ impl Ldp {
         if self.sockets_retry.take_if(|t| *t <= core.now()).is_some() {
             self.open_sockets(core);
         }
+        // The timer fires for each Hello of ours.
+        if core.now() >= self.next_check {
+            self.next_check = core.now() + CHECK_TIME;
+            self.check_connections(core);
+        }
         self.speaker.timeout(core.now());
         self.wake(core);
     }
 
-    /// Begin when our end of connections is there. Otherwise we wait for it, and `false` is returned.
+    fn find_obstacle(&self, core: &Core) -> Option<Obstacle> {
+        // While protocol `kernel` restarts, who waits for it goes on waiting.
+        let has_no_answer = self.obstacle == Some(Obstacle::Kernel) && core.mpls_kernel_restarts();
+        if !core.mpls_can_forward() || has_no_answer {
+            return Some(Obstacle::Kernel);
+        }
+        (!has_address(core, self.transport)).then_some(Obstacle::Address(self.transport))
+    }
+    /// Why there is nothing to show, unless the protocol is up.
+    pub fn why_not_up(&self, core: &Core) -> Option<String> {
+        match core.protos[self.id].state {
+            PState::Up => None,
+            PState::Start => self.obstacle.map(|o| o.to_string()),
+            _ => Some("is not up".into()),
+        }
+    }
+    /// Begin when nothing is missing any more. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
-        let transport = self.conf().transport_address(core.proto_router_id(&self.cf));
-        let was_waiting = std::mem::replace(&mut self.transport, transport) == transport;
-        if !has_address(core, transport) {
-            if !was_waiting {
-                log_warn!(
-                    "{}: Transport address {transport} is not an address of this router. Waiting for it, or use \
-                     the option 'transport address'",
-                    self.name(core)
-                );
+        self.transport = self.conf().transport_address(core.proto_router_id(&self.cf));
+        let new = self.find_obstacle(core);
+        let old = std::mem::replace(&mut self.obstacle, new);
+        if let Some(o) = new {
+            if old != new {
+                self.log_obstacle(core, o);
             }
+            // The administrator should hear about all settings at once.
+            let links = self.wanted_links(core);
+            self.update_label_ifaces(core, &links);
             return false;
         }
+        self.warn_without_kernel(core);
         for ch in [self.channels.paths, self.mpls] {
             // They only import.
             core.channel_disable_export(ch);
@@ -314,6 +371,47 @@ impl Ldp {
         self.ifaces_changed = true;
         self.wake(core);
         true
+    }
+    fn log_obstacle(&self, core: &Core, o: Obstacle) {
+        let name = self.name(core);
+        match o {
+            Obstacle::Kernel => {
+                log_warn!(
+                    "{name}: {o}. Waiting until it accepts labels, protocol kernel has logged the command"
+                )
+            }
+            Obstacle::Address(a) => log_warn!(
+                "{name}: Transport address {a} is not an address of this router. Waiting for it, or use \
+                 the option 'transport address'"
+            ),
+        }
+    }
+    fn warn_without_kernel(&self, core: &Core) {
+        if core.mpls_kernel().is_none() && !core.mpls_kernel_restarts() {
+            log_warn!(
+                "{}: Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'",
+                self.name(core)
+            );
+        }
+    }
+    /// Does it accept all labels which neighbors may have from us?
+    fn kernel_takes_labels(&self, core: &Core) -> bool {
+        core.mpls_can_forward() && core.mpls_kernel().is_none_or(|k| self.labels_end <= k.limit)
+    }
+    /// Another module, another limit of labels, or another protocol `kernel`
+    fn kernel_changed(&mut self, core: &mut Core) {
+        match core.protos[self.id].state {
+            PState::Start => drop(self.try_begin(core)),
+            PState::Up if !self.kernel_takes_labels(core) => {
+                // There may be more changes until the end.
+                if self.obstacle.replace(Obstacle::Kernel).is_none() {
+                    log_warn!("{}: Kernel does not accept our labels", self.name(core));
+                    core.proto_schedule_down(self.id, true, DownCode::None);
+                }
+            }
+            PState::Up => self.warn_without_kernel(core),
+            _ => {}
+        }
     }
     /// Take account of changed interfaces and addresses. `false` when we cannot go on.
     fn update_ifaces(&mut self, core: &mut Core) -> bool {
@@ -346,7 +444,14 @@ impl Ldp {
             Report::Down { router, cause, was_up, delay } => {
                 self.report_down(&name, *router, *cause, *was_up, *delay)
             }
-            Report::NoLabels => log_warn!("{name}: No free labels, some networks have none"),
+            Report::NoLabels => match core.mpls_kernel().filter(|_| self.has_free_labels(core)) {
+                Some(k) => log_warn!(
+                    "{name}: Kernel accepts only labels below {}, some networks have none. Protocol kernel has logged the \
+                     command",
+                    k.limit
+                ),
+                None => log_warn!("{name}: No free labels, some networks have none"),
+            },
             Report::Complete { .. } => trace!(core, self.id, D_EVENTS, "{r}"),
             Report::Refused { .. } | Report::Complaint { .. } | Report::TooMany { .. } => {
                 self.log_limited(core, Level::Remote, format_args!("{r}"))
@@ -455,6 +560,7 @@ impl Proto for Ldp {
         self.event = core.event_new(owner, run);
         let hook = proto_hook(self.id, |p: &mut Ldp, core| p.on_timer(core));
         self.timer = core.timer_new(owner, Btime::ZERO, Btime::ZERO, hook);
+        core.mpls_watch_kernel(self.id, proto_hook(self.id, |p: &mut Ldp, core| p.kernel_changed(core)));
         match self.try_begin(core) {
             true => PState::Up,
             false => PState::Start,
@@ -482,6 +588,8 @@ impl Proto for Ldp {
     fn cleanup(&mut self, _: &mut Core) {
         self.speaker = idle_speaker();
         self.transport = Ip4::default();
+        self.obstacle = None;
+        self.labels_end = 0;
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();
@@ -524,7 +632,7 @@ impl Proto for Ldp {
     fn get_status(&self, core: &Core) -> String {
         let up = self.peers.values().filter(|p| p.up_since.is_some()).count();
         match (core.protos[self.id].state, self.peers.len()) {
-            (PState::Start, _) => format!("Waiting for address {}", self.transport),
+            (PState::Start, _) => self.why_not_up(core).unwrap_or_default(),
             (PState::Up, 0) => "No neighbors".into(),
             (PState::Up, all) => format!("{up} of {all} sessions"),
             _ => String::new(),
@@ -536,10 +644,12 @@ impl Proto for Ldp {
     }
 
     fn if_notify(&mut self, core: &mut Core, _: IfChange, _: &Rc<Iface>) {
-        self.interfaces_notify(core);
+        self.ifaces_changed = true;
+        self.wake(core);
     }
     fn ifa_notify(&mut self, core: &mut Core, _: IfChange, _: &Rc<Ifa>) {
-        self.interfaces_notify(core);
+        self.ifaces_changed = true;
+        self.wake(core);
     }
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
@@ -571,16 +681,5 @@ impl Proto for Ldp {
     }
     fn path_describe(&self, core: &Core, a: IpAddr) -> Option<String> {
         self.describe_path(core, a)
-    }
-}
-
-impl Ldp {
-    fn interfaces_notify(&mut self, core: &mut Core) {
-        if core.protos[self.id].state == PState::Start {
-            self.try_begin(core);
-        } else {
-            self.ifaces_changed = true;
-            self.wake(core);
-        }
     }
 }

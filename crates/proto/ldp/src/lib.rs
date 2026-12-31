@@ -15,7 +15,7 @@
 //!
 //! | Event | Who knows it |
 //! |---|---|
-//! | [`Speaker::set_interface`], [`Speaker::set_target`] | configuration and state of interfaces |
+//! | [`Speaker::set_interface`], [`Speaker::interface_down`], [`Speaker::set_target`] | configuration and state of interfaces |
 //! | [`Speaker::set_address`] | IPv4 addresses of all interfaces of the router |
 //! | [`Speaker::set_route`] | the best route of the IGP for each network which shall have a label |
 //! | [`Speaker::receive_hello`] | UDP sockets |

@@ -45,6 +45,8 @@ pub enum Cause {
     Lost,
     /// Nobody has answered to our attempt to connect.
     NoAnswer,
+    /// The neighbor is there, but does not answer to what we send over the connection.
+    Silent,
     /// The neighbor has a new connection, so it does not know this one any more.
     Replaced,
 }
@@ -57,6 +59,7 @@ impl fmt::Display for Cause {
             Cause::NoLink => f.write_str("its interface is down or not used any more"),
             Cause::Lost => f.write_str("connection lost"),
             Cause::NoAnswer => f.write_str("no answer from TCP port 646"),
+            Cause::Silent => f.write_str("no answer to what we have sent"),
             Cause::Replaced => f.write_str("replaced by a new connection"),
         }
     }
@@ -289,6 +292,12 @@ impl Session {
     pub fn push(&mut self, body: &Body) -> u32 {
         self.out.push(body)
     }
+    /// Have something to send.
+    pub fn probe(&mut self) {
+        if self.out.is_empty() {
+            self.out.push(&Body::KeepAlive);
+        }
+    }
     /// Octets which wait.
     pub fn waiting(&self) -> usize {
         self.out.len()
@@ -311,9 +320,7 @@ impl Session {
     /// `true` when the time of the neighbor is up. Otherwise a KeepAlive may be waiting then.
     pub fn is_late(&mut self, now: Btime) -> bool {
         if now >= self.send_by {
-            if self.out.is_empty() {
-                self.out.push(&Body::KeepAlive);
-            }
+            self.probe();
             // Without space in the socket, the message above still waits then.
             self.send_by = now + self.keepalive / PDUS_PER_KEEPALIVE;
         }

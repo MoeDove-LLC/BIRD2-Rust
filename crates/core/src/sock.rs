@@ -12,7 +12,7 @@ use crate::iface::Iface;
 use crate::proto::{Proto, ProtoId};
 use crate::Core;
 use bird_lib::{Btime, IpAddr, NetAddr};
-use bird_sys::sock::{self as sys, Endpoint, IfRef, SockKind, SockSpec};
+use bird_sys::sock::{self as sys, Endpoint, IfRef, SockKind, SockSpec, Unanswered};
 use bird_sys::tcp_auth::{self, AoKeyIds, AoKeySpec};
 use bird_sys::{errno_of, is_temporary};
 use std::fmt::Write;
@@ -657,6 +657,18 @@ impl Core {
     pub fn sk_set_min_ttl(&mut self, id: SockId, ttl: u8) -> SkResult {
         let s = self.sk_get(id)?;
         sys::set_min_ttl(s.borrow_fd(), s.af, ttl)
+    }
+    /// What TCP knows about data of ours which the other side has not acknowledged.
+    pub fn sk_unanswered(&self, id: SockId) -> SkResult<Unanswered> {
+        sys::unanswered(self.sk_get(id)?.borrow_fd())
+    }
+    /// End a stream in our direction. Everything has to be sent before, see [`Core::sk_tx_buffer_empty`].
+    pub fn sk_shutdown(&self, id: SockId) -> SkResult {
+        sys::shutdown(self.sk_get(id)?.borrow_fd())
+    }
+    /// Let TCP send at once what it could not send before, because a route is there now.
+    pub fn sk_push(&self, id: SockId) -> SkResult {
+        sys::push(self.sk_get(id)?.borrow_fd())
     }
     /// Set or, with `None`, remove a TCP-MD5 key (`sk_set_md5_auth`) for an
     /// address or a prefix. For a connection to be opened, it is enough to set

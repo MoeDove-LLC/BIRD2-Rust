@@ -260,7 +260,11 @@ impl MplsRange {
         self.holder = self.holder.filter(|c| *c != ch);
     }
     fn is_unused(&self) -> bool {
-        self.use_count == 0 && self.label_count == 0 && self.lessees.is_empty()
+        self.use_count == 0 && !self.has_labels()
+    }
+    /// Somebody has labels of it, or will take them by leases.
+    pub fn has_labels(&self) -> bool {
+        self.label_count > 0 || !self.lessees.is_empty()
     }
 }
 impl MplsRangeConfig {

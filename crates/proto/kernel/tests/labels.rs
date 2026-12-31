@@ -8,6 +8,7 @@ use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
+use std::cell::RefCell;
 
 /// A protocol which uses labels on some interfaces when the test wants it
 static PATHS: ProtoClass = DUMMY;
@@ -51,6 +52,16 @@ fn use_iface(l: &mut Lab, name: &str, on: bool) {
 /// Which interfaces accept labels
 fn open_ifaces() -> Vec<&'static str> {
     ["lo", "d0", "d1"].into_iter().filter(|i| mpls::get(&mpls::input(i)) == Some(1)).collect()
+}
+/// Limits of labels which a protocol hears from now on
+fn watch(l: &mut Lab, name: &str) -> Rc<RefCell<Vec<Option<u32>>>> {
+    let answers = Rc::new(RefCell::new(vec![]));
+    let (pid, list) = (l.proto(name).id, answers.clone());
+    l.run(|core| {
+        let hook = move |core: &mut Core| list.borrow_mut().push(core.mpls_kernel().map(|k| k.limit));
+        core.mpls_watch_kernel(pid, Rc::new(hook));
+    });
+    answers
 }
 fn has_mpls() -> bool {
     mpls::get(LABEL_LIMIT).is_some()
@@ -211,6 +222,27 @@ bird_core::sys::netns_tests! {
         assert_eq!((is_open("x0"), is_open("d0"), is_open("lo")), (false, false, false));
     }
 
+    /// Protocols which use labels end before the settings are restored, or before they are left to the next daemon.
+    fn settings_at_the_end_of_the_daemon() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        for (is_graceful, ifaces, limit) in [(true, &["lo", "d0"][..], 128), (false, &[], 0)] {
+            let mut l = lab("mpls setup;");
+            assert!(is_installed(&mut l));
+            use_iface(&mut l, "d0", true);
+            assert_eq!(open_ifaces(), ["lo", "d0"]);
+            l.run(|core| core.order_shutdown(is_graceful));
+            l.settle();
+            assert_eq!((open_ifaces(), mpls::get(LABEL_LIMIT)), (ifaces.to_vec(), Some(limit)));
+            for i in ["d0", "d1"] {
+                cmd(&format!("ip link del {i}"));
+            }
+            mpls::set(LABEL_LIMIT, 0).unwrap();
+            mpls::set(&mpls::input("lo"), 0).unwrap();
+        }
+    }
+
     /// The kernel has not answered yet when a route changes again.
     fn changes_in_one_step() {
         if !has_mpls() {
@@ -280,6 +312,91 @@ bird_core::sys::netns_tests! {
         cmd("mount -o remount,ro,bind /proc/sys");
         l.command("enable k");
         assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
+    }
+
+    /// Another protocol gets the label routes while labels are in use. Nobody hears from it that there may be none, before it
+    /// has raised the limit.
+    fn successor_with_labels_in_use() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let labelled = "protocol static s2 { ipv4; mpls { label policy prefix; }; route 10.1.0.0/16 via 10.0.0.2; }";
+        let text = config("mpls setup;") + labelled;
+        let mut l = lab_with(&text);
+        assert!(is_installed(&mut l));
+        l.command("disable k");
+        assert_eq!(mpls::get(LABEL_LIMIT), Some(0));
+        let answers = watch(&mut l, "s2");
+        l.configure(&text.replace("kernel k ", "kernel k2 "));
+        assert!(is_installed(&mut l));
+        assert_eq!((&answers.borrow()[..], mpls::get(LABEL_LIMIT)), (&[Some(MAX_LABEL_LIMIT)][..], Some(10000)));
+    }
+
+    /// A protocol returns its labels when the limit cannot be raised, but will need as many again. So the command which the
+    /// administrator has to enter stays the same.
+    fn limit_which_cannot_be_raised() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        cmd("mount --bind /proc/sys /proc/sys");
+        cmd("mount -o remount,ro,bind /proc/sys");
+        let idle = config("mpls setup;").replace(ROUTES, "");
+        let labelled = "protocol static s2 { ipv4; mpls { label policy prefix; }; route 10.1.0.0/16 via 10.0.0.2; }";
+        let mut l = lab_with(&idle);
+        let commands = |l: &mut Lab| {
+            l.command("reload k");
+            l.wait(Btime::millis(20));
+            let log = l.log_level(bird_core::log::Level::Warn);
+            log.iter().filter_map(|m| m.split_once("platform_labels=")).map(|m| m.1.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(commands(&mut l), [""; 0]);
+        l.configure(&(idle.clone() + labelled));
+        assert_eq!(commands(&mut l), ["10000"]);
+        l.configure(&idle);
+        assert_eq!(commands(&mut l), [""; 0]);
+        // It is entered outside.
+        cmd("mount -o remount,rw,bind /proc/sys");
+        mpls::set(LABEL_LIMIT, 10000).unwrap();
+        cmd("mount -o remount,ro,bind /proc/sys");
+        assert_eq!(commands(&mut l), [""; 0]);
+        assert_eq!(l.core.mpls_kernel().unwrap().limit, MAX_LABEL_LIMIT);
+    }
+
+    /// Linux has just one table for labels. Who waits for a protocol with another one hears that there is no answer.
+    fn other_table() {
+        let mut l = lab("");
+        let answers = watch(&mut l, "static1");
+        l.configure(&config("kernel table 100;"));
+        l.wait(Btime::millis(20));
+        assert!(l.cli("show route table labels").contains('!'));
+        assert_eq!((l.proto("k").state, l.core.mpls_kernel_restarts()), (PState::Up, false));
+        // The end of the first one, and the beginning of the second one
+        assert_eq!(answers.borrow()[..], [None, None]);
+        l.command("disable k");
+        assert!(!l.core.mpls_kernel_restarts());
+    }
+
+    /// A protocol which will announce labels hears before the first one whether the kernel accepts it.
+    fn limit_before_the_first_label() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        for (is_read_only, result, limit) in [(false, MAX_LABEL_LIMIT, 10000), (true, 0, 0)] {
+            if is_read_only {
+                cmd("mount --bind /proc/sys /proc/sys");
+                cmd("mount -o remount,ro,bind /proc/sys");
+            }
+            let mut l = lab_with(&(config("mpls setup;").replace(ROUTES, "") + "protocol static s2 { ipv4; mpls; }"));
+            assert_eq!((l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT)), (MAX_LABEL_LIMIT, Some(0)));
+            let ch = l.proto("s2").mpls_channel.unwrap();
+            l.run(|core| core.mpls_range(ch, None)).unwrap();
+            l.settle();
+            assert_eq!((l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT)), (result, Some(limit)));
+            l.command("disable k");
+            for i in ["d0", "d1"] {
+                cmd(&format!("ip link del {i}"));
+            }
+        }
     }
 
     /// Without the option there is a message for each missing setting, once.

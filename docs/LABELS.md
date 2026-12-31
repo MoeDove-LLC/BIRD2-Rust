@@ -311,6 +311,19 @@ beginning, and nobody raises it. A router which cannot forward must not announce
 labels. `sr` waits for all labels of its blocks, as others compute them without asking us. Without such a protocol
 `kernel` there is only a warning, so tests need no MPLS.
 
+- When the limit becomes zero later, `ldp` goes down, which tells its neighbors at once, and waits. The same happens when some
+  of its labels are not accepted any more, and it takes others then.
+- With a low limit, `ldp` uses the labels below it. Other networks have no label then, and the log has the command.
+- With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `MplsNotice::Range`). So it is
+  known before the first label whether that was refused, and neighbors hear of none then.
+- `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
+- An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
+  taken out of the configuration is not.
+- When protocol `kernel` restarts or gets another name, there is none for a moment (`mpls_kernel_restarts`). `ldp` does not
+  begin, end or warn because of that.
+- When the daemon ends, `ldp` ends before protocol `kernel`, and its wishes with it. Protocol `kernel` ignores that: before a
+  graceful restart, interfaces have to accept labels as long as the routes stay.
+
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
 in six places now (`hostcache.rs:19`, `conf/nets.rs:13`, `filter/route.rs:50`, `sys/src/netlink/msg.rs:16`,
 `bgp/src/nexthop.rs:242`, `evpn/src/convert.rs:16`) and becomes one constant in `bird-lib`.
@@ -353,6 +366,27 @@ to 60 s. The same is done for labels which come when there are 262144 classes al
 make more of them.
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
+
+**Return of sessions:** VPN packets are lost while OSPF uses a neighbor without a session, so nothing waits for a timer when an
+event says more. A changed route to a neighbor, its Hello while we connect, and a new number of its configuration, which it
+has after a restart, begin a new attempt at once. The passive side sends a Hello with a new number at such times. Attempts without an answer last
+0.25 s at first and 2 s at most, as TCP repeats its segments later and later. When an interface loses
+its address or carrier, its adjacencies remain for 15 s: the end of the session could not be told to the neighbor, and when that
+one connects, it would do nothing for minutes. Only the active side ends sessions when the carrier is lost, as its neighbor
+may have done the same (ldpd does) and waits for a connection. A neighbor which was restarted without being able to tell us
+does not know our session: after a new route to it, and with a new number of its configuration, it gets a KeepAlive. When TCP has
+to repeat something four times, we try another connection. If the neighbor answers to that one, but still not to the old one, the
+session ends, 5 to 20 s after the first attempt. Otherwise the way is broken in one direction, and the session waits for the IGP:
+the labels may be in use on other links. A neighbor which connects itself needs nothing of this, as its new session replaces the old
+one.
+
+**Last words:** often, the failure which ends a session also takes the route to the neighbor, which would keep the session then
+and refuse another one. So the connection stays open in its direction for up to a minute, until it has heard the end, and
+gets it as soon as there is a route.
+
+**Hellos on a link** are heard by all of its routers, so none is sent for an attempt which fails, or many routers without routes to
+each other would cause thousands of them in a second. A neighbor which has accepted our connection, but does not answer, gets one
+each second: ldpd does not hear them at once after its start, and refuses a stranger after 5 s, which costs 15 s more.
 
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.
@@ -663,7 +697,8 @@ impl Core {
     /// until the cleanup of the channel, which has to be started (not `Down`).
     pub fn mpls_range(&mut self, ch: ChannelId, name: Option<&str>) -> Option<RangeId>;
     /// The free label which was not used for the longest time. When the range of the channel is
-    /// full and gets other bounds later, `reload_routes` is called for the channel.
+    /// full and gets other bounds later, `reload_routes` is called for the channel. Never one which the kernel
+    /// does not accept.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32>;
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken>;
@@ -819,8 +854,10 @@ pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pu
 impl Core {
     /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
-    /// Why labels below `end` must not be announced yet, for the status of a protocol.
+    /// Why labels below `end` must not be announced yet, for the status of a protocol. None when nobody tells the kernel.
     pub fn mpls_obstacle(&self, end: u32) -> Option<String>;
+    /// There is no answer, but just for a moment.
+    pub fn mpls_kernel_restarts(&self) -> bool;
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
@@ -1261,8 +1298,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
 - Files: crate `ldp`; `docs/MPLS.md`.
-- Written, except for what needs N3: the protocol should wait in the state `start` while the kernel has no MPLS
-  (`mpls_kernel`), and ask for labels on its interfaces (`mpls_use_iface`). Until then `docs/MPLS.md` has the commands.
+- Done.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1277,6 +1313,10 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Fulfils: RFC 5443 2; RFC 6138 4; RFC 10041 3.4; RFC 5036 2.6.1.2, 2.8, A.2; RFC 5283 5; RFC 3478 3.2; RFC 7473.
 - Tests: the cost of a new link with and without End-of-LIB; the only link of a router stays usable; the three events of
   RFC 5283; restart under traffic.
+- Known from `ldp.restart` in the test kernels, without L2: paths through a router are gone from the end of its daemon until
+  its sessions are back. Packets which begin there go on by old routes of the VRF, but the recovery of the daemon may end
+  before the first session of LDP, and then up to 0.5 s of them are lost. So LDP has to hold the recovery
+  (`channel_graceful_restart_lock`) until its neighbors have told their labels, with a limit of time.
 
 **L3. LDP for IPv6.** 1200 lines. Needs L1. Fulfils RFC 7552. Tests: preference and missing Dual-Stack element, neighbors with the
 same link-local address, FRR with IPv4 only gets nothing for IPv6.

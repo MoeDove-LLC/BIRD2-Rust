@@ -18,7 +18,7 @@ pub(crate) struct OwnAddresses {
     /// Those of loopbacks, which always have labels: they are the ends of paths.
     pub loopback: BTreeSet<Ip4>,
     /// Packets for us go there when their label is taken off.
-    device: Option<Rc<Iface>>,
+    pub device: Option<Rc<Iface>>,
 }
 
 /// Labels are common to the whole router, so customers in VRFs have nothing to do with them.
@@ -156,6 +156,11 @@ impl Ldp {
             );
         }
         self.is_short = is_above(if self.is_short { ENOUGH_LEFT } else { FEW_LEFT });
+    }
+    /// Are there labels in our range which nobody has, whether the kernel accepts them or not?
+    pub(crate) fn has_free_labels(&self, core: &Core) -> bool {
+        let usage = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r));
+        usage.is_some_and(|(used, size)| used < size)
     }
 }
 
