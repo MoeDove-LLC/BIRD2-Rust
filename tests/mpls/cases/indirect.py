@@ -12,6 +12,8 @@ from collections import Counter
 
 from cases.ldp import Network, add_site
 from cases.ldp import config as ldp_config
+from cases.rsvp import config as rsvp_config
+from cases.rsvp import customers, is_routed, tunnel
 from netlab import check
 from scenarios._raw import inside
 from traffic import PORT, Capture, Changes, Stream, label_routes, link, refused, router, send_flows
@@ -598,6 +600,48 @@ def test_bgp_over_ldp(lab):
     check(all("RTA_VIA" in line for line in refused(r1)), refused(r1))
     check(not r1.ip("nexthop", "show") and not label_routes(r1), "objects or label routes are left")
     return f"{count} packets for IPv4, IPv6 and a VPN, none lost while the path moved between two routers"
+
+
+def test_vpn_over_rsvp(lab):
+    """The tunnel below a VPN moves around a ring under traffic. The label for the last router stays, and so does the route
+    of the VPN in the kernel."""
+    net = Network(lab, 4, [(1, 2), (2, 3), (3, 4), (4, 1)])
+    r1, r3 = net.routers[1], net.routers[3]
+    vpns = customers(net, 1, 3)
+    vpn = INDIRECT + vpns[1].replace("igp table lsp4;", "igp table lsp4; gateway indirect;")
+
+    def config(*hops):
+        text = rsvp_config(1, tunnel("t", 3, *hops, more="switch delay 200 ms;"), more=vpn)
+        return text.replace("protocol kernel { mpls { table mtab; export all; }; }", "protocol kernel { mpls { table mtab; export all; }; mpls setup; }")
+
+    left, right = ("10.0.0.2", "10.0.1.3"), ("10.0.3.4", "10.0.2.3")
+    net.start({1: config(*left), 2: rsvp_config(2), 3: rsvp_config(3, tunnel("back", 1), more=vpns[3]), 4: rsvp_config(4)})
+    lab.wait(lambda: is_routed(net, 1, 3) and is_routed(net, 3, 1), 40, "routes of the VPN")
+    route = lambda: r1.ip("route", "show", "table", "100", "10.3.0.0/24")
+    lab.wait(lambda: "dev lo" in route(), 10, "the label of the router")
+    before = route()
+    counts = Capture((net.routers[2], net.names[0, 2]), (net.routers[4], net.names[3, 4]))
+    changes = Changes(r1, "inet")
+    stream = Stream((r1, r3, "10.1.0.1", "10.3.0.1", "red"))
+    for hops, way in ((right, "r4"), (left, "r2")) * 2:
+        r1.reconfigure(config(*hops))
+
+        def is_moved():
+            time.sleep(0.2)
+            return {n for n, _, _ in counts.read()} == {way}
+
+        lab.wait(is_moved, 10, f"packets over {way}")
+    count = stream.stop()
+    changed = [line for line in changes.read() if "10.3.0" in line]
+    check(not changed and route() == before, f"the route of the VPN has changed: {changed}")
+    # Without the tunnel, there is no way for labels.
+    r1.cli("disable r")
+    lab.wait(lambda: not is_routed(net, 1, 3), 10, "the end of the route")
+    r1.cli("enable r")
+    lab.wait(lambda: "dev lo" in route(), 20, "the route after a pause of rsvp")
+    net.stop()
+    check(not r1.ip("nexthop", "show") and not label_routes(r1), "objects or label routes are left")
+    return f"{count} packets of a VPN, none lost while its tunnel moved four times"
 
 
 def test_price(lab):
