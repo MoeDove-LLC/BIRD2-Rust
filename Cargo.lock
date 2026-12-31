@@ -395,6 +395,11 @@ dependencies = [
 [[package]]
 name = "bird-proto-sr"
 version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "hashbrown",
+ "smallvec",
+]
 
 [[package]]
 name = "bird-proto-srv6"
