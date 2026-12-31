@@ -114,7 +114,8 @@ impl Speaker {
             self.actions.push_back(Action::Neighbor { router, transport: Some(heard.transport) });
         }
         if is_reconfigured {
-            self.forgive(now, n);
+            // The reason for a refusal may be gone.
+            neighbor.refusals = 0;
             // It may be another instance which does not know the session.
             self.probe(router);
         }
@@ -237,7 +238,7 @@ impl Speaker {
             neighbor.connect_at = at;
         }
     }
-    /// One side has another configuration, so the reason for a refusal may be gone.
+    /// We have another configuration, so the reason for a refusal may be gone.
     pub(super) fn forgive(&mut self, now: Btime, n: u32) {
         let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         if std::mem::take(&mut neighbor.refusals) > 0 {
@@ -295,10 +296,8 @@ impl Speaker {
             return;
         }
         if soonest > now {
-            // The present attempt was too early, so another one follows it soon.
-            let conn = neighbor.conn.filter(|_| is_reconfigured).and_then(|id| self.conns.get_mut(&id));
-            if let Some(c) = conn.filter(|c| c.session.state() == State::Connecting) {
-                c.session.wait_until(soonest);
+            if is_reconfigured {
+                self.end_attempt_at(n, soonest);
             }
             return;
         }
@@ -309,12 +308,28 @@ impl Speaker {
         }
         self.connect_again(now, n);
     }
-    /// Begin a new attempt instead of one without an answer. The other side may wait for a Hello of ours: the active one
-    /// connects then, see [`Self::follow_hello`]. A refusal is an answer, so its delay stays.
+    /// The present or last attempt was too early, so the next one follows it soon.
+    fn end_attempt_at(&mut self, n: u32, at: Btime) {
+        let Some(conn) = self.neighbors.get(n).map(|neighbor| neighbor.conn) else { return };
+        match conn.and_then(|id| self.conns.get_mut(&id)) {
+            Some(c) if c.session.state() == State::Connecting => c.session.wait_until(at),
+            Some(_) => {}
+            None => self.plan_connection(n, at),
+        }
+    }
+    /// Begin a new attempt instead of one without an answer. When the other side connects, it gets a Hello for that, see
+    /// [`Self::follow_hello`]. A refusal is an answer, so its delay stays.
     fn connect_again(&mut self, now: Btime, n: u32) {
-        let can_begin = |n: &&Neighbor| n.refusals == 0 && n.conn.is_none_or(|id| self.is_connecting(id));
-        let Some(neighbor) = self.neighbors.get(n).filter(can_begin) else { return };
-        self.discovery.hurry(now, neighbor.router);
+        let Some(neighbor) = self.neighbors.get(n) else { return };
+        if !self.is_active(neighbor) {
+            if neighbor.conn.is_none() {
+                self.discovery.hurry(now, neighbor.router);
+            }
+            return;
+        }
+        if neighbor.refusals > 0 || neighbor.conn.is_some_and(|id| !self.is_connecting(id)) {
+            return;
+        }
         if let Some(id) = neighbor.conn {
             self.conns.remove(&id);
             self.actions.push_back(Action::Close { conn: id, last: vec![] });
@@ -620,7 +635,8 @@ impl Speaker {
             Cause::Stopped | Cause::NoLink | Cause::NoAnswer | Cause::Replaced => false,
         };
         let patience = neighbor.patience();
-        let is_unanswered = cause == Cause::NoAnswer || is_early_close;
+        let is_unanswered =
+            cause == Cause::NoAnswer || c.session.state() == State::Connecting || is_early_close;
         neighbor.unanswered = if is_unanswered { neighbor.unanswered + 1 } else { 0 };
         neighbor.is_hurried = false;
         let is_early = cause == Cause::NoAnswer && !was_up && neighbor.unanswered < SILENCE;

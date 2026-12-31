@@ -510,11 +510,15 @@ fn backoff() {
         assert_eq!(wait(&mut lab), expected);
         refuse(&mut lab);
     }
-    // The neighbor has a new configuration.
-    lab.hello_with(1, |h| h.sequence = Some(2)).unwrap();
-    assert_eq!(lab.connects.len(), 1);
-    refuse(&mut lab);
-    lab.hello_with(1, |h| h.sequence = Some(2)).unwrap();
+    // The neighbor has a new configuration. It could say so all the time, which costs four attempts in a second.
+    let soon = Btime::millis(250);
+    for i in 2..30 {
+        lab.hello_with(1, |h| h.sequence = Some(i)).unwrap();
+        assert_eq!((lab.connects.len(), view(&lab, 1).connect_at), (0, Some(lab.now + soon)));
+        lab.pass(soon);
+        refuse(&mut lab);
+    }
+    lab.hello_with(1, |h| h.sequence = Some(29)).unwrap();
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
     // So have we.
     assert!(lab.speaker.reconfigure(lab.now, Lab::options()));
@@ -573,21 +577,29 @@ impl Lab {
     }
 }
 
-/// A connection which cannot be opened is tried every second, with a Hello before.
+/// A connection which cannot be opened is tried every second. This is no reason for Hellos, as all routers of a link hear
+/// them, but the connection is one when it is there in the end.
 #[test]
 fn connection_fails() {
     let mut lab = Lab::new();
     lab.hello(1);
-    for _ in 0..5 {
+    lab.pass(Btime(0));
+    lab.hellos.clear();
+    for _ in 0..4 {
         let (conn, _) = lab.connects.pop().unwrap();
         lab.speaker.closed(lab.now, conn);
         lab.settle();
         assert_eq!(lab.state(1), None);
-        lab.hellos.clear();
         lab.pass_with_hellos(1, &[1]);
-        assert!(!lab.hellos.is_empty());
+        assert_eq!((lab.connects.len(), lab.hellos.len()), (1, 0));
     }
+    let (conn, _) = lab.connects.pop().unwrap();
+    lab.speaker.connected(lab.now, conn);
+    lab.pass(Btime(0));
+    assert_eq!(lab.hellos.len(), 1);
     // There is no answer at all: one attempt follows another, and they become longer up to 2 s.
+    let mut lab = Lab::new();
+    lab.hello(1);
     let began = lab.now;
     let mut ends = vec![];
     while lab.now < began + Btime::millis(9750) {
@@ -624,6 +636,49 @@ fn connection_fails() {
     for pause in [250, 500, 1000, 2000, 2000] {
         close(&mut lab, Btime::millis(pause));
         lab.pass(Btime::millis(pause));
+    }
+}
+
+/// Many routers on a link hear each other, but have no routes to each other yet, or their connections are blocked. Every Hello
+/// goes to all of them, so it must not cause others.
+#[test]
+fn many_routers_without_connections() {
+    const COUNT: u32 = 20;
+    for has_route in [false, true] {
+        let begin = secs(1000);
+        let (mut now, mut hellos) = (begin, 0);
+        let mut on_link: Vec<(Btime, u32, Vec<u8>)> = vec![];
+        let mut all: Vec<Speaker> =
+            (0..COUNT).map(|k| Speaker::new(now, Options::new(id(k), transport(k)))).collect();
+        for (k, s) in all.iter_mut().enumerate() {
+            s.set_interface(now + Btime::millis(k as i64 * 1237 % 5000), 1, Some(HelloTimes::LINK));
+        }
+        while now < begin + secs(60) {
+            let (due, rest) = on_link.into_iter().partition(|(t, ..)| *t <= now);
+            on_link = rest;
+            for (k, s) in (0..).zip(&mut all) {
+                for (_, from, data) in due.iter().filter(|(_, from, _)| *from != k) {
+                    let from = Ip4(0x0a00_0001 + from).into();
+                    s.receive_hello(now, &Arrival { iface: 1, from, is_multicast: true }, data).unwrap();
+                }
+                s.timeout(now);
+                while let Some(action) = s.next_action(now, &mut || None) {
+                    match action {
+                        Action::SendHello { data, .. } => {
+                            hellos += u32::from(now >= begin + secs(10));
+                            // Not all at the same time
+                            let delay = Btime::millis(i64::from((k * 7 + hellos * 3) % 20));
+                            on_link.push((now + delay, k, data));
+                        }
+                        Action::Connect { conn, .. } if !has_route => s.closed(now, conn),
+                        _ => {}
+                    }
+                }
+            }
+            now += Btime::millis(1);
+        }
+        // The usual ones are 200, and each router with a higher neighbor waits for a connection and asks for it.
+        assert!((200..1500).contains(&hellos), "{hellos} Hellos, route: {has_route}");
     }
 }
 
@@ -777,6 +832,12 @@ fn new_way() {
     changed(&mut lab, 9);
     assert_eq!((lab.hellos.len(), attempt(&lab)), (1, hurried));
     assert!(number(&lab) > before);
+    // The same after a refusal, whose delay is only for the side which connects.
+    let refused = lab.speaker.accept(lab.now, transport(9)).unwrap();
+    lab.send_all(refused, 9, &[Body::Init(lab.init()), notification(Status::BAD_MAX_PDU)]);
+    lab.pass(ms(100));
+    changed(&mut lab, 9);
+    assert_eq!(lab.hellos.len(), 1);
     // Such a Hello comes just after the beginning of an attempt, which could last for 2 s.
     lab.pass(ms(4000));
     let old = attempt(&lab);
