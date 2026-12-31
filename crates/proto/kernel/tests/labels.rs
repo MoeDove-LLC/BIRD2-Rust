@@ -253,6 +253,36 @@ bird_core::sys::netns_tests! {
         assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
     }
 
+    /// A protocol returns its labels when the limit cannot be raised, but will need as many again. So the command which the
+    /// administrator has to enter stays the same.
+    fn limit_which_cannot_be_raised() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        cmd("mount --bind /proc/sys /proc/sys");
+        cmd("mount -o remount,ro,bind /proc/sys");
+        let idle = config("mpls setup;").replace(ROUTES, "");
+        let labelled = "protocol static s2 { ipv4; mpls { label policy prefix; }; route 10.1.0.0/16 via 10.0.0.2; }";
+        let mut l = lab_with(&idle);
+        let commands = |l: &mut Lab| {
+            l.command("reload k");
+            l.wait(Btime::millis(20));
+            let log = l.log_level(bird_core::log::Level::Warn);
+            log.iter().filter_map(|m| m.split_once("platform_labels=")).map(|m| m.1.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(commands(&mut l), [""; 0]);
+        l.configure(&(idle.clone() + labelled));
+        assert_eq!(commands(&mut l), ["10000"]);
+        l.configure(&idle);
+        assert_eq!(commands(&mut l), [""; 0]);
+        // It is entered outside.
+        cmd("mount -o remount,rw,bind /proc/sys");
+        mpls::set(LABEL_LIMIT, 10000).unwrap();
+        cmd("mount -o remount,ro,bind /proc/sys");
+        assert_eq!(commands(&mut l), [""; 0]);
+        assert_eq!(l.core.mpls_kernel().unwrap().limit, MAX_LABEL_LIMIT);
+    }
+
     /// Without the option there is a message for each missing setting, once.
     fn messages_about_interfaces() {
         if !has_mpls() {

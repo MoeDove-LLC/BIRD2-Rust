@@ -33,6 +33,9 @@ pub(crate) struct Labels {
     extras: Extras,
     /// The limit of labels has to be at least this one for routes out of all ranges.
     limit_needed: u32,
+    /// The limit which the administrator has to set, as we may not. Protocols return their labels until then, but will
+    /// need as many again.
+    limit_refused: u32,
     /// Problems about which the administrator knows
     problems: BTreeSet<String>,
     /// Labels which had a route of the previous daemon at the last scan. The kernel refuses to add
@@ -78,6 +81,7 @@ impl Labels {
             limit: 0,
             extras: Extras::Untried,
             limit_needed: 0,
+            limit_refused: 0,
             problems: BTreeSet::new(),
             kept: Bmap::new(),
         }
@@ -170,7 +174,7 @@ impl Labels {
         let is_waiting = !self.has_setup && self.limit == 0;
         let ranges = core.mpls_domains.iter().flat_map(|(_, d)| d.ranges());
         let ends = ranges.filter(|r| r.label_count > 0 || is_waiting).map(|r| r.hi);
-        ends.chain([self.limit_needed]).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
+        ends.chain([self.limit_needed, self.limit_refused]).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
     }
     fn wanted_ifaces<'a>(&self, core: &'a Core) -> impl Iterator<Item = &'a str> {
         // Without the option, it is not known whether it is necessary.
@@ -179,7 +183,7 @@ impl Labels {
     }
     /// See that a setting has at least the given value. The result is a problem for the
     /// administrator.
-    fn require(&self, core: &mut Core, setting: &str, value: u32) -> Option<String> {
+    fn require(&mut self, core: &mut Core, setting: &str, value: u32) -> Option<String> {
         let Some(old) = mpls::get(setting) else {
             let is_missing = setting == LABEL_LIMIT;
             return is_missing.then(|| "Kernel has no MPLS, run: modprobe mpls_router".into());
@@ -193,7 +197,11 @@ impl Labels {
             _ => format!("Kernel drops packets with labels from {}", mpls::iface_of(setting)),
         };
         if self.has_setup {
-            match change(core, self.pid, setting, value) {
+            let result = change(core, self.pid, setting, value);
+            if setting == LABEL_LIMIT {
+                self.limit_refused = if result.is_err() { value } else { 0 };
+            }
+            match result {
                 Ok(()) => {
                     core.shared_state::<Changes>().add(setting, old, value);
                     return None;
