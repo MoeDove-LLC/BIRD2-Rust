@@ -129,7 +129,7 @@ fn attributes_of_own_routes() {
          protocol static {
            ipv4;
            route 10.5.0.0/16 blackhole { bgp_med = 5; };
-           route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((1,1)); };
+           route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((65535,65282)); };
            route 10.7.0.0/16 blackhole { bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; };
          }
          protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import none; export all; }; }
@@ -162,7 +162,7 @@ fn confederation() {
     let (a, _) = forwarded(&src, &format!("as 65002; confederation 65000; {CH}"), path);
     assert_eq!(a[1], "as_path: 65000 65003");
     let (a, _) = forwarded(&src, &format!("as 65002; confederation 65000; rs client; {CH}"), path);
-    assert_eq!(a[1], "as_path: 65003");
+    assert_eq!(a[1], "as_path: 65000 65003");
     // Internal neighbors get the path as it is, also when the option is missing.
     for b1 in ["as 65001; confederation 65000;", "as 65001;"] {
         let (a, _) = forwarded(&src, &format!("{b1} {CH}"), path);
@@ -240,6 +240,69 @@ fn roles() {
     assert_eq!(otc("provider", with).as_deref(), Some("7"));
 }
 
+#[test]
+fn llgr_forwarding_requires_awareness_but_not_retention() {
+    use crate::af::Afi;
+    use crate::caps::Caps;
+    let config = format!(
+        "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {CH}; }}
+         protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; interpret communities off; {CH}; }}"
+    );
+    for (gr, family) in [(false, None), (true, None), (true, Some(Afi::IPV6)), (true, Some(Afi::IPV4))] {
+        let mut w = Wire::new(&[], &config);
+        let mut caps = Caps { gr_aware: gr, llgr_aware: true, ..Caps::default() };
+        if let Some(af) = family {
+            caps.family_mut(af).llgr_able = true;
+        }
+        w.peer_caps("dst", caps);
+        w.receive("src", &update("", &format!("{FROM_3} c00804ffff0006"), "180a0102")).unwrap();
+        let sent = w.sent("dst");
+        assert_eq!(!sent.is_empty(), gr, "{family:?}");
+        if gr {
+            assert_eq!(
+                super::find_attr(&sent[0], crate::attrs::BA_COMMUNITY),
+                Some(super::hex("c00804ffff0006"))
+            );
+        }
+    }
+}
+
+#[test]
+fn restrictions_survive_policy() {
+    let plain = format!("as 65002; {CH}");
+    let import = "as 65003; ipv4 { import filter { unset(bgp_community); accept; }; export none; }";
+    for c in ["ffffff01", "ffffff02", "ffffff03", "ffff0006"] {
+        let incoming = format!("{FROM_3} c00804{c}");
+        assert!(forwarded(import, &plain, &incoming).0.is_empty(), "{c}");
+    }
+    // A first-hop instruction, in contrast to a restriction carried by the input.
+    let add = |pair| format!("as 65002; ipv4 {{ import none; export filter {{ bgp_community.add({pair}); accept; }}; }}");
+    let src = format!("as 65003; {CH}");
+    let tagged = add("(65535,65282)");
+    assert!(!forwarded(&src, &tagged, FROM_3).0.is_empty());
+    assert!(forwarded(import, &tagged, &format!("{FROM_3} c00804ffffff02")).0.is_empty());
+    assert!(forwarded(&src, &add("(65535,6)"), FROM_3).0.is_empty());
+    let off = format!("as 65002; interpret communities off; {CH}");
+    assert!(forwarded(&src, &off, &format!("{FROM_3} c00804ffff0006")).0.is_empty());
+}
+
+#[test]
+fn otc_survives_unicast_policy() {
+    let options = |direction, action| {
+        let ch = CH.replace(&format!("{direction} all"), &format!("{direction} filter {{ {action}; accept; }}"));
+        format!("as {}; {ch}", if direction == "import" { 65003 } else { 65002 })
+    };
+    let with = format!("{FROM_3} c0230400000007");
+    for action in ["unset(bgp_otc)", "bgp_otc = 8"] {
+        let src = options("import", action);
+        assert!(forwarded(&src, &format!("as 65002; {CH}"), &with).0.is_empty());
+        let out = options("export", action);
+        assert!(forwarded(&format!("as 65003; {CH}"), &out, &with).0.is_empty());
+    }
+    let out = options("export", "bgp_otc = 8").replace("ipv4", "local role provider; ipv4");
+    assert!(forwarded(&format!("as 65003; {CH}"), &out, FROM_3).0.is_empty());
+}
+
 /// Two VRFs of one VPN with the tables `t1` and `t2`
 fn vpns() -> String {
     let vpn = |name: &str| {
@@ -273,8 +336,7 @@ fn is_passed(way: &str, import: &str, to: &str, more: &str, own: &str) -> bool {
     !w.sent("b1").is_empty()
 }
 
-/// The rules hold also for routes which have gone from one session to another through a VPN or
-/// were merged, but not for communities which were given to an own route for its receivers.
+/// Neither VPN conversion nor a merge proves local origination.
 #[test]
 fn converted_routes() {
     let vpns = vpns();
@@ -298,10 +360,9 @@ fn converted_routes() {
     }
     let own = &format!("route 10.1.2.0/24 blackhole {{ {chosen} }};");
     for way in [&vpns, &copied, &by_key, &set] {
-        assert!(run(way, outside, "", own), "{way}");
+        assert!(!run(way, outside, "", own), "{way}");
     }
-    // The community of the merged route is for the neighbor. No component has it.
-    assert!(run(&set, outside, &none, ""));
+    assert!(!run(&set, outside, &none, ""));
 
     // Only To Customer
     let otc = "c0230400000007";
@@ -336,14 +397,14 @@ fn converted_routes_and_filters() {
         // It was taken into our routes with the community, as without the VPN.
         assert!(!run(way, &import(no_export), "c00804fde80001"), "{way}");
     }
-    // Set by the merge filter for the neighbor. Others may come from the component.
+    // A merge script is not the final BGP export filter.
     for keys in ["", ", bgp_origin", ", bgp_path", ", bgp_community", ", bgp_origin, bgp_community"] {
         let way = merge(&format!("{to_8}{keys}; merge by {{ {no_export} accept; }}"));
-        assert!(run(&way, "all", "c00804fde80001"), "{keys}");
+        assert!(!run(&way, "all", "c00804fde80001"), "{keys}");
         assert!(!run(&way, "all", "c00804ffffff01"), "{keys}");
     }
     let shutdown = merge(&format!("{to_8}; merge by {{ {all} {no_export} accept; }}"));
-    assert!(run(&shutdown, "all", "c00804ffff0000"));
+    assert!(!run(&shutdown, "all", "c00804ffff0000"));
 }
 
 /// An aggregate says that it lacks something of its components, and who has made it (RFC 4271 5.1.6,
@@ -1063,4 +1124,57 @@ fn virtual_networks() {
         let hop = super::hex("001946040a000001");
         assert!(msg.windows(hop.len()).any(|x| x == hop), "{peer}: {msg:02x?}");
     }
+}
+
+/// RFC 9234 §5 leaves identification of private networks behind a public
+/// ASN to the deployment. Only the dedicated iBGP feed represents that network.
+#[test]
+fn private_network_at_an_internet_edge() {
+    let mut w = Wire::new(
+        &[],
+        r#"define edge_as = 64496;
+           ipv4 table master4 sorted;
+           ipv4 table received;
+           protocol bgp fabric {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.3 internal; direct;
+             ipv4 { preference 150; import all; export none; };
+           }
+           protocol bgp transit {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.4 as 64498; local role customer;
+             ipv4 { import all; export none; };
+           }
+           protocol bgp edge {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.2 as 64497; local role provider;
+             ipv4 { import none; secondary; export filter {
+               if proto = "fabric" && defined(bgp_otc) && bgp_otc != edge_as then reject;
+               accept;
+             }; };
+           }
+           protocol bgp sink {
+             local 10.0.0.2 as 64497; neighbor 10.0.0.1 as edge_as; router id 10.0.0.2;
+             ipv4 { table received; import all; export none; };
+           }"#,
+    );
+    let fabric = "40010100 400200 4003040a000003 40050400000064";
+    let transit = "40010100 40020602010000fbf2 4003040a000004";
+    let announce = |w: &mut Wire, from: &str, attrs: &str, otc: Option<u32>| {
+        let mark = otc.map(|asn| format!("c02304{asn:08x}")).unwrap_or_default();
+        w.receive(from, &update("", &format!("{attrs} {mark}"), "18c00002")).unwrap();
+        w.pass("edge", "sink");
+    };
+    announce(&mut w, "fabric", fabric, Some(64496));
+    assert!(attrs(&mut w, "received").contains(&"otc: 64496".into()));
+    announce(&mut w, "fabric", fabric, Some(65080));
+    assert!(attrs(&mut w, "master4").contains(&"otc: 65080".into()));
+    assert!(w.lab.routes("received").is_empty());
+
+    // The identical OTC on an ordinary upstream route must survive unchanged.
+    announce(&mut w, "transit", transit, Some(65080));
+    assert!(attrs(&mut w, "received").contains(&"otc: 65080".into()));
+    announce(&mut w, "fabric", fabric, None);
+    assert!(attrs(&mut w, "received").contains(&"otc: 64496".into()));
+    announce(&mut w, "fabric", fabric, Some(65080));
+    let selected = attrs(&mut w, "received");
+    assert!(selected.contains(&"as_path: 64496 64498".into()));
+    assert!(selected.contains(&"otc: 65080".into()));
 }

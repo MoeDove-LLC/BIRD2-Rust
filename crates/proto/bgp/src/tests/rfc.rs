@@ -1,6 +1,6 @@
 //! Behaviour required by RFCs where BIRD 2.20 has another one.
 
-use super::{update, Wire};
+use super::{find_attr, hex, update, Wire};
 use crate::attrs::*;
 use crate::caps::Caps;
 use crate::proto::LabelStacks;
@@ -271,27 +271,38 @@ fn atomic_aggregate() {
 /// passes also attributes which are not transitive.
 #[test]
 fn route_server() {
+    // MED, OVS, link bandwidth, and two unknown attributes.
+    let with_ovs = "80040400000005 c01010 4300000000000002 4004fdea4b800000 80630107 c0640107";
     // Options of the neighbor which sends the route, and of the one which should get it
     let send = |from: &str, to: &str, more: &str, caps: Caps| {
         let config = format!(
             "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {from} ipv4 {{ import all; export none; }}; }}
-             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {to} ipv4 {{ import none; export all; }}; }}"
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; multihop; {to}
+               ipv4 {{ import none; export filter {{
+                 if defined(bgp_ext_community) then bgp_ext_community.add((generic,0x43000000,1));
+                 accept;
+               }}; }};
+             }}"
         );
         let mut w = Wire::new(&[], &config);
         w.peer_caps("b2", caps);
         let base = "40010100 40020602010000fdea 4003040a000002";
         w.receive("b1", &update("", &format!("{base}{more}"), "180a0102")).unwrap();
-        let msgs = w.sent("b2");
-        let start = update("", base, "").len();
+        if more == with_ovs {
+            let input = attrs(&mut w, "table master4").join(" ");
+            assert!(!input.contains("43000000"), "{input}");
+            assert!(input.contains("0x4004"), "{input}");
+        }
+        let mut msgs = w.sent("b2");
         assert!(msgs.len() <= 1);
-        msgs.first().map(|m| m[start..m.len() - 4].to_vec())
+        msgs.pop()
     };
     let run = |from: &str, to: &str, more: &str| send(from, to, more, Caps::default());
     let (rs, none) = ("rs client;", "");
     let community = |c: &str| format!("c00804{c}");
     for c in ["ffffff01", "ffffff02", "ffffff03"] {
         let c = community(c);
-        assert_eq!(run(rs, rs, &c), Some(super::hex(&c)));
+        assert_eq!(find_attr(&run(rs, rs, &c).unwrap(), BA_COMMUNITY), Some(hex(&c)));
         assert_eq!(run(rs, "rs client; interpret communities;", &c), None);
         assert_eq!(run(rs, none, &c), None);
         // It is not for clients when it is not from one of them.
@@ -305,18 +316,25 @@ fn route_server() {
         assert!(send(rs, to, &stale, peer(true)).is_some());
         assert_eq!(send(rs, to, &stale, peer(false)), None);
     }
-    assert!(send(rs, "rs client; interpret communities off;", &stale, peer(false)).is_some());
+    assert_eq!(send(rs, "rs client; interpret communities off;", &stale, peer(false)), None);
 
-    // MED, a community which is not transitive, and unknown attributes
-    let more = "80040400000005 c010104002000100000001 0002000100000002 80630107 c0640107";
-    assert_eq!(
-        run(rs, rs, more),
-        Some(super::hex("80040400000005 c010100002000100000002 4002000100000001 80630107 e0640107"))
-    );
-    let usual = "c010080002000100000002 e0640107";
-    assert_eq!(run(rs, none, more).map(|m| m[4..].to_vec()), Some(super::hex(usual)));
-    // What is not from a client may be only for us.
-    assert_eq!(run(none, rs, more), Some(super::hex(&format!("80040400000005 {usual}"))));
+    // The eBGP ingress strips OVS (RFC 8097 section 2). Export policy
+    // re-adds it so a missing egress check cannot hide behind ingress.
+    for (from, to) in [(rs, rs), (rs, none), (none, rs)] {
+        let transparent = from == rs && to == rs;
+        let sent = run(from, to, with_ovs).unwrap();
+        let attr = |code| find_attr(&sent, code);
+        let path = if transparent { "40020602010000fdea" } else { "40020a02020000fde90000fdea" };
+        let hop = if transparent { "4003040a000002" } else { "4003040a000001" };
+        assert_eq!(attr(BA_AS_PATH), Some(hex(path)));
+        assert_eq!(attr(BA_NEXT_HOP), Some(hex(hop)));
+        assert_eq!(attr(BA_MULTI_EXIT_DISC), transparent.then(|| hex("80040400000005")));
+        assert_eq!(attr(BA_EXT_COMMUNITY), transparent.then(|| hex("c010084004fdea4b800000")));
+        assert_eq!(attr(99), transparent.then(|| hex("80630107")));
+        assert_eq!(attr(100), Some(hex("e0640107")));
+        let rt = "c010080002000100000002";
+        assert_eq!(find_attr(&run(from, to, rt).unwrap(), BA_EXT_COMMUNITY), Some(hex(rt)));
+    }
 }
 
 /// RFC 8955 6: flow specifications from external neighbors are validated without any option.

@@ -84,6 +84,7 @@ pub static BGP: ProtoClass = ProtoClass {
         modify: Some(compare::modify),
         igp_metric: Some(compare::igp_metric),
         route_info: Some(compare::route_info),
+        roa_origin: Some(export::roa_origin),
         attr_text: Some(attrs::attr_text),
     },
     commands: &[show::STATISTICS],

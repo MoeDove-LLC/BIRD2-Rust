@@ -254,6 +254,14 @@ fn set_labels(a: &mut Rta, labels: impl Iterator<Item = u32>) {
     }
 }
 
+impl Rta {
+    /// Preserve validation and propagation facts before the first policy write.
+    fn before_write(&mut self, id: crate::attrs::EaCode) {
+        self.preserve_flow_attr(id);
+        self.eattrs.preserve_propagation(id);
+    }
+}
+
 impl DynAttr {
     /// `FI_EA_GET`
     pub(super) fn get(&self, r: &Rte) -> Val {
@@ -321,7 +329,7 @@ impl DynAttr {
             return Ok(true);
         }
         let a = r.attrs_mut();
-        a.preserve_flow_attr(self.code);
+        a.before_write(self.code);
         if let Some(e) = a.eattrs.iter_mut().find(|e| e.id == self.code) {
             (e.val, e.flags, e.fresh) = (new.into(), self.flags, true);
         }
@@ -353,7 +361,7 @@ impl DynAttr {
         };
         let (id, flags, ty) = (self.code, self.flags, self.ty);
         let a = r.attrs_mut();
-        a.preserve_flow_attr(id);
+        a.before_write(id);
         a.eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
     }
 
@@ -367,7 +375,7 @@ impl DynAttr {
             }
         }
         let a = r.attrs_mut();
-        a.preserve_flow_attr(self.code);
+        a.before_write(self.code);
         a.eattrs.unset(self.code, true);
     }
 }

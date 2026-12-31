@@ -192,12 +192,8 @@ impl Core {
 /// Paths of several instances of a class are compared by the metric of the IGP.
 pub const PATH_HOOKS: RteHooks = RteHooks {
     better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-    mergable: None,
-    recalculate: None,
-    modify: None,
-    igp_metric: None,
     route_info: Some(route_info),
-    attr_text: None,
+    ..RteHooks::EMPTY
 };
 fn igp_metric(r: &Rte) -> u32 {
     r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)

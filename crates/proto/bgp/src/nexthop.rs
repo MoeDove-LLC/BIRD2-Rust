@@ -280,6 +280,7 @@ fn matches_source(mode: NhMode, src: Option<&SessionInfo>) -> bool {
         NhMode::All => true,
         NhMode::Ibgp => src.is_some_and(|s| s.is_internal),
         NhMode::Ebgp => src.is_some_and(|s| !s.is_internal),
+        NhMode::RsClient => src.is_some_and(|s| s.rs_client),
     }
 }
 

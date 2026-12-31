@@ -13,6 +13,43 @@ use bird_core::prelude::*;
 use bird_core::sets;
 use std::any::Any;
 
+/// RFC 5065 §4.1. Keep the leading segment separate so origin validation
+/// does not have to allocate a new path merely to prepend our AS.
+fn projected_path(
+    to: &SessionInfo,
+    from: Option<&SessionInfo>,
+    attrs: &EaList,
+) -> (Option<Adata>, Option<u8>) {
+    let path = attrs.get_data(EA_AS_PATH).map(|p| {
+        if !to.is_interior && aspath::contains_confed(p) {
+            aspath::strip_confed(p)
+        } else {
+            p.clone()
+        }
+    });
+    let prepend = if to.is_internal || to.transparent_to(from) {
+        None
+    } else if to.is_interior {
+        Some(AS_PATH_CONFED_SEQUENCE)
+    } else {
+        Some(AS_PATH_SEQUENCE)
+    };
+    (path, prepend)
+}
+
+pub(crate) fn roa_origin(session: &RteSrc, candidate: Option<&Rte>) -> Option<u32> {
+    let to = session.info_ref::<SessionInfo>()?;
+    let Some(r) = candidate else { return Some(to.validation_as()) };
+    let from = r.src.info_ref::<SessionInfo>();
+    let (path, prepend) = projected_path(&to, from.as_deref(), &r.attrs.eattrs);
+    Some(match aspath::origin(path.as_deref().unwrap_or_default()) {
+        aspath::Origin::As(asn) => asn,
+        aspath::Origin::Unknown => 0,
+        aspath::Origin::Own if prepend == Some(AS_PATH_SEQUENCE) => to.public_as,
+        aspath::Origin::Own => to.validation_as(),
+    })
+}
+
 /// Everything besides attributes of a route which decides about attributes sent for it,
 /// unless they depend on the network. Attributes made once are used again as long as
 /// networks with them are waiting. In the feed of a table, that is most of them.
@@ -120,7 +157,7 @@ impl BgpProto {
 
     fn is_exportable(&self, channel: usize, r: &Rte) -> bool {
         // Routes received by this session
-        if r.src.proto == self.id {
+        if r.src.proto == self.id || r.flags.contains(RteFlags::FLOW_INVALID) {
             return false;
         }
         let attrs = &r.attrs.eattrs;
@@ -142,34 +179,72 @@ impl BgpProto {
                 return false;
             }
         }
-        // Communities which a user has given to an own route are for the neighbor.
-        if self.conf.interprets() != Interpret::None && (src.is_some() || r.attrs.is_from_bgp_neighbor()) {
-            if let Some(c) = attrs.get_data(bgp_ea(BA_COMMUNITY)) {
-                if !self.is_allowed_by_communities(src.as_deref(), c) {
-                    return false;
-                }
-            }
-        }
-        // Routes from providers and peers go to customers only, RFC 9234.
-        !(matches!(self.conf.local_role, Some(Role::Customer | Role::Peer | Role::RsClient))
-            && self.channels[channel].afi.is_role_applicable()
-            && attrs.find(bgp_ea(BA_OTC)).is_some())
+        // Only these protocols prove that this is our own first announcement.
+        // VPN conversion and aggregation may have replaced a learned source.
+        let local = matches!(r.src.class.id, ProtoClassId::Static | ProtoClassId::Direct);
+        let limits = attrs.propagation();
+        self.is_allowed_by_communities(src.as_deref(), limits, local)
+            && self.is_allowed_by_otc(channel, attrs)
     }
 
-    /// Well-known communities, RFC 1997 and RFC 9494. The session is absent for routes which other
-    /// protocols have made from received ones.
-    fn is_allowed_by_communities(&self, src: Option<&SessionInfo>, list: &[u8]) -> bool {
-        // Those of routes which are not from another client may be meant for us.
-        let is_stale_only = self.conf.interprets() == Interpret::Stale && src.is_some_and(|s| s.rs_client);
-        // Usual communities do not begin with this number.
-        sets::iter::<u32>(list).filter(|c| c >> 16 == 0xffff).all(|c| match c {
-            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
-            _ if is_stale_only => true,
-            COMM_NO_ADVERTISE => false,
-            COMM_NO_EXPORT_SUBCONFED => self.is_internal,
-            COMM_NO_EXPORT => self.is_interior,
+    fn is_allowed_by_communities(
+        &self,
+        src: Option<&SessionInfo>,
+        limits: Propagation,
+        first_hop: bool,
+    ) -> bool {
+        // RFC 9494 sections 4.1 and 4.3. Capability awareness suffices for
+        // receiving the mark, even without retention for this particular AF.
+        if limits.contains(COMM_LLGR_STALE)
+            && !self.established().is_some_and(|c| c.remote_caps.gr_aware && c.remote_caps.llgr_aware)
+        {
+            return false;
+        }
+        let interpret = match self.conf.interprets() {
+            Interpret::None => false,
+            Interpret::Stale => !self.info.transparent_to(src),
+            Interpret::All => true,
+        };
+        first_hop
+            || !interpret
+            || (!limits.contains(COMM_NO_ADVERTISE)
+                && (self.is_internal || !limits.contains(COMM_NO_EXPORT_SUBCONFED))
+                && (self.is_interior || !limits.contains(COMM_NO_EXPORT)))
+    }
+
+    fn is_allowed_by_otc(&self, channel: usize, attrs: &EaList) -> bool {
+        if !self.channels[channel].afi.is_role_applicable() {
+            return true;
+        }
+        match self.conf.local_role {
+            Some(Role::Customer | Role::Peer | Role::RsClient) => attrs.received_otc().is_none(),
             _ => true,
-        })
+        }
+    }
+
+    /// Policy can give the neighbor a new ordinary first-hop instruction.
+    /// LLGR and OTC restrictions still apply to the final announcement.
+    fn check_export_restrictions(&self, channel: usize, r: &Rte, attrs: &EaList) -> Result<(), String> {
+        let policy = &r.attrs.eattrs;
+        if (policy.llgr_stale() && !attrs.llgr_stale())
+            || !self.is_allowed_by_communities(None, attrs.propagation(), true)
+        {
+            return Err("Cannot advertise LLGR_STALE route".into());
+        }
+        if self.channels[channel].afi.is_role_applicable() {
+            let otc = attrs.bgp_otc();
+            // A peer can receive a newly generated OTC, never one carried
+            // by the candidate. An existing OTC must pass through unchanged.
+            if !self.is_allowed_by_otc(channel, policy)
+                || policy.received_otc().is_some_and(|old| Some(old) != otc)
+                || (matches!(self.conf.local_role, Some(Role::Provider | Role::Peer | Role::RsServer))
+                    && policy.otc_added_by_filter()
+                    && otc != Some(self.info.public_as))
+            {
+                return Err("Cannot advertise route with incompatible OTC".into());
+            }
+        }
+        Ok(())
     }
 
     /// Put a changed route to the queue (`bgp_rt_notify`).
@@ -277,7 +352,7 @@ impl BgpProto {
             let origin = if src.is_some() { ORIGIN_INCOMPLETE } else { ORIGIN_IGP };
             set_int(&mut attrs, BA_ORIGIN, 0, origin);
         }
-        self.export_path(r, src.is_some(), &mut attrs);
+        self.export_path(r, src, &mut attrs);
 
         let exported = Exported { to: s, channel: c, src, route: r };
         let is_local_next_hop = exported.update_next_hop(core, &mut attrs)?;
@@ -327,6 +402,7 @@ impl BgpProto {
             }
         }
         normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
+        self.check_export_restrictions(channel, r, &attrs)?;
         if !self.fits(channel, n, &attrs) {
             // RFC 8654 §4. Only an optional learned AGGREGATOR and its
             // AS4 companion can be omitted here. Keep ATOMIC_AGGREGATE,
@@ -347,28 +423,21 @@ impl BgpProto {
     }
 
     /// Add our AS number to AS_PATH and decide about MED.
-    fn export_path(&self, r: &Rte, is_from_bgp: bool, attrs: &mut EaList) {
+    fn export_path(&self, r: &Rte, src: Option<&SessionInfo>, attrs: &mut EaList) {
         let s = &*self.info;
-        let old = attrs.get_data(EA_AS_PATH).cloned();
-        let mut path: Adata = old.clone().unwrap_or_else(|| [].into());
-        // Segments of the confederation are not visible outside. Inside of an AS the path does
-        // not change at all, RFC 5065 4.1.
-        if !s.is_interior && aspath::contains_confed(&path) {
-            path = aspath::strip_confed(&path);
-        }
-        if s.is_internal || s.rs_client {
-            // Nothing is added by a route server.
-        } else if s.is_interior {
-            path = aspath::prepend(&path, AS_PATH_CONFED_SEQUENCE, s.public_as);
-        } else {
-            path = aspath::prepend(&path, AS_PATH_SEQUENCE, s.public_as);
+        let (path, prepend) = projected_path(s, src, attrs);
+        let path = match prepend {
+            Some(segment) => aspath::prepend(path.as_deref().unwrap_or_default(), segment, s.public_as),
+            None => path.unwrap_or_else(|| [].into()),
+        };
+        if prepend == Some(AS_PATH_SEQUENCE) {
             // MED is for one neighboring AS, unless it is set for this one.
-            let is_chosen = |a: &Eattr| a.fresh || !is_from_bgp && is_own_attr(r, a);
+            let is_chosen = |a: &Eattr| a.fresh || src.is_none() && is_own_attr(r, a);
             if !s.conf.allow_med && attrs.find(bgp_ea(BA_MULTI_EXIT_DISC)).is_some_and(|a| !is_chosen(a)) {
                 attrs.remove(bgp_ea(BA_MULTI_EXIT_DISC));
             }
         }
-        if old.is_none_or(|old| old != path) || attrs.find(EA_AS_PATH).is_none() {
+        if attrs.get_data(EA_AS_PATH) != Some(&path) {
             set_data(attrs, BA_AS_PATH, 0, path);
         }
     }

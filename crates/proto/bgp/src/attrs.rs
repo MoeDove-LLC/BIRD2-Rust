@@ -54,10 +54,7 @@ pub const ORIGIN_IGP: u32 = 0;
 pub const ORIGIN_INCOMPLETE: u32 = 2;
 
 // Well-known communities.
-pub const COMM_NO_EXPORT: u32 = 0xffff_ff01;
-pub const COMM_NO_ADVERTISE: u32 = 0xffff_ff02;
-pub const COMM_NO_EXPORT_SUBCONFED: u32 = 0xffff_ff03;
-pub use bird_core::attrs::COMM_LLGR_STALE;
+pub use bird_core::attrs::{COMM_LLGR_STALE, COMM_NO_ADVERTISE, COMM_NO_EXPORT, COMM_NO_EXPORT_SUBCONFED};
 pub const COMM_NO_LLGR: u32 = 0xffff_0007;
 
 /// Code of an attribute of BGP in routes.
@@ -405,6 +402,16 @@ fn decode_unknown(a: &RawAttr, to: &mut EaList) -> Result<(), Fault> {
     Ok(())
 }
 
+/// RFC 8097 section 3. Never import a neighbor's origin validation
+/// decision across the AS boundary, even between route-server clients.
+fn without_origin_validation(s: &SessionInfo, data: &[u8]) -> Option<Adata> {
+    let keep = |ec: &u64| ec >> 48 != 0x4300;
+    if s.is_interior || sets::iter::<u64>(data).all(|ec| keep(&ec)) {
+        return None;
+    }
+    Some(sets::from_iter(sets::iter::<u64>(data).filter(keep)))
+}
+
 fn decode_known<'a>(
     s: &SessionInfo,
     d: &AttrDesc,
@@ -470,7 +477,11 @@ fn decode_known<'a>(
         }
         BA_EXT_COMMUNITY => {
             withdraw_unless(is_list_of(8))?;
-            set_data(to, code, flags, data);
+            match without_origin_validation(s, data) {
+                Some(list) if !list.is_empty() => set_data(to, code, flags, list),
+                Some(_) => {}
+                None => set_data(to, code, flags, data),
+            }
         }
         BA_LARGE_COMMUNITY => {
             withdraw_unless(is_list_of(12))?;
@@ -705,7 +716,7 @@ pub fn normalize_exported(
     let from_bgp = from.is_some();
     // Between clients of a route server, attributes are not removed when they are not
     // transitive, RFC 7947 2.2.
-    let is_transparent = s.rs_client && from.is_some_and(|f| f.rs_client);
+    let is_transparent = s.transparent_to(from);
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
     let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
@@ -798,8 +809,12 @@ fn normalize_known(
         (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior && !is_transparent => {
-            sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => {
+            if is_transparent {
+                sets::sorted::<u64>(without_origin_validation(s, v).as_ref().unwrap_or(v))
+            } else {
+                sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+            }
         }
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
         (BA_LARGE_COMMUNITY, Bytes(v)) => {
@@ -1002,12 +1017,12 @@ pub fn finish_attrs(
         return Ok(());
     }
     // Route leaks, RFC 9234 5
-    let otc = attrs.find(bgp_ea(BA_OTC)).map(|a| a.val.int());
+    let otc = attrs.bgp_otc();
     match (s.conf.local_role, otc) {
-        (Some(Role::Provider | Role::RsServer), Some(_)) if !conf.ignore_otc => {
+        (Some(Role::Provider | Role::RsServer), Some(_)) => {
             return Err("Route leak detected - OTC attribute from downstream".into());
         }
-        (Some(Role::Peer), Some(asn)) if !conf.ignore_otc && asn != s.remote_as => {
+        (Some(Role::Peer), Some(asn)) if asn != s.remote_as => {
             return Err(format!("Route leak detected - OTC attribute with mismatched ASN ({asn})"));
         }
         (Some(Role::Customer | Role::Peer | Role::RsClient), None) => {

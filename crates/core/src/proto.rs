@@ -374,6 +374,9 @@ pub struct RteHooks {
     /// Append the text at the end of the route line of `show route`
     /// (`get_route_info`). More lines may follow, which begin with a tabulator.
     pub route_info: Option<fn(&Core, &Rte, &mut String)>,
+    /// Local origin of the receiving session, or effective origin when
+    /// exporting the given candidate to this session (RFC 8893).
+    pub roa_origin: Option<fn(&RteSrc, Option<&Rte>) -> Option<u32>>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }
@@ -386,6 +389,7 @@ impl RteHooks {
         modify: None,
         igp_metric: None,
         route_info: None,
+        roa_origin: None,
         attr_text: None,
     };
 }

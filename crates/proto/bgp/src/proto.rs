@@ -384,6 +384,11 @@ pub struct SessionInfo {
     messages: Rc<RefCell<RateLimit>>,
 }
 impl SessionInfo {
+    /// Route-server transparency applies only between two clients.
+    pub fn transparent_to(&self, from: Option<&SessionInfo>) -> bool {
+        self.rs_client && from.is_some_and(|s| s.rs_client)
+    }
+
     /// Log something about data from the neighbor. There may be a message for each route or
     /// for a few octets, which should not fill the disk, so just the first 1000 are written
     /// without a limit.
@@ -394,6 +399,15 @@ impl SessionInfo {
     pub fn of(src: &RteSrc) -> Option<Rc<SessionInfo>> {
         src.info::<SessionInfo>()
     }
+    /// Origin for a path within this AS or confederation (RFC 6811 §2).
+    pub fn validation_as(&self) -> u32 {
+        if self.conf.confederation != 0 {
+            self.conf.confederation
+        } else {
+            self.local_as
+        }
+    }
+
     /// What is known from the configuration.
     pub fn configured(slot: &ProtoSlot, conf: &Rc<BgpConfig>) -> SessionInfo {
         SessionInfo {
@@ -640,8 +654,7 @@ impl BgpProto {
             messages: self.info.messages.clone(),
             ..SessionInfo::configured(slot, &self.conf)
         });
-        let asn = if self.conf.confederation != 0 { self.conf.confederation } else { self.local_as };
-        core.protos[self.id].own_as = OwnAs { asn, is_interior: self.is_interior };
+        core.protos[self.id].own_as = OwnAs { asn: self.info.validation_as(), is_interior: self.is_interior };
         // The option is not for sessions with `multihop`.
         core.proto_set_check_link(self.id, self.conf.check_link || self.conf.multihop.is_some());
         core.rt_publish_info(self.id, self.info.clone());

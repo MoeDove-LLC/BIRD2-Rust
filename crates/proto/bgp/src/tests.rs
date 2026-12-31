@@ -5,6 +5,7 @@ mod codec;
 mod exchange;
 mod fuzz;
 mod indirect;
+mod origin;
 mod paths;
 mod prefix_sid;
 mod received;

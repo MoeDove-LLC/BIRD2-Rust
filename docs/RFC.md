@@ -513,9 +513,9 @@ protocol static services {
 
 ## Filters
 
-- **Our own AS is the origin of routes whose path does not leave it** (RFC 6811 2, RFC 8481 4)
+- **Our own AS is the origin of routes whose path does not leave it** (RFC 6811 2, RFC 8481 4, RFC 8893 3, 4)
   - Before: `roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error.
-  - Now: The AS of the session from which the route was received is the origin, or that of the session to which it is exported when it comes from another protocol. In a confederation it is the number of the confederation.
+  - Now: For empty paths and paths ending in a confederation segment, `roa_check(table)` uses the local AS of the receiving session or its confederation identifier, including on replay and through a pipe. On BGP export it uses the effective origin of the path to be sent. A later policy edit that changes this origin disqualifies the candidate.
 - **Warning about constants which no route can have**
   - Before: `preference = 65536;` or a wrong constant for `weight`, `gw_mpls` or `dest` ended the filter with an error for each route, and `bird -p` said nothing.
   - Now: There is a warning when the configuration is read, such as `Setting preference value out of bounds, so the filter ends with an error here`. The behaviour of the filter is the same.

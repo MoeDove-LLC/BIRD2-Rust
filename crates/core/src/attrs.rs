@@ -2,6 +2,9 @@
 //! route sources (`nest/rt-attr.c`).
 
 mod index;
+mod propagation;
+
+pub use propagation::*;
 
 use crate::dump::Dump;
 use crate::filter::{AttrDef, Ty};
@@ -289,6 +292,8 @@ pub const EA_BGP_LABEL_STACK: EaCode = ea_code(ProtoClassId::None, 8);
 pub(crate) const EA_FLOW_FIRST_AS: EaCode = ea_code(ProtoClassId::None, 9);
 pub(crate) const EA_FLOW_LOCAL: EaCode = ea_code(ProtoClassId::None, 10);
 pub(crate) const EA_FLOW_ORIGINATOR: EaCode = ea_code(ProtoClassId::None, 11);
+const EA_PROPAGATION: EaCode = ea_code(ProtoClassId::None, 12);
+const EA_RECEIVED_OTC: EaCode = ea_code(ProtoClassId::None, 13);
 
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
@@ -487,9 +492,6 @@ impl EaList {
     #[inline]
     pub fn get_data(&self, id: EaCode) -> Option<&Adata> {
         self.find(id).and_then(|a| a.val.adata())
-    }
-    pub fn llgr_stale(&self) -> bool {
-        self.get_data(EA_BGP_COMMUNITY).is_some_and(|list| sets::contains(list, COMM_LLGR_STALE))
     }
     /// Add or replace. A new value of an existing attribute does not change the
     /// information whether the attribute has originated locally.
@@ -1225,7 +1227,11 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
     let labels = list.find(EA_BGP_LABEL_STACK);
     let split = ea_code(ProtoClassId::Bgp, u8::MAX);
     let others = |e: &&Eattr| {
-        !matches!(e.id, EA_BGP_LABEL_STACK | EA_FLOW_FIRST_AS | EA_FLOW_LOCAL | EA_FLOW_ORIGINATOR)
+        !matches!(
+            e.id,
+            EA_BGP_LABEL_STACK | EA_FLOW_FIRST_AS | EA_FLOW_LOCAL | EA_FLOW_ORIGINATOR
+                | EA_PROPAGATION | EA_RECEIVED_OTC
+        )
     };
     let first = list.iter().filter(others).filter(move |e| e.id <= split);
     let last = list.iter().filter(move |e| e.id > split);

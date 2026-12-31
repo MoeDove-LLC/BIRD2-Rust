@@ -418,7 +418,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Next hops looked for in several tables | 4364 5 |  |
 | Next hops of routes copied by pipes do not change forever | 4271 9.1.2.1 |  |
 | **[Filters](RFC.md#filters)**, 3 | | |
-| Our own AS is the origin of routes whose path does not leave it | 6811 2, 8481 4 |  |
+| Our own AS is the origin of routes whose path does not leave it | 6811 2, 8481 4, 8893 3, 4 |  |
 | Warning about constants which no route can have |  |  |
 | ATOMIC_AGGREGATE can be set | 4271 5.1.6, 9.1.4 |  |
 | **[Protocols static and direct](RFC.md#protocols-static-and-direct)**, 1 | | |

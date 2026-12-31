@@ -71,6 +71,8 @@ struct Run<'a, 'r> {
     /// Text printed and not logged yet.
     out: String,
     silent: bool,
+    /// First effective origin used by an implicit check in this export.
+    checked_origin: Option<u32>,
     /// Attributes which were set to an undefined list by this run
     undefined: SmallVec<[u16; 4]>,
 }
@@ -127,12 +129,14 @@ pub(super) fn run(
     args: &[Val],
     silent: bool,
 ) -> Result<Val, FilterResult> {
-    let mut r = Run { core, rte, args, out: String::new(), silent, undefined: SmallVec::new() };
+    let mut r =
+        Run { core, rte, args, out: String::new(), silent, checked_origin: None, undefined: SmallVec::new() };
     let mut slots = Slots { list: SLOTS.take(), end: 0 };
     slots.reserve((line.0.slots as usize).max(args.len()));
     slots.list[..args.len()].clone_from_slice(args);
     let mut at = 0;
     let res = r.exec(&line.0, &mut slots, &mut at);
+    let res = r.check_export_origin(res);
     if !r.out.is_empty() {
         r.flush();
     }
@@ -140,6 +144,20 @@ pub(super) fn run(
     slots.keep();
     match res {
         Ok(()) => Ok(val.unwrap_or_default()),
+        Err(Stop::Result(FilterResult::Accept)) if line.changes_route() => {
+            // RFC 9234 section 5. A unicast OTC cannot be erased by a policy
+            // on an intermediate hop, even when neither peer negotiates roles.
+            if let Ok((n, route)) = r.route() {
+                let attrs = &route.attrs.eattrs;
+                if n.net_type().is_ip() && attrs.received_otc() != attrs.bgp_otc() {
+                    if !silent {
+                        log_error(format_args!("filters, line {at}: cannot change or remove OTC"));
+                    }
+                    return Err(FilterResult::Reject);
+                }
+            }
+            Err(FilterResult::Accept)
+        }
         Err(Stop::Result(res)) => Err(res),
         Err(Stop::Error(msg)) => {
             if !silent {
@@ -515,17 +533,7 @@ impl<'a> Run<'a, '_> {
                             _ => 0,
                         }
                     } else {
-                        let (n, r) = self.route()?;
-                        let path = r.attrs.eattrs.find(EA_BGP_PATH).map(|p| aspath::origin(p.val.data()));
-                        let asn = match path {
-                            Some(Origin::As(asn)) => asn,
-                            // No AS is valid.
-                            Some(Origin::Unknown) => 0,
-                            Some(Origin::Own) => self.core.own_origin_as(r).unwrap_or(0),
-                            // A route of another protocol going to BGP, RFC 8481 4
-                            None => self.core.own_origin_as(r).ok_or("Missing AS_PATH attribute")?,
-                        };
-                        self.roa_check(table, n, asn)?
+                        self.implicit_roa_check(table)?
                     };
                     put(&mut slot!(inst.to), Val::Enum(Ty::EnumRoa, res));
                 }
@@ -559,6 +567,54 @@ impl<'a> Run<'a, '_> {
                 }
             }
         }
+    }
+
+    fn implicit_roa_check(&mut self, table: &TableConfig) -> Result<u32, Stop> {
+        let (n, r) = self.route()?;
+        if let Some(asn) = self.export_origin(r)? {
+            let value = self.roa_check(table, n, asn)?;
+            if self.checked_origin.replace(asn).is_some_and(|old| old != asn) {
+                return Err("BGP origin changed between implicit roa_check calls".into());
+            }
+            Ok(value)
+        } else {
+            let path = r.attrs.eattrs.get_data(EA_BGP_PATH).ok_or("Missing AS_PATH attribute")?;
+            let source = r.src.class.rte.roa_origin;
+            let asn = match aspath::origin(path) {
+                Origin::As(asn) => asn,
+                Origin::Unknown => 0,
+                // The original source survives import replay and a pipe.
+                Origin::Own => source
+                    .and_then(|origin| origin(&r.src, None))
+                    .ok_or("Missing receiving BGP session for roa_check")?,
+            };
+            self.roa_check(table, n, asn)
+        }
+    }
+
+    /// Non-BGP exports (including Pipe) retain the origin of the received route.
+    fn export_origin(&self, r: &Rte) -> Result<Option<u32>, Stop> {
+        let Some(channel) = self.core.channels.get(self.core.rt.export_to.get()) else { return Ok(None) };
+        let target = &self.core.protos[channel.proto];
+        let Some(project) = target.class.rte.roa_origin else { return Ok(None) };
+        target
+            .main_source
+            .as_ref()
+            .and_then(|to| project(to, Some(r)))
+            .map(Some)
+            .ok_or_else(|| "Missing exporting BGP session for roa_check".into())
+    }
+
+    /// Recheck only the projected origin. Running the filter a second time
+    /// could repeat mutations, function calls and policy side effects.
+    fn check_export_origin(&self, res: Result<(), Stop>) -> Result<(), Stop> {
+        if let (Err(Stop::Result(FilterResult::Accept)), Some(expected)) = (&res, self.checked_origin) {
+            let (_, r) = self.route()?;
+            if self.export_origin(r)? != Some(expected) {
+                return Err("BGP origin changed after implicit roa_check".into());
+            }
+        }
+        res
     }
 
     fn roa_check(&self, table: &TableConfig, n: &NetAddr, asn: u32) -> Result<u32, Stop> {

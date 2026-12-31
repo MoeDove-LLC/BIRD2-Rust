@@ -133,6 +133,8 @@ pub enum NhMode {
     All,
     Ibgp,
     Ebgp,
+    /// Implicit next hop preservation between route-server clients.
+    RsClient,
 }
 
 /// Which address of a next hop with both global and link-local one is used
@@ -1076,9 +1078,9 @@ impl BgpChannelConfig {
     }
     fn set_defaults(&mut self, c: &BgpConfig) {
         let g = &mut self.given;
-        self.next_hop_keep = *g.next_hop_keep.get_or_insert(match (c.rr_client, c.rs_client) {
+        self.next_hop_keep = g.next_hop_keep.unwrap_or(match (c.rr_client, c.rs_client) {
             (true, _) => NhMode::Ibgp,
-            (_, true) => NhMode::All,
+            (_, true) => NhMode::RsClient,
             _ => NhMode::No,
         });
         let by_distance = if c.multihop.is_some() { GwMode::Recursive } else { GwMode::Direct };
@@ -1179,6 +1181,9 @@ impl BgpChannelConfig {
     }
 
     fn check(&self, p: &Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
+        if self.ignore_otc && self.afi.is_role_applicable() && c.local_role.is_some() {
+            return p.err("Cannot ignore OTC on a unicast channel with a BGP role");
+        }
         let is_sorted = ch.table.as_ref().is_some_and(|t| t.opts.borrow().sorted);
         let has_trie = |t: &TableConfig| t.opts.borrow().trie_used || t.opts.borrow().trie_needed;
         if let Some(t) = self.base_table.as_ref().filter(|t| !has_trie(t)) {

@@ -25,7 +25,6 @@ use crate::dump::Dump;
 use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
 use crate::channel::ChannelId;
 use crate::conf::{Config, SymClass, SymRef};
-use crate::proto::ProtoId;
 use crate::sets::Lc;
 use crate::table::Rte;
 use crate::trie::Trie;
@@ -311,17 +310,6 @@ impl Core {
         self.rt.export_to.set(previous);
         r
     }
-    /// The AS from which a route comes whose path does not leave our AS, or which has no path as it
-    /// is from another protocol. `None` when it is not known.
-    fn own_origin_as(&self, r: &Rte) -> Option<u32> {
-        let of_proto = |pid: ProtoId| self.protos.get(pid).map(|p| p.own_as).filter(|a| a.asn != 0);
-        match of_proto(r.src.proto) {
-            Some(from) => from.is_interior.then_some(from.asn),
-            // It originates in the AS of the session to which it is exported.
-            None => Some(of_proto(self.channels.get(self.rt.export_to.get())?.proto)?.asn),
-        }
-    }
-
     /// Run a filter with arguments in its first variables. A block of routes is also
     /// available as `routes` in called functions and filters defined elsewhere.
     pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
