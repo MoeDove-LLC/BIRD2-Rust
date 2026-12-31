@@ -107,7 +107,7 @@ impl Labels {
         let is_enhanced = limit.is_some() && mpls::enhanced_version().is_some();
         let has_extras = is_enhanced && self.extras != Extras::Refused;
         self.limit = limit.unwrap_or(0);
-        // The first label raises the limit, so nobody has to wait for that, unless it was refused.
+        // It is raised when labels are needed, so nobody has to wait for that, unless it was refused.
         let is_raised = self.has_setup && limit.is_some() && self.limit >= self.limit_refused;
         self.kernel = MplsKernel {
             present: limit.is_some(),
@@ -173,7 +173,7 @@ impl Labels {
         // Protocols do not take labels before the administrator has allowed any.
         let is_waiting = !self.has_setup && self.limit == 0;
         let ranges = core.mpls_domains.iter().flat_map(|(_, d)| d.ranges());
-        let ends = ranges.filter(|r| r.label_count > 0 || is_waiting).map(|r| r.hi);
+        let ends = ranges.filter(|r| r.has_labels() || is_waiting).map(|r| r.hi);
         ends.chain([self.limit_needed, self.limit_refused]).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
     }
     fn wanted_ifaces<'a>(&self, core: &'a Core) -> impl Iterator<Item = &'a str> {

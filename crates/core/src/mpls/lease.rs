@@ -103,10 +103,10 @@ impl Leases {
         let found = self.found.iter().filter(|label| r.contains(*label));
         (resting.count() + found.count()) as u32
     }
-    /// Returned label which has been free for the longest time
-    fn longest_free(&self, range: RangeId, now: Btime) -> Option<u32> {
+    /// Returned label below a limit which has been free for the longest time
+    fn longest_free(&self, range: RangeId, now: Btime, limit: u32) -> Option<u32> {
         let free = (range, Btime(i64::MIN), 0)..=(range, now, u32::MAX);
-        self.returned.range(free).next().map(|(_, _, label)| *label)
+        self.returned.range(free).map(|(_, _, label)| *label).find(|label| *label < limit)
     }
 }
 
@@ -120,7 +120,7 @@ impl MplsDomain {
         let (lo, hi) = (r.lo, r.hi);
         let label = match wanted {
             Some(l) => Some(l).filter(|l| r.contains(*l)),
-            None => self.leases.longest_free(range, now),
+            None => self.leases.longest_free(range, now, u32::MAX),
         };
         if label.is_some_and(|l| self.leases.stop_waiting(l, &self.ranges)) {
             return label;
@@ -133,11 +133,10 @@ impl MplsDomain {
         Some(self.labels.first_zero_in_range(lo, hi))
     }
 
-    fn lease_range(&mut self, ch: ChannelId, range: RangeId) {
+    /// `false` when the channel has it already.
+    fn lease_range(&mut self, ch: ChannelId, range: RangeId) -> bool {
         let r = self.ranges.iter_mut().find(|r| r.id() == range);
-        if let Some(r) = r.filter(|r| !r.lessees.contains(&ch)) {
-            r.lessees.push(ch);
-        }
+        r.filter(|r| !r.lessees.contains(&ch)).map(|r| r.lessees.push(ch)).is_some()
     }
     fn lease(&mut self, ch: ChannelId, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
         self.range(range).filter(|r| r.lessees.contains(&ch))?;
@@ -212,14 +211,26 @@ impl Core {
         let m = self.mpls_active_channel(ch)?;
         let d = &mut self.mpls_domains[m.domain];
         let range = name.map_or(Some(m.range), |n| d.find_range(n))?;
-        d.lease_range(ch, range);
+        if d.lease_range(ch, range) {
+            self.mpls_tell_server(MplsNotice::Range);
+        }
         Some(range)
     }
     /// A label from a range got by [`Core::mpls_range`]: one which was not used before, or
     /// the one which has been free for the longest time. When the range of the channel is full
     /// and gets other bounds later, the import of the channel is reloaded.
+    ///
+    /// Nobody gets a label which the kernel does not accept, as packets with it would be lost.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32> {
-        self.mpls_lease(ch, range, None)
+        let label = self.mpls_lease(ch, range, None)?;
+        let limit = self.mpls_kernel().map_or(u32::MAX, |k| k.limit);
+        if label < limit {
+            return Some(label);
+        }
+        self.mpls_label_free(ch, label, Btime::ZERO);
+        let d = &self.mpls_domains[self.mpls_active_channel(ch)?.domain];
+        let lower = d.leases.longest_free(range, self.now(), limit)?;
+        self.mpls_lease(ch, range, Some(lower))
     }
     /// Labels of a range got by [`Core::mpls_range`] which nobody can get now, and the size of the range.
     /// Besides leased ones, these are labels which rest or are left from before a restart.

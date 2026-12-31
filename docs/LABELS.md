@@ -285,7 +285,11 @@ state `start` with the message `Kernel has no MPLS`: there is no module, or `pla
 beginning, and nobody raises it. A router which cannot forward must not announce
 labels. Without such a protocol `kernel` there is only a warning, so tests need no MPLS.
 
-- When the limit becomes zero later, `ldp` goes down, which tells its neighbors at once, and waits.
+- When the limit becomes zero later, `ldp` goes down, which tells its neighbors at once, and waits. The same happens when some
+  of its labels are not accepted any more, and it takes others then.
+- With a low limit, `ldp` uses the labels below it. Other networks have no label then, and the log has the command.
+- With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `MplsNotice::Range`). So it is
+  known before the first label whether that was refused, and neighbors hear of none then.
 - `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
 - An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
   taken out of the configuration is not.
@@ -620,7 +624,8 @@ impl Core {
     /// until the cleanup of the channel, which has to be started (not `Down`).
     pub fn mpls_range(&mut self, ch: ChannelId, name: Option<&str>) -> Option<RangeId>;
     /// The free label which was not used for the longest time. When the range of the channel is
-    /// full and gets other bounds later, `reload_routes` is called for the channel.
+    /// full and gets other bounds later, `reload_routes` is called for the channel. Never one which the kernel
+    /// does not accept.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32>;
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken>;

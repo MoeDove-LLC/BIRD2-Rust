@@ -26,6 +26,7 @@ impl Setup {
         let hook = move |core: &mut Core, n: &MplsNotice| {
             let text = match n {
                 MplsNotice::Iface(i) => format!("{}: {}", i.name, users(core, i)),
+                MplsNotice::Range => "range".into(),
                 MplsNotice::Relabelled => "relabelled".into(),
             };
             log.borrow_mut().push(text);

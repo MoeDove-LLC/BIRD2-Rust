@@ -101,7 +101,7 @@ struct Chain {
 impl Chain {
     fn new(count: usize, config: &str) -> Chain {
         let mut net = Net::new(1);
-        let nodes: Vec<_> = (0..count).map(|_| net.node(&[LDP, OSPF, STATIC, PIPE])).collect();
+        let nodes: Vec<_> = (0..count).map(|_| net.node(&[LDP, OSPF, STATIC, PIPE, &FORWARDER])).collect();
         for w in nodes.windows(2) {
             net.link(w);
         }
@@ -717,7 +717,7 @@ fn kernel_without_labels() {
     assert!(
         c.routes(0, "lsp4").is_empty() && c.routes(1, "lsp4").is_empty() && c.routes(1, "mtab").is_empty()
     );
-    assert_eq!(count_of(&c.log(1), "Kernel does not accept labels any more"), 1);
+    assert_eq!(count_of(&c.log(1), "Kernel does not accept our labels"), 1);
     c.configure(1, &with_kernel(5000, ""));
     c.wait_for_paths();
 }
@@ -757,6 +757,84 @@ fn end_of_the_kernel() {
     c.configure(1, &ldp("table lsp4;", ""));
     c.wait_for_paths();
     assert_eq!(count_of(&c.log(1), warning), 1);
+}
+
+/// Labels which a router has heard from another one
+fn labels_from(c: &mut Chain, i: usize, router: &str) -> Vec<u32> {
+    let text = c.cli(i, "show ldp bindings");
+    let of_router = text.lines().filter_map(|l| l.trim().strip_prefix(&format!("from {router}: label ")));
+    let mut labels: Vec<_> = of_router.map(|l| l.parse().unwrap()).collect();
+    labels.sort_unstable();
+    labels
+}
+
+/// The kernel accepts just some labels of our range. Neighbors get none which it would drop.
+#[test]
+fn kernel_with_few_labels() {
+    let mut c = chain_with_kernel(1001);
+    let problem =
+        "l: Kernel accepts only labels below 1001, some networks have none. Protocol kernel has logged";
+    let wait = |c: &mut Chain, want: &[u32]| {
+        for _ in 0..30 {
+            c.net.run(secs(1));
+            let found = labels_from(c, 0, "192.0.2.2");
+            if found == want {
+                return;
+            }
+        }
+        panic!("labels {want:?}, not {:?}", labels_from(c, 0, "192.0.2.2"));
+    };
+    wait(&mut c, &[1000]);
+    c.net.run(secs(20));
+    let text = c.cli(1, "show ldp bindings");
+    assert!(text.contains("no label, there is no free one"), "{text}");
+    assert_eq!((labels_from(&mut c, 0, "192.0.2.2"), count_of(&c.log(1), problem)), (vec![1000], 1));
+
+    // The administrator does what the log says.
+    c.configure(1, &with_kernel(10000, ""));
+    c.wait_for_paths();
+    let labels = labels_from(&mut c, 0, "192.0.2.2");
+    assert!(labels.len() == 2 && labels[1] > 1000, "{labels:?}");
+    let log = c.log(1);
+    assert!(count_of(&log, "is down") == 0 && count_of(&log, "labels") == 0, "{log:?}");
+    // Labels which are still in use are fine.
+    c.configure(1, &with_kernel(labels[1] + 1, ""));
+    c.net.run(secs(5));
+    assert_eq!(count_of(&c.log(1), "is down"), 0);
+    // They are not any more, and there are lower ones, which nobody has got before.
+    c.configure(1, &with_kernel(labels[1], ""));
+    c.net.run(secs(2));
+    let is_told = count_of(&c.log(0), "neighbor says: Shutdown") == 1;
+    assert!(is_told && count_of(&c.log(1), "Kernel does not accept our labels") == 1);
+    c.wait_for_paths();
+    let lower = labels_from(&mut c, 0, "192.0.2.2");
+    assert!(lower.len() == 2 && lower[1] < labels[1], "{lower:?}");
+    // None of the range is accepted.
+    c.configure(1, &with_kernel(500, ""));
+    c.net.run(secs(20));
+    assert_eq!((state_of(&c, 1).0, labels_from(&mut c, 0, "192.0.2.2")), ("up", vec![]));
+    assert_eq!(count_of(&c.log(1), "l: Kernel accepts only labels below 500, some networks have none"), 1);
+}
+
+/// It turns out when we need labels that the kernel accepts none, although protocol `kernel` may change its settings. No
+/// neighbor hears about any.
+#[test]
+fn settings_cannot_be_changed() {
+    let mut c = chain_with_kernel(0);
+    let debug = ldp("table lsp4;", "debug { packets };");
+    c.configure(0, &debug);
+    c.net.run(secs(20));
+    c.log(0);
+    c.configure(1, &with_kernel(5000, "").replace("limit 5000;", "limit 5000; read only;"));
+    c.net.run(secs(20));
+    assert_eq!(state_of(&c, 1), ("start", "Kernel has no MPLS".into()));
+    let log = c.log(0);
+    let heard: Vec<_> = log.iter().filter(|l| l.contains("Received") && l.contains("abel 1")).collect();
+    assert!(count_of(&log, "Received") > 0 && heard.is_empty(), "{heard:?}");
+    c.configure(1, &with_kernel(5000, ""));
+    c.wait_for_paths();
+    let log = c.log(0);
+    assert!(log.iter().any(|l| l.contains("Received") && l.contains("abel 1")), "{log:?}");
 }
 
 /// Both the kernel and our address are missing.
@@ -845,6 +923,7 @@ fn shortage_of_labels() {
         format!(
             "ipv4 table lsp4; mpls domain labels {{ label range dynamic {{ start 1000; length 20; }}; }};
              mpls table mtab; {} protocol static s {{ ipv4; {routes} }}
+             protocol forwarder k {{ mpls {{ table mtab; export all; }}; }}
              protocol ldp l {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface \"l*\" {{ hello 1; hold 3; }}; }}",
             COMMON.split_once("mtab;").unwrap().1
         )

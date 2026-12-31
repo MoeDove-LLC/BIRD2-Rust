@@ -157,6 +157,11 @@ impl Ldp {
         }
         self.is_short = is_above(if self.is_short { ENOUGH_LEFT } else { FEW_LEFT });
     }
+    /// Are there labels in our range which nobody has, whether the kernel accepts them or not?
+    pub(crate) fn has_free_labels(&self, core: &Core) -> bool {
+        let usage = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r));
+        usage.is_some_and(|(used, size)| used < size)
+    }
 }
 
 /// Attributes of a route to these next hops, `None` when their interfaces are gone.

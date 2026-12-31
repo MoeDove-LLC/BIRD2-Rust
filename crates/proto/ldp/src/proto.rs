@@ -70,6 +70,8 @@ pub(crate) struct Ldp {
     pub channels: PathChannels,
     pub mpls: ChannelId,
     pub range: Option<RangeId>,
+    /// The number behind our highest label since the last start
+    labels_end: u32,
     /// Our end of connections since the last start, or the address which we wait for. The one in the
     /// configuration may be the router ID, which changes with that of the daemon.
     pub transport: Ip4,
@@ -176,6 +178,7 @@ impl Ldp {
             channels,
             mpls,
             range: None,
+            labels_end: 0,
             transport: Ip4::default(),
             obstacle: None,
             speaker: idle_speaker(),
@@ -251,7 +254,9 @@ impl Ldp {
         for i in 1.. {
             let mut new_label = || {
                 self.labels_changed = true;
-                core.mpls_label_new(self.mpls, self.range?)
+                let label = core.mpls_label_new(self.mpls, self.range?)?;
+                self.labels_end = self.labels_end.max(label + 1);
+                Some(label)
             };
             let Some(action) = self.speaker.next_action(now, &mut new_label) else { break };
             self.act(core, action);
@@ -389,12 +394,16 @@ impl Ldp {
             );
         }
     }
+    /// Does it accept all labels which neighbors may have from us?
+    fn kernel_takes_labels(&self, core: &Core) -> bool {
+        core.mpls_can_forward() && core.mpls_kernel().is_none_or(|k| self.labels_end <= k.limit)
+    }
     /// Another module, another limit of labels, or another protocol `kernel`
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => drop(self.try_begin(core)),
-            PState::Up if !core.mpls_can_forward() => {
-                log_warn!("{}: Kernel does not accept labels any more", self.name(core));
+            PState::Up if !self.kernel_takes_labels(core) => {
+                log_warn!("{}: Kernel does not accept our labels", self.name(core));
                 core.proto_schedule_down(self.id, true, DownCode::None);
             }
             PState::Up => self.warn_without_kernel(core),
@@ -432,7 +441,14 @@ impl Ldp {
             Report::Down { router, cause, was_up, delay } => {
                 self.report_down(&name, *router, *cause, *was_up, *delay)
             }
-            Report::NoLabels => log_warn!("{name}: No free labels, some networks have none"),
+            Report::NoLabels => match core.mpls_kernel().filter(|_| self.has_free_labels(core)) {
+                Some(k) => log_warn!(
+                    "{name}: Kernel accepts only labels below {}, some networks have none. Protocol kernel has logged the \
+                     command",
+                    k.limit
+                ),
+                None => log_warn!("{name}: No free labels, some networks have none"),
+            },
             Report::Complete { .. } => trace!(core, self.id, D_EVENTS, "{r}"),
             Report::Refused { .. } | Report::Complaint { .. } | Report::TooMany { .. } => {
                 self.log_limited(core, Level::Remote, format_args!("{r}"))
@@ -570,6 +586,7 @@ impl Proto for Ldp {
         self.speaker = idle_speaker();
         self.transport = Ip4::default();
         self.obstacle = None;
+        self.labels_end = 0;
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();

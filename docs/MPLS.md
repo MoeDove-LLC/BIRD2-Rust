@@ -204,11 +204,12 @@ Without the option, BIRD changes nothing, and the log has the exact command for 
     kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
     kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
 
-The same messages appear when BIRD may not change settings, as in a container whose `/proc/sys` is read-only: enter the
-commands outside of it.
+The same commands are in the log when BIRD may not change settings, as in a container whose `/proc/sys` is read-only: enter them
+outside of it.
 
 A router which cannot forward by labels must not announce any. So protocol `ldp` stays in the state `start` with the message
-`Kernel has no MPLS` until the kernel accepts labels, and returns to it when it does not any more. BIRD looks at the settings with
+`Kernel has no MPLS` until the kernel accepts labels, and returns to it when it does not any more. When the kernel accepts just
+the lower labels of the range, networks get these, and the others none. BIRD looks at the settings with
 every scan of protocol `kernel`, that is within a minute, or at once after `reload kernel2`.
 
 `show mpls kernel` shows what the kernel can do, and which interfaces accept labels for whom:
@@ -462,10 +463,11 @@ Go from router to router on the way of the packets, in one direction and then in
    router gets packets with the label of the VPN, which may mean something else there.
 3. `show mpls kernel` has `accepted` for each interface where packets with labels come in. Otherwise the kernel drops them
    silently.
-4. `show mpls labels` says `not in the kernel` when an entry is missing there, and the log has the reason, such as `Kernel
-   accepts only labels below 5000` with the command which helps, or `File exists` when another program has a route for the
-   label.
+4. `show mpls labels` says `not in the kernel` when an entry is missing there, and the log has the reason, such as `File
+   exists` when another program has a route for the label, or `Kernel accepts only labels below 5000` with the command which
+   helps, for a label of BGP or of a VPN.
 5. `ping -M do -s 1472` between customers finds links with a short MTU.
 
 **`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
-them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.
+them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer. With `Kernel accepts only labels
+below ..., some networks have none`, the range is long enough: enter the command which protocol `kernel` has logged.

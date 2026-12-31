@@ -1,8 +1,9 @@
 //! Labels which protocols take directly, and the command which shows them.
 
-use bird_core::mpls::{LabelTaken, MplsKernel, MplsNotice, RangeId};
+use bird_core::mpls::{LabelTaken, MplsKernel, MplsNotice, RangeId, MPLS_MAX_LABEL};
 use bird_core::prelude::*;
 use bird_testkit::{Lab, DUMMY};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// Protocol with labels of its own, and with labelled routes when it has a channel `ipv4`.
@@ -93,6 +94,10 @@ impl Proto for Lessee {
         self.meanings.get(&label).map(|m| m.to_string())
     }
 }
+/// A kernel which accepts labels below a limit
+fn below(limit: u32) -> MplsKernel {
+    MplsKernel { present: true, limit, ..MplsKernel::default() }
+}
 fn unicast(core: &Core, labels: &[u32]) -> Rta {
     let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unicast);
     let iface = core.if_find_by_name("eth0");
@@ -136,12 +141,15 @@ static OLD_KERNEL: ProtoClass = ProtoClass {
         labels.iter().for_each(|l| core.mpls_label_found(*l));
         // Routes are removed while nobody can get their labels.
         let hook = |core: &mut Core, n: &MplsNotice| {
+            if matches!(n, MplsNotice::Range) {
+                return;
+            }
             assert!(matches!(n, MplsNotice::Relabelled) && !core.mpls_recovers());
             let text = core.cli_run("show mpls labels 1000");
             assert!(text.contains("in the kernel since before the restart"), "{text}");
             log_info!("Old routes are removed");
         };
-        core.mpls_serve(id, MplsKernel::default(), Rc::new(hook));
+        core.mpls_serve(id, below(MPLS_MAX_LABEL), Rc::new(hook));
         Box::new(OldKernel { id })
     },
     ..DUMMY
@@ -253,6 +261,34 @@ fn rest_and_order() {
     assert!(l.cli("show mpls labels 500").contains("---              free\n"));
     free(&mut l, "a", 501, 0);
     assert_eq!([get(&mut l), get(&mut l)], [Some(500), Some(501)]);
+}
+
+/// Packets with labels which the kernel does not accept would be lost, so nobody gets these.
+#[test]
+fn limit_of_the_kernel() {
+    let mut l = lab("protocol lessee a { mpls; } protocol lessee k { mpls; }");
+    let (k, asked) = (l.proto("k").id, Rc::new(Cell::new(0)));
+    let count = asked.clone();
+    let hook = move |_: &mut Core, n: &MplsNotice| {
+        assert!(matches!(n, MplsNotice::Range));
+        count.set(count.get() + 1);
+    };
+    l.run(|core| core.mpls_serve(k, below(502), Rc::new(hook)));
+    // Protocol `kernel` hears that labels are needed, once.
+    let r = [(); 2].map(|()| range(&mut l, "a", Some("small")))[0];
+    l.settle();
+    assert_eq!(asked.get(), 1);
+    let get = |l: &mut Lab| new_label(l, "a", r);
+    assert_eq!([get(&mut l), get(&mut l), get(&mut l), get(&mut l)], [Some(500), Some(501), None, None]);
+    // Lower ones are found behind those above the limit, but not before the end of their rest.
+    free(&mut l, "a", 501, 30);
+    assert_eq!(get(&mut l), None);
+    Lab::skip_time(Btime::secs(31));
+    l.settle();
+    assert_eq!([get(&mut l), get(&mut l)], [Some(501), None]);
+    assert_eq!(used(&mut l, "small"), "2");
+    l.run(|core| core.mpls_kernel_changed(k, below(503)));
+    assert_eq!([get(&mut l), get(&mut l)], [Some(502), None]);
 }
 
 /// Classes of routes get the lowest free label as in the original, unless somebody leases from

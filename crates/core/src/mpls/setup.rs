@@ -33,6 +33,9 @@ pub struct MplsKernel {
 pub enum MplsNotice {
     /// Somebody has begun or ceased to use labels on the interface.
     Iface(Rc<Iface>),
+    /// Somebody begins to take labels from a range, and has to hear whether the kernel accepts them before
+    /// neighbors get any.
+    Range,
     /// Neighbors have new labels now. Routes of the previous daemon have to be removed at once, as
     /// others may get their labels after the hook.
     Relabelled,
@@ -98,7 +101,7 @@ impl Core {
             None => list.push((i.clone(), SmallVec::from_iter([pid]))),
         }
         list.retain(|(_, users)| !users.is_empty());
-        self.mpls_tell_server(i);
+        self.mpls_tell_server(MplsNotice::Iface(i.clone()));
     }
     /// Interfaces from which labels have to be accepted, with those who want it
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])> {
@@ -146,9 +149,9 @@ impl Core {
             });
         }
     }
-    fn mpls_tell_server(&mut self, i: &Rc<Iface>) {
+    pub(super) fn mpls_tell_server(&mut self, notice: MplsNotice) {
         if let Some(k) = &self.mpls_setup.kernel {
-            let (hook, notice) = (k.hook.clone(), MplsNotice::Iface(i.clone()));
+            let hook = k.hook.clone();
             self.defer_for(k.pid, move |core| hook(core, &notice));
         }
     }

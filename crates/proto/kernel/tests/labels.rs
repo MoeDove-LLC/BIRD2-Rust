@@ -326,6 +326,29 @@ bird_core::sys::netns_tests! {
         assert!(!l.core.mpls_kernel_restarts());
     }
 
+    /// A protocol which will announce labels hears before the first one whether the kernel accepts it.
+    fn limit_before_the_first_label() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        for (is_read_only, result, limit) in [(false, MAX_LABEL_LIMIT, 10000), (true, 0, 0)] {
+            if is_read_only {
+                cmd("mount --bind /proc/sys /proc/sys");
+                cmd("mount -o remount,ro,bind /proc/sys");
+            }
+            let mut l = lab_with(&(config("mpls setup;").replace(ROUTES, "") + "protocol static s2 { ipv4; mpls; }"));
+            assert_eq!((l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT)), (MAX_LABEL_LIMIT, Some(0)));
+            let ch = l.proto("s2").mpls_channel.unwrap();
+            l.run(|core| core.mpls_range(ch, None)).unwrap();
+            l.settle();
+            assert_eq!((l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT)), (result, Some(limit)));
+            l.command("disable k");
+            for i in ["d0", "d1"] {
+                cmd(&format!("ip link del {i}"));
+            }
+        }
+    }
+
     /// Without the option there is a message for each missing setting, once.
     fn messages_about_interfaces() {
         if !has_mpls() {

@@ -328,6 +328,32 @@ def test_settings_by_hand(lab):
     return f"{2 * COUNT} packets with labels"
 
 
+def test_low_limit(lab):
+    """The kernel in the middle accepts one label of the range only. No neighbor gets one which it would drop, and the log
+    says what is missing."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    setting(r2, "platform_labels", 1001)
+    net.start({i: config(i, table="master4", kernel="" if i == 2 else "mpls setup;") for i in net.routers})
+    limit = "sysctl -w net.mpls.platform_labels=10000"
+    want = {f"sysctl -w net.mpls.conf.{x}.input=1" for x in net.links_of(2)} | {limit}
+    lab.wait(lambda: set(commands(r2)) == want, 10, f"commands {want}, there are {commands(r2)}")
+    for c in want - {limit}:
+        enter(r2, c)
+    problem = "l: Kernel accepts only labels below 1001, some networks have none"
+    lab.wait(lambda: problem in r2.log(), 30, problem)
+    ends = LOOPBACK.format(1), LOOPBACK.format(3)
+    paths = lambda: ["encap mpls" in n.ip("route", "show", to) for n, to in ((r1, ends[1]), (r3, ends[0]))]
+    exchange = lambda: [len(send(a, b, x, y, COUNT)) for a, b, x, y in ((r1, r3, *ends), (r3, r1, *ends[::-1]))]
+    lab.wait(lambda: sum(paths()) == 1, 30, "a path in one direction")
+    time.sleep(6)
+    check((sum(paths()), exchange(), r2.log().count(problem)) == (1, [COUNT, COUNT], 1), f"{paths()} {exchange()} {r2.log()}")
+    enter(r2, limit)
+    lab.wait(lambda: all(paths()), 15, "both paths")
+    check(exchange() == [COUNT, COUNT] and "is down" not in r2.log(), f"{exchange()} {r2.log()}")
+    net.stop(others=(r2,))
+
+
 def test_late_module(lab):
     """The router in the middle has no module for MPLS at first, so nobody gets a label from it."""
     net = Network(lab, 3, [(1, 2), (2, 3)])
@@ -352,25 +378,28 @@ def test_late_module(lab):
 
 
 def test_read_only_settings(lab):
-    """With `mpls setup`, it turns out with the first label that the daemon may not change settings, as in a container. The
-    labels are withdrawn, and the commands in the log are enough."""
+    """With `mpls setup`, but settings which the daemon may not change, as in a container: nobody gets a label, and the
+    commands in the log are enough."""
     net = Network(lab, 3, [(1, 2), (2, 3)])
     r1, r2, r3 = net.routers.values()
-    net.start({i: config(i, table="master4") for i in (1, 3)})
+    net.start({i: config(i, "debug { packets };", table="master4") for i in (1, 3)})
     fake(lab, r2, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
     net.start({2: config(2, table="master4")})
-    lab.wait(lambda: "Kernel does not accept labels any more" in r2.log(), 30, "the first label")
+    lab.wait(lambda: "Kernel does not accept our labels" in r2.log(), 5, "the end of protocol ldp")
+    lab.wait(lambda: r1.ip("route", "show", LOOPBACK.format(3)), 30, "the route of OSPF")
     # Some scans
     time.sleep(3)
     want = {f"sysctl -w net.mpls.conf.{x}.input=1" for x in net.links_of(2) | {"lo"}} | {"sysctl -w net.mpls.platform_labels=10000"}
     check(sorted(commands(r2)) == sorted(want), f"commands are {commands(r2)}")
     check(status(r2)[-1] == "Kernel has no MPLS" and "encap" not in r1.kernel_routes(), f"{status(r2)} {r1.kernel_routes()}")
+    heard = lambda: "Received from 192.0.2.2: Label Mapping 192.0.2.3/32 label" in r1.log()
+    check(not heard(), "a neighbor has got a label")
     for c in commands(r2):
         enter(r2, c)
     lab.wait(lambda: "encap mpls" in r1.ip("route", "show", LOOPBACK.format(3)), 15, "a path")
     time.sleep(3)
     check(len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)) == COUNT, "packets were lost")
-    check(r2.log().count("does not accept labels any more") == 1, r2.log())
+    check(heard() and r2.log().count("does not accept our labels") == 1, r2.log())
     net.stop(others=(r2,))
 
 
