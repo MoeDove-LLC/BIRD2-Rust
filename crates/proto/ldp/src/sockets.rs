@@ -10,7 +10,7 @@ use crate::keys;
 use crate::options::ConnId;
 use crate::packet::LDP_PORT;
 use crate::proto::{Ldp, Peer};
-use crate::routes::is_in_vrf;
+use crate::routes::{is_in_vrf, OwnAddresses};
 use crate::session::Cause;
 use crate::show::no_route;
 use crate::trace;
@@ -102,17 +102,34 @@ fn control_socket(ty: SkType, saddr: Ip4) -> SockParams {
 /// Interfaces and Hellos.
 impl Ldp {
     /// Interfaces where Hellos are exchanged now.
-    fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
+    pub(crate) fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
         let wanted = |i: &Rc<Iface>| {
-            let is_usable = i.has(IfFlags::UP | IfFlags::LINK_UP)
-                && !i.has(IfFlags::LOOPBACK)
-                && !i.has(IfFlags::IGNORE)
-                && !is_in_vrf(i);
+            let is_usable =
+                i.has(IfFlags::UP | IfFlags::LINK_UP) && !i.has(IfFlags::LOOPBACK) && !i.has(IfFlags::IGNORE);
             let local = i.addr4.borrow().as_ref().filter(|_| is_usable)?.ip.to_ip4();
-            let cf = iface_patt_find(&self.conf().ifaces, i, None)?.clone();
+            let cf = self.link_config(i)?.clone();
             Some((i.index.get(), Link { iface: i.clone(), cf, local, sk: None }))
         };
         core.ifaces.list.iter().filter_map(wanted).collect()
+    }
+    /// Options of an interface which is one of ours, also while it is down.
+    fn link_config(&self, i: &Iface) -> Option<&Rc<IfaceConfig>> {
+        iface_patt_find(&self.conf().ifaces, i, None).filter(|_| !is_in_vrf(i))
+    }
+    /// Neighbors on links send packets with labels. Nobody else may do that: who can, gets to any VPN (RFC 8402 8.1).
+    ///
+    /// An interface which is down for a moment remains, as its neighbors keep our labels. The loopback gets packets
+    /// again whose label explicit null was above that of a service.
+    pub(crate) fn update_label_ifaces(&self, core: &mut Core, links: &BTreeMap<u32, Link>) {
+        // Another value of `explicit null` restarts the protocol, which ends all of its wishes.
+        let is_ours = |i: &Rc<Iface>| i.has(IfFlags::LOOPBACK) || self.link_config(i).is_some();
+        let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&self.id));
+        let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_ours(i)).collect();
+        others.iter().for_each(|i| core.mpls_use_iface(self.id, i, false));
+        let loopback = OwnAddresses::find(core).device.filter(|_| self.conf().explicit_null);
+        for i in links.values().map(|l| &l.iface).chain(&loopback) {
+            core.mpls_use_iface(self.id, i, true);
+        }
     }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
         let now = core.now();
@@ -139,13 +156,13 @@ impl Ldp {
             if let Some(sk) = link.sk {
                 core.sk_close(sk);
             }
-            let is_configured = iface_patt_find(&self.conf().ifaces, &link.iface, None).is_some();
             let has_carrier = link.iface.has(IfFlags::UP | IfFlags::LINK_UP);
-            match is_configured && !is_in_vrf(&link.iface) {
+            match self.link_config(&link.iface).is_some() {
                 true => self.speaker.interface_down(now, index, has_carrier),
                 false => self.speaker.set_interface(now, index, None),
             }
         }
+        self.update_label_ifaces(core, &self.links);
         repeat_farewells(core);
         self.open_sockets(core);
     }

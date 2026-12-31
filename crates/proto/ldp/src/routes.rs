@@ -18,7 +18,7 @@ pub(crate) struct OwnAddresses {
     /// Those of loopbacks, which always have labels: they are the ends of paths.
     pub loopback: BTreeSet<Ip4>,
     /// Packets for us go there when their label is taken off.
-    device: Option<Rc<Iface>>,
+    pub device: Option<Rc<Iface>>,
 }
 
 /// Labels are common to the whole router, so customers in VRFs have nothing to do with them.

@@ -17,7 +17,7 @@ use bird_core::mpls::RangeId;
 use bird_core::paths::{path_preexport, PathChannels};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::{Arguments, Write};
+use std::fmt::{self, Arguments, Display, Formatter, Write};
 
 /// Class to be registered in the core.
 pub static LDP: ProtoClass = ProtoClass {
@@ -73,6 +73,8 @@ pub(crate) struct Ldp {
     /// Our end of connections since the last start, or the address which we wait for. The one in the
     /// configuration may be the router ID, which changes with that of the daemon.
     pub transport: Ip4,
+    /// What the protocol waits for in the state `start`, as the log has said.
+    obstacle: Option<Obstacle>,
     /// A new one at every start.
     pub speaker: Speaker,
     /// Fires at the next time when the speaker or sockets have something to do.
@@ -120,6 +122,23 @@ pub(crate) struct Ldp {
     pub log_errors: RateLimit,
 }
 
+/// Why the protocol cannot begin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    /// The kernel would drop packets with our labels.
+    Kernel,
+    Address(Ip4),
+}
+impl Display for Obstacle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            // Protocol `kernel` logs the command which changes that.
+            Obstacle::Kernel => f.write_str("Kernel has no MPLS"),
+            Obstacle::Address(a) => write!(f, "Waiting for address {a}"),
+        }
+    }
+}
+
 /// A neighbor, from its first Hello.
 #[derive(Default)]
 pub(crate) struct Peer {
@@ -158,6 +177,7 @@ impl Ldp {
             mpls,
             range: None,
             transport: Ip4::default(),
+            obstacle: None,
             speaker: idle_speaker(),
             timer: TimerId::NONE,
             next_event: Btime::ZERO,
@@ -295,20 +315,37 @@ impl Ldp {
         self.wake(core);
     }
 
-    /// Begin when our end of connections is there. Otherwise we wait for it, and `false` is returned.
+    fn find_obstacle(&self, core: &Core) -> Option<Obstacle> {
+        if !core.mpls_can_forward() {
+            return Some(Obstacle::Kernel);
+        }
+        (!has_address(core, self.transport)).then_some(Obstacle::Address(self.transport))
+    }
+    /// Why there is nothing to show, unless the protocol is up.
+    pub fn why_not_up(&self, core: &Core) -> Option<String> {
+        match core.protos[self.id].state {
+            PState::Up => None,
+            PState::Start => self.obstacle.map(|o| o.to_string()),
+            _ => Some("is not up".into()),
+        }
+    }
+    /// Begin when nothing is missing any more. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
-        let transport = self.conf().transport_address(core.proto_router_id(&self.cf));
-        let was_waiting = std::mem::replace(&mut self.transport, transport) == transport;
-        if !has_address(core, transport) {
-            if !was_waiting {
-                log_warn!(
-                    "{}: Transport address {transport} is not an address of this router. Waiting for it, or use \
-                     the option 'transport address'",
-                    self.name(core)
-                );
+        self.transport = self.conf().transport_address(core.proto_router_id(&self.cf));
+        let new = self.find_obstacle(core);
+        let old = std::mem::replace(&mut self.obstacle, new);
+        if let Some(o) = new {
+            if old != new {
+                self.log_obstacle(core, o);
+            }
+            if o == Obstacle::Kernel {
+                // The administrator should hear about all settings at once.
+                let links = self.wanted_links(core);
+                self.update_label_ifaces(core, &links);
             }
             return false;
         }
+        self.warn_without_kernel(core);
         for ch in [self.channels.paths, self.mpls] {
             // They only import.
             core.channel_disable_export(ch);
@@ -324,6 +361,42 @@ impl Ldp {
         self.ifaces_changed = true;
         self.wake(core);
         true
+    }
+    fn log_obstacle(&self, core: &Core, o: Obstacle) {
+        let name = self.name(core);
+        match o {
+            Obstacle::Kernel => {
+                log_warn!(
+                    "{name}: {o}. Waiting until it accepts labels, protocol kernel has logged the command"
+                )
+            }
+            Obstacle::Address(a) => log_warn!(
+                "{name}: Transport address {a} is not an address of this router. Waiting for it, or use \
+                 the option 'transport address'"
+            ),
+        }
+    }
+    fn warn_without_kernel(&self, core: &Core) {
+        if core.mpls_kernel().is_none() && !core.mpls_kernel_restarts() {
+            log_warn!(
+                "{}: Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'",
+                self.name(core)
+            );
+        }
+    }
+    /// Another module, another limit of labels, or another protocol `kernel`
+    fn kernel_changed(&mut self, core: &mut Core) {
+        match core.protos[self.id].state {
+            // It will answer soon.
+            PState::Start if core.mpls_kernel_restarts() => {}
+            PState::Start => drop(self.try_begin(core)),
+            PState::Up if !core.mpls_can_forward() => {
+                log_warn!("{}: Kernel does not accept labels any more", self.name(core));
+                core.proto_schedule_down(self.id, true, DownCode::None);
+            }
+            PState::Up => self.warn_without_kernel(core),
+            _ => {}
+        }
     }
     /// Take account of changed interfaces and addresses. `false` when we cannot go on.
     fn update_ifaces(&mut self, core: &mut Core) -> bool {
@@ -465,6 +538,7 @@ impl Proto for Ldp {
         self.event = core.event_new(owner, run);
         let hook = proto_hook(self.id, |p: &mut Ldp, core| p.on_timer(core));
         self.timer = core.timer_new(owner, Btime::ZERO, Btime::ZERO, hook);
+        core.mpls_watch_kernel(self.id, proto_hook(self.id, |p: &mut Ldp, core| p.kernel_changed(core)));
         match self.try_begin(core) {
             true => PState::Up,
             false => PState::Start,
@@ -492,6 +566,7 @@ impl Proto for Ldp {
     fn cleanup(&mut self, _: &mut Core) {
         self.speaker = idle_speaker();
         self.transport = Ip4::default();
+        self.obstacle = None;
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();
@@ -534,7 +609,7 @@ impl Proto for Ldp {
     fn get_status(&self, core: &Core) -> String {
         let up = self.peers.values().filter(|p| p.up_since.is_some()).count();
         match (core.protos[self.id].state, self.peers.len()) {
-            (PState::Start, _) => format!("Waiting for address {}", self.transport),
+            (PState::Start, _) => self.why_not_up(core).unwrap_or_default(),
             (PState::Up, 0) => "No neighbors".into(),
             (PState::Up, all) => format!("{up} of {all} sessions"),
             _ => String::new(),

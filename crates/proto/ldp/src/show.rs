@@ -24,7 +24,9 @@ pub(crate) const COMMANDS: &[CliCommand] = &[
         help: "Show LDP neighbors and their sessions",
         parse: |p| {
             let name = p.opt_proto_name()?;
-            Ok(Box::new(move |core, cli| walk(core, cli, name.as_deref(), Ldp::show_neighbors)))
+            Ok(Box::new(move |core, cli| {
+                walk(core, cli, name.as_deref(), CODE_NEIGHBOR, Ldp::show_neighbors)
+            }))
         },
     },
     CliCommand {
@@ -33,7 +35,7 @@ pub(crate) const COMMANDS: &[CliCommand] = &[
         help: "Show interfaces and addresses where LDP looks for neighbors",
         parse: |p| {
             let name = p.opt_proto_name()?;
-            Ok(Box::new(move |core, cli| walk(core, cli, name.as_deref(), Ldp::show_interfaces)))
+            Ok(Box::new(move |core, cli| walk(core, cli, name.as_deref(), CODE_IFACE, Ldp::show_interfaces)))
         },
     },
     CliCommand {
@@ -49,10 +51,16 @@ pub(crate) const COMMANDS: &[CliCommand] = &[
     },
 ];
 
-fn walk(core: &mut Core, cli: &CliRef, name: Option<&str>, show: fn(&Ldp, &Core, &CliRef)) {
+fn walk(core: &mut Core, cli: &CliRef, name: Option<&str>, code: i32, show: fn(&Ldp, &Core, &CliRef)) {
     core.proto_walk_cmd(cli, name, ProtoClassId::Ldp, |core, pid| {
-        if let Some(p) = core.proto_ref::<Ldp>(pid) {
-            show(p, core, cli);
+        let Some(p) = core.proto_ref::<Ldp>(pid) else { return };
+        match p.why_not_up(core) {
+            // An empty list would look as if nothing were configured.
+            Some(why) => cli_msg!(cli, -code, "{}: {why}", p.name(core)),
+            None => {
+                cli_msg!(cli, -code, "{}:", p.name(core));
+                show(p, core, cli);
+            }
         }
     });
 }
@@ -75,7 +83,6 @@ fn state_name(state: Option<State>) -> &'static str {
 
 impl Ldp {
     fn show_neighbors(&self, core: &Core, cli: &CliRef) {
-        cli_msg!(cli, -CODE_NEIGHBOR, "{}:", self.name(core));
         cli_msg!(
             cli,
             -CODE_NEIGHBOR,
@@ -123,7 +130,6 @@ impl Ldp {
     }
 
     fn show_interfaces(&self, core: &Core, cli: &CliRef) {
-        cli_msg!(cli, -CODE_IFACE, "{}:", self.name(core));
         let row = |place: &str, hello: Btime, hold: u16, bfd: &str| {
             let hold = if hold == INFINITE_HOLD { "never".into() } else { hold.to_string() };
             cli_msg!(cli, -CODE_IFACE, "{place:<16}{hello:>7.1} {hold:>7}  {bfd}");
@@ -222,8 +228,11 @@ impl Ldp {
 
     /// Why there is, or is not, a path to an address.
     pub(crate) fn describe_path(&self, core: &Core, a: IpAddr) -> Option<String> {
-        if core.protos[self.id].state != PState::Up || !a.is_ip4() {
+        if !a.is_ip4() {
             return None;
+        }
+        if core.protos[self.id].state != PState::Up {
+            return self.why_not_up(core);
         }
         let net = NetAddr::host(a);
         let text = match self.speaker.class(&net) {
@@ -237,6 +246,9 @@ impl Ldp {
     fn why_no_class(&self, core: &Core, n: &NetAddr) -> String {
         if n.net_type() != NetType::Ip4 {
             return "protocol ldp is for IPv4 only".into();
+        }
+        if let Some(why) = self.why_not_up(core) {
+            return why;
         }
         let ch = &core.channels[self.channels.igp];
         let table = &core.tables[ch.table];
@@ -314,7 +326,8 @@ fn show_bindings(core: &mut Core, cli: &CliRef, net: Option<&NetAddr>, name: Opt
             let Some(p) = core.proto_ref::<Ldp>(pid) else { continue };
             let Some(n) = net else {
                 cli.separator();
-                cli_msg!(cli, -CODE_BINDING, "{}: {} networks", p.name(core), p.speaker.nets().count());
+                let text = p.why_not_up(core).unwrap_or(format!("{} networks", p.speaker.nets().count()));
+                cli_msg!(cli, -CODE_BINDING, "{}: {text}", p.name(core));
                 continue;
             };
             match p.speaker.class(&n) {

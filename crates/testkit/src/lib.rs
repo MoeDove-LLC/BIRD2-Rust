@@ -9,6 +9,7 @@
 //! assert!(lab.cli("show protocols").contains("d1"));
 //! ```
 
+pub mod kernel;
 pub mod net;
 pub mod path;
 pub mod segments;

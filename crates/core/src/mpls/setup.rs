@@ -7,7 +7,7 @@
 
 use crate::evloop::Hook;
 use crate::iface::Iface;
-use crate::proto::ProtoId;
+use crate::proto::{ProtoClassId, ProtoId, ProtoSlot};
 use crate::Core;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -58,12 +58,27 @@ impl Core {
     pub fn mpls_kernel(&self) -> Option<MplsKernel> {
         self.mpls_setup.kernel.as_ref().map(|k| k.state)
     }
+    /// May this router announce labels? Not while the kernel would drop packets with them. Nobody knows that when
+    /// no protocol `kernel` installs label routes.
+    pub fn mpls_can_forward(&self) -> bool {
+        self.mpls_kernel().is_none_or(|k| k.limit > 0)
+    }
     /// Call a hook when the answer of [`Core::mpls_kernel`] has changed, until the protocol goes down.
     /// A protocol has just one, the last. It takes the time between two scans until a change made by the
     /// administrator is noticed.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook) {
         self.mpls_setup.watchers.retain(|w| w.0 != pid);
         self.mpls_setup.watchers.push((pid, hook));
+    }
+    /// The answer of [`Core::mpls_kernel`] is `None` just for a moment, as protocol `kernel` for label routes is
+    /// restarting, or another one takes its place.
+    pub fn mpls_kernel_restarts(&self) -> bool {
+        let is_coming = |p: &ProtoSlot| {
+            let cf = if p.reconfiguring { p.cf_new.as_ref() } else { Some(&p.cf) };
+            let has_labels = cf.is_some_and(|c| c.mpls_channel().is_some());
+            p.class.id == ProtoClassId::Kernel && !p.disabled && has_labels
+        };
+        self.mpls_kernel().is_none() && self.protos_iter().any(is_coming)
     }
     /// The protocol needs, or does not need any more, that packets with labels are accepted from an
     /// interface. All of its wishes end with it. When the interface is deleted, one stays for

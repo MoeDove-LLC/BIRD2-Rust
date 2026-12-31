@@ -3,12 +3,10 @@
 //!
 //! `SEED`, `COUNT` and `ROUNDS` are for longer runs of `random_networks`, `TRACE=1` prints events and logs.
 
-use bird_core::krt::Accepted;
 use bird_core::log::Level;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::Request;
+use bird_testkit::kernel::FORWARDER;
 use bird_testkit::net::{Net, NodeId, Quality};
-use bird_testkit::DUMMY;
 
 const LDP: &ProtoClass = &bird_proto_ldp::LDP;
 const OSPF: &ProtoClass = &bird_proto_ospf::OSPF;
@@ -320,7 +318,9 @@ fn bad_links() {
 /// not stay, and the two must not go round in circles.
 #[test]
 fn paths_in_the_main_table() {
-    let text = ldp("table master4;", "");
+    // The IGP refuses paths by itself.
+    let text =
+        ldp("table master4;", "").replace("ipv4 { import all; };", "ipv4 { import all; export all; };");
     let mut net = Net::new(2);
     let [a, b, c] = [(); 3].map(|()| net.node(&[LDP, OSPF]));
     let links = [net.link(&[a, b]), net.link(&[b, c]), net.link(&[a, c])];
@@ -334,6 +334,8 @@ fn paths_in_the_main_table() {
     net.run(secs(5));
     let found = nets(&net, c);
     assert!(found[0].ends_with("10.0.2.3%l2 [l]") && found[1].ends_with("10.0.2.3%l2 [o]"), "{found:?}");
+    let state = net.cli(b, "show ospf state all");
+    assert!(state.contains("router 192.0.2.3") && !state.contains("external"), "{state}");
     // Those to others and to ourselves
     assert_eq!(net.check_paths("master4"), 3 * 3);
     let changes = |net: &mut Net| {
@@ -599,29 +601,6 @@ fn two_instances() {
     net.run_until("paths of both again", secs(60), |net| paths(net, "lsp4") == 1 && paths(net, "lsp5") == 1);
 }
 
-/// Stands for protocol `kernel`: the log says when requests about a label have been sent.
-static FORWARDER: ProtoClass = ProtoClass {
-    name: "Forwarder",
-    template: "forwarder",
-    start_keywords: &["forwarder"],
-    init: |core, id, cf| {
-        core.proto_add_channel(id, cf.mpls_channel().unwrap());
-        Box::new(Forwarder { id })
-    },
-    ..DUMMY
-};
-struct Forwarder {
-    id: ProtoId,
-}
-impl Proto for Forwarder {
-    proto_common!();
-    fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
-        let text = format!("{} label {}", if new.is_some() { "installed" } else { "removed" }, n);
-        let sent = Accepted::Hook(Rc::new(move |_| log_info!("{text}")));
-        core.krt_request_later(Request::new(0, 0, &[]), Some(sent), true);
-    }
-}
-
 /// A neighbor uses a label as soon as it knows it. So the entry is in the kernel before, wherever paths go.
 #[test]
 fn entries_come_before_labels() {
@@ -660,6 +639,169 @@ fn entries_come_before_labels() {
         }
         assert!(announced >= 100, "{announced} labels");
     }
+}
+
+/// The text of a configuration with a protocol `kernel` which accepts labels below a limit
+fn with_kernel(limit: u32, options: &str) -> String {
+    format!(
+        "{} protocol forwarder k {{ mpls {{ table mtab; export all; }}; limit {limit}; }}",
+        ldp("table lsp4;", options)
+    )
+}
+/// Three routers, the one in the middle with a protocol `kernel`
+fn chain_with_kernel(limit: u32) -> Chain {
+    let mut net = Net::new(6);
+    let nodes = [(); 3].map(|()| net.node(&[LDP, OSPF, STATIC, PIPE, &FORWARDER])).to_vec();
+    net.link(&nodes[..2]);
+    net.link(&nodes[1..]);
+    for (n, text) in nodes.iter().zip([usual(), with_kernel(limit, ""), usual()]) {
+        net.configure(*n, &text);
+    }
+    Chain { net, nodes }
+}
+fn state_of(c: &Chain, i: usize) -> (&'static str, String) {
+    (c.net.lab(c.nodes[i]).state("l"), sessions(&c.net, c.nodes[i]))
+}
+fn count_of(log: &[String], what: &str) -> usize {
+    log.iter().filter(|l| l.contains(what)).count()
+}
+
+/// Nobody gets a label from a router whose kernel would drop packets with it.
+#[test]
+fn kernel_without_labels() {
+    let mut c = chain_with_kernel(0);
+    c.net.run(secs(20));
+    let waiting = ("start", "Kernel has no MPLS".to_string());
+    assert_eq!(state_of(&c, 1), waiting);
+    let text = c.cli(0, "show ldp interfaces");
+    assert!(!has_path(&c.net, 0, 1) && !text.contains("192.0.2.2"), "{text}");
+    for what in ["neighbors", "interfaces", "bindings"] {
+        let text = c.cli(1, &format!("show ldp {what}"));
+        assert!(text.contains("l: Kernel has no MPLS") && text.lines().count() < 3, "{what}: {text}");
+    }
+    let text = c.cli(1, "show ldp bindings 192.0.2.1");
+    assert!(text.contains("192.0.2.1/32: Kernel has no MPLS"), "{text}");
+    // Its options may change meanwhile.
+    c.configure(1, &with_kernel(0, "keepalive time 60;"));
+    assert_eq!(state_of(&c, 1), waiting);
+    assert_eq!(count_of(&c.log(1), "l: Kernel has no MPLS. Waiting"), 1);
+    // Who starts it again wants to know why nothing happens.
+    c.net.lab_mut(c.nodes[1]).command("restart l");
+    assert_eq!(
+        (state_of(&c, 1), count_of(&c.log(1), "l: Kernel has no MPLS. Waiting")),
+        (waiting.clone(), 1)
+    );
+
+    c.configure(1, &with_kernel(5000, "keepalive time 60;"));
+    c.wait_for_paths();
+    // Another limit is no reason for anything.
+    c.configure(1, &with_kernel(6000, "keepalive time 60;"));
+    c.net.run(secs(5));
+    let log = c.log(1);
+    assert!(count_of(&log, "is down") == 0 && count_of(&log, "no protocol kernel") == 0, "{log:?}");
+    c.log(0);
+    c.configure(1, &with_kernel(0, "keepalive time 60;"));
+    c.net.run(secs(2));
+    assert_eq!(state_of(&c, 1), waiting);
+    assert!(count_of(&c.log(0), "is down: neighbor says: Shutdown") == 1, "the neighbor was not told");
+    assert!(
+        c.routes(0, "lsp4").is_empty() && c.routes(1, "lsp4").is_empty() && c.routes(1, "mtab").is_empty()
+    );
+    assert_eq!(count_of(&c.log(1), "Kernel does not accept labels any more"), 1);
+    c.configure(1, &with_kernel(5000, ""));
+    c.wait_for_paths();
+}
+
+/// Without a protocol `kernel` for labels nothing is known about them. When it restarts, that is no news.
+#[test]
+fn end_of_the_kernel() {
+    let mut c = chain_with_kernel(5000);
+    c.wait_for_paths();
+    let warning = "l: Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'";
+    let restart = |c: &mut Chain| c.net.lab_mut(c.nodes[1]).command("restart k");
+    restart(&mut c);
+    c.net.run(secs(5));
+    let log = c.log(1);
+    assert!(count_of(&log, warning) == 0 && count_of(&log, "is down") == 0, "{log:?}");
+    c.net.lab_mut(c.nodes[1]).command("disable k");
+    c.net.run(secs(5));
+    let log = c.log(1);
+    assert!(count_of(&log, warning) == 1 && count_of(&log, "is down") == 0, "{log:?}");
+    assert_eq!(state_of(&c, 1), ("up", "2 of 2 sessions".into()));
+    c.net.lab_mut(c.nodes[1]).command("enable k");
+    // Somebody who waits does not begin just because the protocol restarts.
+    c.configure(1, &with_kernel(0, ""));
+    c.net.run(secs(5));
+    c.log(1);
+    restart(&mut c);
+    c.net.run(secs(5));
+    assert_eq!((state_of(&c, 1).0, c.log(1)), ("start", vec!["Restarting protocol k".to_string()]));
+    // Nobody can answer any more.
+    c.configure(1, &ldp("table lsp4;", ""));
+    c.wait_for_paths();
+    assert_eq!(count_of(&c.log(1), warning), 1);
+}
+
+/// Both the kernel and our address are missing.
+#[test]
+fn several_obstacles() {
+    let mut c = chain_with_kernel(0);
+    let options = "transport address 192.0.2.77;";
+    c.configure(1, &with_kernel(0, options));
+    c.net.run(secs(2));
+    assert_eq!(state_of(&c, 1).1, "Kernel has no MPLS");
+    c.configure(1, &with_kernel(5000, options));
+    assert_eq!(state_of(&c, 1), ("start", "Waiting for address 192.0.2.77".into()));
+    let text = c.cli(1, "show ldp neighbors");
+    assert!(text.contains("l: Waiting for address 192.0.2.77") && text.lines().count() < 3, "{text}");
+    assert_eq!(count_of(&c.log(1), "192.0.2.77 is not an address of this router"), 1);
+    c.configure(1, &with_kernel(5000, ""));
+    c.wait_for_paths();
+}
+
+/// Labels are accepted from links with neighbors only, and from the loopback when explicit null is above others.
+#[test]
+fn interfaces_with_labels() {
+    let mut c = chain_with_kernel(5000);
+    let n = c.nodes[1];
+    let used = |c: &Chain| {
+        let core = &c.net.lab(n).core;
+        let l = core.find_proto("l").unwrap();
+        let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&l));
+        let mut names: Vec<_> = used.map(|(i, _)| i.name.to_string()).collect();
+        names.sort();
+        names
+    };
+    c.net.run(secs(1));
+    assert_eq!(used(&c), ["l0", "l1"]);
+    let just_one = |options: &str| {
+        with_kernel(5000, options).replace("interface \"l*\" { hello 1", "interface \"l0\" { hello 1")
+    };
+    c.configure(1, &just_one(""));
+    c.net.run(secs(1));
+    assert_eq!(used(&c), ["l0"]);
+    c.configure(1, &just_one("explicit null;"));
+    c.net.run(secs(1));
+    assert_eq!(used(&c), ["l0", "lo"]);
+    // While it is down, the neighbor keeps our labels.
+    let flags = c.net.lab(n).core.if_find_by_name("l0").unwrap().flags.get();
+    c.net.lab_mut(n).iface_flags("l0", 2, flags - IfFlags::LINK_UP, &["10.0.0.2/24"]);
+    c.net.run(secs(1));
+    assert_eq!(used(&c), ["l0", "lo"]);
+    // It is removed from the configuration then.
+    c.configure(
+        1,
+        &with_kernel(5000, "").replace("interface \"l*\" { hello 1", "interface \"l1\" { hello 1"),
+    );
+    c.net.run(secs(1));
+    assert_eq!(used(&c), ["l1"]);
+    c.net.lab_mut(n).iface_flags("l0", 2, flags, &["10.0.0.2/24"]);
+    // The administrator hears about all settings, while we wait for one of them.
+    c.configure(1, &with_kernel(0, ""));
+    c.net.run(secs(1));
+    assert_eq!((state_of(&c, 1).0, used(&c)), ("start", vec!["l0".to_string(), "l1".into()]));
+    c.net.lab_mut(n).command("disable l");
+    assert_eq!(used(&c), [""; 0]);
 }
 
 /// Few labels are reported in time, and the ones which come back are used.
@@ -750,6 +892,17 @@ fn reasons() {
     let far = c.addr(2);
     let text = describe(&c, far);
     assert!(text.starts_with("192.0.2.3/32: via 10.0.0.2 on l0: label ") && text.ends_with(" of 192.0.2.2"));
+    let steps = c.cli(0, "show mpls path 192.0.2.3 table lsp4, master4");
+    let label = text.split_whitespace().nth(6).unwrap();
+    let expected = format!(
+        "1031-192.0.2.3: path in table lsp4
+   lsp4: 192.0.2.3/32 [l], metric 20
+ \tvia 10.0.0.2 on l0 mpls {label}
+   l: {text}
+0000 
+"
+    );
+    assert_eq!(steps, expected);
     assert_eq!(describe(&c, c.addr(0)), "192.0.2.1/32: ends at this router");
     assert_eq!(describe(&c, c.net.addr_on(1, 0)), "10.0.0.2/32: no route in master4");
     // The neighbor has a label for a network which we do not know.
@@ -772,6 +925,20 @@ fn reasons() {
     c.net.run(secs(10));
     let text = describe(&c, far);
     assert_eq!(text, "192.0.2.3/32: via 10.0.0.2 on l0: no Hellos from this router");
+    // Services with a label need a path, others may go on without.
+    let steps = c.cli(0, "show mpls path 192.0.2.3 table lsp4");
+    let expected = format!("1031-192.0.2.3: no path\n   lsp4: no route\n   l: {text}\n0000 \n");
+    assert_eq!(steps, expected);
+    let steps = c.cli(0, "show mpls path 192.0.2.3 table lsp4, master4");
+    assert!(
+        steps.starts_with("1031-192.0.2.3: path without labels in table master4\n   lsp4: no route\n"),
+        "{steps}"
+    );
+    // A protocol which waits says so.
+    let waiting = ldp("table lsp4;", "transport address 192.0.2.77;");
+    c.configure(0, &waiting);
+    c.net.run(secs(5));
+    assert_eq!(describe(&c, far), "Waiting for address 192.0.2.77");
 }
 
 /// An interface gets another address, and loses all of them.
