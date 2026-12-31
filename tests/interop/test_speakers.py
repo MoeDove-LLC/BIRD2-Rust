@@ -487,6 +487,20 @@ class Rsvp(Pair):
         b.wait(lambda: not b.reservations, "PathTear")
         self.assertEqual((a.problems, b.problems, a.dropped, b.dropped), ([], [], [], []))
 
+    def test_wrong_tear(self):
+        """ResvTear has to match the reservation."""
+        r = rsvp
+        a, b = self.pair()
+        lsp = self.path(a)
+        a.wait(lambda: lsp.label, "a label")
+        [at_b] = b.reservations.values()
+        for i, wrong in enumerate((r.style(r.SE), r.hop(self.LINK[1], 77)), 1):
+            b.edit = lambda kind, objects: r.instead(objects, wrong) if kind == r.RESV_TEAR else objects
+            b.release(at_b)
+            a.wait(lambda: len(a.problems) == i, "the problem")
+            self.assertIsNotNone(lsp.label)
+            b.send_resv(at_b)
+
     def test_forgotten_state(self):
         a, b = self.pair(refresh=0.4)
         lsp = self.path(a)
@@ -508,8 +522,11 @@ class Rsvp(Pair):
                 lsp = self.path(a, lsp=i)
                 is_used = lambda: lsp.label is not None
                 if mistake.error:
-                    answer = sender.expect(rsvp.PATH_ERR if sender is a else rsvp.RESV_ERR, mistake.name).message[rsvp.ERROR_SPEC]
-                    self.assertEqual(answer, (to, 0, *mistake.error))
+                    answer = sender.expect(rsvp.PATH_ERR if sender is a else rsvp.RESV_ERR, mistake.name).message
+                    self.assertEqual(answer[rsvp.ERROR_SPEC], (to, 0, *mistake.error))
+                    # RFC 3209 4.3.6: the route from the unknown step on
+                    returned = [(None, False, b"\x55\4\0\0"), (f"{to}/32", False, None)] if "unknown step" in mistake.name else None
+                    self.assertEqual(answer[rsvp.EXPLICIT_ROUTE], returned)
                 elif mistake.is_used:
                     a.wait(is_used, "a label")
                 else:
@@ -524,6 +541,7 @@ class Rsvp(Pair):
         self.assertEqual((a.problems, set(b.problems)), ([], {"objects of the message 1 are in another order (RFC 3209 3.1 and 3.2)"}))
 
     def test_hello(self):
+        r = rsvp
         a, b = self.pair()
         a.say_hello("eth0", self.LINK[1])
         a.wait(lambda: a.neighbors, "an answer")
@@ -532,7 +550,13 @@ class Rsvp(Pair):
         b.acknowledges = False
         a.say_hello("eth0", self.LINK[1])
         b.wait(lambda: b.neighbors[self.LINK[0]] == (a.instance, 0), "the request")
-        self.assertEqual(a.neighbors, {})
+        self.assertEqual((a.neighbors, a.problems), ({}, []))
+        # An answer to somebody else
+        b.acknowledges = True
+        b.edit = lambda kind, objects: [r.hello(r.HELLO_ACK, b.instance, 77)]
+        a.say_hello("eth0", self.LINK[1])
+        a.wait(lambda: a.problems, "the problem")
+        self.assertIn("for the instance 77", a.problems[0])
 
     def test_noticed_problems(self):
         """What the RFC forbids without an answer to it"""

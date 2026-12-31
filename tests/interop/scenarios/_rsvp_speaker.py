@@ -64,11 +64,11 @@ class Dropped(Exception):
 
 
 class Refused(Exception):
-    """A message which is answered by PathErr or ResvErr."""
+    """A message which is answered by PathErr or ResvErr, with some more objects."""
 
-    def __init__(self, error):
+    def __init__(self, error, *more):
         super().__init__(f"error {error}")
-        self.error = error
+        self.error, self.more = error, more
 
 
 # Encoding and decoding of objects
@@ -562,9 +562,9 @@ class Speaker(BaseSpeaker):
         """Rules whose violation has no answer."""
         m = r.message
         if m.ttl != r.ttl:
-            self.complain(f"Send_TTL {m.ttl} in a packet with the TTL {r.ttl} (RFC 2205 3.8)")
+            self.complain(f"Send_TTL {m.ttl} in a packet with the TTL {r.ttl} (RFC 2205 3.1.1)")
         if m.kind in TO_EGRESS and not r.has_alert:
-            self.complain(f"message {m.kind} without router alert (RFC 2205 3.1.3)")
+            self.complain(f"message {m.kind} without router alert (RFC 2205 3.3)")
         if m.kind in (RESV, RESV_TEAR, RESV_ERR) and m.objects_of(HOP) and m[HOP].address != r.source:
             self.complain(f"message {m.kind} from {r.source} with the hop {m[HOP].address} (RFC 2205 3.1.4)")
         if m.kind in (PATH, PATH_TEAR) and m.objects_of(SENDER_TEMPLATE) and m[SENDER_TEMPLATE].address != r.source:
@@ -591,15 +591,15 @@ class Speaker(BaseSpeaker):
             handler(r)
         except Refused as e:
             if self.reports and m.kind in (PATH, RESV):
-                self.report(r, e.error)
+                self.report(r, e)
 
-    def report(self, r, error):
+    def report(self, r, e):
         """Send PathErr or ResvErr to the neighbor which sent the message (RFC 2205 3.1.7, 3.1.8)."""
         m, own = r.message, self.ifaces[r.iface]
         m.need(SESSION, HOP)
-        about = error_spec(own, *error)
+        about = error_spec(own, *e.error)
         if m.kind == PATH:
-            objects = [*m.objects_of(SESSION), about, *m.objects_of(SENDER_TEMPLATE), *m.objects_of(SENDER_TSPEC)]
+            objects = [*m.objects_of(SESSION), about, *m.objects_of(SENDER_TEMPLATE), *m.objects_of(SENDER_TSPEC), *e.more]
             return self.send(PATH_ERR, objects, r.iface, m[HOP].address)
         flow = [o for k in (STYLE, FLOWSPEC, FILTER_SPEC) for o in m.objects_of(k)[:1]]
         self.send(RESV_ERR, [*m.objects_of(SESSION), hop(own, m[HOP].interface), about, *flow], r.iface, m[HOP].address)
@@ -619,7 +619,7 @@ class Speaker(BaseSpeaker):
         if any(x.address in (self.id, self.ifaces[r.iface]) for x in m[RECORD_ROUTE] or []):
             raise Refused(LOOP)
         if m.objects_of(EXPLICIT_ROUTE):
-            self.follow(m[EXPLICIT_ROUTE])
+            self.follow(m.objects_of(EXPLICIT_ROUTE)[0])
 
         now, key = time.monotonic(), key_of(s, m[SENDER_TEMPLATE])
         x = self.reservations.get((key, m[HOP].address))
@@ -634,14 +634,15 @@ class Speaker(BaseSpeaker):
         if (is_new or is_changed) and self.reserves:
             self.send_resv(x)
 
-    def follow(self, steps):
+    def follow(self, route):
         """Process an explicit route which has to end here (RFC 3209 4.3.4.1)."""
         own = [ipaddress.ip_address(a) for a in (self.id, *self.ifaces.values())]
-        if not steps:
+        if not route.data:
             raise Refused(BAD_ROUTE)
-        for i, step in enumerate(steps):
+        for i, step in enumerate(route.value):
             if step.octets:
-                raise Refused(BAD_ROUTE)
+                # 4.3.6: the route is returned, beginning with this step.
+                raise Refused(BAD_ROUTE, explicit_route(*list(items(route.data, None))[i:]))
             if not any(a in ipaddress.ip_network(step.network) for a in own):
                 raise Refused(BAD_FIRST if i == 0 else BAD_LOOSE if step.is_loose else BAD_STRICT)
 
@@ -690,8 +691,13 @@ class Speaker(BaseSpeaker):
         m = r.message
         m.need(SESSION, HOP, STYLE, FILTER_SPEC)
         for o in m.objects_of(FILTER_SPEC):
-            if x := self.lsps.get(key_of(m[SESSION], o.value)):
-                x.label = x.expires = None
+            x = self.lsps.get(key_of(m[SESSION], o.value))
+            if not x or x.label is None:
+                continue
+            if (m[STYLE], m[HOP].interface) != (x.style, self.index_of(x.iface)):
+                self.complain("ResvTear with the style or the interface of another reservation (RFC 2205 3.1.6)")
+                continue
+            x.label = x.expires = None
 
     def receive_path_err(self, r):
         m = r.message
@@ -719,6 +725,8 @@ class Speaker(BaseSpeaker):
         kind = next((k for k in (HELLO_REQUEST, HELLO_ACK) if m.objects_of(k)), None)
         if not kind or not m[kind].source:
             raise Dropped("Hello without an instance")
+        if kind == HELLO_ACK and m[kind].destination != self.instance:
+            self.complain(f"Hello for the instance {m[kind].destination} instead of {self.instance} (RFC 3209 5.3)")
         self.neighbors[r.source] = m[kind]
         if kind == HELLO_REQUEST and self.acknowledges:
             self.send(HELLO, [hello(HELLO_ACK, self.instance, m[kind].source)], r.iface, r.source, ttl=1)
@@ -817,6 +825,7 @@ MISTAKES = [
     Mistake("a session nobody asked for", RESV, lambda o, to: instead(o, session("198.51.100.1", 9, to)), NO_PATH, False),
     Mistake("a sender nobody knows", RESV, lambda o, to: instead(o, filter_spec("198.51.100.1", 9)), NO_SENDER, False),
     Mistake("an unknown style", RESV, lambda o, to: instead(o, style(0x99)), UNKNOWN_STYLE, False),
+    Mistake("an unknown class in Resv", RESV, lambda o, to: [*o, Object((0x70, 1), UNKNOWN)], (UNKNOWN_CLASS, 0x7001), False),
     Mistake("a reserved label", RESV, lambda o, to: instead(o, label(5)), BAD_LABEL, False),
     Mistake("a label of 21 bits", RESV, lambda o, to: instead(o, label(1 << 20)), BAD_LABEL, False),
     Mistake("Resv without a sender", RESV, lambda o, to: without(o, FILTER_SPEC, LABEL), None, False),
