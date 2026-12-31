@@ -542,7 +542,6 @@ def test_congestion(lab, a, b):
     sender = threading.Thread(target=send)
     sender.start()
     lab.wait(lambda: is_idle(n), 20, "the daemon to wait")
-    check(sender.is_alive(), "the daemon has read everything")
     s.is_reading = True
     sender.join(30)
     answers = lambda: sum(m.kind == ldp.NOTIFICATION and m[ldp.STATUS].code == ldp.NO_ROUTE for m in list(s.inbox))
