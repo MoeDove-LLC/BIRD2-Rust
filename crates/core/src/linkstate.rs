@@ -236,8 +236,15 @@ impl LabelBlocks {
         };
         LabelBlocks(list.into_iter().scan(0, with_index).collect())
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn iter(&self) -> impl Iterator<Item = LabelBlock> + '_ {
         self.0.iter().map(|(_, b)| *b)
+    }
+    /// Blocks with the index of their first labels.
+    pub fn with_indexes(&self) -> impl Iterator<Item = (u32, LabelBlock)> + '_ {
+        self.0.iter().copied()
     }
     /// Label for an index, if the blocks are large enough (RFC 8660 2.4).
     pub fn label(&self, index: u32) -> Option<u32> {
