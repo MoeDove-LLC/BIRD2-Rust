@@ -1,7 +1,7 @@
 //! Attribute Prefix-SID: indexes of labels (RFC 8669) and SIDs of services over SRv6 (RFC 9252).
 //!
 //! Routes keep the attribute as it was received, so parts which nobody here knows are passed on. It is
-//! checked once for the networks of a message ([`finish_received`], [`check_service`]). Later on,
+//! checked once for the networks of a message ([`finish_received`], [`ServiceSids`]). Later on,
 //! everybody reads just what is needed.
 //!
 //! A service over SRv6 (VPN, EVPN, plain IP) needs the SID of the last router. The variable part of the
@@ -14,7 +14,7 @@ use crate::attrs::{
     EA_LABEL_STACK, EA_PREFIX_SID,
 };
 use crate::proto::SessionInfo;
-use bird_core::lib::bytes::{get_u24, PutBytes, Reader};
+use bird_core::lib::bytes::{get_u24, PutBytes, Reader, Short};
 use bird_core::lib::evpn::EvpnNet;
 use bird_core::lib::ip::MPLS_NULL;
 use bird_core::linkstate::LabelBlock;
@@ -76,6 +76,15 @@ fn find(data: &[u8], ty: u8) -> Option<&[u8]> {
 }
 fn is_service(ty: u8) -> bool {
     matches!(ty, L3_SERVICE | L2_SERVICE)
+}
+/// Tells of types one after the other whether the TLV stays. Those which we know are discarded when they
+/// are repeated, RFC 8669 6.
+fn first_ones() -> impl FnMut(u8) -> bool {
+    let mut is_missing = [LABEL_INDEX, ORIGINATOR_SRGB, L3_SERVICE, L2_SERVICE].map(|ty| (ty, true));
+    move |ty| {
+        let known = is_missing.iter_mut().find(|(t, _)| *t == ty);
+        known.is_none_or(|(_, is_first)| std::mem::take(is_first))
+    }
 }
 
 // Labels from an index, RFC 8669
@@ -181,48 +190,58 @@ impl Transposed {
 }
 
 /// Sub-TLV SID Information, RFC 9252 3.1.
-struct SidInfo<'a> {
+#[derive(Clone, Copy)]
+struct SidInfo {
     addr: Ip6,
     behavior: u16,
-    structure: Option<&'a [u8]>,
+    /// An error is a wrong number of octets.
+    structure: Option<Result<(SidStructure, Transposed), usize>>,
 }
-impl<'a> SidInfo<'a> {
-    fn read(value: &'a [u8]) -> Result<SidInfo<'a>, String> {
+impl SidInfo {
+    fn read(value: &[u8]) -> Result<SidInfo, String> {
         let mut r = Reader::new(value);
-        let fixed: [u8; 21] = r.array().map_err(|_| format!("SID information of {} octets", value.len()))?;
-        // The others are reserved octets and flags.
-        let (addr, behavior) = (fixed[1..].first_chunk(), [fixed[18], fixed[19]]);
-        let mut info = SidInfo {
-            addr: addr.map_or(Ip6::NONE, |b| Ip6::from_bytes(*b)),
-            behavior: u16::from_be_bytes(behavior),
-            structure: None,
+        let mut fixed = || {
+            // Octets which are left out are reserved or flags.
+            r.skip(1)?;
+            let addr = r.ip6()?;
+            r.skip(1)?;
+            let behavior = r.u16()?;
+            r.skip(1)?;
+            Ok(SidInfo { addr, behavior, structure: None })
         };
+        let mut info = fixed().map_err(|_: Short| format!("SID information of {} octets", value.len()))?;
         for t in Tlvs(r) {
             let (ty, value) = t.map_err(|ty| too_long("sub-sub-TLV", ty))?;
             if ty == SID_STRUCTURE && info.structure.is_none() {
-                info.structure = Some(value);
+                info.structure = Some(match *value {
+                    [block, node, function, argument, length, offset] => {
+                        Ok((SidStructure { block, node, function, argument }, Transposed { length, offset }))
+                    }
+                    _ => Err(value.len()),
+                });
             }
         }
         Ok(info)
     }
     /// SIDs of a service TLV, which begins with a reserved octet.
-    fn all(service: &'a [u8]) -> impl Iterator<Item = SidInfo<'a>> {
+    fn all(service: &[u8]) -> impl Iterator<Item = SidInfo> + '_ {
         // There is seldom more than one. They are examined for every network of a message.
         const MAX: usize = 16;
         let sids = Tlvs::new(service.get(1..).unwrap_or(&[])).flatten().filter(|t| t.0 == SID_INFORMATION);
         sids.take(MAX).filter_map(|t| SidInfo::read(t.1).ok())
     }
-    fn structure(&self) -> Result<(Option<SidStructure>, Transposed), String> {
-        let Some(s) = self.structure else { return Ok((None, Transposed::NONE)) };
-        let &[block, node, function, argument, length, offset] = s else {
-            return Err(format!("SID structure of {} octets", s.len()));
-        };
-        Ok((Some(SidStructure { block, node, function, argument }), Transposed { length, offset }))
+    /// SIDs which the attribute has for the service.
+    fn of(data: &[u8], service: Service) -> impl Iterator<Item = SidInfo> + '_ {
+        SidInfo::all(find(data, service.tlv()).unwrap_or(&[]))
     }
     /// The whole SID, or why it is not valid (RFC 9252 7).
     fn complete(&self, e: &Encoding, field: Option<u32>) -> Result<ServiceSid, String> {
         let size = if field.is_some() { e.size } else { 0 };
-        let (structure, transposed) = self.structure()?;
+        let (structure, transposed) = match self.structure {
+            None => (None, Transposed::NONE),
+            Some(Ok((s, t))) => (Some(s), t),
+            Some(Err(n)) => return Err(format!("SID structure of {n} octets")),
+        };
         if let Some(s) = &structure {
             let Transposed { length, offset } = transposed;
             let sum: u32 = [s.block, s.node, s.function, s.argument].into_iter().map(u32::from).sum();
@@ -256,7 +275,8 @@ fn too_long(what: &str, ty: u8) -> String {
 /// Behaviors of services in the order of their code points in the registry of IANA.
 const BEHAVIORS: [&str; 9] =
     ["End.DX6", "End.DX4", "End.DT6", "End.DT4", "End.DT46", "End.DX2", "End.DX2V", "End.DT2U", "End.DT2M"];
-/// Code points of the first one for each flavor, RFC 8986 10.2 and RFC 9800 12.1.
+/// Code points of the first one for each flavor: RFC 8986 10.2, the registry of IANA (these are not in an
+/// RFC), RFC 9800 12.1.
 const FLAVORS: [(u16, &str); 3] = [(16, ""), (60, " with NEXT-CSID"), (116, " with REPLACE-CSID")];
 const END_DT2M: u16 = 24;
 
@@ -347,10 +367,14 @@ fn encodings(n: &NetAddr) -> &'static [Encoding] {
 }
 
 /// The first valid SID, or what is wrong with the first one. `None` when there is none.
-fn find_sid(e: &Encoding, labels: &[u32], attrs: &EaList) -> Option<Result<ServiceSid, String>> {
-    let service = find(attrs.get_data(EA_PREFIX_SID)?, e.service.tlv())?;
+fn find_sid(
+    e: &Encoding,
+    sids: impl Iterator<Item = SidInfo>,
+    labels: &[u32],
+    attrs: &EaList,
+) -> Option<Result<ServiceSid, String>> {
     let field = e.field.value(labels, attrs);
-    let mut sids = SidInfo::all(service).map(|i| i.complete(e, field));
+    let mut sids = sids.map(|i| i.complete(e, field));
     let first = sids.next()?;
     Some(first.or_else(|error| sids.find_map(Result::ok).ok_or(error)))
 }
@@ -360,7 +384,7 @@ fn find_sid(e: &Encoding, labels: &[u32], attrs: &EaList) -> Option<Result<Servi
 pub fn service_sid(n: &NetAddr, attrs: &EaList, service: Service) -> Option<ServiceSid> {
     let e = encodings(n).iter().find(|e| e.service == service)?;
     let labels = attrs.get_data(EA_LABEL_STACK).map_or(vec![], |d| label_stack(d));
-    find_sid(e, &labels, attrs)?.ok()
+    find_sid(e, SidInfo::of(attrs.get_data(EA_PREFIX_SID)?, service), &labels, attrs)?.ok()
 }
 
 impl ServiceSid {
@@ -435,18 +459,13 @@ pub(crate) fn finish_received(
     let Some(a) = attrs.find(EA_PREFIX_SID) else { return Ok(()) };
     let (data, flags) = (a.val.data(), a.flags);
     match if is_allowed { check(af, data) } else { refuse(af, data) } {
-        Ok(()) if is_labelled(af) => {
-            // Those which are repeated do not go any further, RFC 8669 6.
-            let mut seen = [false; 256];
-            let new = retain(data, |ty| {
-                let is_first = !std::mem::replace(&mut seen[usize::from(ty)], true);
-                is_first || !matches!(ty, LABEL_INDEX | ORIGINATOR_SRGB)
-            });
-            if new.len() != data.len() {
+        Ok(()) => {
+            let mut is_first = first_ones();
+            if !Tlvs::new(data).flatten().all(|t| is_first(t.0)) {
+                let new = retain(data, first_ones());
                 set_data(attrs, BA_PREFIX_SID, flags, new);
             }
         }
-        Ok(()) => {}
         Err(Discard(msg)) => {
             s.report(Level::Remote, format_args!("{msg}"));
             attrs.remove(EA_PREFIX_SID);
@@ -515,15 +534,34 @@ fn check_service_tlv(value: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Has a route of a service a valid SID? Without it, the route must not be selected (RFC 9252 7), so it is
-/// treated as withdrawn. `labels` are those of the network.
-pub(crate) fn check_service(n: &NetAddr, labels: &[u32], attrs: &EaList) -> Result<(), String> {
-    let list = encodings(n);
-    let mut sids = list.iter().filter_map(|e| find_sid(e, labels, attrs));
-    match sids.next() {
-        None if !list.is_empty() => Err("no SID for this service over SRv6".into()),
-        Some(Err(e)) if !sids.any(|s| s.is_ok()) => Err(e),
-        _ => Ok(()),
+/// SIDs of a message, which are read only once for all of its networks.
+pub(crate) struct ServiceSids {
+    ip: Vec<SidInfo>,
+    ethernet: Vec<SidInfo>,
+}
+impl ServiceSids {
+    /// `None` when networks of the family do not belong to a service over SRv6.
+    pub(crate) fn read(af: Afi, attrs: &EaList) -> Option<ServiceSids> {
+        let data = attrs.get_data(EA_PREFIX_SID).filter(|_| has_service(af, attrs))?;
+        let [ip, ethernet] = [Service::Ip, Service::Ethernet].map(|s| SidInfo::of(data, s).collect());
+        Some(ServiceSids { ip, ethernet })
+    }
+    /// Has the network a valid SID? Without it, the route must not be selected (RFC 9252 7), so it is treated
+    /// as withdrawn. `labels` are those of the network.
+    pub(crate) fn check(&self, n: &NetAddr, labels: &[u32], attrs: &EaList) -> Result<(), String> {
+        let list = encodings(n);
+        let mut found = list.iter().filter_map(|e| {
+            let sids = match e.service {
+                Service::Ip => &self.ip,
+                Service::Ethernet => &self.ethernet,
+            };
+            find_sid(e, sids.iter().copied(), labels, attrs)
+        });
+        match found.next() {
+            None if !list.is_empty() => Err("no SID for this service over SRv6".into()),
+            Some(Err(e)) if !found.any(|s| s.is_ok()) => Err(e),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -560,7 +598,7 @@ pub(crate) fn finish_sent(
 
 /// The first SID of a service. Bits which are in a label field are zero.
 pub(crate) fn incomplete_sid(data: &[u8], service: Service) -> Option<Ip6> {
-    SidInfo::all(find(data, service.tlv())?).next().map(|i| i.addr)
+    SidInfo::of(data, service).next().map(|i| i.addr)
 }
 
 /// Contents for `show route all`.
@@ -584,10 +622,10 @@ pub(crate) fn text(data: &[u8]) -> String {
     }
     parts.join(", ")
 }
-impl SidInfo<'_> {
+impl SidInfo {
     fn text(&self, service: &str) -> String {
         let mut out = format!("{service} {} {}", self.addr, behavior_name(self.behavior));
-        if let Ok((Some(s), t)) = self.structure() {
+        if let Some(Ok((s, t))) = self.structure {
             out += &format!(" structure {}/{}/{}/{}", s.block, s.node, s.function, s.argument);
             if t.length > 0 {
                 let end = u32::from(t.offset) + u32::from(t.length) - 1;

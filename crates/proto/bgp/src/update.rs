@@ -10,7 +10,7 @@ use crate::error::{BgpError, ERR_HEADER, ERR_UPDATE};
 use crate::evpn::check_ip_prefix;
 use crate::nexthop::{apply_labels, check_reserved_labels, NextHop};
 use crate::nlri::{write_nlri, Nlri, NlriError, NlriReader, OwnAttrs, ERR_MALFORMED};
-use crate::prefix_sid;
+use crate::prefix_sid::{has_service, ServiceSids};
 use crate::proto::{BgpProto, SessionInfo, HEADER_LENGTH};
 use crate::txqueue::{Next, TxQueue};
 pub use crate::write::create_end_mark;
@@ -166,8 +166,8 @@ impl BgpProto {
         let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
         let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
         let flags = if is_watched { RteFlags::WATCHED } else { RteFlags::empty() };
-        let is_srv6 = base.as_ref().is_some_and(|b| prefix_sid::has_service(af, &b.rta.eattrs));
-        let mut routes = Received { info: &self.info, af: c.desc, is_srv6, base, last: None };
+        let sids = base.as_ref().and_then(|b| ServiceSids::read(af, &b.rta.eattrs));
+        let mut routes = Received { info: &self.info, af: c.desc, sids, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;
             let labels = n.own.as_ref().and_then(|own| own.labels.as_ref()).map_or(0, |l| l.len());
@@ -220,7 +220,7 @@ impl BgpProto {
             }
         };
         // Without a label from the neighbor there is nothing which a label of ours could lead to.
-        let has_labels = c.desc.mpls && !prefix_sid::has_service(c.afi, &a.eattrs);
+        let has_labels = c.desc.mpls && !has_service(c.afi, &a.eattrs);
         if let Some(mc) = core.protos[self.id].mpls_channel.filter(|_| has_labels) {
             if let Some(m) = &core.channels[mc].mpls {
                 a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, m.label_policy as u32);
@@ -267,8 +267,8 @@ type Variant = (Option<Box<OwnAttrs>>, Rtd);
 struct Received<'a> {
     info: &'a SessionInfo,
     af: &'static AfDesc,
-    /// The networks belong to a service over SRv6, so their label fields have parts of a SID.
-    is_srv6: bool,
+    /// The networks belong to a service over SRv6, so their label fields have parts of these.
+    sids: Option<ServiceSids>,
     base: Option<Base>,
     last: Option<(Variant, Rc<Rta>)>,
 }
@@ -285,12 +285,12 @@ impl Received<'_> {
     fn check(&self, n: &Nlri) -> Result<(), String> {
         let Some(base) = &self.base else { return Ok(()) };
         let attrs = &base.rta.eattrs;
-        if self.is_srv6 {
+        if let Some(sids) = &self.sids {
             let labels = n.own.as_ref().and_then(|own| own.labels.as_deref()).unwrap_or(&[]);
-            prefix_sid::check_service(&n.net, labels, attrs)?;
+            sids.check(&n.net, labels, attrs)?;
         }
         match &n.net {
-            NetAddr::Evpn(net) => check_ip_prefix(net, n.own.as_deref(), attrs),
+            NetAddr::Evpn(net) => check_ip_prefix(net, n.own.as_deref(), self.sids.is_some(), attrs),
             _ => Ok(()),
         }
     }
@@ -335,10 +335,11 @@ impl Received<'_> {
         // A single implicit null label means an empty stack. Low values have no such
         // meaning in EVPN, where they may be a VNI.
         let is_vni = self.af.afi == Afi::EVPN;
-        let is_empty = labels == [MPLS_NULL] && !is_vni || self.is_srv6;
+        let is_srv6 = self.sids.is_some();
+        let is_empty = labels == [MPLS_NULL] && !is_vni || is_srv6;
         let applied = if is_empty { &[] } else { labels };
         if entry.is_some() || v.labels.is_some() {
-            let checked = if is_vni || self.is_srv6 { Ok(()) } else { check_reserved_labels(a, labels) };
+            let checked = if is_vni || is_srv6 { Ok(()) } else { check_reserved_labels(a, labels) };
             if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
                 self.info.report(Level::Remote, format_args!("{e}"));
             }

@@ -150,6 +150,10 @@ fn evpn(n: EvpnNet) -> NetAddr {
 fn addr(sid: Option<ServiceSid>) -> String {
     sid.map_or("none".into(), |s| s.addr.to_string())
 }
+/// The check of a received network with a service TLV in the attribute.
+fn check_service(n: &NetAddr, labels: &[u32], attrs: &EaList) -> Result<(), String> {
+    ServiceSids::read(Afi::EVPN, attrs).unwrap().check(n, labels, attrs)
+}
 
 /// Both parts of a SID are put together, and an announcement of the SID has the same ones.
 #[test]
@@ -399,6 +403,15 @@ fn repeated() {
     // Unknown ones may be repeated.
     let expected = hex(&attr(&format!("63 0001 07 {INDEX_20} {SRGB} 63 0001 07")));
     assert_eq!(find_attr(&sent[0], 40), Some(expected));
+    // The same for services, in any family
+    let [one, two] = ["2001:db8::1", "2001:db8::2"].map(|a| sid(a, 19, ""));
+    let tlvs = format!("{} {} {INDEX_20} {} 63 0000 {other} {}", l3(&one), l2(&two), l3(&two), l2(&one));
+    let expected = hex(&attr(&format!("{} {} {INDEX_20} 63 0000", l3(&one), l2(&two))));
+    for (af, nets, _) in [PLAIN, VPN] {
+        w.receive("b2", &message(af, nets, true, &attr(&tlvs))).unwrap();
+        assert_eq!(find_attr(&w.sent("b3")[0], 40), Some(expected.clone()));
+        assert_eq!(w.lab.log(), [""; 0]);
+    }
 }
 
 /// Interior neighbors get the attribute as it was received, with everything that is unknown.
@@ -675,6 +688,16 @@ fn filters() {
     assert!(sent.iter().any(|m| find_attr(m, 40) == Some(hex(&attr(&service)))), "{sent:02x?}");
 }
 
+/// Types of all TLVs.
+fn types(data: &[u8]) -> Vec<u8> {
+    let (mut rest, mut types) = (data, vec![]);
+    while let [ty, a, b, ..] = *rest {
+        types.push(ty);
+        rest = &rest[3 + usize::from(u16::from_be_bytes([a, b]))..];
+    }
+    types
+}
+
 /// Shortened and random attributes do not cause a panic, and what is accepted can be used.
 #[test]
 fn random_attributes() {
@@ -714,7 +737,9 @@ fn random_attributes() {
         }
         // Nothing is sent when it is the same as before.
         let Some(found) = sent.first().and_then(|m| find_attr(m, 40)) else { continue };
-        if table != "l4" {
+        // Nothing else has changed, unless one kind of TLV has become another one which is there already.
+        let types = types(&data);
+        if [1, 3, 5, 6].iter().all(|ty| types.iter().filter(|t| *t == ty).count() < 2) {
             assert_eq!(found, hex(&attr(&hex_of(&data))), "{table} {data:02x?}");
         }
         // Routes in tables have a SID when they need one.

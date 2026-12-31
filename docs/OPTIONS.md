@@ -121,7 +121,9 @@ BGP.prefix_sid: l3 2001:db8:a2:: End.DT4 structure 32/16/16/0 bits 48-63 in labe
 
 Filters know the whole attribute, `bgp_prefix_sid`, only for `defined` and `unset`. Its parts are
 `bgp_prefix_sid_index`, which can be set, also for an own route, and `bgp_srv6_l3_sid` and
-`bgp_srv6_l2_sid`, which can be read. Bits of a SID which are in the label are zero there.
+`bgp_srv6_l2_sid`, which can be read. Bits of a SID which are in the label are zero there. To keep routes of
+VPNs with a SID away, use `prefix sid off` and not `unset(bgp_prefix_sid)`: without the attribute, the rest of the
+SID in their label field is a wrong label.
 
 ## BFD
 

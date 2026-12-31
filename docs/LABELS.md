@@ -1130,7 +1130,8 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
   option allows it.
 - Fulfils: RFC 9252 2 without SIDs of ours, 3, 7; RFC 8669 3, 4 without 4.1, 6, 8.
 - For V1: `service_sid(net, attributes, Service::Ip)` is the whole SID of a route, `ServiceSid::locator` what it is resolved by,
-  and `encode` makes the attribute and the label field. For B1: `label_index`, `set_label_index`, `originator_srgb`.
+  and `encode` makes the attribute and the label field. BGP sends an own route with a SID, but `update_next_hop` still writes
+  implicit null to its label field, so V1 has to keep the field there. For B1: `label_index`, `set_label_index`, `originator_srgb`.
 - Tests: every malformed form; the attribute is passed on unchanged between interior neighbors; bgpd as both ends of a VPN.
 
 **V1. Locators and VPN.** 2800 lines. Needs V0, N3.
