@@ -113,7 +113,7 @@ pub struct Ort {
     pub lsa_id: Option<u32>,
     pub export: Option<Export>,
     /// An aggregate is announced to other areas, or the default route.
-    is_aggregate: bool,
+    pub is_aggregate: bool,
     /// The network of a configured stub network, which has no route.
     is_stubnet: bool,
 }

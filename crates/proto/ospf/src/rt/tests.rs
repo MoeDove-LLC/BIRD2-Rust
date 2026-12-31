@@ -454,22 +454,38 @@ fn translation_replaced_by_an_exported_route() {
     let mut n = nssa_net("");
     let translated = "172.16.0.0/24 5 via 10.30.0.3";
     assert_eq!(n.own(0, LsaType::EXT)[0], translated);
-    let export = |n: &mut TestNet, is_there: bool| {
-        n.with(|p, core| {
-            let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole);
-            a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, 77);
-            let src = core.protos[p.id].main_source.clone().expect("the protocol has a source");
-            let route = Rte::new(core.rta_intern(a), &src);
-            p.ospf_rt_notify(core, &net("172.16.0.0/24"), is_there.then_some(&route));
-        });
-        n.converge();
-    };
-    export(&mut n, true);
+    export(&mut n, "172.16.0.0/24", true);
     assert_eq!(n.own(0, LsaType::EXT)[0], "172.16.0.0/24 77");
     assert_eq!(n.own(0, LsaType::EXT).len(), 3);
-    export(&mut n, false);
+    export(&mut n, "172.16.0.0/24", false);
     assert_eq!(n.own(0, LsaType::EXT)[0], translated);
     assert_eq!(n.own(0, LsaType::EXT).len(), 3);
+}
+/// Announce a route of another protocol, or withdraw it.
+fn export(n: &mut TestNet, network: &str, is_there: bool) {
+    n.with(|p, core| {
+        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole);
+        a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, 77);
+        let src = core.protos[p.id].main_source.clone().expect("the protocol has a source");
+        let route = Rte::new(core.rta_intern(a), &src);
+        p.ospf_rt_notify(core, &net(network), is_there.then_some(&route));
+    });
+    n.converge();
+}
+
+/// The same for a range, which waits for the end of the exported route.
+#[test]
+fn range_replaced_by_an_exported_route() {
+    let mut n = nssa_net("external { 172.16.0.0/16 tag 8; 172.18.0.0/16 hidden; };");
+    let range = ["172.16.0.0/16 18 tag 8"];
+    assert_eq!(n.own(0, LsaType::EXT), range);
+    export(&mut n, "172.16.0.0/16", true);
+    // The route is there when routes are calculated the next time.
+    n.sum_net(0, r(2), "10.50.0.0/16", 1);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 77"]);
+    export(&mut n, "172.16.0.0/16", false);
+    assert_eq!(n.own(0, LsaType::EXT), range);
 }
 
 #[test]

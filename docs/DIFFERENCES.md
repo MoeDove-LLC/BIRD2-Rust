@@ -1000,6 +1000,8 @@ Graceful restart:
 - More paths of the same cost (`ecmp`): C may use a next hop without a gateway when
   weights differ, and it leaves out paths over parallel networks and those of equal
   summary LSAs in a transit area; here all of them are used.
+- When an exported route to the same network as a range of `external` is withdrawn, C announces
+  the range only after the next change of the topology; here at once.
 - A range configured in two areas hides more specific routes in C, although it is
   active just in one of them; here all areas are considered.
 - Metrics of aggregates and of translated routes may exceed 24 bits in C; here

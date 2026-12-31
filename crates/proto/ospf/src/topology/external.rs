@@ -331,11 +331,12 @@ impl OspfProto {
         self.flush_export(core, slot);
         let Some(r) = self.rt.routes.slot_mut(slot) else { return };
         r.export = None;
-        // The exported route might have blocked translation from an NSSA, or its ID
-        // might be needed by another one.
+        // The exported route might have blocked translation from an NSSA, also to a range, or its
+        // ID might be needed by another one.
+        let is_range = r.is_aggregate;
         let oa = r.route.as_ref().filter(|n| n.is_nssa()).map(|n| n.oa);
         let is_translated = oa.and_then(|oa| self.areas.get(oa)).is_some_and(|a| a.rt.is_translating());
-        if self.is_abr() && is_translated || self.rt.has_suppressed {
+        if self.is_abr() && (is_translated || is_range) || self.rt.has_suppressed {
             self.schedule_rtcalc(core);
         }
     }
