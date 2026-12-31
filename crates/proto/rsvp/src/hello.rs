@@ -8,6 +8,11 @@ use bird_lib::Btime;
 /// sent some before it has heard our new number.
 const MAX_WRONG: u8 = 3;
 
+/// A neighbor which has answered before may be silent for so long (RFC 3209 5.3).
+fn patience(interval: Btime) -> Btime {
+    interval * 7 / 2
+}
+
 pub struct Hello {
     /// Our present number, and the one before.
     ours: u32,
@@ -56,7 +61,7 @@ impl Hello {
         if let Some(t) = interval.filter(|_| self.ask_at < Btime::INFINITY) {
             // A request of the neighbor says as much as an answer, so we need not ask.
             self.ask_at = if h.is_request { now + t } else { self.ask_at };
-            self.deadline = now + t * 7 / 2;
+            self.deadline = now + patience(t);
         }
         is_new || is_wrong
     }
@@ -69,8 +74,12 @@ impl Hello {
     pub fn is_answered(&self) -> bool {
         self.theirs != 0
     }
-    /// It was silent for too long.
-    pub fn is_late(&self, now: Btime) -> bool {
+    /// It was silent for too long. When we did not ask in time ourselves, as this router was busy or stood still,
+    /// its silence says nothing, and it gets the whole time again.
+    pub fn is_late(&mut self, now: Btime, interval: Btime) -> bool {
+        if now > self.ask_at + interval && self.deadline < Btime::INFINITY {
+            self.deadline = now + patience(interval);
+        }
         now >= self.deadline
     }
 

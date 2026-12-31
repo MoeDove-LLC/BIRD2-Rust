@@ -281,15 +281,15 @@ impl Speaker {
         if !neighbor.has_states() && neighbor.idle_until <= now {
             return self.forget_neighbor(n);
         }
-        if neighbor.hello.is_late(now) {
+        let interval = self.ifaces.get(&address.iface).and_then(|i| i.hello);
+        if interval.is_some_and(|t| neighbor.hello.is_late(now, t)) {
             neighbor.hello.renew(number);
             neighbor.is_silent = true;
             self.report(Report::NeighborLost { address });
             self.neighbor_lost(now, outside, n);
             self.neighbor_idle(now, n);
         }
-        let Some(interval) = self.ifaces.get(&address.iface).and_then(|i| i.hello) else { return };
-        let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval));
+        let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval?));
         if let Some(h) = request {
             let datagram = self.direct(address, None, h.ttl, &h.encode());
             self.send(datagram);

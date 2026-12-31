@@ -44,8 +44,7 @@ impl Outside for Routes<'_> {
             let address = if nh.gw.is_zero2() { host? } else { nh.gw.to_ip4() };
             Some(NextHop { iface: nh.iface.as_ref()?.index.get(), address })
         };
-        let ip4 =
-            r.attrs.nh.iter().filter(|nh| r.attrs.is_reachable() && (nh.gw.is_zero2() || nh.gw.is_ip4()));
+        let ip4 = r.attrs.nh.iter().filter(|nh| nh.gw.is_zero2() || nh.gw.is_ip4());
         ip4.filter_map(hop).collect()
     }
 }

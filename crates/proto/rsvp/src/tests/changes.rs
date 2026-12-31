@@ -853,6 +853,27 @@ fn silence() {
     assert_eq!(lab.hellos().len(), 0);
 }
 
+/// This router stood still, so it has asked nobody. A neighbor is not lost by that, but by silence after it.
+#[test]
+fn own_delay() {
+    let mut lab = transit_with(Lab::with(Lab::options(), |i| i.hello = Some(secs(1))));
+    lab.receive(X, &TestPath { refresh: 1_000_000, ..TestPath::new(1) }.from(X));
+    lab.receive(A, &TestResv { refresh: 1_000_000, ..TestResv::new(&[(1, 500)]) }.from(A));
+    lab.pass(secs(1));
+    let ours = lab.hellos().iter().find(|h| h.0 == A).unwrap().2;
+    lab.hello(A, false, 5, ours);
+    for _ in 0..3 {
+        lab.now += secs(60);
+        lab.pass(secs(3));
+        assert_eq!((lab.world.entries.len(), &lab.world.reports), (1, &vec![]));
+        assert_eq!(lab.hellos().iter().filter(|h| h.0 == A && h.1).count(), 4);
+        lab.hello(A, false, 5, ours);
+    }
+    lab.now += secs(60);
+    lab.pass(secs(4));
+    lab.no_lsps();
+}
+
 /// The router which was silent has been replaced by one which does not know Hellos. It is used again when we do
 /// not ask any more, or when it has an LSP for us.
 #[test]

@@ -219,6 +219,25 @@ def test_silent_neighbors(lab, a, b):
     return f"{took:.1f} s"
 
 
+def test_pause(lab, a, b):
+    """The daemon stands still for longer than a state lives and than neighbors may be silent. That was its own delay: the
+    messages of its neighbors have waited, and it has asked nobody meanwhile."""
+    line = Line(lab, a, {"refresh": 1, "expires": False}, iface="refresh 1 s; hello 1 s;")
+    r, x = line.router, line.path()
+    line.ingress.wait(lambda: x.label is not None, "a label")
+    lab.wait(lambda: r.show("show rsvp neighbors").count(" yes") == 2, 10, "answers to Hellos")
+    before = x.label, line.sessions()
+    r.proc.send_signal(signal.SIGSTOP)
+    time.sleep(8)
+    r.proc.send_signal(signal.SIGCONT)
+    time.sleep(3)
+    check((x.label, line.sessions()) == before, f"{x.label} {line.sessions()} instead of {before}")
+    check("is lost" not in r.log(), r.log()[-1000:])
+    for s in (line.ingress, line.egress):
+        s.problems = [p for p in s.problems if " between messages with the period " not in p]
+    line.end()
+
+
 def test_settings_of_linux(lab, a, b):
     """Linux drops messages for others silently, so commands and the log say what has to be changed."""
     line = Line(lab, a)

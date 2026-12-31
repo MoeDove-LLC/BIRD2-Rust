@@ -470,6 +470,10 @@ way need two more things, as Path is addressed to the last router and Linux give
 
 A firewall has to accept IP protocol 46 between the routers, and should drop it on interfaces to others.
 
+Routers on the way tell the MTU of their links. When one is smaller than that of the first link, the path in the table has
+the attribute `krt_mtu`, and Linux divides packets to the last router itself. Routes of a VPN over the tunnel do not get it,
+so the links between routers still need space for the packets of customers with two labels.
+
 ### Options of RSVP-TE
 
 ```bird

@@ -623,6 +623,12 @@ fn shortage_of_labels() {
     c.net.configure(0, &rsvp(&tunnels(12)));
     c.net.run(secs(120));
     assert_eq!(up(&c), "12");
+    // Labels of another range, which cannot be the present ones
+    c.net.configure(1, &range(50).replace("1000", "5000"));
+    c.net.run(secs(90));
+    assert_eq!(up(&c), "12");
+    let entries = c.routes(1, "mtab");
+    assert!(entries.len() == 12 && entries.iter().all(|e| e.starts_with("50")), "{entries:?}");
 }
 
 /// More LSPs of others than allowed are refused.
@@ -713,11 +719,10 @@ fn full_socket() {
     // The link is lost while it is full, and is empty when it comes back.
     set_full(&mut r, true);
     r.net.configure(0, &slow(&right));
-    r.net.lab_mut(0).iface_delete("l0");
-    set_full(&mut r, false);
+    r.net.cut(0, true);
     r.net.run(secs(1));
-    assert_eq!((up(&mut r.net), lsps(&mut r.net, 0).len()), (vec!["right".into()], 1));
-    r.net.restart(0);
+    set_full(&mut r, false);
+    r.net.cut(0, false);
     r.net.configure(0, &rsvp(&left));
     r.net.run_until("the path", secs(60), |net| has_path(net, 0, 2));
 
@@ -872,7 +877,36 @@ fn followed_routes() {
     assert!(!asks(&mut c, "export where source = RTS_OSPF;", "", "198.51.100.1"));
     assert!(!asks(&mut c, "", "igp o;", "198.51.100.1"));
     assert!(asks(&mut c, "", "igp s;", "198.51.100.1"));
-    assert!(asks(&mut c, "", "igp s;", "10.0.0.2"));
+    // The neighbor answers, whatever routes say.
+    let statics = "protocol static s { ipv4; route 10.0.0.2/32 via 10.0.0.77; }";
+    let tunnel = rsvp("igp s; tunnel \"near\" { to 10.0.0.2; };");
+    c.net.configure(0, &tunnel.replace("protocol rsvp", &format!("{statics} protocol rsvp")));
+    c.net.run(secs(5));
+    assert_eq!(c.routes(0, "lsp4"), ["10.0.0.2/32 unicast 10.0.0.2%l0 [r]"]);
+}
+
+/// Filters of both channels change while LSPs are up. Routes go and come back without another LSP.
+#[test]
+fn routes_come_again() {
+    let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
+    c.wait_for_path(2);
+    let tunnel = rsvp("tunnel \"one\" { to 192.0.2.3; };");
+    let (path, entry) = (c.routes(0, "lsp4"), c.routes(1, "mtab"));
+    assert_eq!((path.len(), entry.len()), (1, 1));
+    for (filter, count) in [("import none;", 0), ("import all;", 1)] {
+        c.net.configure(0, &tunnel.replace("{ table lsp4;", &format!("{{ table lsp4; {filter}")));
+        c.net.configure(1, &rsvp("").replace("{ table mtab;", &format!("{{ table mtab; {filter}")));
+        c.net.run(Btime::millis(100));
+        assert_eq!((c.routes(0, "lsp4"), c.routes(1, "mtab")), (path[..count].into(), entry[..count].into()));
+    }
+    // The end of the tunnel gives its label back, too.
+    assert!(c.cli(0, "show mpls labels").contains("tunnels to 192.0.2.3"));
+    c.net.configure(0, &rsvp(""));
+    assert!(!c.cli(0, "show mpls labels").contains("tunnels to"));
+    let text = c.cli(0, "show protocols all r");
+    assert!(text.contains("1 of 9000 used") && c.net.lab(0).state("r") == "up", "{text}");
+    c.net.run(secs(31));
+    assert!(c.cli(0, "show protocols all r").contains("0 of 9000 used"));
 }
 
 /// `show mpls path` asks the protocol for the reason of a missing path.
