@@ -41,6 +41,10 @@ const MAX_GROWTH: u64 = 30;
 const QUIET_TIME: Btime = Btime::secs(15);
 /// The longest IP header of our messages.
 const IP_HEADER: usize = 24;
+/// The longest message. One which was longer than usual when it came can become too long here.
+const MAX_MESSAGE: usize = u16::MAX as usize - IP_HEADER;
+/// Answers and news are dropped when more messages wait. They come again when they matter.
+const MAX_WAITING: usize = 10_000;
 
 impl Speaker {
     /// The next packet. Nothing means that everything was sent, and [`Action::Write`] will tell when there is
@@ -61,36 +65,36 @@ impl Speaker {
 
     // Messages which are made at once
 
-    pub(super) fn send_direct(&mut self, to: NextHop, message: Vec<u8>) {
-        self.send_with_ttl(to, None, TTL, message);
-    }
-    /// The same for messages which come again when they are lost. So they cost no memory while the
-    /// socket has no space.
+    /// Send an answer or news to a neighbor, unless too many messages wait.
     pub(super) fn send_answer(&mut self, to: NextHop, message: Vec<u8>) {
+        let datagram = self.direct(to, None, TTL, message);
+        self.send(datagram);
+    }
+    pub(super) fn send(&mut self, datagram: Option<Datagram>) {
         if self.outbox.len() < MAX_WAITING {
-            self.send_direct(to, message);
+            self.send_tear(datagram);
         }
     }
-    /// `source` is the address of the interface when it is not given.
-    pub(super) fn send_with_ttl(&mut self, to: NextHop, source: Option<Ip4>, ttl: u8, message: Vec<u8>) {
-        let Some(source) = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address)) else { return };
-        let datagram = Datagram { to, source, ttl, packet: Packet::Message(message) };
-        self.outbox.push_back(Out::Message(Box::new(datagram)));
+    /// Send the end of a state in any case. There is at most one for each state of which a neighbor has
+    /// heard ([`Timing::is_known`]), so their number is limited, too.
+    pub(super) fn send_tear(&mut self, datagram: Option<Datagram>) {
+        self.outbox.extend(datagram.map(|d| Out::Message(Box::new(d))));
     }
-    /// A message to somebody behind the neighbor.
-    pub(super) fn send_alert(
-        &mut self,
+    /// A message for the neighbor itself. `source` is the address of the interface when it is not given.
+    pub(super) fn direct(
+        &self,
         to: NextHop,
-        source: Ip4,
-        destination: Ip4,
+        source: Option<Ip4>,
         ttl: u8,
         message: Vec<u8>,
-    ) {
-        if let Some(d) = self.alert(to, source, destination, ttl, &message) {
-            self.outbox.push_back(Out::Message(Box::new(d)));
-        }
+    ) -> Option<Datagram> {
+        let is_possible = message.len() <= MAX_MESSAGE;
+        let source = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address))?;
+        let packet = Packet::Message(message);
+        Some(Datagram { to, source, ttl, packet }).filter(|_| is_possible)
     }
-    fn alert(
+    /// A message to somebody behind the neighbor.
+    pub(super) fn alert(
         &mut self,
         to: NextHop,
         source: Ip4,
@@ -98,13 +102,28 @@ impl Speaker {
         ttl: u8,
         message: &[u8],
     ) -> Option<Datagram> {
-        let mtu = self.ifaces.get(&to.iface)?.mtu;
+        let mtu = self.ifaces.get(&to.iface).filter(|_| message.len() <= MAX_MESSAGE)?.mtu;
         self.packet_id = self.packet_id.checked_add(1).unwrap_or(1);
         let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu);
         Some(Datagram { to, source, ttl, packet: Packet::Whole(packets) })
     }
 
     // Messages from states
+
+    /// Let the message about a state wait. Before the queue grows, places are given back of messages which
+    /// are not needed any more. So it is never longer than twice what is needed.
+    pub(super) fn wait_for_socket(&mut self, side: Side, neighbor: u32, ticket: u32) {
+        if self.outbox.len() == self.outbox.capacity() {
+            let Speaker { outbox, lsps, .. } = self;
+            outbox.retain(|out| {
+                let Out::State { side, neighbor, ticket } = out else { return true };
+                let timing = lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, *neighbor));
+                timing.is_some_and(|t| t.ticket == *ticket)
+            });
+            outbox.reserve(outbox.len().max(16));
+        }
+        self.outbox.push_back(Out::State { side, neighbor, ticket });
+    }
 
     fn make(&mut self, now: Btime, side: Side, n: u32, ticket: u32) -> Option<Datagram> {
         let to = self.neighbors.get(n)?.address;
@@ -124,6 +143,7 @@ impl Speaker {
     /// A message was made: when does the next one follow? Returns the time between messages which it tells.
     fn sent(&mut self, now: Btime, side: Side, n: u32, iface: &InterfaceOptions) -> u32 {
         let first = self.options.first_refresh;
+        let is_early = |time: Btime, usual| Btime::ZERO < time && time < usual;
         let Some(timing) = self.lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n)) else {
             return 0;
         };
@@ -138,14 +158,14 @@ impl Speaker {
         let period = timing.period;
         let usual = Btime::millis(period.into());
         let early = first * (1 << timing.early.min(20));
-        let time = if early < usual {
+        let time = if is_early(early, usual) {
             timing.early += 1;
             early
         } else {
             usual
         };
         let next = (now + self.random.around(time)).0;
-        timing.ticket = 0;
+        (timing.ticket, timing.is_known) = (0, true);
         timing.refresh = Btime(next + TICK.0 - next % TICK.0);
         self.hurry(side, n);
         period
@@ -159,16 +179,17 @@ impl Speaker {
         to: NextHop,
         iface: &InterfaceOptions,
     ) -> Option<Datagram> {
+        let i = self.lsps.get(side.lsp)?.chosen(Next::Hop(to))?;
+        let ttl = self.lsps.get(side.lsp)?.inputs[i].content.ttl;
+        if ttl == 0 {
+            self.lsps.get_mut(side.lsp)?.timing(true, n)?.ticket = 0;
+            return None;
+        }
         let refresh = self.sent(now, side, n, iface);
         let lsp = self.lsps.get(side.lsp)?;
         let (session, sender) = (lsp.session, lsp.sender);
-        let i = lsp.chosen(Next::Hop(to))?;
         let input = &lsp.inputs[i];
         let c = &input.content;
-        let ttl = c.ttl;
-        if ttl == 0 {
-            return None;
-        }
         let record = c.record.as_deref().map(|r| record_us(iface.address, input, r));
         let adspec = c.adspec.as_deref().and_then(|a| advertise(a, iface.mtu as u32));
         let path = Path {

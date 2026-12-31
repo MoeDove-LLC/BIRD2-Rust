@@ -96,10 +96,18 @@ impl Speaker {
             // A loop, which nobody is told (RFC 3209 4.4.4).
             return Ok(());
         }
-        // An older reservation stays when there is no space for more.
-        let flags = if has_one { ErrorSpec::IN_PLACE } else { 0 };
-        self.admit(outside, l, to.hop.iface, m.style, f.flow).map_err(|e| (e, flags))?;
+        let admitted = self.admit(outside, l, to.hop.iface, m.style, f.flow);
         let side = Side { lsp: l, is_output: true };
+        if let (Err(e), true) = (admitted, has_one) {
+            // The older reservation stays when there is no space for more, and the next router still wants it
+            // (RFC 2205 3.1.8, RFC 2209 2).
+            if let Some(timing) = self.lsps.get_mut(l).and_then(|lsp| lsp.timing(true, to.neighbor)) {
+                timing.expires = expires;
+            }
+            self.hurry(side, to.neighbor);
+            return Err((e, ErrorSpec::IN_PLACE));
+        }
+        admitted.map_err(|e| (e, 0))?;
         if let Some(output) = self.lsps.get_mut(l).and_then(|lsp| lsp.outputs.get_mut(o)) {
             output.reservation = Some(Box::new(Reservation::of(m, f)));
             output.timing.expires = expires;
@@ -115,9 +123,7 @@ impl Speaker {
             Some(EXPLICIT_NULL | EXPLICIT_NULL6 | IMPLICIT_NULL | FIRST_LABEL..=LAST_LABEL) => {}
             _ => return Err(Error::BAD_LABEL),
         }
-        if Flow::parse(f.flow).is_none() {
-            return Err(Error::BAD_FLOWSPEC);
-        }
+        Flow::check(f.flow)?;
         if size_of_filter(f, &m.passed) > MAX_KEPT {
             return Err(Error::SYSTEM);
         }
@@ -171,17 +177,15 @@ impl Speaker {
             let Some(l) = self.find(&e.session, &f.sender) else { continue };
             let flow = Flow::parse(f.flow);
             let Some(lsp) = self.lsps.get(l) else { continue };
-            let from = |i: &&Input| i.from.is_some_and(|x| x.hop.address == e.hop.address);
-            let Some((origin, next)) = lsp.inputs.iter().find(from).and_then(|i| Some((i.from?, i.next)))
-            else {
-                continue;
-            };
+            let from = |i: &Input| i.from.is_some_and(|x| x.hop.address == e.hop.address);
+            let Some(i) = lsp.inputs.iter().position(from) else { continue };
+            let (Some(origin), next) = (lsp.inputs[i].from, lsp.inputs[i].next) else { continue };
             if let Some(flow) = flow.filter(|_| e.error.error.is_admission()) {
                 self.blockade(now, l, origin.neighbor, flow);
             }
             match next {
                 Next::Egress => self.error_at_egress(l, e.error.error),
-                Next::Hop(_) if self.may_forward_error(now, l) => self.forward_resv_err(l, e, f, flow),
+                Next::Hop(_) if self.may_forward_error(now, l) => self.forward_resv_err(l, i, e, f, flow),
                 Next::Hop(_) => {}
             }
             refused_by = Some(origin.neighbor);
@@ -213,13 +217,13 @@ impl Speaker {
         if lsp.inputs[i].next == Next::Egress {
             return self.send_path_err(l, i, Error::RECORD_NOTIFICATION, &Objects::default());
         }
-        let hop = lsp.present_reservation().and_then(|(to, _)| self.our_hop(to.neighbor));
+        let hop = lsp.reservation_of(i).and_then(|(o, _)| self.our_hop(o.to?.neighbor));
         let node = hop.map_or(self.options.router, |h| h.address);
         let error = ErrorSpec { node, flags: 0, error: Error::RECORD_TOO_LARGE };
-        self.send_resv_err(l, error, None, &Objects::default());
+        self.send_resv_err(l, i, error, None, &Objects::default());
     }
-    fn forward_resv_err(&mut self, l: u32, e: &ResvErr<'_>, f: &Filter<'_>, flow: Option<Flow>) {
-        let Some((_, r)) = self.lsps.get(l).and_then(|lsp| lsp.present_reservation()) else { return };
+    fn forward_resv_err(&mut self, l: u32, i: usize, e: &ResvErr<'_>, f: &Filter<'_>, flow: Option<Flow>) {
+        let Some((_, r)) = self.lsps.get(l).and_then(|lsp| lsp.reservation_of(i)) else { return };
         let is_in_place = e.error.error.is_admission() && e.error.flags & ErrorSpec::IN_PLACE != 0;
         let is_innocent = || {
             let own = Flow::parse(&r.flow);
@@ -228,12 +232,19 @@ impl Speaker {
         if is_in_place && is_innocent() {
             return;
         }
-        self.send_resv_err(l, e.error, Some(f.flow), &e.passed);
+        self.send_resv_err(l, i, e.error, Some(f.flow), &e.passed);
     }
-    /// ResvErr to the next router of an LSP, about this flowspec or the one which came from there.
-    fn send_resv_err(&mut self, l: u32, error: ErrorSpec, flow: Option<&[u8]>, passed: &Objects<'_>) {
+    /// ResvErr to the router which has made the reservation of an input, about this flowspec or its own.
+    fn send_resv_err(
+        &mut self,
+        l: u32,
+        i: usize,
+        error: ErrorSpec,
+        flow: Option<&[u8]>,
+        passed: &Objects<'_>,
+    ) {
         let Some(lsp) = self.lsps.get(l) else { return };
-        let Some((to, r)) = lsp.present_reservation() else { return };
+        let Some((to, r)) = lsp.reservation_of(i).and_then(|(o, r)| Some((o.to?, r))) else { return };
         let Some(hop) = self.our_hop(to.neighbor) else { return };
         let to = NextHop { iface: to.hop.iface, address: r.from.address };
         let message = ResvErr {
@@ -276,7 +287,8 @@ impl Speaker {
             filters: vec![bare_filter(&r.flow, lsp.sender)],
         };
         let message = message.encode();
-        self.send_alert(to, node, receiver, TTL, message);
+        let datagram = self.alert(to, node, receiver, TTL, &message);
+        self.send(datagram);
     }
     /// Send it on to the router which waits for it. We never ask for one.
     pub(super) fn receive_resv_conf(&mut self, c: &ResvConf<'_>) {
@@ -288,7 +300,8 @@ impl Speaker {
             let Some(to) = lsp.outputs.iter().find(|o| !o.is_leaving).and_then(|o| o.to) else { continue };
             let filters = vec![bare_filter(f.flow, f.sender)];
             let message = ResvConf { ttl: TTL, filters, ..c.clone() }.encode();
-            self.send_alert(to.hop, self.options.router, c.confirm, TTL, message);
+            let datagram = self.alert(to.hop, self.options.router, c.confirm, TTL, &message);
+            self.send(datagram);
         }
     }
 }

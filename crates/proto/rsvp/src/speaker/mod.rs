@@ -3,6 +3,8 @@
 //! `ways` follows changes of routes and of neighbors, `tunnels` makes the LSPs which begin here, and
 //! `transmit` writes messages from states.
 
+#[cfg(test)]
+mod check;
 mod path;
 mod resv;
 mod states;
@@ -77,21 +79,18 @@ pub struct Speaker {
     is_writing: bool,
     actions: VecDeque<Action>,
     random: Random,
-    /// Our number in Hellos for neighbors which were never lost.
-    instance: u32,
+    /// Our number in Hellos on each interface, for neighbors which were never lost.
+    instances: BTreeMap<u32, u32>,
     packet_id: u16,
 }
 
 /// Messages to a neighbor go with this TTL. Hellos have another one.
 const TTL: u8 = 255;
-/// Answers to wrong messages and to Hellos are dropped when more messages wait. They come again.
-const MAX_WAITING: usize = 10_000;
 
 impl Speaker {
     /// `seed` should be another one for each start: LSPs and Hellos of an earlier life must not be taken for
     /// those of this one.
     pub fn new(options: Options, seed: u64) -> Speaker {
-        let mut random = Random::new(seed);
         Speaker {
             options,
             ifaces: BTreeMap::new(),
@@ -112,8 +111,8 @@ impl Speaker {
             last_ticket: 0,
             is_writing: false,
             actions: VecDeque::new(),
-            instance: random.next() as u32 | 1,
-            random,
+            instances: BTreeMap::new(),
+            random: Random::new(seed),
             packet_id: 0,
         }
     }
@@ -146,6 +145,10 @@ impl Speaker {
             self.ifaces.insert(iface, o);
             self.track_neighbors(now, iface);
             if before != Some(o.address) {
+                // Neighbors may not have seen that the interface was gone. By another number, they hear that
+                // nothing is common any more (RFC 3209 5.2).
+                let instance = self.new_instance();
+                self.instances.insert(iface, instance);
                 self.wake_tunnels(now);
             }
         }
@@ -162,6 +165,14 @@ impl Speaker {
         let sessions = self.sessions.iter().filter(|(s, _)| s.endpoint == addr);
         let lsps: Vec<u32> = sessions.flat_map(|(_, all)| all.iter().map(|(_, l)| *l)).collect();
         lsps.into_iter().for_each(|l| self.repair_at(now, l));
+    }
+    /// A number of ours for Hellos, which is never zero.
+    fn new_instance(&mut self) -> u32 {
+        self.random.next() as u32 | 1
+    }
+    /// That of an interface with RSVP.
+    fn instance(&self, iface: u32) -> u32 {
+        self.instances.get(&iface).copied().unwrap_or(1)
     }
     fn is_ours(&self, a: Ip4) -> bool {
         self.addresses.binary_search(&a).is_ok()

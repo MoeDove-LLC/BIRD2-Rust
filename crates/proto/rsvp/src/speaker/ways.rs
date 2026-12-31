@@ -245,40 +245,39 @@ impl Speaker {
         let Some(interval) = self.ifaces.get(&at.iface).map(|i| i.hello) else { return };
         match self.neighbors.find(&at.sender()) {
             Some(n) => {
-                let number = self.random.next() as u32 | 1;
+                let number = self.new_instance();
                 let Some(neighbor) = self.neighbors.get_mut(n) else { return };
                 let is_lost = neighbor.hello.hear(now, h, interval, number);
                 let was_down = std::mem::take(&mut neighbor.is_down);
+                let answer = neighbor.hello.answer(h);
                 if is_lost && neighbor.has_states() {
                     self.report(Report::NeighborLost { address: at.sender() });
                     self.neighbor_lost(now, outside, n);
                 }
-                if let Some(neighbor) = self.neighbors.get_mut(n) {
-                    if !neighbor.has_states() {
-                        neighbor.rest(now);
-                    }
-                    if h.is_request {
-                        let message = neighbor.hello.answer(h);
-                        self.send_hello(at, message);
-                    }
+                if let Some(neighbor) = self.neighbors.get_mut(n).filter(|x| !x.has_states()) {
+                    neighbor.rest(now);
+                }
+                if h.is_request {
+                    self.send_hello(at, answer);
                 }
                 if was_down {
                     self.neighbor_back(now, n);
                 }
             }
             // Others get an answer, too, but no memory.
-            None if h.is_request => self.send_hello(at, Hello::new(self.instance).answer(h)),
+            None if h.is_request => self.send_hello(at, Hello::new(self.instance(at.iface)).answer(h)),
             None => {}
         }
     }
     /// The answer comes from the address which was asked (RFC 3209 5.4).
     fn send_hello(&mut self, at: &Arrival, h: packet::Hello) {
         let source = if self.is_ours(at.to) { Some(at.to) } else { None };
-        self.send_with_ttl(at.sender(), source, h.ttl, h.encode());
+        let datagram = self.direct(at.sender(), source, h.ttl, h.encode());
+        self.send(datagram);
     }
     /// Ask a neighbor when it is time for that, and see whether it was silent for too long.
     pub(super) fn hello_due(&mut self, now: Btime, outside: &mut dyn Outside, n: u32) {
-        let number = self.random.next() as u32 | 1;
+        let number = self.new_instance();
         let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         let address = neighbor.address;
         if !neighbor.has_states() && neighbor.idle_until <= now {
@@ -294,7 +293,8 @@ impl Speaker {
         let Some(interval) = self.ifaces.get(&address.iface).and_then(|i| i.hello) else { return };
         let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval));
         if let Some(h) = request {
-            self.send_with_ttl(address, None, h.ttl, h.encode());
+            let datagram = self.direct(address, None, h.ttl, h.encode());
+            self.send(datagram);
         }
     }
 }

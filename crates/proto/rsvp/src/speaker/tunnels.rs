@@ -441,17 +441,20 @@ impl Speaker {
     /// The first router of an LSP should be another one now. It gets a new LSP beside it.
     pub(super) fn reroute_tunnel(&mut self, now: Btime, id: u16, lsp: u16) {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
-        if t.active.as_ref().is_some_and(|(x, _)| x.id == lsp) && t.next.is_none() {
+        if t.active.as_ref().is_some_and(|(x, _)| x.id == lsp) {
             t.is_outdated = true;
-            (t.path, t.failures, t.attempt_at) = (0, 0, now);
-            self.queue_tunnel(id);
+            if t.next.is_none() {
+                (t.path, t.failures, t.attempt_at) = (0, 0, now);
+                self.queue_tunnel(id);
+            }
         } else if t.next.as_ref().is_some_and(|x| x.id == lsp) {
             self.news.push_back((id, lsp, Some(Cause::Lost)));
         }
     }
     /// Routes or links have changed: what was not possible in this router may be possible now.
+    /// Until then, more changes make no difference.
     pub(super) fn wake_tunnels(&mut self, at: Btime) {
-        for id in self.stuck.iter().copied().collect::<Vec<_>>() {
+        for id in std::mem::take(&mut self.stuck) {
             let waiting = self.tunnels.get_mut(&id).filter(|t| t.attempt_at < Btime::INFINITY);
             if let Some(t) = waiting {
                 t.attempt_at = t.attempt_at.min(at);

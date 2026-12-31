@@ -4,7 +4,7 @@
 //! All three objects have the same form: a word with the version and the length, then services, each of
 //! which has parameters. Lengths are in words and do not count the word in which they are.
 
-use super::{object, OBJECT_HEADER};
+use super::{object, Error, OBJECT_HEADER};
 use bird_lib::bytes::{put_u32, PutBytes, Reader, Short};
 
 /// Numbers of services.
@@ -192,6 +192,13 @@ impl Flow {
         };
         read().ok().filter(|f| f.bucket.is_sound())
     }
+    /// The same with the reason why it cannot be used.
+    pub fn check(object: &[u8]) -> Result<Flow, Error> {
+        Flow::parse(object).ok_or_else(|| match first_service(object) {
+            Some(GUARANTEED | CONTROLLED_LOAD | NULL_SERVICE) | None => Error::BAD_FLOWSPEC,
+            Some(_) => Error::UNSUPPORTED_SERVICE,
+        })
+    }
     /// A FLOWSPEC object.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48);
@@ -219,10 +226,12 @@ impl Flow {
     /// but the length of its packets. The path may have a smaller MTU.
     pub fn answer(traffic: &[u8], adspec: Option<&[u8]>) -> Option<Flow> {
         let bucket = Bucket::parse(traffic)?;
-        let is_null = Services::new(traffic).ok()?.next().ok()?.is_some_and(|(s, _)| s == NULL_SERVICE);
-        let mtu = adspec.and_then(|a| general_parameter(a, MTU)).unwrap_or(u32::MAX);
+        let (service, number) = match first_service(traffic)? {
+            NULL_SERVICE => (Service::Null, NULL_SERVICE),
+            _ => (Service::ControlledLoad, CONTROLLED_LOAD),
+        };
+        let mtu = adspec.and_then(|a| path_mtu(a, number)).unwrap_or(u32::MAX);
         let max_packet = bucket.max_packet.min(mtu.max(bucket.min_packet));
-        let service = if is_null { Service::Null } else { Service::ControlledLoad };
         Some(Flow { service, bucket: Bucket { max_packet, ..bucket } })
     }
     /// Octets per second to be reserved.
@@ -265,16 +274,22 @@ impl Flow {
     }
 }
 
-/// A parameter of the service "general" in an advertisement.
-fn general_parameter(adspec: &[u8], wanted: u8) -> Option<u32> {
+fn first_service(object: &[u8]) -> Option<u8> {
+    Services::new(object).ok()?.next().ok()?.map(|(number, _)| number)
+}
+/// MTU of the path in an advertisement. A service may have a smaller one of its own (RFC 2210 2.3.2).
+fn path_mtu(adspec: &[u8], service: u8) -> Option<u32> {
     let mut services = Services::new(adspec).ok()?;
-    let (GENERAL, mut parameters) = services.next().ok()?? else { return None };
-    loop {
-        let (number, mut r) = parameters.next().ok()??;
-        if number == wanted {
-            return r.u32().ok();
+    let mut smallest: Option<u32> = None;
+    while let Some((number, mut parameters)) = services.next().ok()? {
+        while let Some((parameter, mut r)) = parameters.next().ok()? {
+            if parameter == MTU && (number == GENERAL || number == service) {
+                let mtu = r.u32().ok()?;
+                smallest = Some(smallest.map_or(mtu, |m| m.min(mtu)));
+            }
         }
     }
+    smallest
 }
 
 /// An advertisement (ADSPEC) with the changes of one more router (RFC 2210 3.3.2, RFC 2215 3). We know

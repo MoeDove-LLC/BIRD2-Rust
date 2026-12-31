@@ -12,6 +12,7 @@ pub struct Error {
 /// Codes whose value depends on the message.
 const ADMISSION: u8 = 1;
 const STYLE_CONFLICT: u8 = 5;
+const SERVICE_PREEMPTED: u8 = 12;
 const UNKNOWN_CLASS: u8 = 13;
 const UNKNOWN_CTYPE: u8 = 14;
 const NOTIFY: u8 = 25;
@@ -31,11 +32,15 @@ impl Error {
     }
     /// Bandwidth, delay or MTU are not possible. These errors make blockade state (RFC 2205 3.5).
     pub const fn is_admission(self) -> bool {
-        self.code == ADMISSION
+        self.code == ADMISSION && !self.is_informational()
     }
     /// The LSP cannot work any more. Others are news about an LSP which works (RFC 5711 2, RFC 5710 2.1).
     pub const fn is_fatal(self) -> bool {
-        !matches!(self.code, 0 | NOTIFY | REROUTE)
+        !matches!(self.code, 0 | NOTIFY | REROUTE) && !self.is_informational()
+    }
+    /// The bit "u" in values of these codes: the message was not refused (RFC 2205 appendix B).
+    const fn is_informational(self) -> bool {
+        matches!(self.code, ADMISSION | SERVICE_PREEMPTED) && self.value & 0x2000 != 0
     }
 }
 
@@ -57,7 +62,7 @@ macro_rules! errors {
                     }
                     Error { code: ADMISSION, value } => write!(f, "Admission control failure {value}"),
                     Error { code: 2, value } => write!(f, "Policy control failure {value}"),
-                    Error { code: 12, .. } => f.write_str("Service preempted"),
+                    Error { code: SERVICE_PREEMPTED, .. } => f.write_str("Service preempted"),
                     Error { code: 24, value } => write!(f, "Routing problem {value}"),
                     Error { code: NOTIFY, value } => write!(f, "Notification {value}"),
                     Error { code: REROUTE, value } => write!(f, "Request {value} for another path"),
@@ -78,7 +83,8 @@ errors! {
     NO_DELAY = 1, 1, "Delay bound cannot be met";
     NO_BANDWIDTH = 1, 2, "Not enough bandwidth";
     MTU_TOO_LARGE = 1, 3, "MTU larger than that of the interface";
-    POLICY = 2, 0, "Refused by policy";
+    POLICY = 2, 3, "Refused by policy";
+    QUOTA = 2, 4, "More LSPs than a router allows";
     PREEMPTED = 2, 5, "Preempted by an LSP with a higher priority";
     NO_PATH = 3, 0, "No Path message for this reservation";
     NO_SENDER = 4, 0, "No sender for this reservation";

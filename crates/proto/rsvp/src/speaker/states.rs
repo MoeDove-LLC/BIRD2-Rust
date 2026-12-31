@@ -47,7 +47,7 @@ impl Speaker {
     // Common states with neighbors
 
     pub(super) fn need_neighbor(&mut self, a: NextHop) -> u32 {
-        self.neighbors.need(a, self.instance)
+        self.neighbors.need(a, self.instance(a.iface))
     }
     fn timing(&mut self, side: Side, n: u32) -> Option<&mut Timing> {
         self.lsps.get_mut(side.lsp)?.timing(side.is_output, n)
@@ -99,7 +99,7 @@ impl Speaker {
         timing.refresh = Btime::INFINITY;
         if timing.ticket == 0 {
             timing.ticket = ticket;
-            self.outbox.push_back(Out::State { side, neighbor: n, ticket });
+            self.wait_for_socket(side, n, ticket);
         }
     }
     /// The next router has to hear about a change.
@@ -239,9 +239,11 @@ impl Speaker {
         let (session, sender) = (lsp.session, lsp.sender);
         let Some(to) = output.to else { return };
         self.leave(now, Side { lsp: l, is_output: true }, to.neighbor, &output.timing);
+        let tear = tear.filter(|_| output.timing.is_known);
         if let (Some(passed), Some(hop)) = (tear, self.our_hop(to.neighbor)) {
             let message = PathTear { ttl: TTL, session, hop, passed: passed.clone(), sender }.encode();
-            self.send_alert(to.hop, sender.address, session.endpoint, TTL, message);
+            let datagram = self.alert(to.hop, sender.address, session.endpoint, TTL, &message);
+            self.send_tear(datagram);
         }
     }
     /// How a neighbor sees us. It returns the handle, which says where a reservation belongs to. The
@@ -302,6 +304,7 @@ impl Speaker {
         }
     }
     fn add_output(&mut self, now: Btime, l: u32, hop: NextHop) {
+        let instance = self.instance(hop.iface);
         let Some(lsp) = self.lsps.get_mut(l) else { return };
         if lsp.output(Next::Hop(hop)).is_some() {
             return;
@@ -310,7 +313,7 @@ impl Speaker {
         match lsp.outputs.iter_mut().find(|o| o.next() == Next::Hop(hop)) {
             Some(o) => o.is_leaving = false,
             None => {
-                let neighbor = self.neighbors.need(hop, self.instance);
+                let neighbor = self.neighbors.need(hop, instance);
                 lsp.outputs.push(Output {
                     to: Some(Target { neighbor, hop }),
                     reservation: None,
@@ -473,8 +476,13 @@ impl Speaker {
             }
         }
     }
-    /// ResvTear for one input. Others which share the reservation may need less now.
+    /// ResvTear for one input whose router has heard of the reservation. Others which share it may need less
+    /// now.
     pub(super) fn send_resv_tear(&mut self, l: u32, i: usize, passed: &Objects<'_>) {
+        let input = self.lsps.get_mut(l).and_then(|lsp| lsp.inputs.get_mut(i));
+        if !input.is_some_and(|i| std::mem::take(&mut i.timing.is_known)) {
+            return;
+        }
         let Some(lsp) = self.lsps.get(l) else { return };
         let input = &lsp.inputs[i];
         let (Some(from), session) = (input.from, lsp.session) else { return };
@@ -491,7 +499,8 @@ impl Speaker {
             filters: vec![filter],
         };
         let (message, style, ended) = (message.encode(), input.style, lsp.sender);
-        self.send_direct(to, message);
+        let datagram = self.direct(to, None, TTL, message);
+        self.send_tear(datagram);
         if style == Style::Shared {
             self.mark_sharer(&session, from.neighbor, |lsp| lsp.sender != ended);
         }

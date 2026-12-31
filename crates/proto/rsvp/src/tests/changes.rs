@@ -109,6 +109,18 @@ fn two_ways() {
     lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
     assert_eq!(lab.log(), ["x: Resv 1=101"]);
     assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((B, Some(600)), (A, Some(500))));
+    // An error of one reservation goes to the router which has made it.
+    let flow = flow(1000.0);
+    let filter =
+        Filter { flow: &flow, sender: sender(1), label: None, record: None, passed: Objects::default() };
+    for (from, to) in [(A, "b: ResvErr 1 24/6"), (X, "a: ResvErr 1 24/6")] {
+        let hop = RsvpHop { address: from.address, handle: 77 };
+        let error = ErrorSpec { node: from.address, flags: 0, error: Error::BAD_LABEL };
+        let (passed, filters) = (Objects::default(), vec![filter.clone()]);
+        let e = ResvErr { ttl: 255, session: session(), hop, error, passed, style: Style::Shared, filters };
+        lab.receive(from, &e.encode());
+        assert_eq!(lab.log(), [to]);
+    }
     // One label, until their ways are different ones
     let mut lab = Lab::new();
     lab.receive(X, &first.from(X));
@@ -441,6 +453,41 @@ fn answers_to_hellos() {
     assert_ne!(other.hellos()[0].2, first.source);
 }
 
+/// A link was down for a moment, and the neighbor has not seen it. Our new number says that we have forgotten
+/// everything (RFC 3209 5.2). On other links, nothing has happened.
+#[test]
+fn number_after_a_failure() {
+    let mut lab = transit();
+    let ask = |lab: &mut Lab, hop, destination| {
+        lab.hello(hop, true, 5, destination);
+        lab.hellos().pop().unwrap().2
+    };
+    let (x, a, b) = (ask(&mut lab, X, 0), ask(&mut lab, A, 0), ask(&mut lab, B, 0));
+    for options in [None, Some(Lab::iface(9))] {
+        lab.speaker.set_interface(lab.now, &mut lab.world, 9, options);
+        lab.settle();
+    }
+    assert_ne!(ask(&mut lab, X, x), x);
+    assert_eq!((ask(&mut lab, A, a), ask(&mut lab, B, b)), (a, b));
+}
+
+/// Neighbors without common states are remembered, but not any number of them.
+#[test]
+fn many_neighbors() {
+    let mut lab = Lab::new();
+    let mut hops = (0..1100).map(|i| NextHop { iface: 9, address: Ip4(X.address.0 + 256 + i) });
+    let mut come_and_go = |lab: &mut Lab, count| {
+        hops.by_ref().take(count).for_each(|hop| {
+            lab.receive(hop, &TestPath::new(1).from(hop));
+            lab.receive(hop, &TestPath::new(1).tear(hop));
+        });
+        lab.speaker.neighbors().len()
+    };
+    // One of them is a.
+    assert_eq!(come_and_go(&mut lab, 900), 901);
+    assert_eq!(come_and_go(&mut lab, 200), 1000);
+}
+
 /// A new number of the neighbor means that it has forgotten everything.
 #[test]
 fn neighbor_restarts() {
@@ -510,7 +557,7 @@ fn silence() {
     let asked = lab.hellos();
     assert_eq!(asked.len(), 2 * 12, "{asked:?}");
     assert_eq!((lab.world.entries.len(), &lab.world.reports), (1, &vec![]));
-    let ours = asked[0].2;
+    let ours = asked.iter().find(|h| h.0 == A).unwrap().2;
     // a asks itself.
     for _ in 0..5 {
         lab.hello(A, true, 5, ours);

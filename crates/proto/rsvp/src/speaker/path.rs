@@ -41,12 +41,19 @@ impl Speaker {
                 return self.complete(now, outside, l);
             }
         }
+        let old = known.and_then(|(l, i)| self.lsps.get(l)?.inputs.get(i));
         // The same route leads to the same router as long as nothing is said about a change of ways.
-        let present = known.and_then(|(l, i)| Some(&self.lsps.get(l)?.inputs[i]));
-        let present = present.filter(|i| i.content.route.as_deref() == p.route).map(|i| Decision {
+        let present = old.filter(|i| i.content.route.as_deref() == p.route).map(|i| Decision {
             next: i.next,
             route: i.next_route.as_deref().map(Into::into),
             asked: i.asked,
+        });
+        // What Resv has from Path. After a change, the previous hop gets another one at once (RFC 2205 3.6, RFC
+        // 2209 2).
+        let needs_resv = old.is_some_and(|i| {
+            i.from.is_some_and(|f| f.hop != p.hop)
+                || i.content.record.is_some() != p.record.is_some()
+                || i.content.attribute.as_deref() != p.attribute
         });
         match self.check_path(outside, at, p, known.map(|(_, i)| i), present) {
             Ok(d) => {
@@ -66,8 +73,13 @@ impl Speaker {
                 let l = self.need_lsp(p.session, p.sender);
                 self.put_input(now, l, input);
                 self.update(now, outside, l, &Objects::default());
-                if self.lsps.get(l).is_some_and(|lsp| lsp.chosen(d.next) == Some(lsp.inputs.len() - 1)) {
+                let Some(lsp) = self.lsps.get(l) else { return };
+                let has_label = lsp.input_from(neighbor).is_some_and(|i| lsp.inputs[i].label.is_some());
+                if lsp.chosen(d.next) == Some(lsp.inputs.len() - 1) {
                     self.mark_output(l, d.next);
+                }
+                if needs_resv && has_label {
+                    self.mark(Side { lsp: l, is_output: false }, neighbor, true);
                 }
             }
             // What this router has said before stays valid until it is not repeated any more. The ingress
@@ -95,7 +107,7 @@ impl Speaker {
         let is_full = self.foreign >= self.options.max_lsps || sharers >= self.options.max_per_session;
         if own.is_none() && is_full {
             self.report(Report::TooMany);
-            return Err(Error::POLICY.into());
+            return Err(Error::QUOTA.into());
         }
         if size_of_path(p) > MAX_KEPT {
             return Err(Error::SYSTEM.into());

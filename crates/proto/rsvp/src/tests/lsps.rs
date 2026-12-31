@@ -64,6 +64,10 @@ fn from_the_beginning_to_the_end() {
     assert_eq!((lab.log().len(), lab.world.changes), (0, changes));
     let view = &lab.speaker.lsps()[0];
     assert_eq!((view.from[0], view.to, view.label), ((X, Some(100)), Some(A), Some(500)));
+    let bad_name = Attribute { name: b"a\n0001 \x1b[2J", ..Attribute::NONE }.encode();
+    let mut other = Lab::new();
+    other.receive(X, &Path { attribute: Some(&bad_name), ..get!(Path, &original) }.encode());
+    assert_eq!(other.speaker.lsps()[0].name, "a?0001 ?[2J");
     assert_eq!(
         (view.name.as_str(), view.bandwidth, view.before.len(), view.behind.len()),
         ("test", 1000.0, 1, 2)
@@ -87,7 +91,7 @@ fn from_the_beginning_to_the_end() {
 }
 
 /// While the socket is full, changes cost nothing: each state is sent once, as it is then, and tears are
-/// in the right place between them.
+/// in the right place between them. Nobody hears the end of what he has not heard of.
 #[test]
 fn full_socket() {
     let mut lab = transit();
@@ -102,6 +106,8 @@ fn full_socket() {
     lab.receive(X, &TestPath::new(2).from(X));
     lab.receive(X, &TestPath::new(2).tear(X));
     lab.receive(X, &TestPath { rate: 7.0, ..TestPath::new(2) }.from(X));
+    lab.receive(X, &TestPath::new(3).from(X));
+    lab.receive(X, &TestPath::new(3).tear(X));
     lab.world.space = 2;
     lab.settle();
     let mut sent = lab.sent();
@@ -109,9 +115,88 @@ fn full_socket() {
     lab.settle();
     sent.extend(lab.sent());
     let texts: Vec<_> = sent.iter().map(|(_, m)| short(&decode(m).unwrap())).collect();
-    assert_eq!(texts, ["Path 1", "ResvTear 1", "Resv 1=101", "PathTear 2", "Path 2"]);
+    assert_eq!(texts, ["Path 1", "ResvTear 1", "Resv 1=101", "Path 2"]);
     assert_eq!(get!(Path, &sent[0].1).traffic, traffic(10.0));
-    assert_eq!(get!(Path, &sent[4].1).traffic, traffic(7.0));
+    assert_eq!(get!(Path, &sent[3].1).traffic, traffic(7.0));
+}
+
+/// Whatever neighbors do while it is full, the memory for messages has a limit.
+#[test]
+fn full_socket_for_long() {
+    let mut lab = transit();
+    lab.world.space = 0;
+    let confirm = Some(ip4("192.0.2.9"));
+    for i in 0..30_000 {
+        lab.receive(X, &TestPath::new(1).tear(X));
+        lab.receive(X, &TestPath::new(1).from(X));
+        lab.receive(A, &TestResv { confirm, ..TestResv::new(&[(1, 500)]) }.from(A));
+        lab.receive(X, &TestPath { route: Some(vec![]), ..TestPath::new(2) }.from(X));
+        lab.receive(X, &Hello { ttl: 1, is_request: true, source: 5, destination: 0 }.encode());
+        // Labels rest for half a minute.
+        lab.now = lab.now + Btime::millis(if i % 50 == 0 { 31_000 } else { 0 });
+    }
+    lab.world.space = usize::MAX;
+    lab.settle();
+    let sent = lab.sent();
+    assert!(sent.len() <= 10_010, "{}", sent.len());
+    // The ends which count are there, once.
+    let count =
+        |kind: &str| sent.iter().filter(|(_, m)| short(&decode(m).unwrap()).starts_with(kind)).count();
+    assert_eq!((count("PathTear"), count("Path "), count("Resv ")), (1, 1, 1));
+}
+
+/// A message of others which becomes longer here than a packet can be. It is not sent.
+#[test]
+fn huge_messages() {
+    let mut lab = Lab::new();
+    // Parameters which we do not know, in the general service of the TSPEC
+    let mut long = traffic(1000.0);
+    let words = 1750u16;
+    long.extend([&[200, 0][..], &words.to_be_bytes(), &[0; 7000]].concat());
+    let length = |octets: usize, minus: u16| ((octets / 4) as u16 - minus).to_be_bytes();
+    let size = long.len();
+    long[..2].copy_from_slice(&(size as u16).to_be_bytes());
+    long[6..8].copy_from_slice(&length(size, 2));
+    long[10..12].copy_from_slice(&length(size, 3));
+    let path = TestPath::new(1).from(X);
+    lab.receive(X, &Path { traffic: &long, ..get!(Path, &path) }.encode());
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    let unknown = [&[4, 0, 0xe0, 1][..], &[0; 1020]].concat();
+    for (count, expected) in [(10, 1), (63, 0)] {
+        let passed = unknown.repeat(count);
+        let e = path_err(Error::NO_ROUTE, 0);
+        lab.receive(A, &PathErr { passed: Objects::new(&passed), ..get!(PathErr, &e) }.encode());
+        assert_eq!(lab.log().len(), expected, "{count}");
+    }
+}
+
+/// The previous hop gets Resv at once when something has changed which comes from its Path: the handle of its
+/// interface (RFC 2205 3.6), or what it wants to have recorded.
+#[test]
+fn resv_follows_path() {
+    let behind = record(&["10.0.1.2"]);
+    let mut lab = transit();
+    lab.receive(A, &TestResv { record: Some(behind), ..TestResv::new(&[(1, 500)]) }.from(A));
+    lab.log();
+    let record = Some(record(&["10.0.9.1"]));
+    let paths = [
+        TestPath { handle: 78, ..TestPath::new(1) },
+        TestPath { handle: 78, record: record.clone(), ..TestPath::new(1) },
+        TestPath { handle: 78, record, flags: Some(Attribute::LABEL_RECORDING), ..TestPath::new(1) },
+        TestPath { handle: 78, ..TestPath::new(1) },
+    ];
+    // Items of the recorded route: none, this router and the next one, and its label
+    for (path, items) in paths.iter().zip([0, 2, 3, 0]) {
+        lab.receive(X, &path.from(X));
+        let sent = lab.sent();
+        let resv = sent.iter().find(|(to, _)| *to == X).expect("no Resv");
+        let r = get!(Resv, &resv.1);
+        let count = r.filters[0].record.map_or(0, |r| Records::new(r).unwrap().count());
+        assert_eq!((r.hop.handle, count, r.filters[0].label), (78, items, Some(100)));
+    }
+    // Other changes do not matter for it.
+    lab.receive(X, &TestPath { rate: 5.0, ..paths[3].clone() }.from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
 }
 
 /// A label which the next router changes goes to the entry, not to the previous hop.
@@ -296,6 +381,14 @@ fn times_of_refreshes() {
     lab.receive(X, &TestPath { refresh: 10_000_000, rate: 5.0, ..TestPath::new(1) }.from(X));
     lab.log();
     assert!(lab.speaker.next_time() < lab.now + secs(2));
+
+    // Without early ones
+    let mut lab = Lab::with(crate::Options { first_refresh: Btime::ZERO, ..Lab::options() }, |_| {});
+    lab.receive(X, &TestPath { refresh: 10_000_000, ..TestPath::new(1) }.from(X));
+    lab.pass(secs(14));
+    assert_eq!(lab.log().len(), 1);
+    lab.pass(secs(3000));
+    assert!((80..=130).contains(&lab.log().len()));
 }
 
 /// Neighbors know a new time between messages late, so it grows by at most 30 percent each time.
@@ -553,6 +646,11 @@ fn flowspecs() {
     let bad = Flow { service: Service::ControlledLoad, bucket: Bucket { rate: -1.0, ..bucket } }.encode();
     lab.receive(A, &message(&bad));
     assert_eq!(lab.log(), ["a: ResvErr 1 21/3"]);
+    // A service which nobody knows
+    let mut other = flow(1000.0);
+    other[8] = 99;
+    lab.receive(A, &message(&other));
+    assert_eq!(lab.log(), ["a: ResvErr 1 21/2"]);
     // Services of one session cannot be merged.
     lab.receive(X, &TestPath::new(2).from(X));
     lab.log();
@@ -797,7 +895,7 @@ fn limits() {
     for lsp in 1..=3 {
         lab.receive(X, &TestPath::new(lsp).from(X));
     }
-    assert_eq!(lab.log(), ["a: Path 1", "a: Path 2", "x: PathErr 3 2/0"]);
+    assert_eq!(lab.log(), ["a: Path 1", "a: Path 2", "x: PathErr 3 2/4"]);
     assert_eq!(std::mem::take(&mut lab.world.reports), [Report::TooMany]);
     // Known ones go on.
     lab.receive(X, &TestPath { rate: 1.0, ..TestPath::new(2) }.from(X));
@@ -809,7 +907,7 @@ fn limits() {
     let other = TestPath { session: Session { tunnel: 2, ..session() }, ..TestPath::new(4) };
     (1..=3).for_each(|lsp| few.receive(X, &TestPath::new(lsp).from(X)));
     few.receive(X, &other.from(X));
-    assert_eq!(few.log(), ["a: Path 1", "a: Path 2", "x: PathErr 3 2/0", "a: Path 4"]);
+    assert_eq!(few.log(), ["a: Path 1", "a: Path 2", "x: PathErr 3 2/4", "a: Path 4"]);
     // What has to be kept for one state is limited, too.
     let huge = vec![0, 0xe0, 0xe0, 1].into_iter().chain([0; 220]).collect::<Vec<u8>>().repeat(40);
     lab.receive(X, &TestPath { passed: huge.clone(), ..TestPath::new(2) }.from(X));
@@ -929,7 +1027,7 @@ fn bandwidth() {
     // An LSP which is there is not asked for again when something else has changed.
     lab.world.capacity.insert(1, 1.0);
     lab.receive(X, &TestPath { record: Some(record(&["10.0.9.1"])), ..path(1, 3000.0) }.from(X));
-    assert_eq!(lab.log(), ["a: Path 1"]);
+    assert_eq!(lab.log(), ["a: Path 1", "x: Resv 1=100 2=101"]);
     lab.receive(X, &path(1, 3001.0).from(X));
     assert_eq!(lab.log(), ["x: PathErr 1 1/2"]);
     lab.world.capacity.insert(1, 4000.0);
@@ -938,4 +1036,20 @@ fn bandwidth() {
     assert_eq!(lab.world.load(1, None), 3000.0);
     lab.receive(X, &path(1, 3000.0).tear(X));
     assert_eq!(lab.world.load(1, None), 0.0);
+}
+
+/// The reservation which is in place stays there as long as the next router asks for more than there is.
+#[test]
+fn refused_increase() {
+    let mut lab = transit();
+    lab.world.capacity.insert(1, 4000.0);
+    for _ in 0..20 {
+        lab.receive(X, &TestPath::new(1).from(X));
+        lab.receive(A, &TestResv { rate: 5000.0, ..TestResv::new(&[(1, 501)]) }.from(A));
+        assert!(lab.log().contains(&"a: ResvErr 1 1/2".into()));
+        lab.pass(secs(30));
+        assert_eq!((lab.entry(100), lab.world.load(1, None)), (Some(forward(A, 500)), 1000.0));
+    }
+    lab.pass(secs(130));
+    assert_eq!(lab.world.entries.len(), 0);
 }

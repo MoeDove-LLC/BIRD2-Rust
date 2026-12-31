@@ -258,6 +258,7 @@ impl Lab {
     }
     /// The outside knows what the speaker knows.
     fn check(&self) {
+        self.speaker.check();
         let lsps = self.speaker.lsps();
         let labels = lsps.iter().flat_map(|l| l.from.iter().filter_map(|(_, label)| *label));
         let own: BTreeSet<u32> = labels.filter(|l| *l >= FIRST_LABEL).collect();

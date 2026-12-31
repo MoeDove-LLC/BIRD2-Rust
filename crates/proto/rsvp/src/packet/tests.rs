@@ -398,6 +398,12 @@ fn advertisement() {
     let changed = "0020 0d02 0000 0006 07 80 0002 01 00 0001 00000001 05 00 0002 0a 00 0001 00000578";
     assert_eq!(advertise(&hex(more), 1400), Some(hex(changed)));
     assert_eq!(advertise(&hex("000c 0d02 0000 0001 01 00 0001"), 1400), None);
+    // The egress asks for packets which fit into the path of this service (RFC 2210 2.3.2).
+    let mtu = |adspec: &str| Flow::answer(&hex(TSPEC), Some(&hex(adspec))).unwrap().bucket.max_packet;
+    let general = "01 00 0002 0a 00 0001 00000578";
+    assert_eq!(mtu(&format!("0018 0d02 0000 0004 {general} 05 00 0000")), 1400);
+    assert_eq!(mtu(&format!("0020 0d02 0000 0006 {general} 05 00 0002 0a 00 0001 00000514")), 1300);
+    assert_eq!(mtu(&format!("0020 0d02 0000 0006 {general} 02 00 0002 0a 00 0001 00000514")), 1400);
 }
 
 /// RFC 791, RFC 2113

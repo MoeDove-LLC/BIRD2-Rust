@@ -83,9 +83,9 @@ impl Writer {
 
     fn finish(self, ttl: u8) -> Vec<u8> {
         let mut out = self.0;
-        debug_assert!(out.len() <= usize::from(u16::MAX), "a message of {} octets", out.len());
         out[4] = ttl;
-        let len = out.len() as u16;
+        // A longer one is not sent.
+        let len = u16::try_from(out.len()).unwrap_or(u16::MAX);
         put_u16(&mut out[6..], len);
         // Zero would mean that there is no checksum. Both numbers are the same for the receiver.
         let sum = match ipsum(&[&out]) {

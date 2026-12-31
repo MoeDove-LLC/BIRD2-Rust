@@ -55,8 +55,9 @@ fn describe(o: &TunnelOptions) -> String {
 enum Expansion {
     Routers(Vec<usize>),
     Impossible,
-    /// It comes to a router again, and nobody records the route. That can work or not.
-    Loop,
+    /// It comes to a router again, and nobody records the route, or has not enough bandwidth. That can work
+    /// or not.
+    Unclear,
 }
 
 impl Topology {
@@ -164,6 +165,8 @@ struct Variant {
     hello: bool,
     /// Only the costs of links and options of tunnels change, and nothing is lost.
     is_gentle: bool,
+    /// Links have less bandwidth than tunnels want. Who gets it is a matter of chance.
+    is_scarce: bool,
 }
 const REFRESH: Btime = Btime::secs(5);
 /// (K + 0.5) * 1.5 * R, and a bit more
@@ -265,6 +268,10 @@ impl Network {
         // Other labels than those of other routers and of earlier lives, so mistakes are seen.
         let first = 10_000 * (r as u32 + 1) + 1000 * (node.lives as u32 % 10);
         node.world = World::new(first..first + 1000);
+        if self.variant.is_scarce {
+            let links = 1..=self.real.links.len() as u32;
+            node.world.capacity = links.map(|i| (i, 3.0 + (i + r as u32) as f32 % 4.0)).collect();
+        }
         node.speaker = Some(speaker);
         node.up.clear();
         for i in 0..self.real.links.len() {
@@ -393,6 +400,7 @@ impl Network {
         world.space = if blocked.is_some() { 0 } else { usize::MAX };
         f(speaker, &mut Eyes { world, view, me: *me, count: *count }, now);
         let sent = world.settle(now, speaker);
+        speaker.check();
         for d in sent {
             self.send(r, &d);
         }
@@ -475,7 +483,7 @@ impl Network {
         match self.expand_steps(&mut path, endpoint, steps) {
             Some(()) => Expansion::Routers(path),
             None if path.len() < 2 || record => Expansion::Impossible,
-            None if path.iter().collect::<BTreeSet<_>>().len() < path.len() => Expansion::Loop,
+            None if path.iter().collect::<BTreeSet<_>>().len() < path.len() => Expansion::Unclear,
             None => Expansion::Impossible,
         }
     }
@@ -553,7 +561,10 @@ impl Network {
             node.world.paths.values().flatten().for_each(|h| hops.push((h.tunnel, h.hop)));
             for (id, o) in &node.tunnels {
                 let mut paths = o.paths.iter().map(|p| self.expand(r, o.endpoint, p, o.record)).enumerate();
-                let first = paths.find(|(_, p)| !matches!(p, Expansion::Impossible));
+                let mut first = paths.find(|(_, p)| !matches!(p, Expansion::Impossible));
+                if self.variant.is_scarce && first.is_some() {
+                    first = Some((0, Expansion::Unclear));
+                }
                 let tunnel =
                     node.speaker.as_ref().unwrap().tunnels().into_iter().find(|t| t.id == *id).unwrap();
                 let hop = hops.iter().find(|(x, _)| x == id).map(|(_, h)| *h);
@@ -579,12 +590,19 @@ impl Network {
             }
             hops.retain(|(id, _)| !node.tunnels.contains_key(id));
             assert_eq!(hops, []);
+            for (iface, limit) in &node.world.capacity {
+                assert!(node.world.load(*iface, None) <= *limit, "too much on {iface} of {r}\n{}", log());
+            }
         }
-        // No other label exists.
+        // No other label exists, unless there are still attempts.
         let all =
             self.nodes.iter().enumerate().flat_map(|(r, n)| n.world.entries.keys().map(move |l| (r, *l)));
         let all: BTreeSet<_> = all.collect();
-        assert_eq!(all, labels, "{}", log());
+        assert!(
+            labels == all || labels.is_subset(&all) && self.variant.is_scarce,
+            "{labels:?} {all:?}\n{}",
+            log()
+        );
     }
     fn check_nothing(&self) {
         for node in &self.nodes {
@@ -650,8 +668,8 @@ fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn random_events(seed: u64, hello: bool) {
-    let mut net = Network::new(seed, Variant { hello, is_gentle: false });
+fn random_events(seed: u64, variant: Variant) {
+    let mut net = Network::new(seed, variant);
     for _ in 0..3 {
         for r in 0..net.nodes.len() {
             net.change_tunnel(r);
@@ -699,7 +717,15 @@ fn random_events(seed: u64, hello: bool) {
 
 #[test]
 fn random_networks() {
-    for_seeds(60, |s| random_events(s, s.is_multiple_of(2)));
+    for_seeds(60, |s| random_events(s, Variant { hello: s.is_multiple_of(2), ..Variant::default() }));
+}
+/// The same when bandwidth is missing everywhere: refused paths and reservations, larger ones which are
+/// refused while the old ones stay, and new attempts of all.
+#[test]
+fn scarce_bandwidth() {
+    for_seeds(60, |s| {
+        random_events(s, Variant { hello: s.is_multiple_of(2), is_scarce: true, ..Variant::default() })
+    });
 }
 fn for_seeds(count: u64, f: impl Fn(u64) + std::panic::RefUnwindSafe) {
     let seed = number("SEED", 0);
@@ -712,7 +738,7 @@ fn for_seeds(count: u64, f: impl Fn(u64) + std::panic::RefUnwindSafe) {
 #[test]
 fn gentle_changes() {
     for_seeds(30, |s| {
-        let mut net = Network::new(s, Variant { hello: true, is_gentle: false });
+        let mut net = Network::new(s, Variant { hello: true, ..Variant::default() });
         net.variant.is_gentle = true;
         for r in 0..net.nodes.len() {
             net.change_tunnel(r);

@@ -282,7 +282,13 @@ fn failures() {
     let mut lab = with_tunnel(|_| {});
     let lsp = lab.path(A);
     lab.label(A, 1, lsp, 500);
-    for error in [Error::REPAIRED, Error::LINK_MAINTENANCE, Error { code: 34, value: 1 }] {
+    // The last one has the bit which says that nothing was refused (RFC 2205 appendix B).
+    for error in [
+        Error::REPAIRED,
+        Error::LINK_MAINTENANCE,
+        Error { code: 34, value: 1 },
+        Error { code: 1, value: 0x2002 },
+    ] {
         lab.error(A, lsp, error);
     }
     assert_eq!((lab.hops(END).len(), lab.log().len()), (1, 0));
@@ -346,6 +352,57 @@ fn routes() {
     lab.speaker.routes_changed(lab.now, all);
     lab.pass(Btime::millis(2100));
     assert!(lab.log()[0].starts_with("a: Path"));
+}
+
+/// Another way of the IGP is not forgotten when it comes during an attempt for a better path which fails.
+#[test]
+fn routes_during_an_attempt() {
+    let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.2.2"), vec![]]);
+    let first = lab.path(B);
+    lab.error(B, first, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let next = |lab: &Lab| {
+        let t = &lab.speaker.tunnels()[0];
+        t.next.as_ref().map(|(path, l)| (*path, l.to.unwrap(), l.sender.lsp))
+    };
+    let (path, hop, lsp) = next(&lab).unwrap();
+    assert_eq!((path, hop), (1, A));
+    lab.label(A, 1, lsp, 500);
+    lab.pass(lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now);
+    let all = Prefix::new(Ip4::NONE, 0);
+    lab.world.ways.insert(all, (B, false));
+    lab.speaker.routes_changed(lab.now, all);
+    lab.pass(secs(3));
+    let (path, _, lsp) = next(&lab).unwrap();
+    assert_eq!((path, lab.hops(END)), (0, vec![(A, Some(500))]));
+    lab.error(B, lsp, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let (path, hop, _) = next(&lab).unwrap();
+    assert_eq!((path, hop), (1, B));
+}
+
+/// Tunnels which have failed in this router wait for the first change of a route, and for the next one after
+/// another failure.
+#[test]
+fn many_changes_of_routes() {
+    let mut lab = Lab::new();
+    lab.world.ways.clear();
+    lab.set_tunnel(1, Some(|_: &mut TunnelOptions| {}), None);
+    lab.pass(secs(200));
+    let net = Prefix::new(ip4("198.51.100.0"), 24);
+    for _ in 0..2 {
+        let start = lab.now;
+        // The next attempt would be later by itself.
+        lab.pass(lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now);
+        assert!(lab.speaker.tunnels()[0].attempt_at.unwrap() > lab.now + secs(25), "{start}");
+        for _ in 0..3 {
+            lab.speaker.routes_changed(lab.now, net);
+            lab.pass(Btime::millis(500));
+        }
+        assert_eq!(lab.speaker.tunnels()[0].attempt_at, Some(lab.now + Btime::millis(500)));
+        lab.pass(Btime::millis(500));
+        assert!(lab.speaker.tunnels()[0].attempt_at.unwrap() > lab.now + secs(25));
+    }
 }
 
 /// Several tunnels to one router are one route with weights.

@@ -31,6 +31,8 @@ pub struct Timing {
     pub early: u8,
     /// Number of the message which waits, or zero.
     pub ticket: u32,
+    /// The neighbor has heard of the state, so it has to hear its end.
+    pub is_known: bool,
 }
 impl Default for Timing {
     fn default() -> Timing {
@@ -41,6 +43,7 @@ impl Default for Timing {
             period: 0,
             early: 0,
             ticket: 0,
+            is_known: false,
         }
     }
 }
@@ -66,10 +69,10 @@ pub struct Neighbor {
     pub is_told: bool,
 }
 
-/// A neighbor without common states is remembered for this time, as its Hellos refer to earlier ones, but
-/// only so many of them.
+/// A neighbor without common states is remembered for this time, as its Hellos refer to earlier ones. With
+/// more neighbors than this, it is forgotten at once.
 const IDLE_TIME: Btime = Btime::secs(600);
-const MAX_IDLE: usize = 1000;
+const MANY: usize = 1000;
 
 impl Neighbor {
     pub fn has_states(&self) -> bool {
@@ -158,9 +161,9 @@ impl Neighbors {
         self.by_address.remove(&neighbor.address);
         Some(neighbor)
     }
-    /// So many without states that no more should be remembered?
+    /// So many that none without states should be remembered?
     pub fn is_crowded(&self) -> bool {
-        self.by_address.len() > MAX_IDLE && self.iter().filter(|n| !n.has_states()).count() > MAX_IDLE
+        self.by_address.len() > MANY
     }
     pub fn next_time(&self) -> Btime {
         self.iter().map(Neighbor::next_time).fold(Btime::INFINITY, Btime::min)

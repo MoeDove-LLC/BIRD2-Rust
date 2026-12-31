@@ -52,6 +52,10 @@ pub struct TunnelView {
     pub last_failure: Option<(Btime, Cause)>,
 }
 
+/// A name which somebody else has chosen. It must not end a line or change a terminal.
+fn printable(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).replace(|c: char| c.is_control(), "?")
+}
 fn records(octets: Option<&[u8]>) -> Vec<Record> {
     octets.and_then(Records::new).into_iter().flatten().collect()
 }
@@ -87,7 +91,7 @@ impl Speaker {
         LspView {
             session: l.session,
             sender: l.sender,
-            name: String::from_utf8_lossy(attribute.name).into_owned(),
+            name: printable(attribute.name),
             setup: attribute.setup,
             hold: attribute.hold,
             from: l.inputs.iter().filter_map(from).collect(),

@@ -295,11 +295,6 @@ impl Lsp {
     pub fn reservation_from(&self, neighbor: u32) -> Option<&Reservation> {
         Some(self.reservation_of(self.input_from(neighbor)?)?.1)
     }
-    /// The reservation of the next router which is the right one now.
-    pub fn present_reservation(&self) -> Option<(Target, &Reservation)> {
-        let present = self.outputs.iter().filter(|o| !o.is_leaving);
-        present.filter_map(|o| Some((o.to?, o.reservation.as_deref()?))).next()
-    }
     pub fn is_blockaded(&self, now: Btime) -> bool {
         self.blockade.as_ref().is_some_and(|b| {
             let mut flows =
