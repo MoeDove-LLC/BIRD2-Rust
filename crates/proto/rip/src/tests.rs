@@ -5,7 +5,7 @@ use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::receive::REORDERING_TIME;
-use crate::send::Changed;
+use crate::send::{Changed, Destination};
 use crate::table::Validity;
 use crate::{Rip, EA_METRIC, EA_TAG, RIP};
 use bird_core::prelude::*;
@@ -1063,5 +1063,44 @@ fn returning_neighbor_gets_the_table_at_once() {
         });
         let delay = steps.count();
         assert!(delay < 4, "command {command}: {delay} s");
+    }
+}
+
+/// The first sign of life of a returning neighbor may be a late acknowledgement. The rest of the table
+/// or changes sent after it, for which nobody waited any more, are not forgotten.
+#[test]
+fn late_acknowledgement_of_a_returning_neighbor() {
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    let down = bird_core::bfd::BfdStatus { down: true, ..Default::default() };
+    // Packets have one route each here. The table has more of them, or just one.
+    for (count, has_more) in [(1, false), (3, true)] {
+        let mut r = Router::new("", "demand circuit;");
+        r.set_active(1, true);
+        let id = r.iface(1);
+        r.response(1, "10.0.1.2", update(true, 1), &[]);
+        r.acknowledge(1, "10.0.1.2");
+        let routes: Vec<_> = (0..count).map(|i| format!("10.7.{i}.0/24")).collect();
+        let routes: Vec<_> = routes.iter().map(|n| (n.as_str(), 3)).collect();
+        r.response(2, "10.0.2.2", update(true, 1), &routes);
+        let first = r.with(|p, core| {
+            p.ifaces[id].want_triggered = None;
+            let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            let to = Destination { addr: ip("10.0.1.2"), port: 520, only: Some(n) };
+            p.send_table(core, id, to, None);
+            let first = p.ifaces[id].seq;
+            if !has_more {
+                p.receive_ack(core, id, n, first);
+                assert!(p.ifaces[id].session.is_none());
+                let everybody = p.ifaces[id].everybody();
+                p.send_table(core, id, everybody, Some(Changed { number: 1, at: core.now() }));
+            }
+            assert!(p.ifaces[id].session.is_some());
+            p.bfd_notify(core, n, down);
+            first
+        });
+        let mut pkt = vec![];
+        Header { command: cmd::UPDATE_ACK, version: 2, update: update(true, first) }.write(&mut pkt);
+        r.receive_packet(1, "10.0.1.2", &pkt);
+        r.with(|p, _| assert!(p.ifaces[id].session.is_some(), "{count} routes"));
     }
 }
