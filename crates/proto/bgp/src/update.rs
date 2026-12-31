@@ -354,14 +354,7 @@ impl BgpProto {
     ) -> bool {
         let is_early = self.announcements_wait(core, channel);
         let c = &mut self.channels[channel];
-        let format = UpdateFormat {
-            af: c.desc,
-            mp: c.afi != Afi::IPV4 || c.ext_next_hop,
-            as4: self.as4_session,
-            add_path: c.add_path_tx,
-            llnh: c.conf.llnh_format,
-            max_length: max + HEADER_LENGTH,
-        };
+        let format = UpdateFormat::for_channel(c, self.as4_session, max + HEADER_LENGTH);
         while let Some(which) = c.tx.select() {
             if which == Next::Announce && is_early {
                 return false;

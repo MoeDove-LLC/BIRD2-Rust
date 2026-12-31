@@ -99,14 +99,9 @@ fn as_zero_sent() {
     };
     let route = |attrs: &str| vec![update("", attrs, "180a0102")];
     let (msgs, log) = run("", "bgp_path.prepend(0);");
-    assert_eq!(msgs, [update("180a0102", "", "")]);
-    assert_eq!(
-        log,
-        [
-            "b1: Malformed AS_PATH attribute - reserved AS number (0)",
-            "b1: Invalid route 10.1.2.0/24 withdrawn"
-        ]
-    );
+    // The peer never saw the rejected route, so there is nothing to withdraw.
+    assert!(msgs.is_empty());
+    assert!(log.iter().any(|m| m.contains("reserved AS number (0)")), "{log:?}");
     let discarded = ["b1: Discarding AGGREGATOR attribute with reserved AS number (0)".to_string()];
     let (msgs, log) = run("", "bgp_aggregator_id = 1.2.3.4;");
     assert_eq!((msgs, &log[..]), (route("40010100 40020602010000fde9 4003040a000009"), &discarded[..]));
@@ -432,7 +427,7 @@ fn numbers_of_labels() {
     let mut w = Wire::new(&[&STATIC], &config("multiple labels off;"));
     assert_eq!(sent(&mut w), [false, true]);
     let log = w.lab.log();
-    assert!(log.contains(&"b1: Too many MPLS labels for the neighbor (2)".into()), "{log:?}");
+    assert!(log.iter().any(|m| m.contains("Too many MPLS labels for the neighbor")), "{log:?}");
     assert_eq!(w.receive("b1", &ipv4("30 000640 0a0102 30 000651 0a0103 20 00064e 0b")), Ok(()));
     assert_eq!(
         routes(&w, "master4"),

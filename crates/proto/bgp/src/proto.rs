@@ -476,6 +476,8 @@ pub struct BgpProto {
     /// Properties of the session as they are published for routes received from it,
     /// see [`BgpProto::publish_info`].
     pub info: Rc<SessionInfo>,
+    /// Projection of the candidate accepted for the next synchronous notification.
+    pub(crate) prepared: Option<crate::export::Prepared>,
 
     pub(crate) listen: Vec<ListenRequest>,
     pub(crate) listen_timer: TimerId,
@@ -537,6 +539,7 @@ impl BgpProto {
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {
             info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
+            prepared: None,
             id,
             cf: cf.clone(),
             local_ip: conf.local_ip,
@@ -728,6 +731,11 @@ impl Proto for BgpProto {
             None if self.nbr_channel == Some(ch) && self.accepts_neighbor(core, n) => PreExport::Process,
             None => PreExport::Reject,
         }
+    }
+
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        let Some(i) = self.channel_by_id(ch) else { return self.nbr_channel == Some(ch) };
+        self.prepare_export(core, i, n, r, silent)
     }
 
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {

@@ -206,7 +206,7 @@ fn vpn_routes_without_own_label() {
             let text = super::hex(&format!("{nh} 00 68 {label} 00000001 00000001 0a01"));
             msgs.windows(text.len()).any(|x| x == text)
         });
-        (found, w.lab.log().iter().any(|m| m == "b1: This router has no MPLS label for the route of a VPN"))
+        (found, w.lab.log().iter().any(|m| m.contains("no MPLS label for the route of a VPN")))
     };
     let (own, none) = ("mpls { table mt; domain md; };", "");
     let gateways = ["recursive 192.0.2.9", "recursive 192.0.2.8", "via 10.0.0.9"];

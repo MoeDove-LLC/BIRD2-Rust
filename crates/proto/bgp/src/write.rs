@@ -8,13 +8,9 @@ use crate::attrs::*;
 use crate::config::LlnhFormat;
 use crate::nexthop::NextHop;
 use crate::nlri::{write_nlri, LabelField};
-use crate::proto::{HEADER_LENGTH, MAX_MESSAGE_LENGTH};
+use crate::proto::{BgpChannel, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::prelude::*;
-
-/// Part of a message which is not available for attributes, so that there is place
-/// for networks.
-const NLRI_RESERVE: usize = 1024;
 
 /// How messages of a channel are written (`struct bgp_write_state`).
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +41,35 @@ impl UpdateFormat {
         }
     }
 
+    pub(crate) fn for_channel(c: &BgpChannel, as4: bool, max_length: usize) -> Self {
+        Self {
+            af: c.desc,
+            mp: c.afi != Afi::IPV4 || c.ext_next_hop,
+            as4,
+            add_path: c.add_path_tx,
+            llnh: c.conf.llnh_format,
+            max_length,
+        }
+    }
+
+    /// Ordinary updates are far below the limit. For a close call use the
+    /// writer itself, including next hops, two-octet AS conversion and ADD-PATH.
+    pub(crate) fn fits(&self, n: &NetAddr, attrs: &EaList) -> bool {
+        // Overestimate headers, MP_REACH and a single NLRI. EVPN has a one
+        // octet payload length. FlowSpec has its own, longer length encoding.
+        let network = match n {
+            NetAddr::Flow4(f) | NetAddr::Flow6(f) => f.data().len(),
+            _ => 2 + usize::from(u8::MAX),
+        };
+        // UPDATE lengths, MP_REACH header and fields, two VPNv6 next
+        // hops and the optional path ID. Each regular attribute has at
+        // most four header bytes and a number takes at most four bytes.
+        const OVERHEAD: usize = HEADER_LENGTH + 4 + 4 + 5 + 2 * (8 + 16) + 4;
+        let attributes: usize = attrs.iter().map(|a| 4 + a.val.data().len().max(4)).sum();
+        OVERHEAD + network + attributes <= self.max_length
+            || self.write_route(&mut Vec::new(), n, 0, Some(attrs))
+    }
+
     /// Append a body which announces networks with the given attributes
     /// (`bgp_create_ip_reach`, `bgp_create_mp_reach`). Fails without a change when
     /// there are too many attributes.
@@ -60,9 +85,9 @@ impl UpdateFormat {
         out.p16(0);
         let mut list = vec![];
         encode_attrs(if self.mp { &mut list } else { out }, attrs, self.as4, !self.mp);
-        // Without multiprotocol extensions, both lengths before attributes count too.
-        let used = if self.mp { list.len() } else { out.len() - start };
-        if used > self.max_length - NLRI_RESERVE {
+        // Allow one network to use all remaining space. Its actual size
+        // depends on the address family and negotiated capabilities.
+        if out.len() + list.len() >= end {
             out.truncate(start);
             return false;
         }

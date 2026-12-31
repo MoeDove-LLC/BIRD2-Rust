@@ -285,6 +285,12 @@ pub trait Proto: Any {
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process
     }
+    /// Can this candidate be sent after the export filter? This runs before
+    /// choosing a secondary path, recording an export or charging its limit.
+    /// A silent check is a preview and must not stage a notification.
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        true
+    }
     /// Announce all routes of a channel again. Called only when
     /// [`Channel::reloadable`] is set, which is up to the protocol.
     ///

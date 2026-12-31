@@ -7,6 +7,7 @@ use crate::nexthop::Exported;
 use crate::prefix_sid;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
+use crate::write::UpdateFormat;
 use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
 use bird_core::prelude::*;
 use bird_core::sets;
@@ -94,6 +95,13 @@ impl Origins {
     }
 }
 
+/// No queue entry is allocated until the core accepts the candidate. In
+/// particular, the export table stores the attributes before BGP rewrites.
+pub(crate) enum Prepared {
+    Cached(BucketId),
+    New(EaList, Option<Source>),
+}
+
 impl BgpProto {
     /// Refuse routes which must not be sent to the neighbor (`bgp_preexport`).
     pub(crate) fn preexport_route(
@@ -176,15 +184,32 @@ impl BgpProto {
         let Some(route) = new.or(old) else { return };
         // When the route has to be withdrawn, it is known by its own identifier.
         let path_id = if self.channels[channel].add_path_tx { route.src.global_id } else { 0 };
-        match new.and_then(|r| self.export_bucket(core, channel, n, r)) {
-            Some(bucket) => self.channels[channel].tx.announce(n, path_id, bucket),
-            None => self.channels[channel].tx.set(n, path_id, None),
+        let tx = &mut self.channels[channel].tx;
+        let projection = self.prepared.take();
+        if new.is_some() {
+            let bucket = match projection.expect("BGP export without candidate") {
+                Prepared::Cached(id) => id,
+                Prepared::New(attrs, source) => tx.bucket(attrs, source),
+            };
+            tx.announce(n, path_id, bucket);
+        } else {
+            tx.set(n, path_id, None);
         }
         self.schedule_update(core, channel);
     }
-    /// Find or make the bucket with attributes sent for the route, `None` when it
-    /// cannot be sent.
-    fn export_bucket(&mut self, core: &Core, channel: usize, n: &NetAddr, r: &Rte) -> Option<BucketId> {
+
+    pub(crate) fn prepare_export(
+        &mut self,
+        core: &Core,
+        channel: usize,
+        n: &NetAddr,
+        r: &Rte,
+        silent: bool,
+    ) -> bool {
+        if silent {
+            return self.export_attrs(core, channel, n, r).is_ok();
+        }
+        self.prepared = None;
         let c = &mut self.channels[channel];
         // Checks of labels and an own AIGP metric depend on the network, and VRFs on
         // more things. Attributes changed by the export filter are not shared.
@@ -193,21 +218,44 @@ impl BgpProto {
             let origin = c.origins.number(core, &self.info, r);
             Source { attrs: r.attrs.clone(), origin }
         });
-        if let Some(bucket) = source.as_ref().and_then(|s| c.tx.find_source(s)) {
-            if cfg!(debug_assertions) {
-                let (again, known) = (self.export_attrs(core, channel, n, r), self.channels[channel].tx.attrs_of(bucket));
-                assert_eq!(again.as_ref(), Ok(known), "{}: exported attributes depend on something else", self.info.name);
-            }
-            return Some(bucket);
+        let cached = source.as_ref().and_then(|s| c.tx.find_source(s));
+        // A longer NLRI may need a reduced projection even when a shorter
+        // route with identical input attributes fits in full.
+        if let Some(bucket) =
+            cached.filter(|&id| self.fits(channel, n, self.channels[channel].tx.attrs_of(id)))
+        {
+            let known = self.channels[channel].tx.attrs_of(bucket);
+            debug_assert_eq!(
+                self.export_attrs(core, channel, n, r).as_ref(),
+                Ok(known),
+                "{}: exported attributes depend on something else",
+                self.info.name
+            );
+            self.prepared = Some(Prepared::Cached(bucket));
+            return true;
         }
         match self.export_attrs(core, channel, n, r) {
-            Ok(attrs) => Some(self.channels[channel].tx.bucket(attrs, source)),
+            Ok(attrs) => {
+                // A reduced projection must not become the template for
+                // other prefixes. It can still share an output bucket.
+                let source = source.filter(|s| {
+                    let id = bgp_ea(BA_AGGREGATOR);
+                    s.attrs.eattrs.find(id).is_none() || attrs.find(id).is_some()
+                });
+                self.prepared = Some(Prepared::New(attrs, source));
+                true
+            }
             Err(e) => {
-                log_err!("{}: {e}", self.info.name);
-                log_err!("{}: Invalid route {n} withdrawn", self.info.name);
-                None
+                log_err!("{}: Cannot export {n}: {e}", self.info.name);
+                false
             }
         }
+    }
+
+    fn fits(&self, channel: usize, n: &NetAddr, attrs: &EaList) -> bool {
+        let Some(conn) = self.established() else { return false };
+        UpdateFormat::for_channel(&self.channels[channel], self.as4_session, conn.max_message_length())
+            .fits(n, attrs)
     }
 
     /// Attributes of a route in the form sent to the neighbor, for monitoring of
@@ -279,6 +327,22 @@ impl BgpProto {
             }
         }
         normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
+        if !self.fits(channel, n, &attrs) {
+            // RFC 8654 §4. Only an optional learned AGGREGATOR and its
+            // AS4 companion can be omitted here. Keep ATOMIC_AGGREGATE,
+            // path information and attributes supplied by local policy.
+            let learned = src.is_some()
+                && !is_own_aggregate
+                && r.attrs.eattrs.find(bgp_ea(BA_AGGREGATOR)).is_some_and(|a| !a.originated && !a.fresh);
+            if learned && self.established().is_some_and(|c| !c.remote_caps.ext_messages) {
+                attrs.remove(bgp_ea(BA_AGGREGATOR));
+                attrs.remove(bgp_ea(BA_AS4_AGGREGATOR));
+                if self.fits(channel, n, &attrs) {
+                    return Ok(attrs);
+                }
+            }
+            return Err("UPDATE exceeds negotiated message length".into());
+        }
         Ok(attrs)
     }
 

@@ -872,6 +872,13 @@ impl Core {
             }
             return None;
         }
+        if !inst.postexport(self, ch, n, &r, silent) {
+            if !silent {
+                self.channels[ch].stats.exp_updates_rejected += 1;
+                self.rte_trace_out(D_FILTERS, ch, n, &r, "rejected after export filter");
+            }
+            return None;
+        }
         Some(r)
     }
 
@@ -996,11 +1003,14 @@ impl Core {
         };
         match self.ask_preexport(inst, ch, n, &r) {
             PreExport::Accept => true,
-            PreExport::Process => match filter {
-                FilterRef::Accept => true,
-                FilterRef::Reject | FilterRef::Undef => false,
-                f => self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept,
-            },
+            PreExport::Process => {
+                let accepted = match filter {
+                    FilterRef::Accept => true,
+                    FilterRef::Reject | FilterRef::Undef => false,
+                    f => self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept,
+                };
+                accepted && inst.postexport(self, ch, n, &r, true)
+            }
             _ => false,
         }
     }

@@ -66,6 +66,9 @@ impl Proto for Offline {
         }
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
+            if p.channels[i].conf.export_table {
+                core.channel_setup_out_table(p.channels[i].id);
+            }
             if p.channels[i].conf.import_table {
                 core.channel_setup_in_table(p.channels[i].id);
                 core.channels[p.channels[i].id].reloadable = true;
@@ -90,6 +93,9 @@ impl Proto for Offline {
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.0.reconfigure(core, new)
+    }
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        self.0.postexport(core, ch, n, r, silent)
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         self.0.reload_routes(core, ch)
@@ -146,7 +152,11 @@ impl Wire {
     /// Declare the peer's OPEN before injecting routes.
     fn peer_caps(&mut self, name: &str, mut caps: Caps) {
         caps.finish();
-        self.with(name, |p, _| p.conns[Side::Out].remote_caps = caps);
+        self.with(name, |p, _| {
+            let conn = &mut p.conns[Side::Out];
+            conn.ext_messages = p.conf.enable_extended_messages && caps.ext_messages;
+            conn.remote_caps = caps;
+        });
     }
 
     /// Whole UPDATE with the given body
@@ -228,4 +238,21 @@ fn hex(text: &str) -> Vec<u8> {
 fn update(withdrawn: &str, attrs: &str, announced: &str) -> Vec<u8> {
     let (w, a, n) = (hex(withdrawn), hex(attrs), hex(announced));
     [&(w.len() as u16).to_be_bytes()[..], &w, &(a.len() as u16).to_be_bytes(), &a, &n].concat()
+}
+
+/// Read a whole path attribute from an UPDATE body, independently of the
+/// production decoder. Both short and extended lengths can occur.
+fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
+    let size = |buf: &[u8]| usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+    let after_withdrawn = &body[2 + size(body)..];
+    let mut attrs = &after_withdrawn[2..2 + size(after_withdrawn)];
+    while !attrs.is_empty() {
+        let len = if attrs[0] & 0x10 != 0 { 4 + size(&attrs[2..]) } else { 3 + usize::from(attrs[2]) };
+        let (attr, rest) = attrs.split_at(len);
+        if attr[1] == code {
+            return Some(attr.to_vec());
+        }
+        attrs = rest;
+    }
+    None
 }

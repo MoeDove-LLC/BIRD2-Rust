@@ -117,13 +117,7 @@ fn external_neighbors() {
         FROM_3,
     );
     assert_eq!(a, [""; 0]);
-    assert_eq!(
-        log,
-        [
-            "b1: Invalid NEXT_HOP attribute - neighbor address 10.0.0.2",
-            "b1: Invalid route 10.1.2.0/24 withdrawn"
-        ]
-    );
+    assert!(log.iter().any(|msg| msg.contains("Invalid NEXT_HOP attribute - neighbor address")));
 }
 
 /// Attributes of own routes set together with them are for neighbors, too.
@@ -680,24 +674,122 @@ fn additional_paths() {
     assert_eq!(info.remote_as, 65001);
 }
 
-/// Attributes which are too long
+fn large_update(count: u32, extra: &str, nets: &str) -> Vec<u8> {
+    let mut a = format!("40010100 400200 4003040a000003 40050400000064 {extra} d008{:04x}", count * 4);
+    for i in 0..count {
+        a.push_str(&format!("{:08x}", 0x0001_0000 + i));
+    }
+    update("", &a, nets)
+}
+
+fn size_config(mode: &str) -> String {
+    format!(
+        "ipv4 table master4 sorted;
+         protocol static backup {{ ipv4 {{ preference 50; }}; route 10.1.2.0/24 via 10.0.0.9; }}
+         protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001;
+             direct; enable extended messages; ipv4 {{ import all; export none; gateway direct; }}; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             enable extended messages; ipv4 {{ import none; export all; export table; {mode} }}; }}"
+    )
+}
+
+/// 19 header + 4 lengths + ORIGIN, AS_PATH, NEXT_HOP (4 + 9 + 7)
+/// + 4 community header + data + 4 NLRI. No fixed reserve is needed.
 #[test]
-fn too_many_attributes() {
-    let mut w = sender("route 10.1.2.0/24 via 10.0.0.9; route 10.1.3.0/24 via 10.0.0.9;", "");
-    w.sent("b1");
-    // Set a long list in the queue.
-    w.with("b1", |p, _| {
-        let mut l = EaList::new();
-        crate::attrs::set_data(&mut l, crate::attrs::BA_COMMUNITY, 0, vec![7; 4000]);
-        for i in 2..4 {
-            p.channels[0].tx.set(&NetAddr::ip4(Ip4(0x0a01_0000 + (i << 8)), 24), 0, Some(l.clone()));
+fn update_size_decides_export() {
+    let attrs = |count| large_update(count, "", "180a0102");
+    for mode in ["", "secondary;", "add paths tx;"] {
+        let mut w = Wire::new(&[&STATIC], &size_config(mode));
+        w.peer_caps("src", crate::caps::Caps { ext_messages: true, ..Default::default() });
+        w.sent("b1");
+        w.receive("src", &attrs(1000)).unwrap();
+        let msgs = w.sent("b1");
+        assert_eq!(msgs.len(), 1);
+        let add_path = mode == "add paths tx;";
+        assert_eq!(msgs[0].len() + 19, if add_path { 4055 } else { 4051 });
+        w.receive("src", &attrs(1012)).unwrap();
+        let sent = w.sent("b1");
+        if add_path {
+            // The backup stays announced. Only the path ID from the
+            // previous UPDATE is withdrawn.
+            let announced = &msgs[0][msgs[0].len() - 8..];
+            assert_eq!(sent, [[&[0, 8][..], announced, &[0, 0]].concat()]);
+        } else if mode.is_empty() {
+            assert_eq!(sent, [update("180a0102", "", "")]);
+        } else {
+            assert_eq!(sent, [update("", "40010100 40020602010000fde9 4003040a000009", "180a0102")]);
         }
-    });
-    assert_eq!(w.sent("b1"), [update("180a0102 180a0103", "", "")]);
-    assert_eq!(
-        w.lab.log(),
-        ["b1: Attribute list too long", "b1: - withdrawing 10.1.2.0/24", "b1: - withdrawing 10.1.3.0/24"]
-    );
+        for cmd in ["show route export b1", "show route exported b1", "show route export table b1.ipv4"] {
+            let shown = w.lab.cli(cmd);
+            assert!(!shown.contains("[src "), "{shown}");
+            assert_eq!(shown.contains("[backup "), !mode.is_empty(), "{shown}");
+        }
+        assert_eq!(w.lab.channel("b1").stats.exp_routes, u32::from(!mode.is_empty()));
+        assert!(w.sent("b1").is_empty());
+        w.receive("src", &attrs(1000)).unwrap();
+        assert_eq!(w.sent("b1"), msgs);
+    }
+    let mut w = Wire::new(&[&STATIC], &size_config(""));
+    for peer in ["src", "b1"] {
+        w.peer_caps(peer, crate::caps::Caps { ext_messages: true, ..Default::default() });
+    }
+    w.sent("b1");
+    w.receive("src", &attrs(1012)).unwrap();
+    let sent = w.sent_limited("b1", 65535);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len() + 19, 4099);
+}
+
+/// A reduced copy is valid only for the current prefix and peer.
+#[test]
+fn reduce_learned_aggregator() {
+    let aggr = "c00708 00010001 0a000003";
+    let (short, long) = ("080b", "180a0102");
+    let cfg = size_config("")
+        + "protocol bgp wide { local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65002;
+        enable extended messages; ipv4 { import none; export all; }; }";
+    for nets in [format!("{short}{long}"), format!("{long}{short}")] {
+        let mut w = Wire::new(&[&STATIC], &cfg);
+        for peer in ["src", "wide"] {
+            w.peer_caps(peer, crate::caps::Caps { ext_messages: true, ..Default::default() });
+        }
+        w.sent("wide");
+        w.sent("b1");
+        w.receive("src", &large_update(1009, aggr, &nets)).unwrap();
+        let mut sent = w.sent("b1");
+        sent.sort_by_key(Vec::len);
+        assert_eq!(sent.iter().map(|m| m.len() + 19).collect::<Vec<_>>(), [4087, 4096]);
+        let contains = |m: &[u8]| super::find_attr(m, 7) == Some(super::hex(aggr));
+        assert!(sent[0].ends_with(&super::hex(long)) && !contains(&sent[0]));
+        assert!(sent[1].ends_with(&super::hex(short)) && contains(&sent[1]));
+        let wide = w.sent_limited("wide", 65535);
+        assert_eq!(wide.len(), 1);
+        assert!(contains(&wide[0]));
+        assert_eq!(wide[0].len() + 19, 4100);
+    }
+
+    // A two-octet peer must not get an orphan AS4_AGGREGATOR. Removing
+    // AGGREGATOR must leave the independent ATOMIC_AGGREGATE untouched.
+    for (options, size) in [("", 4090), ("enable as4 off;", 4091)] {
+        let (input_attrs, expected) = if options.is_empty() {
+            (aggr.to_owned(), None)
+        } else {
+            (format!("400600 {aggr}"), Some(super::hex("400600")))
+        };
+        let cfg = size_config("")
+            .replace("neighbor 10.0.0.2 as 65002;", &format!("neighbor 10.0.0.2 as 65002; {options}"));
+        let mut w = Wire::new(&[&STATIC], &cfg);
+        w.peer_caps("src", crate::caps::Caps { ext_messages: true, ..Default::default() });
+        w.sent("b1");
+        w.receive("src", &large_update(1010, &input_attrs, "100c01")).unwrap();
+        let sent = w.sent("b1");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len() + 19, size);
+        assert_eq!(super::find_attr(&sent[0], 6), expected);
+        for code in [7, 18] {
+            assert_eq!(super::find_attr(&sent[0], code), None);
+        }
+    }
 }
 
 /// Rules which fill whole messages or are longer than them
