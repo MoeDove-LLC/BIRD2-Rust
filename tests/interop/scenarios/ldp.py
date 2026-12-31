@@ -611,6 +611,17 @@ def test_floods(lab, a, b):
     for c in conns:
         c.close()
 
+    # Connections which are refused, but never closed by the other side. The last words wait for that.
+    conns = []
+    for _ in range(600):
+        conns.append(connect(s))
+        conns[-1].sendall(b"\xff" * 20)
+    time.sleep(1)
+    waiting = len(os.listdir(f"/proc/{n.pid}/fd"))
+    check(waiting < 300, f"{waiting} open files")
+    for c in conns:
+        c.close()
+
     # Labels: far more than there may be networks, and addresses
     sp = speaker(s, THEIRS[0], keepalive=30)
     session = sp.session(OURS)
@@ -630,7 +641,7 @@ def test_floods(lab, a, b):
     lab.wait(lambda: "192.0.2.3/32" in n.routes("table lsp4") and "3 networks" in n.show("show ldp bindings 192.0.2.3"), 20, "the end of all this")
     log = good.log()
     check(log.count("is up") == 1 and "is down" not in log, f"the other neighbor has lost its session: {log[-1000:]}")
-    return f"{count} Hellos, {known} neighbors, {files} files, {used - before:.0f} MB for 262144 networks"
+    return f"{count} Hellos, {known} neighbors, {files} and {waiting} files, {used - before:.0f} MB for 262144 networks"
 
 
 def test_bfd(lab, a, b):

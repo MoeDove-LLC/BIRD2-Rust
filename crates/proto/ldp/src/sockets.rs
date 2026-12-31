@@ -128,6 +128,7 @@ impl Ldp {
                 false => self.speaker.set_interface(now, index, None),
             }
         }
+        repeat_farewells(core);
         self.open_sockets(core);
     }
 
@@ -633,7 +634,7 @@ fn end_farewell(core: &mut Core, sk: SockId) {
     }
     core.sk_close(sk);
 }
-/// There are other routes, so neighbors may be reachable now.
+/// There are other routes or interfaces, so neighbors may be reachable now.
 fn repeat_farewells(core: &mut Core) {
     let list: Vec<_> = core.shared_state::<Farewells>().0.iter().map(|f| f.sk).collect();
     for sk in list {
