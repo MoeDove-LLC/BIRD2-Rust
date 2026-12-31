@@ -238,7 +238,8 @@ impl Engine {
         let session = Session::new(now, id, params.session.clone());
         let destination = tx.destination(path.addr);
         let (contact, closing, scheduled) = (None, None, None);
-        let slot = Slot { session, path, params, tx, tx_socket, destination, rx, contact, closing, scheduled };
+        let slot =
+            Slot { session, path, params, tx, tx_socket, destination, rx, contact, closing, scheduled };
         self.lax_ttl += is_lax(&slot) as usize;
         self.sessions.insert(id, slot);
         self.schedule(id);

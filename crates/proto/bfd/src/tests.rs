@@ -816,12 +816,14 @@ fn changes_on_both_sides() {
         for (i, s) in sides.iter().enumerate() {
             let (own, other) = (&s.opts, &sides[1 - i].opts);
             assert_eq!(s.loc_state, Up, "{history:#?}");
-            assert_eq!((s.des_min_tx_int, s.req_min_rx_int), (own.min_tx_int, own.min_rx_int), "{history:#?}");
+            assert_eq!(s.des_min_tx_int, own.min_tx_int, "{history:#?}");
+            assert_eq!(s.req_min_rx_int, own.min_rx_int, "{history:#?}");
             let int = own.min_tx_int.max(other.min_rx_int);
             // In two seconds. Polls and answers to them verify the path in demand mode.
-            let (least, most) = if other.demand { (0, 6) } else { (2_000_000 / int - 1, 8_000_000 / int / 3 + 2) };
-            let answers = if own.demand || other.demand { 6 } else { 0 };
-            assert!((least..=most + answers).contains(&sent[i]), "side {i} sent {} {own:?} {other:?}", sent[i]);
+            let (least, most) =
+                if other.demand { (0, 6) } else { (2_000_000 / int - 1, 8_000_000 / int / 3 + 2) };
+            let (answers, sent) = (if own.demand || other.demand { 6 } else { 0 }, sent[i]);
+            assert!((least..=most + answers).contains(&sent), "side {i} sent {sent} {own:?} {other:?}");
         }
     }
 }

@@ -656,14 +656,16 @@ fn reconfiguration_during_use() {
     l.configure(&quiet(cache.port));
     let mut p = cache.accept(&mut l);
     p.recv(&mut l);
-    let nets = |first: u32| (first..first + 15_000).map(|i| format!("{}/24-24 AS1", Ip4(0x0a00_0000 + (i << 8))));
+    let net = |i: u32| format!("{}/24-24 AS1", Ip4(0x0a00_0000 + (i << 8)));
+    let nets = |first| (first..first + 15_000).map(net);
     send_records(&mut l, &mut p, nets(0));
     p.send(&cache_reset(1));
     p.recv(&mut l);
     p.send(&response(1));
     send_part(&mut l, &mut p, nets(10_000));
     p.send(&end(1, 2));
-    let count = |l: &mut Lab| l.run(|core| core.tables.iter().map(|(_, t)| t.fib.iter().count()).sum::<usize>());
+    let of_tables = |core: &mut Core| core.tables.iter().map(|(_, t)| t.fib.iter().count()).sum::<usize>();
+    let count = |l: &mut Lab| l.run(of_tables);
     let start = std::time::Instant::now();
     while count(&mut l) == 15_000 {
         assert!(start.elapsed() < PATIENCE);
@@ -1126,6 +1128,124 @@ fn authentication_option() {
         Some(e) => {
             assert!(e.starts_with("r: Socket error: "), "{e}");
             wait_status(&mut l, "Transport-Error");
+        }
+    }
+}
+
+/// Records in the table, when old ones are gone
+fn records(l: &mut Lab) -> BTreeSet<String> {
+    l.settle();
+    l.routes("r4").iter().map(|r| r.trim_end_matches(" [r]").to_owned()).collect()
+}
+
+/// Whatever a cache does, the table has one of its complete versions, or nothing after the end of
+/// its session.
+#[test]
+fn random_cache() {
+    let pick = |n: u64| bird_core::sys::random::random_upto(n - 1);
+    let any_set = || -> BTreeSet<String> {
+        let net = |i| format!("10.{}.0.0/{}-24 AS{}", i % 3, 16 + i % 5, i % 2);
+        (0..12).filter(|_| pick(2) == 0).map(net).collect()
+    };
+    let end = |session, serial: u32| {
+        let numbers = [serial, 3600, 5, 7200];
+        pdu(1, 7, session, &numbers.iter().flat_map(|i| i.to_be_bytes()).collect::<Vec<_>>())
+    };
+    for _ in 0..3 {
+        let cache = Cache::new();
+        let mut l = lab(&cache, "retry keep 5; max version 1;");
+        let mut p = cache.accept(&mut l);
+        let (mut session, mut serial, mut own) = (1, 1u32, BTreeSet::<String>::new());
+        let mut is_over = false;
+        let mut history = vec![];
+        for _ in 0..50 {
+            let query = p.recv(&mut l);
+            let is_serial = query[1] == 1;
+            let expected =
+                if is_serial { pdu(1, 1, session, &serial.to_be_bytes()) } else { pdu(1, 2, 0, &[]) };
+            assert_eq!(query, expected, "{history:#?}");
+            let (new, kind) = (any_set(), pick(10));
+            history.push(format!("serial query {is_serial}, answer {kind}, {own:?} -> {new:?}"));
+            let mut answer = |session, list: Vec<String>, end: Vec<u8>| {
+                let list: Vec<u8> = list.iter().flat_map(|r| roa(1, r)).collect();
+                p.send(&[pdu(1, 3, session, &[]), list, end].concat());
+            };
+            let all = || new.iter().cloned().collect::<Vec<_>>();
+            // Does the answer end the connection, and the use of old data?
+            let (is_closed, is_flushed) = match (kind, is_serial) {
+                (0, _) => {
+                    answer(session, all(), vec![]);
+                    wait_for_reader(&mut l, &mut p);
+                    (true, is_over)
+                }
+                (1, _) => {
+                    p.send(&error(1, 1, ""));
+                    (true, is_over)
+                }
+                (2, _) => {
+                    answer(session, all(), end(session + 1, 1));
+                    (true, true)
+                }
+                (3, true) => {
+                    answer(session + 1, vec![], vec![]);
+                    (true, true)
+                }
+                (4, true) => {
+                    p.send(&error(1, 0, ""));
+                    (true, true)
+                }
+                (5, true) => {
+                    p.send(&cache_reset(1));
+                    continue;
+                }
+                (6, true) => {
+                    let known = own.iter().next().filter(|_| pick(2) == 0).cloned();
+                    let wrong = known.unwrap_or("-11.0.0.0/8-8 AS1".into());
+                    let list = new.difference(&own).cloned().chain([wrong]).collect();
+                    answer(session, list, end(session, serial + 1));
+                    (true, is_over)
+                }
+                (_, true) => {
+                    let gone = own.difference(&new).map(|r| format!("-{r}"));
+                    let list = gone.chain(new.difference(&own).cloned()).collect();
+                    serial += 1;
+                    answer(session, list, end(session, serial));
+                    (false, false)
+                }
+                (_, false) => {
+                    (session, serial) = (1 + pick(1000) as u16, pick(1 << 20) as u32);
+                    answer(session, all(), end(session, serial));
+                    (false, false)
+                }
+            };
+            if is_closed {
+                if kind > 0 {
+                    p.skip_greeting(&mut l);
+                }
+                drop(p);
+                l.wait(Btime::millis(3));
+                if is_flushed {
+                    own.clear();
+                }
+                is_over = false;
+                assert_eq!(records(&mut l), own, "{history:#?}");
+                p = cache.try_accept().unwrap_or_else(|| {
+                    Lab::skip_time(Btime::secs(5));
+                    cache.accept(&mut l)
+                });
+                continue;
+            }
+            wait_serial(&mut l, &serial.to_string());
+            (own, is_over) = (new, false);
+            assert_eq!(records(&mut l), own, "{history:#?}");
+            match pick(4) {
+                0 => _ = l.command("reload in r"),
+                1 => {
+                    p.send(&pdu(1, 0, session + 1, &[0; 4]));
+                    is_over = true;
+                }
+                _ => p.send(&pdu(1, 0, session, &(serial + 1).to_be_bytes())),
+            }
         }
     }
 }
