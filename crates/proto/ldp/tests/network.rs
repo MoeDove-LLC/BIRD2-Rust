@@ -134,8 +134,13 @@ fn random_networks() {
         }
         net.link(&[0, 1]);
         net.link(&[count - 1, 0]);
-        net.link(&[count - 1, 1]);
-        nodes.iter().for_each(|n| net.configure(*n, &usual()));
+        // Next hops on this one are found by their addresses, as three routers send Hellos there.
+        let lan = net.link(&[count - 1, 1, 0]);
+        let lan = net.iface(lan);
+        let broadcast = format!("interface \"{lan}\" {{ type broadcast; hello 2; dead 8; wait 4; }};");
+        let text =
+            usual().replace("interface \"l*\" { type", &format!("{broadcast} interface \"l*\" {{ type"));
+        nodes.iter().for_each(|n| net.configure(*n, &text));
         for _ in 0..number("ROUNDS", 2) {
             for _ in 0..6 {
                 net.random_event();
@@ -492,6 +497,31 @@ fn reasons() {
     c.net.run(secs(10));
     let text = describe(&c, far);
     assert_eq!(text, "192.0.2.3/32: via 10.0.0.2 on l0: no Hellos from this router");
+}
+
+/// An interface gets another address, and loses all of them.
+#[test]
+fn addresses_of_a_link() {
+    let mut c = Chain::new(2, &usual());
+    let flags = c.net.lab(0).core.if_find_by_name("l0").unwrap().flags.get();
+    let set = |c: &mut Chain, addrs: &[&str]| {
+        c.net.lab_mut(0).iface_flags("l0", 2, flags, addrs);
+        c.net.run(secs(10));
+    };
+    c.log(1);
+    set(&mut c, &["10.0.0.1/24", "10.0.0.77/24"]);
+    set(&mut c, &["10.0.0.77/24"]);
+    c.wait_for_paths();
+    assert!(c.cli(1, "show ldp interfaces").contains("192.0.2.1 from 10.0.0.77"));
+    assert!(c.routes(1, "lsp4")[0].contains(" 10.0.0.77%l0 "), "{:?}", c.routes(1, "lsp4"));
+    // The session does not depend on the addresses of the link.
+    let log = c.log(1);
+    assert!(!log.iter().any(|m| m.contains("Session")), "{log:?}");
+    set(&mut c, &[]);
+    assert_eq!(sessions(&c.net, 0), "No neighbors");
+    assert!(c.routes(0, "lsp4").is_empty() && c.routes(1, "lsp4").is_empty());
+    set(&mut c, &["10.0.0.1/24"]);
+    c.wait_for_paths();
 }
 
 /// The router ID of the daemon changes, and with it our end of connections. Nothing is left of the old one.
