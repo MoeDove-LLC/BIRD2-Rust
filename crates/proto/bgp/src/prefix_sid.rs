@@ -144,8 +144,8 @@ pub struct SidStructure {
     pub argument: u8,
 }
 
-/// Bits of a SID which are in a label field and zero in the address. The field begins with them, as other
-/// implementations do it; the RFC does not tell the place.
+/// Bits of a SID which are in a label field and zero in the address. The field begins with them (erratum 7652
+/// of RFC 9252).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Transposed {
     length: u8,
@@ -232,7 +232,7 @@ impl<'a> SidInfo<'a> {
             if length == 0 && offset != 0 {
                 return Err(format!("transposition offset {offset} without a length"));
             }
-            // The sum has to be greater by the text of 3.2.1, but it is equal in the example there.
+            // Both may be equal, erratum 7817.
             if u32::from(offset) + u32::from(length) > sum {
                 return Err(format!("transposed bits behind the end of the SID ({offset} + {length})"));
             }

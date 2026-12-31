@@ -475,7 +475,7 @@ Plain IP routes which are not in a table of paths have no backup, unless they us
   neither the labels nor one of ours, and `l3vpn` and `evpn` refuse it, until they can use the SID. It is
   reflected as it was received. A route without a valid SID is treated as withdrawn: RFC 9252 7 says that it must
   not be selected, which is the same for others.
-- The function begins at the highest bit of the label field, as in FRR. RFC 9252 does not tell it.
+- The function begins at the highest bit of the label field (RFC 9252 3.2.1 with erratum 7652).
 - Whether a channel accepts and sends the attribute is its option `prefix sid`, on for interior neighbors and
   those in the confederation. Without the attribute, VPN routes with a SID are not sent either. With another
   next hop they need a SID of ours, so they are refused then.
@@ -1190,13 +1190,13 @@ shortcuts (RFC 3906), a backup for a dead egress router.
   existing directory and libraries of the packages libyang3, liblua5.3-0, libunwind8, libprotobuf-c1.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
-- bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252
-  3.2.1 says "greater", but its own example is equal: accept that.
+- bgpd puts the function of a SID left-aligned into the label field, as RFC 9252 wants (erratum 7652). A second SID sub-TLV is an error for it.
 - bgpd 10.3 announces VPN over SRv6 also when the kernel has no SRv6 (`CONFIG_IPV6_SEG6_LWTUNNEL`), so
   `others.frr_srv6_vpn` runs in the usual namespaces. It sends an IPv6 next hop for IPv4 only with `capability extended-nexthop`.
 
 ### Texts which contradict each other
 
+- RFC 9252 3.2.1: the sum of the parts of a SID may be equal to the end of the transposed bits (erratum 7817).
 - RFC 5918: the length in the typed wildcard has one octet (erratum 2474). RFC 5036: labels are right-aligned in 4 octets.
 - RFC 3209 and RFC 4090 have the masks of groups in different orders.
 - RFC 7684 5 refuses a malformed LSA, RFC 8665 9 only ignores it: a broken structure is refused, a wrong length inside of a TLV ignored for SR.

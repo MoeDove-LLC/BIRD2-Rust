@@ -1465,11 +1465,18 @@ fn rpki_used_later() {
     p.expect(&mut net.lab, NOTIFICATION);
 }
 
-/// The neighbor sends its routes again when their attribute is wanted, and the session stays.
+/// Both sides send their routes again when the attribute is allowed, and the session stays.
 #[test]
 fn prefix_sid_allowed_later() {
-    let mut net = Net::passive("", "");
+    let config = |options: &str| {
+        let own = "protocol static { ipv4; route 10.7.0.0/16 blackhole { bgp_prefix_sid_index = 7; }; }";
+        let channel = "export where source = RTS_STATIC; next hop address 10.0.0.1;";
+        format!("{own} {}", passive("", &format!("{channel} {options}")))
+    };
+    let is_sent = |body: &[u8]| body.windows(13).any(|x| x == hex("c0280a 01000700000000000007"));
+    let mut net = Net::new(&config(""));
     let mut p = net.establish(&standard_open());
+    assert!(!is_sent(&p.expect(&mut net.lab, UPDATE)));
     assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
     let announcement = update("", &format!("{ATTRS} c02803 630000"), NET);
     let shown = |net: &mut Net| net.lab.cli("show route all").contains("BGP.prefix_sid: type 99");
@@ -1477,8 +1484,9 @@ fn prefix_sid_allowed_later() {
     net.wait_route(true);
     assert!(!shown(&mut net));
     for (options, is_allowed) in [("prefix sid;", true), ("", false)] {
-        net.configure(&passive("", options));
+        net.configure(&config(options));
         assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+        assert_eq!(is_sent(&p.expect(&mut net.lab, UPDATE)), is_allowed);
         p.send(UPDATE, &announcement);
         net.lab.run_until("attribute", |core| {
             let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;

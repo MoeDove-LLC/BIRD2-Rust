@@ -240,6 +240,12 @@ fn evpn_types() {
     assert!(is_valid(mac_route(), &[1, 2], &ip_only));
     assert!(!is_valid(mac_route(), &[1], &ip_only));
     assert!(is_valid(mac_route(), &[1], &l3(&sid("2001:db8:2::", 20, ""))));
+    // One valid SID is enough.
+    assert!(is_valid(
+        mac_route(),
+        &[1, 2],
+        &format!("{} {ip_only}", l2(&sid("::", 999, &structure([8, 8, 8, 8, 0, 0]))))
+    ));
     assert!(!is_valid(EvpnNet::Imet { rd, tag, rtr: ip }, &[], &ip_only));
     // There is no attribute with the tunnel.
     assert!(!is_valid(EvpnNet::Imet { rd, tag, rtr: ip }, &[], &tlvs));
@@ -282,6 +288,8 @@ fn valid_sids() {
     let plain = "2001:db8::";
     assert_eq!(check(&l3(&sid(plain, 19, &tlv(1, "2010100010")))), "SID structure of 5 octets");
     assert_eq!(check(&l3(&sid(plain, 19, &tlv(1, "20101000103000")))), "SID structure of 7 octets");
+    let two = structure([32, 16, 16, 0, 16, 48]) + &tlv(1, "20");
+    assert_eq!(check(&l3(&sid(plain, 19, &two))), "");
     // Unknown elements at each level do not matter.
     assert_eq!(
         check(&format!(
@@ -576,6 +584,7 @@ fn not_an_mpls_route() {
     w.receive("b2", &message(PLAIN.0, PLAIN.1, true, &attr(&service))).unwrap();
     w.lab.settle();
     assert_eq!(shown(&mut w, "red4"), "l3 2001:db8:: End.DT4");
+    assert!(!w.show("table red4").concat().contains("not used"));
     assert_eq!((w.lab.routes("v4").len(), shown(&mut w, "v4").as_str()), (1, ""));
 }
 
@@ -658,6 +667,12 @@ fn filters() {
     w.lab.configure(&format!("{TABLES} {}", config.replace("export all;", "export all; prefix sid off;")));
     assert_eq!(w.lab.state("b3"), "up");
     assert_eq!(indexes(&mut w), [None]);
+    // It is up to the user which SID belongs to an own next hop.
+    let service = l3(&sid("2001:db8::", 19, ""));
+    let value: Vec<_> = hex(&service).iter().map(|b| format!("{b:02x}")).collect();
+    let mut w = wire(&config.replace("01:00:07:00:00:00:00:00:00:50", &value.join(":")));
+    let sent = w.sent("b3");
+    assert!(sent.iter().any(|m| find_attr(m, 40) == Some(hex(&attr(&service)))), "{sent:02x?}");
 }
 
 /// Shortened and random attributes do not cause a panic, and what is accepted can be used.

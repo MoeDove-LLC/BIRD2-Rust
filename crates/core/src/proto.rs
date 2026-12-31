@@ -348,7 +348,7 @@ pub struct RteHooks {
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
     pub igp_metric: Option<fn(&Rte) -> u32>,
     /// Append the text at the end of the route line of `show route`
-    /// (`get_route_info`).
+    /// (`get_route_info`). More lines may follow, which begin with a tabulator.
     pub route_info: Option<fn(&Core, &Rte, &mut String)>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
