@@ -246,9 +246,12 @@ impl Lsp {
     pub fn chosen(&self, next: Next) -> Option<usize> {
         (0..self.inputs.len()).rfind(|i| self.inputs[*i].next == next && !self.may_be_echo(*i))
     }
-    /// Another input goes to the same router, or still sends its packets there, but not to the same ones
-    /// behind it: the LSP visits us twice. The next router could not tell the two apart, so just one of them
-    /// is possible (RFC 4090 7.1.1). With one label for both, packets would go round.
+    /// An input cannot go this way because of another one, as packets would go round: the LSP visits us twice.
+    /// `own` is the number of the input when it is there already.
+    ///
+    /// - The other one goes to the same router, or still sends its packets there, but not to the same ones
+    ///   behind it. The next router could not tell the two apart (RFC 4090 7.1.1).
+    /// - This one has a label and would follow the other one, which is ahead of it.
     pub fn clashes(&self, d: &Decision, own: Option<usize>) -> bool {
         let differs =
             |next: Next, route: &Option<Box<[u8]>>| next == d.next && route.as_deref() != d.route.as_deref();
@@ -256,17 +259,25 @@ impl Lsp {
             differs(i.next, &i.next_route)
                 || i.before.as_ref().is_some_and(|b| differs(b.next, &b.next_route))
         };
+        let follows = |i: usize| {
+            let input = &self.inputs[i];
+            input.label.is_some() && input.next != d.next && self.is_behind(i, d.next)
+        };
         let mut others = self.inputs.iter().enumerate().filter(|(i, _)| Some(*i) != own);
-        d.next != Next::Egress && others.any(|(_, i)| is_in_the_way(i))
+        d.next != Next::Egress && (others.any(|(_, i)| is_in_the_way(i)) || own.is_some_and(follows))
     }
-    /// Our own Path may have come back over a loop: it wants to go where another one goes already which
-    /// has a higher TTL, and has no recorded route which could tell. If it got a label, packets would go
-    /// round, and the reservation would keep itself alive. So it waits until the other one has ended. One
-    /// which has a label already was there before.
-    pub fn may_be_echo(&self, i: usize) -> bool {
+    /// Another input goes to this router and has a higher TTL, so it may be the same Path on an earlier visit.
+    /// With a recorded route, we would know that.
+    fn is_behind(&self, i: usize, next: Next) -> bool {
         let input = &self.inputs[i];
-        let is_ahead = |o: &Input| o.next == input.next && o.content.ttl > input.content.ttl;
-        input.next != Next::Egress && input.content.record.is_none() && self.inputs.iter().any(is_ahead)
+        let is_ahead = |o: &Input| o.next == next && o.content.ttl > input.content.ttl;
+        next != Next::Egress && input.content.record.is_none() && self.inputs.iter().any(is_ahead)
+    }
+    /// Our own Path may have come back over a loop. If it got a label, packets would go round, and the
+    /// reservation would keep itself alive. So it waits until the other one has ended. One which has a
+    /// label already was there before.
+    pub fn may_be_echo(&self, i: usize) -> bool {
+        self.is_behind(i, self.inputs[i].next)
     }
     /// The output of an input with its reservation: that of its way, or of the way before.
     pub fn reservation_of(&self, i: usize) -> Option<(&Output, &Reservation)> {

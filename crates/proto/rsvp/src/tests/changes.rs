@@ -221,6 +221,39 @@ fn route_to_the_same_router() {
     assert_eq!((next_hop(&lab, 100), lab.world.entries.len()), ((A, Some(500)), 1));
 }
 
+/// The second visit would go where the first one goes already, with the same rest of the route. Its packets
+/// would come back here again and again, so it stays on its way, whoever wants the change.
+#[test]
+fn second_visit_follows_the_first() {
+    let end = Step::loose(ip4("192.0.2.9"));
+    let path = |steps: &[Step], ttl| TestPath { route: Some(route(steps)), ttl, ..TestPath::new(1) };
+    let first = path(&[Step::strict(ip4("10.0.9.2")), Step::strict(A.address), end], 255);
+    let second = path(&[Step::strict(ip4("10.0.2.1")), end], 250);
+    let third = path(&[Step::strict(ip4("10.0.2.1")), Step::strict(A.address), end], 250);
+    let other = NextHop { address: ip4("10.0.1.3"), ..A };
+    let mut lab = Lab::new();
+    lab.reroute(Some(other));
+    lab.receive(X, &first.from(X));
+    lab.receive_with_ttl(B, 250, &second.from(B));
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
+    let check = |lab: &Lab| {
+        assert_eq!((next_hop(lab, 100), next_hop(lab, 101)), ((A, Some(500)), (other, Some(700))));
+    };
+    check(&lab);
+    lab.reroute(Some(A));
+    lab.pass(secs(3));
+    check(&lab);
+    lab.log();
+    lab.receive_with_ttl(B, 250, &third.from(B));
+    assert_eq!(lab.log(), ["b: PathErr 1 24/7"]);
+    check(&lab);
+    // The first one may follow the second one, as that leads away from here.
+    lab.world.ways.insert(Prefix::host(other.address), (other, true));
+    lab.receive(X, &path(&[Step::strict(ip4("10.0.9.2")), Step::strict(other.address), end], 255).from(X));
+    assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((other, Some(700)), (other, Some(700))));
+}
+
 /// One of them leaves a router, but its packets still go there. The other one cannot go there in the meantime,
 /// as the router would send its packets the way of the first one.
 #[test]
