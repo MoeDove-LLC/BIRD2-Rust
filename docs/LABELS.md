@@ -188,7 +188,8 @@ multipath (measured).
   route can have the label from another recursive one. The channel of the protocol is not flushed before that
   (`egress_keeps`), so nothing is lost when the protocol ends.
 - When a label route is not in the kernel for two looks of 10 s, because of a filter or another program, its router is without a
-  label until it is there. One failure is no reason, as the kernel refuses routes for a moment when a link fails.
+  label until it is there. One failure is no reason, as the kernel refuses routes for a moment when a link fails. A label route which a
+  filter of the channel refuses is not used at once.
 - Protocol `kernel` installs these routes by next hop objects on `lo`, one for each stack. IPv6 needs
   that, as Linux makes a reject route of `dev lo`. For IPv4 it is quicker: the kernel keeps all
   next hops through one interface in one chain, so with 5000 stacks a route takes about 100 us, by an
@@ -201,7 +202,8 @@ multipath (measured).
 - Linux refuses IPv6 routes with labels and an IPv4 next hop (6PE). With the label route, they work.
 - The price: a second pass through the stack for each packet (0.2 to 0.5 us in the test kernels, about as long as to hand it
   over to the next link), one more step of TTL, `net.mpls.conf.lo.input=1`, the MTU has to be given to the route, rules of firewalls see `lo`,
-  and strict `rp_filter` drops plain IP packets which come back. So it is an option.
+  and strict `rp_filter` drops plain IP packets which come back. `lo` takes no joined packets (GSO) with labels, so the kernel
+  divides those of TCP before it: 220 to 590 MB/s for one connection in the test kernels instead of 450 to 1690. So it is an option.
 - With 500000 routes over 100 routers, a moved path was one change after 0.3 ms, instead of 5000 changes within 1450 ms with
   `recursive` and 2100 ms with the original (`tests/perf/indirect.py`, test kernel on a busy computer). With a usual kernel, 5000
   changes take 50 ms with `recursive` and 125 ms with the original, and 62500 changes 210 and 550 ms (`--here`).

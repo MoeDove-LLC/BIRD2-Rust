@@ -245,6 +245,8 @@ def test_reconfiguration(lab):
     plain = services("")
     a.start("new", config(2, plain))
     d.wait_for(usual, "usual next hops at first")
+    changes = [Changes(a, f) for f in ("inet", "inet6")]
+    of_services = lambda: [line for c in changes for line in c.read() if re.search(r"198\.51\.100|203\.0\.113|db8:100::", line)]
     stream = Stream(*d.flows)
     for i, what in enumerate(("the option", "the option once more")):
         a.reconfigure(config(2 + i))
@@ -268,6 +270,9 @@ def test_reconfiguration(lab):
     lab.wait(lambda: first.isdisjoint(label_routes(a)) and label_routes(a), 10, "other labels after a restart")
     d.wait_for_objects("the restarted protocol")
     count = stream.stop()
+    seen = of_services()
+    deleted = [line for line in seen if "Deleted" in line]
+    check(seen and not deleted, f"routes were deleted instead of replaced: {deleted[:3]}")
 
     # The kernel removes objects with all of their routes when `lo` goes down.
     a.ip("link", "set", "lo", "down")
@@ -278,10 +283,13 @@ def test_reconfiguration(lab):
     # Somebody removes them.
     a.ip("nexthop", "flush")
     d.wait_for_objects("objects were removed")
-    # For a moment, there are no label routes.
+    # For a moment, there are no label routes. To change all routes of services twice would take longer.
+    of_services()
     a.cli("restart klabels")
     lab.wait(lambda: len(label_routes(a)) == 3, 10, "label routes after a restart of protocol kernel")
     d.wait_for_objects("the protocol kernel was restarted")
+    changed = of_services()
+    check(not changed, f"{len(changed)} changes of services, such as {changed[:3]}")
     # Without it, usual next hops are right.
     a.cli("disable klabels")
     d.wait_for(usual, "no protocol kernel for labels")
@@ -668,16 +676,21 @@ def test_price(lab):
 
 
 def test_transfer(lab):
-    """Connections of TCP, whose packets the kernel puts together to larger ones and divides again on their way
-    through `lo`, from this router and from a customer"""
+    """Connections of TCP from this router and from a customer. The kernel puts their packets together to larger ones
+    and has to divide them before `lo`. There are no regular scans."""
     d = Diamond(lab)
     a, p, b, c = d.a, d.p, d.b, d.c
     b.ip("route", "add", "10.0.8.0/24", "via", "10.0.4.1")
     p.ip("route", "add", "10.0.8.0/24", "via", "10.0.2.1")
     b.ip("route", "add", "192.0.2.1/32", "via", "10.0.4.1")
     p.ip("route", "add", "192.0.2.1/32", "via", "10.0.2.1")
-    a.start("new", config(2))
-    d.wait_for_objects("routes")
+    rarely = lambda text: text.replace("scan time 1;", "scan time 1000;")
+    a.start("new", rarely(config(2)))
+    is_indirect = lambda r: r.startswith("nhid ")
+    d.wait_for(is_indirect, "routes")
+    # The daemon does not wait for the next scan when somebody removes objects.
+    a.ip("nexthop", "flush")
+    d.wait_for(is_indirect, "routes which the kernel has removed with their objects")
     SIZE = 20_000_000
 
     def transfer(x, source, target):
@@ -706,8 +719,8 @@ def test_transfer(lab):
     results = []
     for change in (str, over_path):
         for gateway in ("", "gateway indirect;"):
-            a.reconfigure(config(2, INDIRECT + change(services(gateway))))
-            d.wait_for(lambda r: ("nhid" in r) == bool(gateway), "routes")
+            a.reconfigure(rarely(config(2, INDIRECT + change(services(gateway)))))
+            d.wait_for(lambda r: is_indirect(r) == bool(gateway), "routes of the next transfer")
             rates = transfer(c, "10.0.8.1", "198.51.100.1"), transfer(a, "192.0.2.1", "198.51.100.2")
             results.append("{:.0f} and {:.0f}".format(*rates))
     a.stop()

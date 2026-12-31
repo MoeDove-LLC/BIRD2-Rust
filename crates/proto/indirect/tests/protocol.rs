@@ -179,6 +179,7 @@ fn without_labels() {
         (usual.map(String::from).into(), 0, "down")
     );
     // Labels rest after that.
+    assert!(l.cli("show mpls labels 100").contains("returned, free in"), "{}", l.cli("show mpls labels 100"));
     l.command("enable i");
     assert_eq!(
         l.routes("svc"),
@@ -250,6 +251,45 @@ fn obstacles_in_the_kernel() {
     assert_eq!((l.state("i"), warnings(&mut l)), ("start", vec![]));
 }
 
+/// Without the protocol, nobody looks after routers regularly. Those without routes are forgotten with the next
+/// change of a path.
+#[test]
+fn forgotten_routers() {
+    let mut l = lab();
+    let text = |router: u8, gw: u8| {
+        let routes = format!("route 10.1.0.0/16 recursive 192.0.2.{router};");
+        let text =
+            config(10, "", &routes).replace("protocol indirect i {", "protocol indirect i { disabled;");
+        text.replace("192.0.2.1/32 via 10.0.1.2", &format!("192.0.2.1/32 via 10.0.1.{gw}"))
+    };
+    l.configure(&text(1, 2));
+    l.configure(&text(2, 2));
+    l.configure(&text(2, 9));
+    let routers: Vec<_> = l.core.egress_routers().iter().map(|r| r.addr.to_string()).collect();
+    assert_eq!(routers, ["192.0.2.2"]);
+}
+
+/// Labels of the path need place, too. The first one replaces that of the router.
+#[test]
+fn narrow_links() {
+    let mut l = lab();
+    let text = |mtu| {
+        let text = config(10, "", SERVICES)
+            .replace("label range few;  };", &format!("label range few; }}; mtu {mtu};"));
+        text.replace("192.0.2.1/32 via 10.0.1.2", "192.0.2.1/32 via 10.0.1.2 mpls 55/56/57")
+    };
+    l.configure(&text(1492));
+    later(&mut l);
+    assert_eq!(warnings(&mut l), [""; 0]);
+    l.configure(&text(1493));
+    later(&mut l);
+    let message =
+        "i: Packets of 1501 octets to 192.0.2.1 do not fit into eth1 with the MTU 1500, see option mtu";
+    assert_eq!(warnings(&mut l), [message]);
+    later(&mut l);
+    assert_eq!(warnings(&mut l), [""; 0], "it is said once");
+}
+
 /// There are fewer labels than routers.
 #[test]
 fn no_free_labels() {
@@ -278,6 +318,11 @@ fn no_free_labels() {
     assert_eq!(usual(&l), 1);
     l.configure(&config(5, "", services));
     assert_eq!(usual(&l), 0);
+    // Those which are used now do not belong to this range.
+    l.configure(&config(5, "", services).replace("start 100", "start 500"));
+    later(&mut l);
+    let labels: Vec<_> = l.routes("mtab").iter().map(|r| r[..4].to_string()).collect();
+    assert_eq!((usual(&l), labels), (0, ["500 ", "501 "].map(String::from).into()));
 }
 
 /// A table goes away with the last routes whose next hops were looked for there. The label route is the last

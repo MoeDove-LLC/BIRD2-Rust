@@ -843,7 +843,7 @@ impl Kernel {
         }
         self.remove_duplicates(core);
         self.prune(core);
-        if let Some(table) = self.table.filter(|_| result.is_ok() && self.ready) {
+        if let Some(table) = self.table.filter(|_| result.is_ok()) {
             core.krt_objects_scanned(table);
         }
         if let Some(l) = self.labels.as_mut().filter(|_| self.initialized) {

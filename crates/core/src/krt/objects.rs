@@ -224,12 +224,7 @@ impl Objects {
         unused.into_iter().map(|(i, _)| i).collect()
     }
     fn all(&self) -> Vec<u32> {
-        let places = |are_stacks| {
-            let is_right = move |o: &&Object| o.content.members().is_empty() == are_stacks;
-            let list = self.list.iter().enumerate();
-            list.filter(move |(_, o)| o.as_ref().filter(is_right).is_some()).map(|(i, _)| i as u32)
-        };
-        places(false).chain(places(true)).collect()
+        (0..self.list.len() as u32).filter(|i| self.list[*i as usize].is_some()).collect()
     }
     /// After many removals, return the memory.
     fn shrink(&mut self) {
@@ -375,14 +370,13 @@ impl Core {
         users.retain(|u| u.table != table);
         users.push(User { table, started: 0, complete: 0 });
     }
-    /// It does not do so any more. When its routes stay in the kernel, nobody can tell which objects
-    /// they have, until another one looks after the table. Otherwise the last one removes all objects.
+    /// It does not do so any more. When its routes stay in the kernel, those objects stay which the last scan of
+    /// the table has seen, until another one looks after it. Otherwise the last one removes all objects.
     pub fn krt_objects_leave(&mut self, table: KernelTable, has_removed_routes: bool) {
-        let o = &mut self.krt.objects;
         if !has_removed_routes {
-            o.users.iter_mut().filter(|u| u.table == table).for_each(|u| u.complete = 0);
             return;
         }
+        let o = &mut self.krt.objects;
         o.users.retain(|u| u.table != table);
         if o.users.is_empty() {
             let all = o.all();
@@ -530,9 +524,11 @@ mod tests {
         assert_eq!((requests(&mut core), find(&core, &[103])), (0, true));
 
         // The end of a protocol which leaves its routes, and of one which removes them
+        scan(&mut core, TABLES[1], &[a]);
         core.krt_objects_leave(TABLES[1], false);
-        scan(&mut core, TABLES[0], &[]);
-        scan(&mut core, TABLES[0], &[]);
+        for _ in 0..3 {
+            scan(&mut core, TABLES[0], &[]);
+        }
         core.krt_objects_leave(TABLES[0], true);
         assert_eq!((requests(&mut core), find(&core, &[103])), (0, true));
         core.krt_objects_join(TABLES[1]);
@@ -581,8 +577,10 @@ mod tests {
         assert_eq!(find(&core, &[5000]), Some(first + 4));
         assert_eq!(find(&core, &[101]), None, "somebody has removed it");
         scan(&mut core, TABLES[0], &[]);
+        // Both tables were searched for the objects which are known since the beginning.
+        assert_eq!((requests(&mut core), find(&core, &[5000])), (2, Some(first + 4)));
         scan(&mut core, TABLES[1], &[]);
-        assert_eq!((requests(&mut core), find(&core, &[5000])), (3, None));
+        assert_eq!((requests(&mut core), find(&core, &[5000])), (1, None));
     }
 
     #[test]
