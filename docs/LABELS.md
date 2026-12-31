@@ -324,8 +324,14 @@ area which has not begun, and areas are dropped with the last reader.
 - Readers and wishes name the IGP by the name of the protocol. A changed configuration may replace
   its instance, and the new one has another `ProtoId`. `LsArea` belongs to an instance.
 - A changed LSA marks its router. Marked routers are published after the calculation of routes, or
-  after 50 ms when no calculation is needed.
+  after 50 ms when no calculation is needed. OSPFv3 publishes nothing before O1.
+- A record is made of LSAs only, also that of our own router, so all routers have the same ones. Virtual links are
+  not in it, as no packet can be sent through one: `reachable` may be true for a router to which the graph has
+  no path. The metric of a stub router is 65535 like in its LSA. For links without addresses of their own, the numbers
+  of interfaces come from the router-LSA or the LSA for traffic engineering.
 - Only prefixes with a SID are in the record.
+- LSAs for the whole network belong to the record of their router in every area which is not a stub. When it is
+  elsewhere, it has a record without links there, reachable when there is a route to it as a boundary router.
 - Records say whether the router is reachable, since opaque LSAs of others must not be used
   (RFC 5250 5).
 - Neighbors are published too: interface and address to router ID. SR needs it, and OSPFv3 has just
@@ -349,7 +355,10 @@ read the registry when it comes.
 - LSAs without influence on routes do not start the calculation of routes. Today every changed one does
   (`topology.rs:74`), which would be a full calculation for each change of bandwidth. This goes to
   `main`.
-- Metric, groups and SRLG of links are options in OSPF, bandwidth in RSVP, which has the reservations.
+- Metric, groups and SRLG of links are options in OSPF, bandwidth in RSVP, which has the reservations. Changes of the free
+  bandwidth by less than a tenth are announced after 30 s, others at once (RFC 3630 3).
+- `prefix sid` for a network which the router does not announce in an area is ignored there. Area border routers
+  announce those of other areas from S2 on.
 
 There is no option `segment routing` in OSPF: it announces what the protocol `sr` with `igp ospf1;` asks
 for. `traffic engineering;` switches on LSAs about links, also without RSVP.
@@ -601,7 +610,7 @@ pub struct TeAttrs {
 }
 /// Bandwidth is in octets per second, as in LSAs.
 pub struct Bandwidth { pub maximum: f32, pub reservable: f32, pub unreserved: [f32; 8] }
-/// Sets with `from_words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
+/// Sets with `from_words` and `words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
 pub struct Groups(..);
 pub struct SrCaps {
     pub algorithms: SmallVec<[u8; 4]>, pub global: LabelBlocks, pub local: LabelBlocks,
@@ -643,7 +652,7 @@ impl Core {
     pub fn ls_iface(&self, i: &Rc<Iface>) -> IfaceState;
     // Readers. Everything of a protocol is withdrawn when it goes down.
     pub fn ls_subscribe(&mut self, pid: ProtoId, igp: &Rc<str>, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
-    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes()
+    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes(), neighbors()
     pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)>;
     pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
     pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, w: Option<Rc<SrWish>>);
@@ -689,6 +698,9 @@ pub enum Segment { Node(NodeIx), Adjacency(LinkIx, NodeIx) }
 /// configurations of `rsvp` and `sr` and in `show te path`.
 pub struct PathOptions { pub metric: Metric, pub groups: GroupRules, pub srlg: Vec<u32>, pub max_hops: u8 }
 pub fn parse_rate(p: &mut Parser<'_>) -> CfResult<f64>;                           // `500 mbit`
+pub fn parse_groups(p: &mut Parser<'_>, groups: &mut Groups) -> CfResult;          // `1, 40`
+/// Texts for commands, also `describe_blocks`, `describe_te` and `describe_bandwidth`.
+pub fn describe_prefix(p: &LsPrefix) -> String;
 ```
 
 ```rust
@@ -1028,13 +1040,16 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 
 ### Link state and segment routing
 
-**T1. Link state and OSPFv2.** 2800 lines. Needs N0, M2. The file `linkstate.rs` comes first, as T2 and S1 need its types.
-- Files: new `core/src/linkstate.rs`; in OSPF new `ls/{mod,publish,te,sr,tlv}.rs`, small changes in `lsa.rs`, `body.rs:558`,
-  `topology/own.rs:363`, `config*`, `proto.rs`.
-- Fulfils: RFC 3630 2 and 3; RFC 4203 1; RFC 7308; RFC 5250 3.1 and 5; RFC 7684 2, 3 and 5; RFC 7770 2 and 3; RFC 8665 2, 3, 5, 6, 7.1, 7.4, 9;
-  RFC 8476 2 to 4.
+**T1. Link state and OSPFv2.** 2800 lines. Needs N0, M2. Written.
+- Files: `core/src/linkstate.rs`; in OSPF `ls.rs` and `ls/{publish,own,te,sr,tlv,show}.rs`; for tests the protocol
+  `segments` in `testkit/src/segments.rs`, which reads link states and asks for segments, and the daemon with it,
+  `testkit/examples/segments.rs`.
+- Fulfils: RFC 3630 2 and 3; RFC 4203 1 and 3; RFC 7308; RFC 7471 4.1 (only read); RFC 5250 3.1 and 5; RFC 7684 2, 3 and 5;
+  RFC 7770 2 and 3; RFC 8665 2 to 7.1, 7.4, 9; RFC 8476 2 to 4. Not RFC 4203 2 (no bandwidth after a restart until the
+  reservations are known), which belongs to the restart of RSVP.
 - Tests: octets; damaged LSAs in `ospf_database`; stable identifiers over a reconfiguration; FRR accepts our LSAs; no new LSA
-  and no published record without a reader.
+  and no published record without a reader; networks with random failures, where all routers have the same records
+  as somebody who begins to read just then.
 
 **T2. Library bird-te.** 1600 lines. Needs only the types of T1.
 - Files: crate `te`; commands `show te`. Repair paths belong to A2.
@@ -1179,6 +1194,9 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - ldpd 10.3 was tried with the state machines of crate `ldp` behind simple sockets, in namespaces without MPLS: both roles, targeted Hellos,
   a connection before the Hello, withdrawals, null and real labels, requests, 3000 labels, restarts of both. It needs zebra, `--ctl_socket` with an
   existing directory and libraries of the packages libyang3, liblua5.3-0, libunwind8, libprotobuf-c1.
+- ospfd sends its stack limit with the type 0 instead of 1 (RFC 8476 2, RFC 8491 5), so it is not known here. It sends two SIDs for
+  each adjacency, one of them protected, and two in a network with a designated router, all for the router itself.
+- mgmtd gives the options of interfaces to zebra (`link-params`), only by its socket and `/run/frr`.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
 - bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252

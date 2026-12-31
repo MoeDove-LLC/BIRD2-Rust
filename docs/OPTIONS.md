@@ -105,6 +105,7 @@ protocol bfd {
 ```bird
 protocol ospf v2 {
         router information;                     # RFC 7770
+        traffic engineering;                    # RFC 3630, OSPFv2 only
         graceful restart aware;
         graceful restart max time 600;          # as a helper
         spf delay { initial 50 ms; short 200 ms; long 5 s; learn 500 ms; holddown 10 s; };
@@ -113,6 +114,9 @@ protocol ospf v2 {
                         secondary;              # secondary addresses too
                         link damping { half life 10; suppress 2000; reuse 750; max suppress time 60; };
                         neighbor damping;
+                        te metric 20;           # for paths with constraints, default: the cost
+                        admin group 3, 40;      # colors of the link, 0 to 1023
+                        srlg 100, 200;          # links which fail together
                 };
         };
         area 1 {
@@ -124,6 +128,31 @@ protocol ospf v2 {
 
 `link damping` and `neighbor damping` have the parameters `half life`, `suppress`, `reuse` and
 `max suppress time` with the meaning they have in `import damping`. `spf delay` is RFC 8405.
+
+`traffic engineering` announces an address of the router and all links to neighbors in opaque LSAs, with
+the attributes given for their interfaces. This does not change any route. They are for programs and
+protocols which compute paths, here and in other routers. The address is the router ID when an interface
+of the protocol has it, otherwise that of a loopback. Bandwidth is announced when a protocol which
+reserves it says how much there is. When the free bandwidth changes by less than a tenth, this is
+announced after 30 seconds, larger changes at once.
+
+`show ospf state` and `show ospf lsadb` tell what LSAs about traffic engineering, segment routing and
+router information say:
+
+```
+bird> show ospf state
+...
+        router 192.0.2.2
+                distance 10
+                router 192.0.2.1 metric 10
+                stubnet 192.0.2.2/32 metric 0
+                te address 192.0.2.2
+                te link router 192.0.2.1 local 10.0.0.2 remote 10.0.0.1, te metric 20, groups 3 40
+                capabilities help with graceful restart, stub router, traffic engineering
+                sr algorithms 0, global labels 16000-23999, local labels 15000-15999
+                prefix 192.0.2.2/32 index 2 node
+                adjacency router 192.0.2.1 label 15001
+```
 
 ## Babel, RIP
 
