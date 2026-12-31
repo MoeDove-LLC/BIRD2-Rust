@@ -1,5 +1,7 @@
 """Label switched paths made by RSVP-TE, with OSPF below and VPNs above them."""
 
+import os
+import signal
 import time
 
 from cases.ldp import LOOPBACK, VPN, Network, add_site, documented
@@ -243,6 +245,39 @@ def test_neighbors_restart(lab):
     net.stop()
 
 
+def test_changes_under_traffic(lab):
+    """Two equal ways from r1 to r4 with a VPN over them. The protocol begins again at one end, and the link in use fails
+    far away: tunnels do not wait for a timer. A neighbor which forgets a new LSP, or an attempt over the same way as before,
+    costs more than a second."""
+    net = Network(lab, 4, [(1, 2), (2, 4), (1, 3), (3, 4)])
+    r1, r4 = net.routers[1], net.routers[4]
+    vpns = customers(net, 1, 4)
+    net.start({1: config(1, tunnel("t", 4), more=vpns[1]), 2: config(2), 3: config(3), 4: config(4, tunnel("t", 1), more=vpns[4])})
+    lab.wait(lambda: is_routed(net, 1, 4) and is_routed(net, 4, 1), 40, "routes of the VPN")
+    way = lambda n: 2 if "to-r2-" in n.show("show rsvp tunnels") else 3
+    # A tunnel which has just come up and fails waits for a second.
+    time.sleep(11)
+
+    def restart():
+        r4.cli("restart r")
+
+    def cut():
+        cut.middle = way(r1)
+        net.routers[cut.middle].ip("link", "set", net.names[{2: 1, 3: 3}[cut.middle], cut.middle], "down")
+
+    sent = []
+    for change in (restart, cut):
+        stream = Stream((r1, r4, "10.1.0.1", "10.4.0.1", "red"), (r4, r1, "10.4.0.1", "10.1.0.1", "red"))
+        time.sleep(1)
+        change()
+        time.sleep(11)
+        # 4 ms and the time for sending between two of them
+        sent.append(stream.stop(allowed=100))
+    check(way(r1) != cut.middle, f"the tunnel still goes over r{cut.middle}")
+    net.stop()
+    return f"{sent} packets of a VPN"
+
+
 def test_ldp_stands_in(lab):
     """Both protocols have paths in one table. That of LDP is used while the tunnel is down."""
     net = Network(lab, 3, [(1, 2), (2, 3)])
@@ -312,6 +347,58 @@ def test_freertr(lab):
         n.stop()
         check(label_routes(n) == {} and not refused(n), f"{n.name}: {label_routes(n)} {refused(n)}")
     return f"{sum(counted)} packets through freeRtr"
+
+
+def test_freertr_in_a_vpn(lab):
+    """Two ways between r1 and r4, over freeRtr and over r3, with OSPF and BFD everywhere. Packets of a VPN go through
+    freeRtr with two labels. When it stands still, BFD notices that, and the tunnels go over r3."""
+    from scenarios import freertr
+
+    if not freertr.is_there():
+        return "skipped, freeRtr is not there"
+    net = Network(lab, 4, [(1, 3), (3, 4)])
+    r1, r4, f = net.routers[1], net.routers[4], net.routers[2]
+    link(lab, r1, f, ("10.0.8.1/24", "10.0.8.2/24"))
+    link(lab, r4, f, ("10.0.9.4/24", "10.0.9.2/24"))
+    # Programs see packets before a driver would fill in their checksums.
+    for n in (r1, r4):
+        fill_in_checksums(n, "to-r2")
+    ospf = "mpls enable\n mpls rsvp4\n router ospf4 1 enable\n router ospf4 1 area 0"
+    # It begins a session of BFD only for a neighbor of OSPF.
+    more = "\n router ospf4 1 network point2point\n router ospf4 1 hello-time 1000\n router ospf4 1 dead-time 3000\n router ospf4 1 bfd\n ipv4 bfd 300 300 3"
+    ifaces = [("lo0", LOOPBACK.format(2) + "/32", ospf + "\n router ospf4 1 passive"), ("eth1", "10.0.8.2/24", ospf + more), ("eth2", "10.0.9.2/24", ospf + more)]
+    head = f"router ospf4 1\n vrf v1\n router {LOOPBACK.format(2)}\n area 0 enable\n exit\n"
+    x = freertr.FreeRtr(lab, f, ["to-r1", "to-r4"], head + "".join(freertr.interface(*i) for i in ifaces))
+
+    def text(i, options="", more=""):
+        whole = config(i, options, more=more + "protocol bfd {}")
+        return whole.replace("dead 3;", "dead 3; bfd;").replace("hello 1 s;", "hello 1 s; bfd;")
+
+    vpns = customers(net, 1, 4)
+    paths = lambda to, link_: tunnel("t", to, f"10.0.{link_}.2", f"loose {LOOPBACK.format(to)}", more="path igp;")
+    net.start({1: text(1, paths(4, 8), vpns[1]), 3: text(3), 4: text(4, paths(1, 9), vpns[4])})
+    lab.wait(lambda: is_routed(net, 1, 4) and is_routed(net, 4, 1), 60, "routes of the VPN")
+    is_over = lambda n, what: f" on {what}" in n.show("show rsvp tunnels")
+    both = lambda one, four: is_over(r1, one) and is_over(r4, four)
+    lab.wait(lambda: both("to-r2", "to-r2"), 60, "tunnels over freeRtr")
+    watched = lambda n: any("to-r2" in line and line.endswith("Up") for line in n.show("show rsvp neighbors").splitlines())
+    lab.wait(lambda: watched(r1) and watched(r4), 30, "BFD with freeRtr")
+    counts = Capture((f, "to-r1"), (f, "to-r4"))
+    came = [len(send(a, b, f"10.{i}.0.1", f"10.{j}.0.1", 50, 10, vrf="red")) for a, b, i, j in ((r1, r4, 1, 4), (r4, r1, 4, 1))]
+    found = counts.read()
+    check(came == [50, 50], f"{came} packets of 50 came, {found} on links")
+    check(sorted(found.values()) == [50, 50] and all(len(k[2]) == 2 for k in found), f"packets came to freeRtr as {found}")
+
+    os.kill(x.proc.pid, signal.SIGSTOP)
+    begin = time.monotonic()
+    lab.wait(lambda: both(net.names[0, 1], net.names[1, 4]), 10, "tunnels over r3")
+    took = time.monotonic() - begin
+    lab.wait(lambda: len(send(r1, r4, "10.1.0.1", "10.4.0.1", 10, 0.5, vrf="red")) == 10, 5, "packets over r3")
+    os.kill(x.proc.pid, signal.SIGCONT)
+    lab.wait(lambda: both("to-r2", "to-r2"), 90, "tunnels over freeRtr again")
+    del net.routers[2]
+    net.stop()
+    return f"100 packets of a VPN through freeRtr, another way {took:.1f} s after its end"
 
 
 def test_documented_vpn(lab):
