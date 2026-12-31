@@ -13,6 +13,8 @@ pub mod sock;
 pub mod start;
 pub mod syslog;
 pub mod tcp_auth;
+#[cfg(feature = "test-net")]
+pub mod test_net;
 #[doc(hidden)]
 pub mod testns;
 pub mod tty;

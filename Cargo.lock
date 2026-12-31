@@ -416,6 +416,12 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-lib",
+ "bird-proto-bgp",
+ "bird-proto-ospf",
+ "bird-proto-rip",
+ "bird-proto-static",
+ "bird-sys",
+ "libc",
 ]
 
 [[package]]

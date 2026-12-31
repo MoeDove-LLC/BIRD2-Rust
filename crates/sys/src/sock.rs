@@ -219,6 +219,15 @@ pub(crate) fn set_opt<T: Copy>(
     val: &T,
     what: &'static str,
 ) -> SkResult {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        // SAFETY: the same object. Structures for options have no padding.
+        let value = unsafe { std::slice::from_raw_parts((val as *const T).cast(), size_of::<T>()) };
+        return match net.set_option(fd, level, opt, value) {
+            0 => Ok(()),
+            errno => Err(SkError { what, errno }),
+        };
+    }
     // SAFETY: the pointer and the length describe a live object.
     let r = unsafe {
         libc::setsockopt(fd.as_raw_fd(), level, opt, (val as *const T).cast(), size_of::<T>() as _)
@@ -353,6 +362,10 @@ const RESERVED_FILES: usize = 16;
 /// begun; its result is found by [`connect`] when the socket is writable. The
 /// flag `PKTINFO` of `spec` is updated.
 pub fn open(spec: &mut SockSpec) -> SkResult<Opened> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.open(spec);
+    }
     let (ty, proto) = match spec.kind {
         SockKind::TcpPassive | SockKind::TcpActive => (libc::SOCK_STREAM, libc::IPPROTO_TCP),
         SockKind::Udp => (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
@@ -558,6 +571,10 @@ pub fn set_min_rcvbuf(fd: BorrowedFd<'_>, size: usize) -> SkResult {
 /// Begin to connect or ask for the result. Success means a finished connection,
 /// `EINPROGRESS` one which is not finished yet.
 pub fn connect(fd: BorrowedFd<'_>, af: Af, to: &Endpoint) -> io::Result<()> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.connect(fd);
+    }
     let sa = RawAddr::new(af, to);
     // SAFETY: the address is a live object of the given length.
     match check(unsafe { libc::connect(fd.as_raw_fd(), sa.ptr(), sa.len) }) {
@@ -568,6 +585,10 @@ pub fn connect(fd: BorrowedFd<'_>, af: Af, to: &Endpoint) -> io::Result<()> {
 
 /// Accept a connection. The address is absent for other than IP sockets.
 pub fn accept(fd: BorrowedFd<'_>) -> io::Result<(OwnedFd, Option<Endpoint>)> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.accept(fd);
+    }
     let mut sa = RawAddr::empty();
     let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
     // SAFETY: the address buffer has the length passed; the result is a new
@@ -581,6 +602,10 @@ pub fn accept(fd: BorrowedFd<'_>) -> io::Result<(OwnedFd, Option<Endpoint>)> {
 
 /// Local side of a socket.
 pub fn local_addr(fd: BorrowedFd<'_>) -> io::Result<Endpoint> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.local_addr(fd);
+    }
     let mut sa = RawAddr::empty();
     // SAFETY: the address buffer has the length passed.
     check(unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut sa.storage).cast(), &mut sa.len) })?;
@@ -612,6 +637,10 @@ struct CmsgBuf([u8; 128]);
 
 /// Receive a datagram with its addresses (`sk_recvmsg`).
 pub fn recv_datagram(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, RxInfo)> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.receive(fd, buf);
+    }
     let mut sa = RawAddr::empty();
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let mut cbuf = CmsgBuf([0; 128]);
@@ -763,6 +792,10 @@ pub fn send_datagram(
     to: &Endpoint,
     source: Option<Endpoint>,
 ) -> io::Result<usize> {
+    #[cfg(feature = "test-net")]
+    if let Some(net) = crate::test_net::current() {
+        return net.send(fd, data, to, source);
+    }
     let sa = RawAddr::new(af, to);
     let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
     let mut cbuf = CmsgBuf([0; 128]);
