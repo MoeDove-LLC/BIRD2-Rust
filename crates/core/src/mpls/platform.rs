@@ -2,7 +2,7 @@
 //! even when the protocols using them select different domains.
 
 use super::*;
-use crate::channel::ChState;
+use crate::channel::{ChState, ChannelId};
 use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::bits::Bmap;
@@ -118,7 +118,36 @@ impl Core {
             p.release(label, None);
             drop(p);
             self.mpls_retry_direct();
+            self.mpls_retry_ranges([label]);
         }
+    }
+
+    /// Only retry failed channels whose range gained a usable label. Coalesce
+    /// a batch of withdrawals into one reload per channel, even across domains.
+    pub(super) fn mpls_retry_ranges(&mut self, labels: impl IntoIterator<Item = u32>) {
+        let mut retry = vec![];
+        for label in labels {
+            if self.mpls_setup.waiting.is_empty() {
+                break;
+            }
+            if !self.mpls_setup.platform.borrow().available(label, self.now()) {
+                continue;
+            }
+            let can_use = |ch: &ChannelId| {
+                self.channels
+                    .get(*ch)
+                    .and_then(|c| c.mpls)
+                    .and_then(|m| self.mpls_domains.get(m.domain)?.range(m.range))
+                    .is_some_and(|r| r.contains(label))
+            };
+            let ready = self
+                .mpls_setup
+                .waiting
+                .extract_if(.., |ch, w| w.fixed.test(label) || (w.dynamic && can_use(ch)));
+            retry.extend(ready.map(|(ch, _)| ch));
+        }
+        retry.sort_unstable();
+        self.mpls_retry_channels(retry);
     }
 
     pub(super) fn mpls_retry_direct(&mut self) {
@@ -154,27 +183,38 @@ impl Core {
     /// Stop allocations until the writer owns the platform and has enumerated
     /// the labels already in use.
     pub fn mpls_platform_wait(&mut self) {
-        self.mpls_setup.platform.borrow_mut().blocked = true;
+        let was_blocked = std::mem::replace(&mut self.mpls_setup.platform.borrow_mut().blocked, true);
+        if !was_blocked {
+            self.mpls_call_watchers();
+        }
     }
 
     /// Only a complete kernel dump may make a previously occupied label free.
     pub fn mpls_platform_ready(&mut self, labels: &Bmap) {
         let mut p = self.mpls_setup.platform.borrow_mut();
         let retry = p.blocked || !p.external.is_subset(labels);
+        if !retry && labels.is_subset(&p.external) {
+            return;
+        }
         p.blocked = false;
         p.external = labels.clone();
         drop(p);
+        self.mpls_call_watchers();
         if retry {
             self.mpls_retry_labels();
         }
     }
 
     pub(super) fn mpls_retry_labels(&mut self) {
-        let channels: Vec<_> = self
+        let channels = self
             .channels
             .iter()
             .filter_map(|(id, c)| (c.state == ChState::Up && c.mpls.is_some() && c.reloadable).then_some(id))
             .collect();
+        self.mpls_retry_channels(channels);
+    }
+
+    fn mpls_retry_channels(&mut self, channels: Vec<ChannelId>) {
         for ch in channels {
             self.defer(move |core| {
                 if core.channels.get(ch).is_some() {

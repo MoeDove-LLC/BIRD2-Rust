@@ -673,6 +673,16 @@ impl BgpProto {
     /// the neighbor and after reconfiguration.
     pub(crate) fn publish_info(&mut self, core: &mut Core) {
         self.publish_session(core, self.ignored_clusters(core));
+        // A change to the platform can invalidate a local label without
+        // changing the IP route. Revisit both previous exports and refusals.
+        if self.channels.iter().any(|c| c.desc.is_labelled()) {
+            let refresh = proto_hook(self.id, |p: &mut BgpProto, core| {
+                for c in p.channels.iter().filter(|c| c.active && c.desc.is_labelled()) {
+                    core.channel_request_feeding(c.id);
+                }
+            });
+            core.mpls_watch_kernel(self.id, refresh);
+        }
     }
 
     pub(crate) fn publish_session(&mut self, core: &mut Core, clusters: Rc<[u32]>) {

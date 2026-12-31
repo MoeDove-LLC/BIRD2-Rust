@@ -1171,9 +1171,9 @@ tests = ["router_information", "stub_areas"]
 title = "Labels after a restart"
 rfc = "RFC 4781 5, RFC 3478 3.2"
 before = "After a restart with `-R`, labels were given from the lowest one again, and label routes of the previous daemon were replaced or removed at the first scan. A neighbor could use a label which already led elsewhere. With `graceful restart` of protocol `kernel`, new label routes waited for the end of the recovery."
-now = "Label routes which the previous daemon has left in the kernel stay as they are until 60 s after the recovery, and nobody gets their labels before that, except who asks for that very label. New label routes are installed at once, also with `graceful restart` of protocol `kernel`. So labels of BGP and `l3vpn` are others than before the restart, and a range should have twice as many labels as are used. When it has no others, the old ones are used again, with a warning."
+now = "BIRD checks ownership again before removing or replacing a batch of labels. An acknowledgement of an earlier write does not prove that BIRD still owns the label. A kernel instance in the same daemon can hand over confirmed routes. The new daemon reserves old labels of uncertain ownership, even after recovery, and leaves their routes untouched. Neither a request for a particular label nor exhaustion of the range permits reuse. Allow spare labels for new bindings. A route needing a label may have to wait. A returned LDP label can wake a waiting route immediately if it is free. A label held for a neighbor cannot be used during the hold period. A waiting route can need a reload afterwards."
 files = ["crates/core/src/mpls/lease.rs", "crates/core/src/mpls/setup.rs", "crates/core/src/proto/recovery.rs", "crates/proto/kernel/src/mpls.rs", "crates/proto/kernel/src/kernel.rs"]
-tests = ["labels_from_before_a_restart", "restart_in_a_small_range", "random_restarts", "labelled_bgp", "l3vpn", "old_labels", "small_range"]
+tests = ["labels_from_before_a_restart", "restart_in_a_small_range", "random_restarts", "labelled_bgp", "l3vpn", "old_labels", "small_range", "lease_release_wakes_waiting_classes", "takeover_before_withdrawal", "takeover_before_replacement", "handover_with_pending_changes"]
 
 [["MPLS"]]
 title = "Weights and MTU of label routes"

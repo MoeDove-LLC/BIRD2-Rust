@@ -29,7 +29,7 @@ pub(crate) struct Labels {
     pid: ProtoId,
     /// The Linux abstract socket namespace is shared by all processes in
     /// this network namespace. Closing the last descriptor releases the name.
-    _writer: UnixDatagram,
+    writer: Writer,
     known: bool,
     /// Option `mpls setup`
     has_setup: bool,
@@ -47,12 +47,20 @@ pub(crate) struct Labels {
     kept: Bmap,
 }
 
+/// A successor holding the same lock can finish an interrupted update.
+/// A candidate still needs a complete dump verifying its current owner.
+struct Writer {
+    _lock: UnixDatagram,
+    candidates: Bmap,
+    /// Prefer the exact export when it was still available at handover.
+    routes: BTreeMap<u32, Route>,
+}
+
 /// The same daemon can hand confirmed routes to a successor without
 /// relinquishing the namespace between the two protocol instances.
 #[derive(Default)]
 struct Handover {
-    writer: Option<UnixDatagram>,
-    routes: BTreeMap<u32, Route>,
+    writer: Option<Writer>,
     /// A previous daemon could have announced these labels. Removing its
     /// kernel route alone gives no evidence that peers stopped using it.
     unclaimed: Bmap,
@@ -73,39 +81,44 @@ enum Extras {
 struct Changes(Vec<Change>);
 struct Change {
     setting: String,
-    index: Option<u32>,
+    generation: Option<u64>,
     old: u32,
     new: u32,
 }
-fn iface_index(core: &Core, setting: &str) -> Option<u32> {
-    core.if_find_by_name(mpls::iface_of(setting)).map(|i| i.index.get())
+fn iface_generation(core: &Core, setting: &str) -> Option<u64> {
+    core.if_find_by_name(mpls::iface_of(setting)).map(|i| i.generation())
 }
 impl Changes {
     fn add(&mut self, change: Change) {
         match self.0.iter_mut().find(|c| c.setting == change.setting) {
-            Some(c) if c.index == change.index && c.new == change.old => c.new = change.new,
+            Some(c) if c.generation == change.generation && c.new == change.old => c.new = change.new,
             // Somebody else has changed it meanwhile, or this is another interface of the same name.
             Some(c) => *c = change,
             None => self.0.push(change),
         }
     }
 }
-/// A setting goes with its interface when that gets another name.
-fn follow_names(core: &mut Core) {
-    let mut list = std::mem::take(&mut core.shared_state::<Changes>().0);
-    for c in &mut list {
-        if let Some(i) = c.index.and_then(|index| core.if_find_by_index(index)) {
-            c.setting = mpls::input(&i.name);
+/// Transfer only the settings of the link we just saw change name. An
+/// observed deletion ends its lifetime even if Linux reuses the index.
+pub(super) fn follow_rename(core: &mut Core, previous: u64, iface: &Iface) {
+    for c in &mut core.shared_state::<Changes>().0 {
+        if c.generation == Some(previous) {
+            c.setting = mpls::input(&iface.name);
+            c.generation = Some(iface.generation());
         }
     }
-    core.shared_state::<Changes>().0 = list;
 }
 
 impl Labels {
     pub fn acquire(core: &mut Core, pid: ProtoId, has_setup: bool) -> Option<Labels> {
         core.mpls_platform_wait();
-        let acquire = || {
-            SocketAddr::from_abstract_name(b"bird-af-mpls").and_then(|addr| UnixDatagram::bind_addr(&addr))
+        let acquire = || -> std::io::Result<Writer> {
+            let addr = SocketAddr::from_abstract_name(b"bird-af-mpls")?;
+            Ok(Writer {
+                _lock: UnixDatagram::bind_addr(&addr)?,
+                candidates: Bmap::new(),
+                routes: BTreeMap::new(),
+            })
         };
         let writer = match core.shared_state::<Handover>().writer.take().map_or_else(acquire, Ok) {
             Ok(writer) => writer,
@@ -119,7 +132,7 @@ impl Labels {
         };
         Some(Labels {
             pid,
-            _writer: writer,
+            writer,
             known: false,
             has_setup,
             is_ready: false,
@@ -174,7 +187,6 @@ impl Labels {
 
     /// Compare all settings with what is needed. Anybody may have changed them.
     pub fn check(&mut self, core: &mut Core) {
-        follow_names(core);
         let wanted = self.wanted(core);
         if self.has_setup {
             restore(core, self.pid, |c| !wanted.contains_key(&c.setting));
@@ -195,7 +207,6 @@ impl Labels {
     }
     /// The same for an interface which has changed, or with other protocols which use it.
     pub fn check_iface(&mut self, core: &mut Core, i: &Iface) {
-        follow_names(core);
         // It may have another name now.
         let present = core.if_find_by_index(i.index.get());
         let name = present.as_ref().map_or(&i.name, |i| &i.name);
@@ -257,10 +268,10 @@ impl Labels {
         if self.has_setup {
             match change(core, self.pid, setting, value) {
                 Ok(()) => {
-                    let index = iface_index(core, setting);
+                    let generation = iface_generation(core, setting);
                     core.shared_state::<Changes>().add(Change {
                         setting: setting.into(),
-                        index,
+                        generation,
                         old,
                         new: value,
                     });
@@ -273,7 +284,6 @@ impl Labels {
     }
     /// Routes are removed for good, and so is what they needed.
     pub fn restore_settings(&self, core: &mut Core) {
-        follow_names(core);
         let limit = core.shared_state::<Changes>().0.iter().find(|c| c.setting == LABEL_LIMIT).map(|c| c.old);
         if limit.is_some_and(|limit| others_have_labels(core, limit)) {
             let name = &core.protos[self.pid].name;
@@ -295,6 +305,10 @@ impl Labels {
         op: RouteOp,
         make: impl Fn(MplsKernel) -> Option<Route>,
     ) -> Option<RouteOp> {
+        // Even the probe may install a route whose receipt never arrives.
+        if let Some(label) = label_of(route) {
+            self.writer.candidates.set(label);
+        }
         let has_extras = !route.metrics.is_empty() || route.nexthops.iter().any(|n| n.weight != 0);
         if !has_extras || self.extras != Extras::Untried {
             return Some(op);
@@ -318,10 +332,12 @@ impl Labels {
 
     // Labels of the previous daemon
 
-    pub fn hand_over(self, core: &mut Core, routes: impl Iterator<Item = Route>) {
-        let previous = core.shared_state::<Handover>();
-        previous.routes = routes.filter_map(|r| Some((label_of(&r)?, r))).collect();
-        previous.writer = Some(self._writer);
+    pub fn hand_over(mut self, core: &mut Core, routes: impl Iterator<Item = Route>) {
+        // A successor whose initial dump failed has no new evidence.
+        if self.known {
+            self.writer.routes = routes.filter_map(|r| Some((label_of(&r)?, r))).collect();
+        }
+        core.shared_state::<Handover>().writer = Some(self.writer);
     }
 
     /// A pre-existing label alone does not establish ownership of its route.
@@ -339,6 +355,19 @@ impl Labels {
         }
     }
 
+    /// For RTPROT_BIRD rows of a complete dump. The first successful
+    /// dump after handover may be the one that flushes a disabled protocol.
+    pub fn owns(&self, r: &Route) -> bool {
+        let Some(label) = label_of(r) else { return false };
+        if self.known {
+            return !self.kept.test(label);
+        }
+        self.writer
+            .routes
+            .get(&label)
+            .map_or_else(|| self.writer.candidates.test(label), |old| r.same_dest(old) && r.same_attrs(old))
+    }
+
     /// A protocol number alone does not prove that a previous process
     /// served our routes. Reserve all existing labels before any allocation.
     pub fn find_old(&mut self, core: &mut Core) -> bool {
@@ -351,16 +380,13 @@ impl Labels {
         for _ in 0..DUMP_ATTEMPTS {
             let mut occupied = Bmap::new();
             let mut unclaimed = Bmap::new();
-            let result = core.krt_dump_routes(Some(LABEL_TABLE), |core, routes| {
-                let previous = core.shared_state::<Handover>();
+            let mut inherited = Bmap::new();
+            let result = core.krt_dump_routes(Some(LABEL_TABLE), |_, routes| {
                 for r in routes {
                     let Some(label) = label_of(r) else { continue };
                     if r.protocol == RTPROT_BIRD {
-                        if previous
-                            .routes
-                            .get(&label)
-                            .is_some_and(|old| r.same_dest(old) && r.same_attrs(old))
-                        {
+                        if self.owns(r) {
+                            inherited.set(label);
                             continue;
                         }
                         unclaimed.set(label);
@@ -370,7 +396,8 @@ impl Labels {
             });
             if result.is_ok() {
                 let previous = core.shared_state::<Handover>();
-                previous.routes.clear();
+                self.writer.routes.clear();
+                self.writer.candidates = inherited;
                 unclaimed.iter().for_each(|l| previous.unclaimed.set(l));
                 self.publish(core, occupied);
                 return true;
@@ -384,9 +411,10 @@ impl Labels {
     }
 
     /// Only a complete scan can confirm that a reserved label is gone.
-    pub fn keep(&mut self, core: &mut Core, labels: Bmap) {
+    pub fn keep(&mut self, core: &mut Core, labels: Bmap, own: Bmap) {
         if self.kernel.present {
             debug_assert!(self.known);
+            self.writer.candidates = own;
             self.publish(core, labels);
         }
     }
@@ -440,7 +468,7 @@ fn restore(core: &mut Core, pid: ProtoId, is_chosen: impl Fn(&Change) -> bool) {
     let Changes(list) = core.shared_state();
     let chosen: Vec<Change> = list.extract_if(.., |c| is_chosen(c)).collect();
     for c in chosen.iter().rev() {
-        if c.index != iface_index(core, &c.setting) || mpls::get(&c.setting) != Some(c.new) {
+        if c.generation != iface_generation(core, &c.setting) || mpls::get(&c.setting) != Some(c.new) {
             continue;
         }
         if let Err(e) = change(core, pid, &c.setting, c.old) {

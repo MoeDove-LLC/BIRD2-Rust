@@ -220,6 +220,46 @@ fn paths_are_not_passed_on() {
     }
 }
 
+/// The platform may change after export selection, both before and after
+/// the UPDATE leaves the queue. Only the affected binding is withdrawn.
+#[test]
+fn label_availability() {
+    let config = format!(
+        "{TABLES} mpls domain m2; mpls table mt2;
+         protocol static s {{ ipv4 {{ table t1; }}; mpls {{ table mt; domain md; }};
+            route 10.1.0.0/16 mpls 20 via 10.0.1.8; route 10.2.0.0/16 mpls 21 via 10.0.1.9; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+            ipv4 mpls {{ table t1; import none; export all; next hop self; export table; }};
+            mpls {{ table mt; domain md; }}; }}
+         protocol bgp b2 {{ local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; router id 10.0.0.2; multihop;
+            ipv4 mpls {{ table t2; import all; export none; allow unresolved next hop; }};
+            mpls {{ table mt2; domain m2; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    let mut busy = bird_core::lib::bits::Bmap::new();
+    busy.set(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.pass("b1", "b2");
+    let check = |w: &mut Wire, first: bool| {
+        for args in ["table t2", "export b1 table t1"] {
+            let text = w.show(args).join("\n");
+            assert_eq!(text.contains("10.1.0.0/16"), first, "{text}");
+            assert!(text.contains("10.2.0.0/16"), "{text}");
+        }
+    };
+    check(&mut w, false);
+    busy.clear(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.lab.settle();
+    w.pass("b1", "b2");
+    check(&mut w, true);
+    busy.set(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.lab.settle();
+    w.pass("b1", "b2");
+    check(&mut w, false);
+}
+
 /// RFC 8277 3.2.2: a route with our address has our label. Packets of a VPN without one would get to our own
 /// table, so such a route is not sent when we cannot send the gateway because it leads over a path.
 #[test]

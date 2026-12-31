@@ -244,6 +244,7 @@ struct ScanChanges {
     unrefuse: Vec<NetAddr>,
     metrics: Vec<(NetAddr, u32)>,
     kept_labels: Bmap,
+    own_labels: Bmap,
     uses_objects: bool,
     has_unusable: bool,
 }
@@ -793,7 +794,7 @@ impl Kernel {
             let result = core.krt_dump_routes(Some(table), |core, routes| {
                 for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
                     if let Some((Origin::Bird, r)) = self.accept(core, r) {
-                        if !self.is_of_other_daemon(&r) && !self.reserved(&r.net) {
+                        if !self.is_of_other_daemon(&r) && self.labels.as_ref().is_none_or(|l| l.owns(&r)) {
                             deletes.push(r.delete_exact_request());
                         }
                     }
@@ -932,6 +933,9 @@ impl Kernel {
     }
     /// A route of this daemon was found. It may come from its previous run.
     fn scan_own(&mut self, core: &mut Core, r: &Route) {
+        if let NetAddr::Mpls { label } = r.net {
+            self.changes.own_labels.set(label);
+        }
         // Installed routes are not known before the end of the initial feed.
         if self.state == InstallState::Feeding {
             return self.trace(core, &r.net, "ignored");
@@ -1053,7 +1057,7 @@ impl Kernel {
         self.failures = 0;
         self.checking.clear();
         if let Some(l) = &mut self.labels {
-            l.keep(core, changes.kept_labels);
+            l.keep(core, changes.kept_labels, changes.own_labels);
         }
         self.metrics.extend(changes.metrics);
         let mut sync = self.sync.borrow_mut();
@@ -1620,7 +1624,7 @@ impl Proto for Kernel {
     fn rt_notify(
         &mut self,
         core: &mut Core,
-        _ch: ChannelId,
+        ch: ChannelId,
         n: &NetAddr,
         new: Option<&Rte>,
         old: Option<&Rte>,
@@ -1641,6 +1645,19 @@ impl Proto for Kernel {
                     self.remove_exclusive(core, n, old);
                 }
                 self.install(core, n, new, false);
+            }
+            InstallState::Reconciled if self.labels.is_some() && old.is_some() => {
+                // Linux deletes or replaces by label even if another protocol
+                // has taken it over. Check ownership once for the whole batch.
+                core.krt_flush();
+                for r in new.iter().chain(&old) {
+                    self.sync.borrow_mut().clear(r.id);
+                }
+                if new.is_none() {
+                    self.metrics.remove(n);
+                    core.rt_set_refused(core.channels[ch].table, n, self.id, false);
+                }
+                self.scan_now(core);
             }
             InstallState::Reconciled => {
                 if new.zip(old).is_some_and(|(new, old)| self.update_existing(core, n, new, old)) {

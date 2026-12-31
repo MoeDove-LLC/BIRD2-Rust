@@ -207,8 +207,11 @@ fn static_label_conflicts() {
         "mpls domain other_d; protocol static other { mpls { domain other_d; };",
     );
     assert!(l.config_error(&domains).contains("label 20"));
-    l.configure(&v4("", "route 10.1.0.0/16 mpls 20 via 10.0.0.2 via 10.0.0.3;
-        route 10.2.0.0/16 mpls 20 via 10.0.0.3 via 10.0.0.2;"));
+    l.configure(&v4(
+        "",
+        "route 10.1.0.0/16 mpls 20 via 10.0.0.2 via 10.0.0.3;
+        route 10.2.0.0/16 mpls 20 via 10.0.0.3 via 10.0.0.2;",
+    ));
     assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 20", "10.2.0.0/16 20"]);
 }
 
@@ -257,18 +260,15 @@ fn shared_label_moves() {
 /// single incoming label space, independently of protocol order.
 #[test]
 fn direct_labels_and_dynamic_pool() {
+    let pool = "mpls domain d { label range dynamic { start 1000; length 1; }; };";
     let direct = "protocol static direct1 { mpls { table mt; }; route mpls 1000 via 10.0.0.9; }";
     let dynamic = "protocol static s { ipv4; mpls { table mt; }; route 10.1.0.0/16 via 10.0.0.2; }";
     for (a, b) in [(direct, dynamic), (dynamic, direct)] {
         let mut l = lab();
-        l.configure(&format!("{TABLES} {a} {b}"));
-        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1001"]);
-        assert_eq!(
-            l.routes("mt"),
-            ["1000 unicast 10.0.0.9%eth0 [direct1]", "1001 unicast 10.0.0.2%eth0 [s]"]
-        );
+        l.configure(&format!("{pool} {TABLES} {a} {b}"));
+        assert!(l.routes("master4").is_empty());
+        assert_eq!(l.routes("mt"), ["1000 unicast 10.0.0.9%eth0 [direct1]"]);
         l.command("disable direct1");
-        l.command("restart s");
         assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1000"]);
         // Late activation cannot take a live binding away.
         l.command("enable direct1");
@@ -276,11 +276,57 @@ fn direct_labels_and_dynamic_pool() {
         l.command("disable s");
         assert_eq!(l.routes("mt"), ["1000 unicast 10.0.0.9%eth0 [direct1]"]);
     }
-    // Removal also releases the reservation of an unusable next hop.
+    // An unusable next hop still reserves its label until it is removed.
     let mut l = lab();
-    l.configure(&format!("{TABLES} {}", direct.replace("10.0.0.9", "10.9.0.9")));
+    l.configure(&format!("{TABLES} {} {dynamic}", direct.replace("10.0.0.9", "10.9.0.9")));
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1001"]);
+    let dynamic = dynamic.replace("10.1.0.0/16", "10.2.0.0/16");
     l.configure(&format!("{TABLES} protocol static direct1 {{ mpls {{ table mt; }}; }} {dynamic}"));
-    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1000"]);
+    assert_eq!(labels(&l, "master4"), ["10.2.0.0/16 1000"]);
+}
+
+#[test]
+fn overlapping_domains_retry_when_free() {
+    for (shutdown, label) in [(true, ""), (false, "mpls 20")] {
+        let mut l = lab();
+        l.iface("eth1", 2, &["10.0.1.1/24"]);
+        l.configure(&format!(
+            "{TABLES}
+             mpls domain da {{ label range dynamic {{ start 20; length 1; }}; }};
+             mpls domain db {{ label range dynamic {{ start 20; length 1; }}; }};
+             protocol static a {{ ipv4; mpls {{ table mt; domain da; }}; route 10.1.0.0/16 via 10.0.1.2; }}
+             protocol static b {{ disabled; ipv4; mpls {{ table mt; domain db; }};
+                 route 10.2.0.0/16 {label} via 10.0.0.3;
+             }}"
+        ));
+        l.command("enable b");
+        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 20"]);
+        if shutdown {
+            l.command("disable a");
+        } else {
+            l.iface_delete("eth1");
+        }
+        assert_eq!(labels(&l, "master4"), ["10.2.0.0/16 20"]);
+        assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.3%eth0 [b]"]);
+    }
+}
+
+#[test]
+fn direct_alternatives() {
+    for policy in ["import all;", "import filter { accept; };"] {
+        let mut l = lab();
+        l.iface("eth1", 2, &["10.0.1.1/24"]);
+        l.configure(&format!(
+            "{TABLES} protocol static s {{ mpls {{ {policy} }};
+                route mpls 1000 via 10.0.0.8;
+                route mpls 1000 via 10.0.1.9;
+            }}"
+        ));
+        let routes = l.routes("mt");
+        assert_eq!(routes.len(), 2);
+        l.iface_delete(if routes[0].contains("%eth0") { "eth0" } else { "eth1" });
+        assert_eq!(l.routes("mt"), &routes[1..]);
+    }
 }
 
 /// Local withdrawal does not indicate whether peers have stopped using a label.
@@ -294,8 +340,18 @@ fn retired_label() {
     l.configure(&v4("", "route 10.2.0.0/16 mpls 20 via 10.0.0.3;"));
     assert!(l.routes("mt").is_empty());
     assert!(l.routes("master4").is_empty());
+    // An ordinary address update preserves the device.
+    l.iface("eth0", 1, &["10.0.0.1/24", "10.9.0.1/24"]);
     l.configure(&original);
     assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.2%eth0 [s]"]);
+    // A replacement device can have both the same name and kernel index.
+    // It does not prove that the retired forwarding action is unchanged.
+    l.configure(&v4("", ""));
+    l.iface_delete("eth0");
+    l.settle();
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.configure(&original);
+    assert!(l.routes("mt").is_empty());
 }
 
 #[test]

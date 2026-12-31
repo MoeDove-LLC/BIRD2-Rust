@@ -64,16 +64,17 @@ impl FecKey {
 /// Interned attributes of an MPLS route, compared by identity. For a recursive
 /// next hop they contain just the hostentry and original labels.
 #[derive(Clone)]
-struct KeyRta(Rc<Rta>);
+struct KeyRta(Rc<Rta>, u64);
 impl PartialEq for KeyRta {
     fn eq(&self, o: &KeyRta) -> bool {
-        Rc::ptr_eq(&self.0, &o.0)
+        Rc::ptr_eq(&self.0, &o.0) && self.1 == o.1
     }
 }
 impl Eq for KeyRta {}
 impl Hash for KeyRta {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        Rc::as_ptr(&self.0).hash(h)
+        Rc::as_ptr(&self.0).hash(h);
+        self.1.hash(h);
     }
 }
 
@@ -200,7 +201,10 @@ impl FecMap {
         } else {
             a.nh = src.nh.clone();
         }
-        KeyRta(core.rta_lookup(Rc::new(a)))
+        // Interface references are stable across replacement. The newest
+        // generation changes if any member acquires a new identity.
+        let generation = a.nh.iter().filter_map(|h| h.iface.as_deref().map(Iface::generation)).max();
+        KeyRta(core.rta_lookup(Rc::new(a)), generation.unwrap_or_default())
     }
 }
 
@@ -253,6 +257,7 @@ impl Core {
     /// `shutdown`; routes are withdrawn by flushing of channels.
     pub fn proto_shutdown_mpls_map(&mut self, pid: ProtoId) {
         let Some(m) = self.protos[pid].mpls_map.take() else { return };
+        self.mpls_setup.waiting.remove(&m.channel);
         let now = self.now();
         let d = &mut self.mpls_domains[m.domain];
         for (label, fec) in &m.by_label {
@@ -262,6 +267,7 @@ impl Core {
         m.static_range.into_iter().for_each(|r| d.unlock_range(r));
         self.mpls_unlock_domain(m.domain);
         self.mpls_retry_direct();
+        self.mpls_retry_ranges(m.labels());
     }
     /// Run a function with the map of a protocol taken out.
     fn with_mpls_map<R>(&mut self, pid: ProtoId, f: impl FnOnce(&mut FecMap, &mut Core) -> R) -> Option<R> {
@@ -301,13 +307,19 @@ impl Core {
     pub(crate) fn mpls_rte_remove(&mut self, n: &NetAddr, r: &Rte) {
         if let Some(label) = counted_label(self, n, r) {
             self.with_mpls_map(r.sender_proto(self), |m, core| m.unlock(core, label));
+            // A temporary allocation rejected before insertion must not
+            // trigger retries. The label may also still have other users.
+            self.mpls_retry_ranges([label]);
         }
     }
 
     /// Import of an MPLS channel is going to be reloaded. Most MPLS routes are
     /// announced again as a side effect of a reload of other routes.
     pub(crate) fn mpls_reload_begin(&mut self, pid: ProtoId) {
-        self.with_mpls_map(pid, |m, _| m.by_label.values_mut().for_each(|f| f.dirty = true));
+        self.with_mpls_map(pid, |m, core| {
+            core.mpls_setup.waiting.remove(&m.channel);
+            m.by_label.values_mut().for_each(|f| f.dirty = true);
+        });
     }
     /// Announce again the rest.
     pub(crate) fn mpls_reload_end(&mut self, pid: ProtoId) {
@@ -365,9 +377,13 @@ impl FecMap {
         let Some(label) = self.get(domain, key.clone(), forwarding.as_ref(), now) else {
             let from = &core.protos[pid].name;
             if let FecKey::Static(label) = key {
+                if self.static_range.and_then(|r| domain.range(r)).is_some_and(|r| r.contains(label)) {
+                    core.mpls_setup.waiting.entry(self.channel).or_default().fixed.set(label);
+                }
                 log_rl!(&mut self.refusal_log, Warn, "Static label {label} failed for {n} from {from}");
             } else {
-                let range = core.mpls_domains[self.domain].range(self.range).map_or("?", |r| &r.name);
+                core.mpls_setup.waiting.entry(self.channel).or_default().dynamic = true;
+                let range = domain.range(self.range).map_or("?", |r| &r.name);
                 let limit = &mut self.refusal_log;
                 log_rl!(limit, Warn, "Label allocation in range {range} failed for {n} from {from}");
             }

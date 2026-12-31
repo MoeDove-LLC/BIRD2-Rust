@@ -208,17 +208,18 @@ impl MplsDomain {
         true
     }
     /// The channel is gone.
-    pub(super) fn end_leases(&mut self, ch: ChannelId, now: Btime) {
+    pub(super) fn end_leases(&mut self, ch: ChannelId, now: Btime) -> Vec<u32> {
         if !self.ranges.iter().any(|r| r.lessees.contains(&ch)) {
-            return;
+            return vec![];
         }
         let labels: Vec<u32> = self.leases.held().filter(|l| l.1 == ch).map(|l| l.0).collect();
-        for label in labels {
+        for &label in &labels {
             self.end_lease(ch, label, now);
         }
         self.leases.reserved.retain(|(_, c)| *c != ch);
         self.ranges.iter_mut().for_each(|r| r.leave(ch));
         self.drop_unused_ranges();
+        labels
     }
     /// Return a label of a range to all ranges which have it. While there is none, nobody can get it.
     pub(super) fn put_back(&mut self, range: RangeId, label: u32, from: Btime) {
@@ -332,8 +333,10 @@ impl Core {
             let name = &self.protos[c.proto].name;
             let text = format_args!("{name}.{}: Returned label {label} is not leased", c.name);
             crate::log::log_msg(crate::log::Level::Bug, text);
+            return;
         }
         self.mpls_retry_direct();
+        self.mpls_retry_ranges([label]);
     }
     /// The previous daemon has left a route for this label in the kernel. Until
     /// [`Core::mpls_recovers`] ends, nobody may take that label. To be called

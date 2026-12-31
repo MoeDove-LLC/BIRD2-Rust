@@ -258,6 +258,30 @@ fn overlapping_domains() {
 }
 
 #[test]
+fn lease_release_wakes_waiting_classes() {
+    for cleanup in [false, true] {
+        let mut l = lab("protocol lessee a { mpls; }
+            protocol lessee b { disabled; ipv4 { import all; }; mpls { label range small; }; routes 1; }");
+        let r = range(&mut l, "a", Some("small"));
+        for label in 500..503 {
+            assert_eq!(new_label(&mut l, "a", r), Some(label));
+        }
+        l.command("enable b");
+        assert!(labels_of_routes(&l).is_empty());
+        if cleanup {
+            l.command("disable a");
+        } else {
+            free(&mut l, "a", 501, 30);
+            l.settle();
+            assert!(labels_of_routes(&l).is_empty());
+            free(&mut l, "a", 500, 0);
+            l.settle();
+        }
+        assert_eq!(labels_of_routes(&l), [500]);
+    }
+}
+
+#[test]
 fn rest_and_order() {
     let mut l = lab("protocol lessee a { mpls; }");
     let r = range(&mut l, "a", Some("small"));

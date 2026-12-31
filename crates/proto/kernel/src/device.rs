@@ -169,11 +169,12 @@ fn update_link(core: &mut Core, new: bool, l: &Link) -> Option<Rc<Iface>> {
         core.if_delete(&known?);
         return None;
     }
-    if let Some(i) = known.filter(|i| i.name != l.name) {
-        // Renamed, which is handled as another interface.
+    let renamed = known.filter(|i| i.name != l.name).map(|i| {
+        let generation = i.generation();
         core.if_delete(&i);
-    }
-    Some(core.if_update(IfaceUpdate {
+        generation
+    });
+    let iface = core.if_update(IfaceUpdate {
         name: l.name.clone(),
         index: l.index,
         flags: link_flags(l),
@@ -181,7 +182,11 @@ fn update_link(core: &mut Core, new: bool, l: &Link) -> Option<Rc<Iface>> {
         master_index: l.master,
         lladdr: l.mac.unwrap_or_default(),
         attrs: link_attrs(&l.kind),
-    }))
+    });
+    if let Some(previous) = renamed {
+        crate::mpls::follow_rename(core, previous, &iface);
+    }
+    Some(iface)
 }
 
 fn link_flags(l: &Link) -> IfFlags {

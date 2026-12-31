@@ -90,6 +90,7 @@ pub struct Iface {
     pub mtu: Cell<u32>,
     /// OS index, zero when unknown (referenced by configuration only).
     pub index: Cell<u32>,
+    generation: Cell<u64>,
     pub master_index: Cell<u32>,
     pub master: RefCell<Option<Rc<Iface>>>,
     pub addrs: RefCell<Vec<Rc<Ifa>>>,
@@ -107,6 +108,12 @@ pub struct Iface {
 }
 
 impl Iface {
+    /// The interface change at which this device acquired its current index.
+    /// Names and even indices may be reused after an observed deletion.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
     pub fn has(&self, f: IfFlags) -> bool {
         self.flags.get().contains(f)
     }
@@ -260,6 +267,7 @@ impl IfaceTable {
             flags: Cell::new(IfFlags::SHUTDOWN),
             mtu: Cell::new(0),
             index: Cell::new(0),
+            generation: Cell::new(0),
             master_index: Cell::new(0),
             master: RefCell::new(None),
             addrs: Default::default(),
@@ -278,6 +286,9 @@ impl IfaceTable {
     }
     fn set_index(&mut self, i: &Rc<Iface>, index: u32) {
         let old = i.index.replace(index);
+        if old != index {
+            i.generation.set(self.changes);
+        }
         self.masters_changed |= self.slaves.contains_key(&old) || self.slaves.contains_key(&index);
         if self.by_index.get(&old).is_some_and(|x| Rc::ptr_eq(x, i)) {
             self.by_index.remove(&old);

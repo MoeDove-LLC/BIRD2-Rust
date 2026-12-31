@@ -368,10 +368,11 @@ impl Core {
     pub(crate) fn mpls_channel_cleanup(&mut self, ch: ChannelId) {
         let Some(m) = self.channels[ch].mpls else { return };
         let now = self.now();
-        self.mpls_domains[m.domain].end_leases(ch, now);
+        let labels = self.mpls_domains[m.domain].end_leases(ch, now);
         self.mpls_domains[m.domain].unlock_range(m.range);
         self.mpls_unlock_domain(m.domain);
         self.mpls_retry_direct();
+        self.mpls_retry_ranges(labels);
     }
     /// `mpls_channel_reconfigure`. A new range or policy is applied by a reload of
     /// all routes of the protocol.

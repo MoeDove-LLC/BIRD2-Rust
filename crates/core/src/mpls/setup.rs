@@ -5,11 +5,14 @@
 //! [`Core::mpls_use_iface`]. Labels must not be accepted from others (RFC 8402 8.1): who can send
 //! them gets to any VPN.
 
+use crate::channel::ChannelId;
 use crate::evloop::Hook;
 use crate::iface::Iface;
 use crate::proto::ProtoId;
 use crate::Core;
+use bird_lib::bits::Bmap;
 use smallvec::SmallVec;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// What the kernel can do with labels
@@ -43,8 +46,16 @@ pub enum MplsNotice {
 pub type MplsHook = Rc<dyn Fn(&mut Core, &MplsNotice)>;
 
 #[derive(Default)]
+pub(super) struct WaitingLabels {
+    pub dynamic: bool,
+    pub fixed: Bmap,
+}
+
+#[derive(Default)]
 pub struct MplsSetup {
     pub(super) platform: Rc<std::cell::RefCell<super::platform::Platform>>,
+    /// Failed FEC allocations by channel, cleared on reload or shutdown.
+    pub(super) waiting: BTreeMap<ChannelId, WaitingLabels>,
     kernel: Option<Server>,
     /// Interfaces with protocols which use labels there
     used: Vec<(Rc<Iface>, Users)>,
@@ -68,7 +79,7 @@ impl Core {
     pub fn mpls_can_forward(&self) -> bool {
         self.mpls_kernel().is_none_or(|k| k.limit > 0)
     }
-    /// Call a hook when the answer of [`Core::mpls_kernel`] has changed, until the protocol goes down.
+    /// Call a hook when kernel capabilities or label reservations change, until the protocol goes down.
     /// A protocol has just one, the last. It takes the time between two scans until a change made by the
     /// administrator is noticed.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook) {
@@ -130,7 +141,7 @@ impl Core {
             self.mpls_call_watchers();
         }
     }
-    fn mpls_call_watchers(&mut self) {
+    pub(super) fn mpls_call_watchers(&mut self) {
         let watchers: Vec<_> = self.mpls_setup.watchers.iter().map(|w| w.0).collect();
         for pid in watchers {
             self.defer_for(pid, move |core| {

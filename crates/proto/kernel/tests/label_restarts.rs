@@ -43,7 +43,86 @@ fn gateway(label: u32) -> Option<String> {
     output.split_whitespace().find(|s| s.starts_with("10.0.0.")).map(str::to_string)
 }
 
+/// Take over two labels before BIRD hears about either change. One
+/// keeps its next hop. A third label remains under BIRD's control.
+fn takeover(change: impl FnOnce(&mut Lab, &str)) {
+    if !device() {
+        return;
+    }
+    let mut l = lab();
+    let cf = "mpls domain d; mpls table labels;
+        protocol kernel k { mpls { export all; }; scan time 0; }
+        protocol static s { mpls;
+            route mpls 500 via 10.0.0.2;
+            route mpls 501 via 10.0.0.2;
+            route mpls 502 via 10.0.0.2;
+        }";
+    l.configure(cf);
+    for label in 500..=502 {
+        assert_eq!(gateway(label).as_deref(), Some("10.0.0.2"));
+    }
+    l.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Mpls, 254));
+    cmd("ip -f mpls route replace 500 via inet 10.0.0.3 dev d0 proto static");
+    cmd("ip -f mpls route replace 502 via inet 10.0.0.2 dev d0 proto static");
+    change(&mut l, cf);
+    assert_eq!(gateway(500).as_deref(), Some("10.0.0.3"));
+    assert_eq!(gateway(502).as_deref(), Some("10.0.0.2"));
+    assert!(cmd("ip -f mpls route show 502").contains("proto static"));
+}
+
 bird_core::sys::netns_tests! {
+    /// A single commit can change labels before it replaces the writer.
+    /// Its successor must distinguish both updates from a foreign takeover.
+    fn handover_with_pending_changes() {
+        if !device() {
+            return;
+        }
+        let mut l = lab();
+        cmd("ip -f mpls route add 503 via inet 10.0.0.5 dev d0 proto bird");
+        let config = |name: &str, gw: &str, extra: &str| format!(
+            "mpls domain d; mpls table labels;
+             protocol static s {{ mpls; {extra}
+                 route mpls 501 via {gw}; route mpls 502 via {gw}; route mpls 503 via {gw};
+             }}
+             protocol kernel {name} {{ mpls {{ export all; }}; scan time 0; }}"
+        );
+        l.configure(&config("k", "10.0.0.2", "route mpls 500 via 10.0.0.2;"));
+        for label in 500..=502 {
+            assert_eq!(gateway(label).as_deref(), Some("10.0.0.2"));
+        }
+        l.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Mpls, 254));
+        cmd("ip -f mpls route replace 502 via inet 10.0.0.3 dev d0 proto static");
+        l.configure(&config("k2", "10.0.0.4", ""));
+        assert_eq!(gateway(500), None);
+        assert_eq!(gateway(501).as_deref(), Some("10.0.0.4"));
+        assert_eq!(gateway(502).as_deref(), Some("10.0.0.3"));
+        l.command("disable k2");
+        assert_eq!(gateway(501), None);
+        assert!(cmd("ip -f mpls route show 502").contains("proto static"));
+        assert_eq!(gateway(503).as_deref(), Some("10.0.0.5"));
+    }
+
+    fn takeover_before_withdrawal() {
+        takeover(|l, _| {
+            l.command("disable s");
+            assert_eq!(gateway(501), None);
+        });
+    }
+
+    fn takeover_before_replacement() {
+        takeover(|l, cf| {
+            l.configure(&cf.replace("10.0.0.2", "10.0.0.4"));
+            assert_eq!(gateway(501).as_deref(), Some("10.0.0.4"));
+        });
+    }
+
+    fn takeover_before_shutdown() {
+        takeover(|l, _| {
+            l.command("disable k");
+            assert_eq!(gateway(501), None);
+        });
+    }
+
     /// Two independent daemons share a network namespace but no in-memory
     /// state. A disjoint pool does not give the second one a separate FIB.
     fn one_writer() {

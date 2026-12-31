@@ -342,7 +342,9 @@ fn check_labels(p: &Parser<'_>, cf: &ProtoConfig) -> CfResult {
     for r in &cf.spec::<StaticConfig>().routes {
         let Some(label) = local(r) else { continue };
         let first = labels.entry(label).or_default();
-        if !plain || r.cmds.is_some() {
+        // Direct MPLS routes are candidates for the same destination. Only
+        // labels shared by IP routes require identical forwarding actions.
+        if matches!(r.net, NetAddr::Mpls { .. }) || !plain || r.cmds.is_some() {
             continue;
         }
         let first = first.get_or_insert(r);
