@@ -201,8 +201,9 @@ fn deterministic_med_and_next_hops() {
 /// after a complete selection: those which are worse than some other one of their group.
 #[test]
 fn deterministic_med_with_many_paths() {
-    let options = "deterministic med;";
-    let peers = [(65002, options), (65003, options), (65001, options)];
+    // The one with the best MED may come from an internal session and lose against another group.
+    let options = "deterministic med; direct;";
+    let peers = [(65002, options), (65003, options), (65001, options), (65001, options)];
     let mut w = sessions(&peers, "add paths rx; import keep filtered; import where bgp_med != 5;");
     let mut seed = 3u32;
     let mut random = |n: u32| {
@@ -211,7 +212,7 @@ fn deterministic_med_with_many_paths() {
     };
     let (mut suppressed, mut equal) = (0, 0);
     for step in 0..6000 {
-        let i = random(3);
+        let i = random(4);
         let id = random(4);
         // There are few paths for a while, and then many of them.
         let msg = if random(8) < if step / 100 % 2 == 0 { 2 } else { 6 } {
