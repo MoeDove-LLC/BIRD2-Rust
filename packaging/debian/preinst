@@ -2,35 +2,77 @@
 set -e
 LIB=/usr/lib/bird2-rust
 
+case "$1" in install | upgrade) ;; *) exit 0 ;; esac
+mkdir -p "$LIB"
+exec 9<"$LIB"
+flock -n 9 || { echo "bird2-rust: another switch is in progress" >&2; exit 1; }
+
 # The original is in use until postinst has checked everything. The file `installing` tells it
 # to switch.
-if [ "$1" = install ] || { [ "$1" = upgrade ] && [ ! -L $LIB/current ]; }; then
-    mkdir -p $LIB
+if [ "$1" = install ] || [ ! -L $LIB/current ]; then
     ln -sfn original $LIB/current
     touch $LIB/installing
 fi
 
-case "$1" in
-install | upgrade)
-    # Also for an upgrade: dpkg calls it that when a first installation was interrupted.
+# Also for an upgrade: dpkg calls it that when a first installation was interrupted.
+for p in bird birdc birdcl; do
+    dpkg-divert --quiet --package bird2-rust --divert /usr/sbin/$p.distrib --rename --add /usr/sbin/$p
+    # dpkg would overwrite it. Diversions left from a disturbed removal
+    # are not renamed. After this error postrm removes them for the retry.
+    if [ -e /usr/sbin/$p ] && [ ! -L /usr/sbin/$p ]; then
+        echo "bird2-rust: /usr/sbin/$p could not be moved away, please try again" >&2
+        exit 1
+    fi
+done
+
+if [ "$1" = install ]; then
+    touch "$LIB/unpacking"
+    exit 0
+fi
+[ ! -L "$LIB/new" ] && [ ! -L "$LIB/previous" ] || exit 1
+selected=$(readlink "$LIB/current")
+before=
+if [ -f "$LIB/pending" ]; then read -r before target <"$LIB/pending"; fi
+
+# Keep a single complete set. An earlier upgrade may have selected new
+# without checking it, even with older packages that left no pending file.
+if [ ! -d "$LIB/previous" ] && [ "${before:-$selected}" = new ]; then
+    rm -rf "$LIB/previous.tmp"
+    mkdir "$LIB/previous.tmp"
     for p in bird birdc birdcl; do
-        dpkg-divert --quiet --package bird2-rust --divert /usr/sbin/$p.distrib --rename --add /usr/sbin/$p
-        # dpkg would overwrite it. Diversions which are left from a disturbed removal are
-        # not renamed; after this error, postrm removes them, and the next try works.
-        if [ -e /usr/sbin/$p ] && [ ! -L /usr/sbin/$p ]; then
-            echo "bird2-rust: /usr/sbin/$p could not be moved away, please try again" >&2
+        [ -f "$LIB/new/$p" ] && [ -x "$LIB/new/$p" ] && [ ! -L "$LIB/new/$p" ] || exit 1
+        ln "$LIB/new/$p" "$LIB/previous.tmp/$p"
+    done
+    mv -T "$LIB/previous.tmp" "$LIB/previous"
+fi
+if [ -d "$LIB/previous" ] || [ "$before" = previous ]; then
+    for p in bird birdc birdcl; do
+        [ -f "$LIB/previous/$p" ] && [ -x "$LIB/previous/$p" ] && [ ! -L "$LIB/previous/$p" ] || exit 1
+        [ "$before" != new ] || [ "$LIB/new/$p" -ef "$LIB/previous/$p" ] || exit 1
+    done
+fi
+if [ "$before" = new ]; then sed -i '1s/^new /previous /' "$LIB/pending"; fi
+
+# Do not unlink a running candidate whose inode we cannot retain. It
+# must be accepted or switched off first, even on a same-version unpack.
+if [ -f "$LIB/new/bird" ] && ! [ "$LIB/new/bird" -ef "$LIB/previous/bird" ]; then
+    for exe in /proc/[0-9]*/exe; do
+        if [ "$exe" -ef "$LIB/new/bird" ] && [ "${exe%exe}root" -ef / ]; then
+            echo "bird2-rust: finish bird2-rust on or off before upgrading" >&2
             exit 1
         fi
     done
-    ;;
-esac
-
-# The version which is known to run stays in use, also when bird2 restarts the service before
-# postinst has checked the new one.
-if [ "$1" = upgrade ] && [ "$(readlink $LIB/current)" = new ]; then
-    rm -rf $LIB/previous
-    mkdir $LIB/previous
-    cp -l $LIB/new/* $LIB/previous/ 2>/dev/null || cp $LIB/new/* $LIB/previous/
-    ln -sfn previous $LIB/current.tmp
-    mv -T $LIB/current.tmp $LIB/current
 fi
+if [ "$selected" = new ]; then
+    if [ -d "$LIB/previous" ]; then
+        ln -sfn previous "$LIB/current.tmp"
+    else
+        touch "$LIB/installing"
+        ln -sfn original "$LIB/current.tmp"
+    fi
+    mv -T "$LIB/current.tmp" "$LIB/current"
+fi
+
+# A killed unpack releases dpkg's lock. Block new until configure, even
+# if the version we kept predates every program in new.
+touch "$LIB/unpacking"

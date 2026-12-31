@@ -1,25 +1,32 @@
-#!/bin/sh
+#!/bin/bash
 # Switches the programs of the package bird2 between the original and the Rust version.
 #
 #   bird2-rust status         which version is chosen and which is running
 #   bird2-rust on  [--force]  use the Rust version
 #   bird2-rust off [--force]  use the original again
 #
-# The version has to accept the configuration before anything is changed. Then the service is
-# restarted, and the version before comes back when the daemon does not run or answer.
-# With --force, neither is done.
+# Both versions must accept the configuration. Serialize configuration changes
+# and reloads with the switch. If startup fails, rollback requires a verified
+# previous installation and unchanged inputs.
+# --force skips preflight and automatic rollback.
 #
 # The service, its user and the configuration are those of bird2. Its programs are kept as
 # /usr/sbin/bird*.distrib, where dpkg updates them (dpkg-divert).
 set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+PROC=/proc
+DPKG_LOCK=/var/lib/dpkg/lock
 
 LIB=/usr/lib/bird2-rust
 # Directories in $LIB: `new` has the programs of this package, `original` links to those of
 # bird2, and `previous` keeps ours during an upgrade. `current` is a link to the chosen one,
 # and all programs in $SBIN lead there.
 SBIN=/usr/sbin
+CLIENT=$SBIN/birdcl.distrib
 UNIT=bird.service
 CONFIG=/etc/bird/bird.conf
+ENVVARS=/etc/bird/envvars
+INIT_SCRIPT=/etc/init.d/bird
 SOCKET=/run/bird/bird.ctl
 # Seconds: until the daemon has to answer, for sessions to come back, and to go on after that
 START=60
@@ -38,18 +45,80 @@ name() {
     esac
 }
 
-current() { readlink $LIB/current; }
+current() { readlink "$LIB/current"; }
+
+# dpkg holds a POSIX write lock across maintainer scripts. Its lock
+# disappears on exit, even if the unpack or removal was interrupted.
+lock_switch() {
+    local major minor inode key
+    exec 9<"$LIB" && flock -n 9 || { err "another switch is in progress"; return 1; }
+    case ${DPKG_MAINTSCRIPT_PACKAGE-}:${DPKG_MAINTSCRIPT_NAME-} in
+    bird2-rust:postinst | bird2-rust:prerm) return 0 ;;
+    esac
+    [[ -e $DPKG_LOCK ]] || return 0
+    read -r major minor inode < <(stat -Lc '%Hd %Ld %i' "$DPKG_LOCK") &&
+        printf -v key '%02x:%02x:%s' "$major" "$minor" "$inode" &&
+        awk -v key="$key" '$4 == "WRITE" && $6 == key { exit 1 }' "$PROC/locks" ||
+        { err "cannot switch while dpkg may be changing the programs"; return 1; }
+}
+
+unpacked() {
+    [[ $1 != new || ! -e $LIB/unpacking ]] ||
+        { err "incomplete unpack of $LIB/new, finish installing bird2-rust first"; return 1; }
+}
+
+programs() {
+    local p file chosen
+    case $1 in original | previous | new) ;; *) return 1 ;; esac
+    unpacked "$1" || return 1
+    [[ -d $LIB/$1 && ! -L $LIB/$1 ]] || { err "invalid program directory $LIB/$1"; return 1; }
+    chosen=$(current) || return 1
+    for p in bird birdc birdcl; do
+        file=$LIB/$1/$p
+        [[ $(readlink "$SBIN/$p") == "$LIB/current/$p" &&
+           ( $chosen != "$1" || $SBIN/$p -ef $file ) ]] ||
+            { err "$SBIN/$p does not follow $LIB/current"; return 1; }
+        [[ -f $file && -x $file ]] && {
+            if [[ $1 == original ]]; then
+                [[ $(readlink "$file") == "$SBIN/$p.distrib" && $file -ef $SBIN/$p.distrib &&
+                   ! $file -ef $LIB/new/$p && ! $file -ef $LIB/previous/$p ]]
+            else
+                [[ ! -L $file && ! $file -ef $SBIN/$p.distrib ]]
+            fi
+        } ||
+            { err "missing or invalid program $file"; return 1; }
+    done
+}
+
+# The path in /proc can be "new/bird (deleted)" while previous/bird
+# still names exactly that file after dpkg unpacked a new package.
+generation() {
+    local version
+    for version in original previous new; do
+        if [[ $PROC/$1/exe -ef $LIB/$version/bird ]]; then echo "$version"; return 0; fi
+    done
+    return 1
+}
 
 # In one step, so that all programs are of the same version at any time
-use() { ln -sfn "$1" $LIB/current.tmp && mv -T $LIB/current.tmp $LIB/current; }
+use() {
+    ln -sfn "$1" "$LIB/current.tmp" && mv -T "$LIB/current.tmp" "$LIB/current" &&
+        [[ $(current) == "$1" ]] && programs "$1"
+}
+
+restore() {
+    use "$before" && return 0
+    err "cannot switch back to $(name "$before")"
+    return 1
+}
 
 has_systemd() { [ -d /run/systemd/system ]; }
 state() { systemctl show -p ActiveState --value $UNIT; }
 main_pid() { systemctl show -p MainPID --value $UNIT; }
 
 is_ours() {
-    case $1 in
-    $SBIN/bird | $SBIN/bird.distrib | $SBIN/bird*" (deleted)" | $LIB/*/bird | $LIB/*/bird*" (deleted)") ;;
+    case ${1%" (deleted)"} in
+    "$SBIN"/bird | "$SBIN"/bird.distrib | "$LIB"/*/bird) ;;
     *) false ;;
     esac
 }
@@ -57,83 +126,116 @@ is_ours() {
 # All daemons which use these programs, also those of other services, but not those in
 # containers, which have programs and files of their own
 daemons() {
-    for exe in /proc/[0-9]*/exe; do
-        if is_ours "$(readlink "$exe" 2>/dev/null)" && [ "${exe%exe}root" -ef / ]; then
-            pid=${exe#/proc/}
-            echo "${pid%/exe}"
+    local pid exe
+    for exe in "$PROC"/[0-9]*/exe; do
+        pid=${exe#"$PROC"/}
+        pid=${pid%/exe}
+        if [ "${exe%exe}root" -ef / ] &&
+           { generation "$pid" >/dev/null || is_ours "$(readlink "$exe" 2>/dev/null)"; }; then
+            echo "$pid"
         fi
     done
 }
 
-# Path in an option of a daemon: option PID LETTER DEFAULT. Without a PID, the options are
-# those with which the service will be started.
-option() (
-    pid=$1 letter=$2 value=$3 directory=/
-    # shellcheck disable=SC2046,SC2086 # several options
-    if [ -n "$pid" ]; then
-        directory=$(readlink "/proc/$pid/cwd")
-        set -- $(tr '\0' ' ' <"/proc/$pid/cmdline")
-        [ $# = 0 ] || shift
-    else
-        BIRD_ARGS=
-        set +u
-        [ ! -r /etc/bird/envvars ] || . /etc/bird/envvars
-        # The unit says `bird -f ... $BIRD_ARGS`, but it may have been changed.
-        words=
-        ! has_systemd || words=$(systemctl show -p ExecStart --value $UNIT | sed -n 's/.*argv\[\]=[^ ;]* \([^;]*\) ;.*/\1/p')
-        [ -n "$words" ] || words='$BIRD_ARGS'
-        set -f --
-        for w in $words; do
-            case $w in
-            '$BIRD_ARGS' | '${BIRD_ARGS}') set -- "$@" $BIRD_ARGS ;;
-            *) set -- "$@" "$w" ;;
-            esac
-        done
-    fi 2>/dev/null
-    OPTIND=1
-    while getopts "c:dD:fg:hlpP:Rs:u:" o 2>/dev/null; do
-        [ "$o" != "$letter" ] || value=$OPTARG
-    done
-    case $value in
-    /*) echo "$value" ;;
-    *) echo "${directory%/}/$value" ;;
-    esac
-)
-
-# Files which are read at the next start of the service and of other daemons. A service which
-# is stopped does not matter when others run.
-configs() {
-    for pid in $(daemons); do option "$pid" c $CONFIG; done
-    if [ -n "$(service_pid)" ] || [ -z "$(daemons)" ]; then
-        option "" c $CONFIG
-    fi
+require_stopped() {
+    local pids
+    [[ -r $PROC && -x $PROC && $PROC/self/root -ef / ]] && pids=$(daemons) ||
+        { err "cannot check for running BIRD processes"; return 1; }
+    [[ ! $pids ]] || { err "stop BIRD first, only systemd can restart it here"; return 1; }
 }
 
 # The process of the service, nothing when it does not run
 service_pid() {
-    ! has_systemd || main_pid | grep -v '^0$'
+    local pid
+    has_systemd || return 0
+    pid=$(main_pid) || return 1
+    [[ $pid == 0 ]] || printf '%s\n' "$pid"
 }
 
-# The version accepts the configurations of all daemons
-accepts() {
-    for config in $(configs | sort -u); do
-        if ! messages=$(timeout -s KILL 120 "$LIB/$1/bird" -p -c "$config" 2>&1); then
-            err "$(name "$1") does not accept $config:"
-            echo "$messages" | tail -n 20 >&2
-            return 1
+# The PID can be reused across service starts, even by the same executable.
+service_instance() {
+    local id
+    id=$(systemctl show -p InvocationID --value "$UNIT") &&
+        [[ $id =~ ^[[:xdigit:]]{32}$ && $id == *[!0]* ]] &&
+        printf '%s:%s\n' "$1" "$id"
+}
+
+# Older daemons can parse "configure status" as a request to load a file.
+# With a command on argv, birdcl -r sends it even if restrict failed. Wait
+# for confirmation and the prompt before giving that same client any query.
+restricted_query() {
+    local greeting ack prompt sent=false
+    # Rust moved its build version after "ready" to match the C greeting.
+    local base='[0-9]+([.][0-9]+)+'
+    local version="$base"'[^[:space:]]*'
+    local welcome="^0001 BIRD ((Rust )?$version ready|$base ready, Rust $version)[.]$"
+    cd -- "$directory" || return 1
+    coproc { exec timeout -s KILL 5 "$CLIENT" -v -r -s "$socket_name" 2>/dev/null; }
+    local client=$! input=${COPROC[1]-}
+    {
+        if IFS= read -r greeting && [[ $greeting =~ $welcome ]] &&
+           IFS= read -r ack && [[ $ack == '0016 Access restricted' ]] &&
+           IFS= read -r -N 6 prompt && [[ $prompt == 'bird> ' ]] &&
+           printf '%s\n' "$1" >&"$input"; then
+            sent=true
         fi
-    done
+        exec {input}>&-
+        cat
+    } <&"${COPROC[0]-}" || sent=false
+    wait "$client" && $sent
 }
 
-ask() { timeout -s KILL 5 $SBIN/birdcl -s "$socket" "$@" 2>/dev/null; }
-answers() { ask show status | grep -q "^BIRD "; }
-established() { ask show protocols | awk '$2 == "BGP" && /Established/ { print $1 }'; }
+# The C client echoes input and hides 0000 even with -v. It prints the next
+# prompt only on a terminal reply, then a newline on EOF.
+query() {
+    local reply cmd="show $1"
+    [[ $1 != transaction ]] || cmd="configure status"
+    reply=$(restricted_query "$cmd") && [[ $reply == *$'\nbird> ' ]] || return 1
+    awk -v command="$1" -v cmd="$cmd" '
+        NR == 1 { if ($0 != cmd) bad = 1; next }
+        command == "transaction" {
+            if (NR == 2 && $0 == "0003-Daemon is up and running") done = NR
+            else bad = 1
+            next
+        }
+        command == "status" {
+            if (NR == 2 && /^1000-BIRD /) next
+            if (NR == 3 && /^1011-Router ID is /) next
+            if (NR > 3 && /^(1011-|     )Last (reboot|reconfiguration) on /) { print; next }
+            if (NR > 3 && /^(1011-|0024-|     )/) next
+            if (NR > 3 && !done && $0 == "0013 Daemon is up and running") done = NR
+            else bad = 1
+            next
+        }
+        NR == 2 {
+            if (NF != 6 || $1 != "2002-Name" || $2 != "Proto" || $3 != "Table" ||
+                $4 != "State" || $5 != "Since" || $6 != "Info") bad = 1
+            next
+        }
+        {
+            if (!sub(/^1002-/, "") && !(NR > 3 && sub(/^     /, ""))) bad = 1
+            if (NF < 5 || $4 !~ /^(up|down|start|stop|flush)$/) bad = 1
+            # Since may span several words. Only down and flush can omit
+            # the BGP state. Both daemons clear the last error on establishment.
+            if ($2 == "BGP" && $4 != "down" && $4 != "flush") {
+                for (i = 6; i <= NF; i++)
+                    if ($i ~ /^(Idle|Passive|Connect|Active|OpenSent|OpenConfirm|Established|Close)$/) break
+                if (i > NF) bad = 1
+                if ($4 == "up") {
+                    if (i != NF || $i != "Established") bad = 1
+                    else print $1
+                }
+            }
+            done = NR
+        }
+        END { exit (bad || done != NR) }
+    ' <<<"${reply%$'\nbird> '}"
+}
 
 missing_sessions() {
-    up=" $(established | tr '\n' ' ')"
-    for s in $sessions; do
-        case $up in *" $s "*) ;; *) echo "$s" ;; esac
-    done
+    local up
+    up=$(query protocols) || { err "BGP session state is unknown"; return 1; }
+    awk 'NR == FNR { up[$0] = 1; next } NF && !($0 in up)' <(printf '%s\n' "$up") - <<<"$sessions"
 }
 
 is_same_process() {
@@ -141,22 +243,68 @@ is_same_process() {
     [ "$(main_pid)" = "$pid" ]
 }
 
+# Zero IDs leave the service credentials in place. With just -u, Rust
+# also drops to the user's primary group if that account exists.
+service_identity() {
+    paths "" && [[ $unit == "$(launch_context "")"$'\n'* ]] || return 1
+    local user=${launch[1]-0} group=${launch[2]-0}
+    expected_user=${daemon_user:-0}
+    expected_group=${daemon_group:-0}
+    [[ $expected_user =~ ^[0-9]+$ ]] || expected_user=$(id -u -- "$expected_user") || return 1
+    if $implicit_group && [[ $expected != original && $expected_user != 0 ]]; then
+        expected_group=$(id -g -- "$daemon_user" 2>/dev/null) ||
+            { [[ $daemon_user =~ ^[0-9]+$ ]] || return 1; expected_group=0; }
+    elif [[ ! $expected_group =~ ^[0-9]+$ ]]; then
+        expected_group=$(getent group "$expected_group" | cut -d: -f3)
+        [[ $expected_group ]] || return 1
+    fi
+    [[ $expected_user != 0 ]] || expected_user=${user#--reuid=}
+    [[ $expected_group != 0 ]] || expected_group=${group#--regid=}
+}
+
+matches_start() {
+    [[ $(current) == "$expected" && $PROC/$pid/exe -ef "$LIB/$expected/bird" ]] &&
+        paths "$pid" "$expected_user" "$expected_group" &&
+        { $force || [[ $(invocation) == "${unit%%$'\n'*}" ]]; } &&
+        owns_socket "$pid"
+}
+
 wait_for_answer() {
+    local end seen
     end=$(($(now) + START))
-    until socket=$(option "$(service_pid)" s $SOCKET) && answers; do
+    [[ $expected_user ]] || $force || service_identity || return 1
+    while [ "$(now)" -lt "$end" ]; do
+        # A slow first reply is fine. A replacement after an early exit isn't.
+        seen=$(service_pid) || return 1
+        [[ ! $pid || $pid == "$seen" ]] || return 1
+        pid=$seen
+        if [[ $pid ]] && matches_start && query status >/dev/null &&
+           [ "$(now)" -lt "$end" ] && query transaction; then
+            [ "$(now)" -lt "$end" ] && is_same_process
+            return
+        fi
         case $(state) in active | activating | reloading) ;; *) return 1 ;; esac
-        [ "$(now)" -lt $end ] || return 1
+        [ "$(now)" -lt "$end" ] || return 1
         sleep 1
     done
+    return 1
+}
+
+same_inputs() {
+    local again
+    again=$(profile "" "$inspector") && [[ $again == "$unit" ]] ||
+        { err "cannot verify the startup inputs of $(name "$1")"; return 1; }
 }
 
 # The daemon answers, and it is still the same process when sessions are back
 is_healthy() {
+    local expected=$1 pid=${2-} end missing expected_user= expected_group=
     wait_for_answer || return 1
-    pid=$(main_pid)
     end=$(($(now) + SESSIONS))
-    [ -z "$sessions" ] || say "waiting for BGP sessions, at most $SESSIONS s:" $sessions
-    while [ -n "$(missing_sessions)" ] && [ "$(now)" -lt $end ]; do
+    [ -z "$sessions" ] || say "waiting for BGP sessions, at most $SESSIONS s:" "$sessions"
+    while [ "$(now)" -lt $end ]; do
+        missing=$(missing_sessions) || return 1
+        [[ $missing ]] || break
         is_same_process || return 1
         sleep 1
     done
@@ -166,9 +314,11 @@ is_healthy() {
         sleep 1
     done
     # It may be busy with the routes of all sessions.
-    wait_for_answer && is_same_process || return 1
-    missing=$(missing_sessions)
-    [ -z "$missing" ] || err "it runs, but these BGP sessions are not up yet:" $missing
+    wait_for_answer || return 1
+    $force || same_inputs "$expected" || return 1
+    missing=$(missing_sessions) || return 1
+    programs "$expected" && matches_start && is_same_process || return 1
+    [ -z "$missing" ] || err "it runs, but these BGP sessions are not up yet:" "$missing"
     # Not the result of a message to a terminal which is gone
     return 0
 }
@@ -179,115 +329,226 @@ run_service() {
     systemctl "$1" $UNIT
 }
 
+# Let the daemon remove its extra control sockets on shutdown. Leave the
+# stop timeout to the unit and verify it has stopped before changing links.
+stop_candidate() {
+    local pid active
+    pid=$(main_pid) &&
+        [[ $pid == 0 || ( $pid =~ ^[1-9][0-9]*$ && $PROC/$pid/exe -ef $LIB/$1/bird ) ]] ||
+        { err "cannot identify the process of $UNIT for rollback"; return 1; }
+    systemctl stop "$UNIT" && active=$(state) && pid=$(main_pid) &&
+        [[ $active == inactive && $pid == 0 ]] ||
+        { err "cannot confirm $UNIT has stopped for rollback"; return 1; }
+}
+
 restart_is_allowed() {
     [ -x /usr/sbin/policy-rc.d ] || return 0
     /usr/sbin/policy-rc.d bird restart >/dev/null 2>&1
     [ $? != 101 ]
 }
 
-switch() {
-    target=$1 force=false before=$(current) was=stopped sessions=
-    [ "${2-}" != --force ] || force=true
-    $force || accepts "$target" || { err "nothing has been changed"; return 1; }
+# Only the main service will be restarted. Other Rust daemons have to
+# be stopped by their owner before the package can be removed.
+can_remove() {
+    local pid pids
+    pids=$(daemons) || return 1
+    for pid in $pids; do
+        [[ $pid == "${1-}" || $(generation "$pid") == original ]] ||
+            { err "stop process $pid before removing bird2-rust"; return 1; }
+    done
+}
 
+# preinst reads only the first line. Keep the startup report and session
+# list verbatim so an interrupted restart cannot set its own baseline.
+record_switch() {
+    (umask 077; printf '%s %s %s\n%s\0%s\0%s\0' "$before" "$1" "$2" \
+        "$unit" "$sessions" "${3-}" >"$LIB/pending.tmp") &&
+        mv -T "$LIB/pending.tmp" "$LIB/pending"
+}
+
+switch() {
+    local target=$1 force=false was=stopped sessions= before old= pid loaded initial= inspector unit=
+    local selected live= intended= saved= prior_sessions= prior_state= prior_instance=
+    local verified= keep_report=false
+    local socket socket_name directory config argv check_args launch implicit_group
+    local daemon_user daemon_group prechecks rollback_unit= rollback_inspector=
+    selected=$(current) && programs "$target" || return 1
+    [ "${2-}" != --force ] || force=true
     if has_systemd; then
-        case $(state) in
-        active | reloading) was=running ;;
-        activating | failed) was=failed ;;
+        initial=$(state) || return 1
+        case $initial in
+        active) was=running ;;
+        failed) was=failed ;;
+        inactive) ;;
+        *) err "cannot determine a stable state for $UNIT; nothing has been changed"; return 1 ;;
         esac
-    elif [ -n "$(daemons)" ]; then
-        err "stop BIRD first, only systemd can restart it here; nothing has been changed"
-        return 1
+    else
+        require_stopped || return 1
     fi
-    pid=
     if [ $was = running ]; then
-        pid=$(main_pid)
-        exe=$(readlink "/proc/$pid/exe")
-        if ! is_ours "$exe"; then
-            err "the service runs $exe, not the program of bird2; nothing has been changed"
+        old=$(service_pid) && [[ $old ]] || return 1
+        live=$(generation "$old") || { err "cannot identify the program of process $old"; return 1; }
+    fi
+    [[ ${2-} != --remove ]] || can_remove "$old" || return 1
+    # Older switches left no record. Preserve any previous set and
+    # recheck it as a rollback candidate, even if new is already running.
+    if [[ -f $LIB/pending ]]; then
+        {
+            read -r before intended prior_state &&
+                IFS= read -r -d '' saved &&
+                IFS= read -r -d '' prior_sessions &&
+                { IFS= read -r -d '' prior_instance || prior_instance=; }
+        } <"$LIB/pending" || return 1
+        # A stopped service may be deliberate. Never restart it or
+        # mark an interrupted restart complete on that evidence.
+        if [[ $prior_state == running && $was == stopped ]]; then
+            err "$UNIT stopped during a switch; check the service before retrying"
             return 1
         fi
+    elif [[ -d $LIB/previous ]]; then
+        before=previous
+    else
+        before=${live:-$selected}
+    fi
+    # Only the instance that preceded the first switch can be reselected
+    # without its own startup report. Older records lack this evidence.
+    if [[ $live == "$before" && $old ]]; then
+        verified=$(service_instance "$old") || verified=
+        if [[ $intended && $verified != "$prior_instance" ]]; then verified=; fi
+    fi
+    if [[ $intended && $live == "$target" && $target != "$intended" && ! $verified ]]; then
+        err "cannot verify $(name "$target") in place. Please finish the pending switch to $(name "$intended") first"
+        return 1
+    fi
+    programs "$before" || return 1
+    inspector=$target
+    if [[ $target == original ]]; then
+        inspector=$before
+        [[ $inspector != original ]] || inspector=new
+    fi
+    if [[ $was == running && $live != "$target" ]]; then
         loaded=$(systemctl show -p LoadState --value $UNIT)
         if [ "$loaded" != loaded ]; then
             err "the service cannot be restarted, as it is $loaded; nothing has been changed"
             return 1
         fi
     fi
-    old=$pid
-    socket=$(option "$pid" s $SOCKET)
-    if [ $was = running ] && ! $force; then
-        if ! answers; then
-            err "the running daemon does not answer on $socket; nothing has been changed"
+    if [[ $was != stopped && $live != "$target" ]] && ! restart_is_allowed; then
+        err "policy-rc.d does not allow a restart; nothing has been changed"
+        return 1
+    fi
+    # An unused, broken Rust package must still be removable.
+    if [[ $target == original && $selected == original && $before == original &&
+          ! $intended && ( $live == original || $was == stopped ) ]]; then
+        status
+        return
+    fi
+    if [[ ! $initial && $target == original && ${2-} == --remove ]]; then
+        removal_preflight
+    else
+        $force || preflight
+    fi || { err "nothing has been changed"; return 1; }
+    if [[ $live == "$target" && $intended == "$target" ]]; then
+        [[ ! $saved ]] || keep_report=true
+        if ! $force && [[ $saved && $saved != "$unit" ]]; then
+            err "startup inputs changed since the switch to $(name "$target")"
             return 1
         fi
-        if ! accepts "$before"; then
-            err "there would be no way back, so nothing has been changed"
-            err "use options which only one version has after the change, or --force"
-            return 1
-        fi
-        sessions=$(established)
+        sessions=$prior_sessions
+    elif [[ $intended && ! $verified ]]; then
+        # Keep the original session list across a reversal. A switch
+        # while stopped had no list, so use the running instance's.
+        sessions=${prior_sessions:-$sessions}
     fi
 
     # A lost connection must not end this in the middle, it may be over this router.
     trap '' HUP INT TERM PIPE
-    use "$target" || { err "nothing has been changed"; return 1; }
-    if [ $was = stopped ]; then
-        :
-    elif ! restart_is_allowed; then
-        say "policy-rc.d does not allow a restart, do that yourself: systemctl restart $UNIT"
+    if [[ $selected != "$target" || $live != "$target" ]]; then
+        $keep_report || record_switch "$target" "$was" "$verified" || return 1
+        use "$target" || return 1
+    fi
+    if [[ $was == stopped ]]; then
+        if [[ $target == original && ${2-} == --remove ]]; then
+            # Keep the switch record until postrm restores the original paths.
+            say "switched back to the original, leaving BIRD stopped"
+        else
+            status
+        fi
+        return
+    elif [[ $live == "$target" ]]; then
+        is_healthy "$target" "$old" || { err "cannot verify $(name "$target")"; return 1; }
     else
         say "restarting the service with $(name "$target")"
-        if ! { run_service restart && is_healthy; }; then
+        if ! { run_service restart && is_healthy "$target"; }; then
             if [ -n "$old" ] && [ "$(main_pid)" = "$old" ]; then
-                use "$before"
-                err "the service has not been restarted, $(name "$before") goes on"
+                restore || return 1
+                err "the service has not been restarted, process $old is still running"
                 return 1
             fi
-            err "$(name "$target") does not run:"
+            err "startup checks failed for $(name "$target")"
             journalctl -u $UNIT -n 15 --no-pager >&2 2>/dev/null
             ! $force || return 1
-            err "back to $(name "$before")"
-            if [ $was != running ]; then
-                # It did not run before either.
-                systemctl stop $UNIT
-                use "$before"
-                return 1
+            stop_candidate "$target" || return 1
+            err "switching back to $(name "$before")"
+            # The confirmed stop lets on/off restore the links on retry
+            # and verify the next start. Neither command selects previous.
+            [[ $before == previous ]] || record_switch "$before" stopped || return 1
+            restore || return 1
+            [ $was = running ] || return 1
+            if [[ $rollback_unit ]]; then
+                inspector=$rollback_inspector unit=$rollback_unit
             fi
-            # It may hang
-            systemctl kill -s KILL $UNIT 2>/dev/null
-            systemctl stop $UNIT
-            use "$before"
-            if run_service start && is_healthy; then
+            same_inputs "$before" || return 1
+            if ! run_service start; then
+                err "could not start $(name "$before"), see journalctl -u $UNIT"
+            elif is_healthy "$before"; then
+                rm -f "$LIB/pending"
                 err "$(name "$before") runs again"
             else
-                err "$(name "$before") does not run either, see: journalctl -u $UNIT"
+                err "cannot verify $(name "$before"), see journalctl -u $UNIT"
             fi
             return 1
         fi
     fi
-    [ "$target" = previous ] || rm -rf $LIB/previous
+    # A forced switch while stopped left no input report to protect.
+    if ! $force || { ! $keep_report && [[ ! -d $LIB/previous ]]; }; then
+        # Retire the whole set before deleting any of its programs.
+        rm -rf "$LIB/previous.tmp" && rm -f "$LIB/pending" || return 1
+        if [[ -d $LIB/previous ]]; then
+            mv -T "$LIB/previous" "$LIB/previous.tmp" && rm -rf "$LIB/previous.tmp" || return 1
+        fi
+    fi
     status
 }
 
 status() {
-    say "chosen: $(name "$(current)")"
+    local pid other version choice=unknown
+    if version=$(current) && programs "$version"; then choice=$(name "$version"); fi
+    say "chosen: $choice"
+    [[ ! -e $LIB/unpacking ]] || say "package installation incomplete"
+    [[ ! -f $LIB/pending ]] || say "startup checks pending"
     has_systemd || return 0
     pid=$(service_pid)
     if [ -z "$pid" ]; then
         say "running: nothing, the service is $(state)"
+    elif version=$(generation "$pid"); then
+        say "running: $(name "$version")"
     else
-        case $(readlink "/proc/$pid/exe") in
-        $LIB/*) say "running: the Rust version" ;;
-        "") say "running: only root can see which version" ;;
-        *) say "running: the original" ;;
-        esac
+        say "running: cannot identify process $pid"
     fi
     for other in $(daemons); do
         [ "$other" = "$pid" ] ||
-            say "process $other uses these programs too, a restart changes its version: $(tr '\0' ' ' <"/proc/$other/cmdline")"
+            say "process $other uses these programs too, a restart changes its version: $(tr '\0' ' ' <"$PROC/$other/cmdline")"
     done
     return 0
 }
+
+switch_off() {
+    switch original "${1-}" || return 1
+    [[ ${1-} != --remove ]] || can_remove
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 case "${1-}" in
 status) ;;
@@ -296,6 +557,8 @@ on | off)
         err "only root can do this"
         exit 1
     fi
+    lock_switch || exit 1
+    source "$LIB/preflight" || exit 1
     ;;
 *)
     sed -n 's/^# \{0,1\}//; 2,13p' "$0"
@@ -304,14 +567,15 @@ on | off)
     ;;
 esac
 
-case "$1 $(current)" in
-"on new" | "off original" | status*) status ;;
-on*)
+case "$1" in
+status) status ;;
+on)
+    programs original || exit 1
     if ! $LIB/original/bird --help 2>&1 | grep -q $CONFIG; then
         err "$SBIN/bird.distrib is not the program of the package bird2"
         exit 1
     fi
     switch new "${2-}"
     ;;
-off*) switch original "${2-}" ;;
+off) switch_off "${2-}" ;;
 esac

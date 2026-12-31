@@ -1,0 +1,474 @@
+# Sourced by bird2-rust. Resolve the launch context and check both versions.
+
+# Read the structured argv. The printable ExecStart from systemctl loses quotes
+# and cannot distinguish one argument containing spaces from several arguments.
+unit_definition() {
+    local json
+    has_systemd || { err "cannot verify the launch command without systemd"; return 1; }
+    json=$(busctl --json=short get-property org.freedesktop.systemd1 \
+        /org/freedesktop/systemd1/unit/bird_2eservice org.freedesktop.systemd1.Service \
+        ExecStartEx ExecStartPreEx WorkingDirectory Environment EnvironmentFiles UnsetEnvironment PassEnvironment \
+        RootDirectory RootImage User Group SupplementaryGroups DynamicUser) || return 1
+    jq -ers --arg bird "$SBIN/bird" --arg prepare /usr/lib/bird/prepare-environment '
+        def bird_args:
+            if .[0] != $bird or .[1][0] != $bird or .[2] != []
+            then error("unsupported bird.service command")
+            else .[1][1:][] | "arg=" + . end;
+        [.[].data] as [$cmd,$pre,$cwd,$env,$files,$unset,$pass,$root,$image,$user,$group,$groups,$dynamic] |
+        if ($cmd | length) != 1 or ($pre | type) != "array"
+           or $unset != [] or $pass != [] or $root != "" or $image != ""
+           or $groups != [] or $dynamic != false
+        then error("unsupported bird.service launch context") else
+            ("cwd=" + $cwd), ("user=" + $user), ("group=" + $group),
+            ($env[] | "env=" + .),
+            ($files[] | (if .[1] then "optional=" else "file=" end) + .[0]),
+            ($pre[] | select(.[:3] != [$prepare,[$prepare],[]]) | bird_args, "pre="),
+            ($cmd[0] | bird_args)
+        end | if test("[\\r\\n]") then error("multiline unit value") else . end
+    ' <<<"$json"
+}
+
+# Accept simple EnvironmentFile assignments without executing shell code.
+read_environment() {
+    local line key value
+    while IFS= read -r line || [[ $line ]]; do
+        [[ $line =~ ^[[:space:]]*([#\;]|$) ]] && continue
+        [[ $line =~ ^([A-Za-z_][A-Za-z_0-9]*)=(.*)$ ]] || return 1
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        [[ $value != *\\* ]] || return 1
+        case $value in
+        \"*\") value=${value:1:-1}; [[ $value != *\"* ]] || return 1 ;;
+        \'*\') value=${value:1:-1}; [[ $value != *\'* ]] || return 1 ;;
+        [[:space:]]*|*[[:space:]]|\"*|\'*) return 1 ;;
+        *) [[ ${2-} != sysv || $value != *[[:blank:]]* ]] || return 1 ;;
+        esac
+        env["$key"]=$value
+    done <"$1"
+}
+
+append_words() {
+    local words word
+    [[ $1 != *\\* ]] || return 1
+    words=$(xargs -r printf ':%s\n' <<<"$1") || return 1
+    [[ $words ]] || return 0
+    while IFS= read -r word; do argv+=("${word#:}"); done <<<"$words"
+}
+
+# systemd expands a standalone $VAR into words and a ${VAR} into one argument.
+# Do not guess at other substitutions or silently fall back to the defaults.
+service_argv() {
+    local definition item value key user= group=
+    local -A env=([BIRD_ARGS]="")
+    definition=$(unit_definition) || return 1
+    while IFS= read -r item; do
+        value=${item#*=}
+        case ${item%%=*} in
+        cwd) directory=${value:-/} ;;
+        user) user=$value ;;
+        group) group=$value ;;
+        env)
+            [[ $value =~ ^([A-Za-z_][A-Za-z_0-9]*)=(.*)$ ]] || return 1
+            env[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+            ;;
+        file|optional)
+            [[ $value == /* && $value != *['*?[]']* ]] || return 1
+            if [[ $item == file=* || -e $value ]]; then
+                read_environment "$value" || return 1
+            fi
+            ;;
+        pre)
+            # Keep command boundaries after expansion, including empty arguments.
+            prechecks+=("${#argv[@]}" "${argv[@]}")
+            argv=()
+            ;;
+        arg)
+            if [[ $value =~ ^\$\{([A-Za-z_][A-Za-z_0-9]*)\}$ ]]; then
+                key=${BASH_REMATCH[1]}
+                [[ -v env[$key] ]] || return 1
+                argv+=("${env[$key]}")
+            elif [[ $value =~ ^\$([A-Za-z_][A-Za-z_0-9]*)$ ]]; then
+                key=${BASH_REMATCH[1]}
+                [[ -v env[$key] ]] && append_words "${env[$key]}" || return 1
+            elif [[ $value != *'$'* ]]; then
+                argv+=("$value")
+            else
+                return 1
+            fi
+            ;;
+        *) return 1 ;;
+        esac
+    done <<<"$definition"
+    if [[ $user || $group ]]; then
+        user=${user:-0}
+        [[ $group ]] || group=$(id -g -- "$user") || return 1
+        launch=(setpriv --reuid="$user" --regid="$group" --init-groups)
+    fi
+}
+
+# Resolve BIRD's options without splitting paths or expanding wildcards.
+# Older daemons open -D even in parse-only mode. Keep debug mode but omit its
+# output path when invoking those versions.
+paths() {
+    local pid=$1
+    directory=/ argv=() launch=() prechecks=()
+    if [[ $pid ]]; then
+        [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+        IFS= read -r -d '' directory < <(readlink -z "$PROC/$pid/cwd") || return 1
+        mapfile -d '' -t argv <"$PROC/$pid/cmdline" || return 1
+        (( ${#argv[@]} )) || return 1
+        argv=("${argv[@]:1}")
+    else
+        service_argv || return 1
+    fi
+    [[ $directory == /* && -d $directory ]] || return 1
+    IFS= read -r -d '' directory < <(readlink -ze -- "$directory") || return 1
+    resolve_options "$pid" false "${2-}" "${3-}"
+}
+
+resolve_options() {
+    local pid=$1 pre=$2 OPTIND=1 option user= group= debug= parse=false
+    local expected_user=${3-} expected_group=${4-}
+    config= socket= check_args=() implicit_group=false
+    set -- "${argv[@]}"
+    while getopts ':c:dD:fg:lpP:Rs:u:' option; do
+        case $option in
+        c) config=$OPTARG ;;
+        s) socket=$OPTARG ;;
+        l) config=${config:-${CONFIG##*/}}; socket=${socket:-${SOCKET##*/}} ;;
+        u) user=$OPTARG ;;
+        g) group=$OPTARG ;;
+        p) parse=true; continue ;;
+        # C opens each debug file as it parses the command line, Rust
+        # opens only the final selection. Refuse hidden extra outputs.
+        D) [[ ! $debug && $OPTARG ]] || return 1; debug=$OPTARG; check_args+=(-d); continue ;;
+        d) [[ ! $debug ]] || return 1 ;;
+        f|P|R) ;;
+        *) return 1 ;;
+        esac
+        check_args+=("-$option")
+        if [[ -v OPTARG ]]; then
+            [[ $OPTARG ]] || return 1
+            check_args+=("$OPTARG")
+        fi
+    done
+    (( OPTIND > $# )) && [[ $parse == "$pre" ]] || return 1
+    config=${config:-$CONFIG}
+    socket_name=${socket:-$SOCKET}
+    socket=$socket_name
+    [[ $config == /* ]] || config=${directory%/}/$config
+    [[ $socket == /* ]] || socket=${directory%/}/$socket
+
+    daemon_user=$user daemon_group=$group daemon_debug=$debug
+    [[ ! $user || $user == 0 || $group ]] || implicit_group=true
+    if [[ $pid ]]; then
+        # A zero option leaves that credential unchanged. An explicit
+        # expected ID, including zero, still has to match after a restart.
+        [[ $user != 0 ]] || user=
+        [[ $group != 0 ]] || group=
+        process_identity "$pid" "${expected_user:-$user}" "${expected_group:-$group}" || return 1
+    fi
+}
+
+# A process may have been started directly as a non-root user. Never assume
+# that the permissions of the package manager describe that process.
+process_identity() {
+    local pid=$1 user=$2 group=$3 uid= gid= groups= field value rest
+    while read -r field value rest; do
+        case $field in
+        Uid:) uid=${rest%%[[:space:]]*} ;;
+        Gid:) gid=${rest%%[[:space:]]*} ;;
+        Groups:) groups=${value}${rest:+ $rest} ;;
+        esac
+    done <"$PROC/$pid/status" || return 1
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || return 1
+    if [[ $user ]]; then
+        [[ $uid == "$user" || $uid == "$(id -u -- "$user")" ]] || return 1
+        uid=0
+    fi
+    if [[ $group ]]; then
+        [[ $gid == "$group" || $gid == "$(getent group "$group" | cut -d: -f3)" ]] || return 1
+        gid=0 groups=
+    fi
+    if [[ $uid != 0 || $gid != 0 || ( $groups && $groups != 0 ) ]]; then
+        launch=(setpriv --reuid="$uid" --regid="$gid")
+        if [[ $groups ]]; then
+            launch+=(--groups="${groups// /,}")
+        else
+            launch+=(--clear-groups)
+        fi
+    fi
+}
+
+# Tie the control reply to the listener of this process. The Unix table
+# retains the original (possibly relative) pathname supplied to bind().
+owns_socket() {
+    local pid=$1 inode
+    [[ -S $socket ]] || return 1
+    # More than one process can bind "bird.ctl" in different directories.
+    while read -r inode; do
+        [[ $inode =~ ^[0-9]+$ ]] || return 1
+        [[ -z $(find "$PROC/$pid/fd" -lname "socket:\\[$inode\\]" -print -quit) ]] || return 0
+    done < <(CONTROL="$socket_name" awk '
+        $4 == "00010000" && $5 == "0001" {
+            i = $7
+            for (n=0; n<7; n++) sub(/^[^ ]+ +/, "")
+            if ($0 == ENVIRON["CONTROL"]) print i
+        }' "$PROC/$pid/net/unix")
+    return 1
+}
+
+invocation() { printf '%q ' "$directory" "${argv[@]}"; }
+
+launch_context() {
+    invocation
+    printf '\n%q' "$1"
+    printf ' %q' "${launch[@]}"
+}
+
+check_start() (
+    local version=$1
+    shift
+    if [[ ${2-} == --check-unit=* && ${unit_outputs-} ]]; then
+        exec <<<"$unit_outputs"
+    else
+        exec </dev/null
+    fi
+    cd -- "$directory" && exec timeout -s KILL 120 "${launch[@]}" "$LIB/$version/bird" -p "$@"
+)
+
+# Every process and the next service start are separate launch contexts,
+# even when they share cwd and configuration. Keep a comparable report of
+# the inputs. Only the package's Rust parser can list wildcard expansions.
+check_config() {
+    local source=$1 mode=$2 version report
+    local -a args extra=()
+    shift 2
+    if [[ $1 == --check-unit=* ]]; then extra=("$1"); shift; fi
+    launch_context "$source"
+    for version in "$@"; do
+        args=("${check_args[@]}")
+        if [[ $version == "$inspector" ]]; then
+            args=("$mode" "${extra[@]}" "${argv[@]}")
+        fi
+        if ! report=$(check_start "$version" "${args[@]}"); then
+            err "$(name "$version") does not accept $config"
+            if [[ $version == "$before" ]]; then
+                err "there would be no way back"
+            elif [[ $version != "$target" ]]; then
+                err "the previous Rust version has no ${need:-$mode}, so the new version must also accept $config"
+            fi
+            return 1
+        fi
+        if [[ $version == "$inspector" ]]; then
+            [[ $report ]] || { err "no input list for $config"; return 1; }
+            if [[ ! $source || $source == ExecStartPre ]]; then
+                checked_inputs=$report
+                if (( ${#extra[@]} )) && [[ $report != @*$'\n'?* ]]; then
+                    err "no unit output list for $config"
+                    return 1
+                fi
+            fi
+            # With -u alone Rust takes the user's group, C keeps the
+            # launcher's. Explicit -g 0 suppresses the Rust default.
+            if $implicit_group && [[ $before == original || $target == original ]]; then
+                check_start "$version" "$mode" -g 0 "${argv[@]}" >/dev/null || return 1
+            fi
+            printf '\n%s\n' "$report"
+        fi
+    done
+}
+
+profile() {
+    local pid=$1
+    shift
+    paths "$pid" || { err "cannot resolve BIRD arguments for ${pid:-$UNIT}"; return 1; }
+    if [[ ! $pid ]]; then
+        unit_profile "$@"
+        return
+    fi
+    check_config "$pid" --check-start "$@" || return 1
+    owns_socket "$pid" && query status && query transaction || {
+        err "cannot verify process $pid and an idle configuration on $socket"
+        return 1
+    }
+}
+
+previous_options() {
+    timeout -s KILL 5 "$LIB/previous/bird" --help 2>&1 ||
+        { err "cannot check the options of the previous Rust version"; return 1; }
+}
+
+unit_profile() {
+    # Keep the daemon invocation first for wait_for_answer. Each parse-only
+    # command uses the same unit identity and cwd, but its own options.
+    local count help mode=--check-inputs legacy=false daemon_debug checked_inputs main_inputs
+    check_config "" --check-start "$@" || return 1
+    main_inputs=$checked_inputs
+    if [[ $inspector == previous && ${#prechecks[@]} != 0 ]]; then
+        help=$(previous_options) || return 1
+        [[ $help == *--check-inputs* ]] || mode=--check-start
+        [[ $help == *--check-unit=* ]] || legacy=true
+    fi
+    while (( ${#prechecks[@]} )); do
+        count=${prechecks[0]}
+        argv=("${prechecks[@]:1:count}")
+        prechecks=("${prechecks[@]:count+1}")
+        resolve_options "" true || { err "unsupported $UNIT ExecStartPre arguments"; return 1; }
+        # A legacy startup check covers the unit only if it saw every
+        # input and no other command writes. Otherwise ask for a full check.
+        if $legacy && [[ $daemon_debug ]]; then return 2; fi
+        if ! check_config ExecStartPre "$mode" "$@"; then
+            if $legacy; then return 2; fi
+            return 1
+        fi
+        if $legacy && [[ $checked_inputs != "$main_inputs" ]]; then return 2; fi
+    done
+}
+
+running_profiles() {
+    local next_socket=$1 pids=$2 pid seen=
+    shift 2
+    while read -r pid; do
+        [[ $pid ]] || continue
+        if [[ $pid != "$old" && $unit_count ]]; then
+            profile "$pid" "--check-unit=retained:$unit_count" "$@" || return 1
+        else
+            profile "$pid" "$@" || return 1
+        fi
+        if [[ $pid == "$old" ]]; then
+            seen=yes
+        elif [[ ${socket##*/} == "${next_socket##*/}" && ${socket%/*}/ -ef ${next_socket%/*}/ ]]; then
+            err "process $pid will keep the control socket $next_socket"
+            return 1
+        fi
+    done <<<"$pids"
+    [[ ! $old || $seen ]]
+}
+
+# Without systemd there is no unit to restart. For removal alone, check
+# the distribution configuration with the original parser while stopped.
+removal_preflight() {
+    local mode=
+    local -A env=([BIRD_ARGS]="")
+    [[ ! -f $LIB/pending || $prior_state == stopped ]] ||
+        { err "cannot verify the interrupted switch without systemd"; return 1; }
+    directory=/ launch=() argv=()
+    if [[ -e $INIT_SCRIPT || -L $INIT_SCRIPT ]]; then mode=sysv; fi
+    if [[ $mode || -e $ENVVARS || -L $ENVVARS ]]; then
+        [[ -f $ENVVARS ]] && read_environment "$ENVVARS" "$mode" ||
+            { err "cannot read BIRD settings from $ENVVARS"; return 1; }
+    fi
+    if [[ $mode == sysv ]]; then
+        # The init script expands all three variables unquoted. Only
+        # accept simple words and let later -u and -g options override.
+        local account='^[[:alnum:]_][[:alnum:]_.@-]*$' args='^[[:alnum:][:blank:]_./@%+:=,-]*$'
+        [[ ${env[BIRD_RUN_USER]-} =~ $account && ${env[BIRD_RUN_GROUP]-} =~ $account &&
+           ${env[BIRD_ARGS]} =~ $args ]] || { err "cannot resolve BIRD arguments in $ENVVARS"; return 1; }
+        argv=(-u "${env[BIRD_RUN_USER]}" -g "${env[BIRD_RUN_GROUP]}")
+    fi
+    [[ ${env[BIRD_ARGS]} != *['$`']* ]] && append_words "${env[BIRD_ARGS]}" &&
+        resolve_options "" false || { err "cannot resolve BIRD arguments in $ENVVARS"; return 1; }
+    # The original drops privileges and opens -D even with -p. Keep only
+    # the settings that determine which configuration it can read.
+    check_args=(-c "$config")
+    if [[ $daemon_user ]]; then check_args+=(-u "$daemon_user"); fi
+    if [[ $daemon_group ]]; then check_args+=(-g "$daemon_group"); fi
+    check_start original "${check_args[@]}" || { err "the original does not accept $config"; return 1; }
+    require_stopped || return 1
+    ! has_systemd && [[ $(current) == "$selected" ]] ||
+        { err "state changed during removal checks"; return 1; }
+}
+
+# Compare a fresh enumeration with what both binaries accepted. Serialize
+# other package switches on $LIB. Administrators must also serialize writers
+# and reloads with this operation, including when the old daemon is C.
+preflight() {
+    local running again help= unit_outputs= unit_count= pids need= legacy_gap= daemon_debug=
+    local -a versions=("$target" "$before") cross=()
+    if [[ $before == "$target" ]]; then
+        versions=("$target")
+        [[ $inspector == "$target" ]] || versions=("$inspector" "$target")
+    fi
+    paths "" || { err "cannot resolve BIRD arguments for $UNIT"; return 1; }
+    local next_socket=$socket
+    pids=$(daemons) || return 1
+    if [[ $pids != "$old" ]]; then
+        legacy_gap=--check-unit
+    elif [[ $before == previous && $daemon_debug && $daemon_user ]]; then
+        # Old --check-start cannot spot an output reopened under a
+        # different UID after -D creates it, even without ExecStartPre.
+        local from=${launch[1]-0} to=$daemon_user
+        from=${from#--reuid=}
+        [[ $to =~ ^[0-9]+$ ]] || to=$(id -u -- "$to" 2>/dev/null) || to=
+        [[ $from =~ ^[0-9]+$ ]] || from=$(id -u -- "$from" 2>/dev/null) || from=
+        [[ $to == 0 || ( $to && $to == "$from" ) ]] || legacy_gap='check for -D across a UID change'
+    fi
+    unit=
+    # After an unsuccessful upgrade, off can involve two programs that
+    # only support -p. Inspect the inputs first, then run both parsers.
+    if [[ $inspector == previous ]]; then
+        help=$(previous_options) || return 1
+        if [[ $help != *--check-start* ]]; then
+            need=--check-start
+        elif [[ $help != *--check-unit=* ]]; then
+            if [[ $legacy_gap ]]; then
+                need=$legacy_gap
+            elif (( ${#prechecks[@]} )); then
+                unit=$(unit_profile "${versions[@]}" 2>/dev/null) || {
+                    [[ $? == 2 ]] || { err "cannot verify the startup inputs of $UNIT"; return 1; }
+                    need=--check-unit
+                }
+            fi
+        fi
+        if [[ $need ]]; then
+            unit=
+            inspector=new
+            versions=("$inspector" "${versions[@]}")
+            [[ -x $LIB/new/bird ]] ||
+                { err "the previous Rust version has no $need and the new checker is unavailable"; return 1; }
+        fi
+    fi
+    # Even off may need the new daemon to check the older versions.
+    unpacked "$inspector" || return 1
+    running=$(running_profiles "$next_socket" "$pids" "${versions[@]}") || return 1
+    if [[ ! $unit ]]; then
+        if [[ $pids != "$old" || ${#prechecks[@]} != 0 ]]; then cross=(--check-unit=0); fi
+        unit=$(unit_profile "${cross[@]}" "${versions[@]}") || return 1
+    fi
+    if (( ${#cross[@]} )); then
+        unit_outputs=$(grep '^@' <<<"$unit") || return 1
+        unit_count=$(wc -l <<<"$unit_outputs") || return 1
+        cross=("--check-unit=$unit_count")
+    fi
+    # On rollback the failed candidate may no longer be usable. Keep the
+    # old version's own list when it can describe the whole unit.
+    rollback_inspector= rollback_unit=
+    if [[ $old && $before == previous && $target == new ]]; then
+        help=$(previous_options) || return 1
+        if [[ $help == *--check-start* && ( ! $legacy_gap || $help == *--check-unit=* ) ]]; then
+            if rollback_unit=$(inspector=$before unit_profile "$before"); then
+                rollback_inspector=$before
+            else
+                [[ $? == 2 ]] || return 1
+                rollback_unit=
+            fi
+        fi
+    fi
+    if [[ $old ]]; then
+        paths "$old" && sessions=$(query protocols) || { err "BGP session state is unknown"; return 1; }
+    fi
+    if [[ $rollback_inspector ]]; then
+        again=$(inspector=$before profile "" "$before") && [[ $again == "$rollback_unit" ]] ||
+            { err "rollback inputs changed during preflight"; return 1; }
+    fi
+    again=$(profile "" "${cross[@]}" "$inspector") && [[ $again == "$unit" ]] &&
+        pids=$(daemons) && again=$(running_profiles "$next_socket" "$pids" "$inspector") &&
+        [[ $again == "$running" && $(current) == "${selected:-$before}" ]] ||
+        { err "startup inputs changed during preflight"; return 1; }
+    # Creating or rotating an output during startup can change its inode.
+    if (( ${#cross[@]} )); then unit=$(sed '/^@/d' <<<"$unit") || return 1; fi
+    if has_systemd; then
+        again=$(state) && [[ $again == "$initial" ]] &&
+            again=$(service_pid) && [[ $again == "$old" ]] || return 1
+    fi
+}
