@@ -17,8 +17,9 @@ use std::rc::Rc;
 pub struct MplsKernel {
     /// There is a module for MPLS.
     pub present: bool,
-    /// The first label which is too large. With the option `mpls setup` it is raised when a label
-    /// route needs it, so it may be zero before. Wait for `present` only.
+    /// The first label which is too large for a route, or would be so after `mpls setup` has done
+    /// what it can. While it is zero, routers must not announce labels: packets with them would be
+    /// lost.
     pub limit: u32,
     /// Next hops of label routes may have weights. Otherwise they are repeated.
     pub weights: bool,
@@ -60,10 +61,12 @@ impl Core {
     /// Call a hook when the answer of [`Core::mpls_kernel`] has changed, until the protocol goes down.
     /// It takes the time between two scans until a change made by the administrator is noticed.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook) {
+        self.mpls_setup.watchers.retain(|w| w.0 != pid);
         self.mpls_setup.watchers.push((pid, hook));
     }
     /// The protocol needs, or does not need any more, that packets with labels are accepted from an
-    /// interface. All of its wishes end with it.
+    /// interface. All of its wishes end with it. When the interface is deleted, one stays for
+    /// another interface of the same name.
     pub fn mpls_use_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, on: bool) {
         let list = &mut self.mpls_setup.used;
         let at = list.iter().position(|(x, _)| Rc::ptr_eq(x, i));
@@ -108,8 +111,15 @@ impl Core {
         }
     }
     fn mpls_call_watchers(&mut self) {
-        for (pid, hook) in self.mpls_setup.watchers.clone() {
-            self.defer_for(pid, move |core| hook(core));
+        let watchers: Vec<_> = self.mpls_setup.watchers.iter().map(|w| w.0).collect();
+        for pid in watchers {
+            self.defer_for(pid, move |core| {
+                // It may have gone down meanwhile.
+                let watcher = core.mpls_setup.watchers.iter().find(|w| w.0 == pid);
+                if let Some(hook) = watcher.map(|w| w.1.clone()) {
+                    hook(core);
+                }
+            });
         }
     }
     fn mpls_tell_server(&mut self, i: &Rc<Iface>) {

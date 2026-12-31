@@ -80,8 +80,8 @@ protocol kernel {
     kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
     kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
 
-It looks again at every scan (`scan time`) and installs waiting routes then. With `mpls setup on;` it
-changes settings itself, but does not load the module:
+It looks again at every scan (`scan time`) and after `reload kernel2`, and installs waiting routes then. With
+`mpls setup on;` it changes settings itself, but does not load the module:
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.

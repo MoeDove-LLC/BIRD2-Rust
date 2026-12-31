@@ -2,7 +2,7 @@
 //! `tools/ci.sh mpls` runs these tests in the kernels of `tools/testkernel`, too.
 
 use bird_core::prelude::*;
-use bird_core::sys::mpls::{self, LABEL_LIMIT};
+use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
 use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
@@ -15,11 +15,14 @@ const ROUTES: &str = "protocol static { mpls; route mpls 100 via 10.0.0.2 mpls 2
 
 /// Dummy interfaces `d0` and `d1`
 fn lab(kernel: &str) -> Lab {
+    lab_with(&config(kernel))
+}
+fn lab_with(config: &str) -> Lab {
     let mut l = Lab::new(&[&KERNEL, &STATIC, &PATHS]);
     for i in [0, 1] {
         add_iface(&mut l, i);
     }
-    l.configure(&config(kernel));
+    l.configure(config);
     l
 }
 fn config(kernel: &str) -> String {
@@ -76,6 +79,29 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
     }
 
+    /// Another protocol for the same routes waits, and nobody hears from it.
+    fn second_protocol() {
+        let mut l = lab("mpls setup;");
+        let is_present = Some(has_mpls());
+        let present = |l: &Lab| l.core.mpls_kernel().map(|k| k.present);
+        assert_eq!(present(&l), is_present);
+        let second = "mpls table others; protocol kernel k2 { mpls { table others; export all; }; mpls setup; }";
+        l.configure(&(config("mpls setup;") + second));
+        assert_eq!((present(&l), l.proto("k2").state), (is_present, PState::Start));
+        use_iface(&mut l, "d0", true);
+        assert_eq!(open_ifaces(), if has_mpls() { &["lo", "d0"][..] } else { &[] });
+        l.configure(&config("mpls setup;"));
+        assert_eq!(present(&l), is_present);
+        // It gets the routes when the first one ends.
+        l.configure(&(config("mpls setup;") + second));
+        use_iface(&mut l, "d0", true);
+        l.command("disable k");
+        assert_eq!((present(&l), l.proto("k2").state), (is_present, PState::Up));
+        assert_eq!(open_ifaces(), if has_mpls() { &["lo", "d0"][..] } else { &[] });
+        l.command("disable k2");
+        assert_eq!((present(&l), open_ifaces()), (None, vec![]));
+    }
+
     /// Only interfaces which a protocol uses accept labels (RFC 8402 8.1).
     fn interfaces_which_accept_labels() {
         if !has_mpls() {
@@ -98,7 +124,6 @@ bird_core::sys::netns_tests! {
         l.settle();
         add_iface(&mut l, 0);
         l.settle();
-        use_iface(&mut l, "d0", true);
         assert_eq!(open_ifaces(), ["lo", "d0"]);
         // The administrator has done it himself.
         mpls::set(&mpls::input("d1"), 1).unwrap();
@@ -118,18 +143,48 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
     }
 
+    /// Others hear which labels may have routes, and the limit is raised for them.
+    fn limit_of_labels() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let limits = |l: &Lab| (l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT).unwrap());
+        let mut l = lab("");
+        assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
+        mpls::set(LABEL_LIMIT, 128).unwrap();
+        l.command("reload k");
+        assert_eq!((is_installed(&mut l), limits(&l)), (true, (128, 128)));
+        // Nobody may wait for a limit which waits for labels.
+        l.command("disable k");
+        mpls::set(LABEL_LIMIT, 0).unwrap();
+        l.configure(&config("mpls setup;").replace(ROUTES, ""));
+        l.command("enable k");
+        assert_eq!(limits(&l), (MAX_LABEL_LIMIT, 0));
+        l.configure(&config("mpls setup;"));
+        assert_eq!((is_installed(&mut l), limits(&l)), (true, (MAX_LABEL_LIMIT, 128)));
+        // The value of the administrator comes back, also when it was not enough.
+        mpls::set(LABEL_LIMIT, 300).unwrap();
+        l.configure(&config("mpls setup;").replace("route mpls 100", "route mpls 5000"));
+        assert_eq!((is_installed(&mut l), limits(&l)), (true, (MAX_LABEL_LIMIT, 8192)));
+        l.command("disable k");
+        assert_eq!(mpls::get(LABEL_LIMIT), Some(300));
+    }
+
     /// Without the option there is a message for each missing setting, once.
     fn messages_about_interfaces() {
         if !has_mpls() {
             return eprintln!("SKIPPED: no MPLS in the kernel");
         }
-        let mut l = lab("");
-        l.wait(Btime::millis(20));
+        // Also before there are any labels, as protocols may wait
+        let mut l = lab_with(&config("").replace(ROUTES, ""));
         let expect = |l: &mut Lab, want: &[&str]| {
             assert_eq!(l.log_level(bird_core::log::Level::Warn), want);
             assert_eq!(open_ifaces(), [""; 0]);
         };
-        expect(&mut l, &["k: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=128"]);
+        expect(&mut l, &["k: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000"]);
+        l.configure(&config(""));
+        l.wait(Btime::millis(20));
+        expect(&mut l, &[]);
         use_iface(&mut l, "d0", true);
         let of_d0 = "k: Kernel drops packets with labels from d0, run: sysctl -w net.mpls.conf.d0.input=1";
         expect(&mut l, &[of_d0]);

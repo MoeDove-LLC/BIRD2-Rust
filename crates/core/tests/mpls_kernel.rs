@@ -89,6 +89,25 @@ fn state_of_the_kernel() {
     s.expect(&["a: None"]);
 }
 
+/// Protocols which end together do not call each other then.
+#[test]
+fn end_of_all() {
+    let mut s = Setup::new();
+    s.serve(1000);
+    s.watch("a");
+    s.watch("b");
+    // The second hook of a protocol replaces the first one.
+    s.watch("b");
+    let k = s.l.proto("k").id;
+    s.l.run(|core| core.mpls_kernel_changed(k, state(2000)));
+    s.expect(&["a: Some(2000)", "b: Some(2000)"]);
+    s.l.run(|core| {
+        core.cli_run("disable b");
+        core.mpls_serve_no_more(k);
+    });
+    s.expect(&["a: None"]);
+}
+
 /// Labels are accepted from an interface as long as some protocol wants it.
 #[test]
 fn used_interfaces() {

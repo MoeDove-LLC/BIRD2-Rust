@@ -268,7 +268,8 @@ the default, as BIRD never changes settings of the system.
   protocol looks at the settings at each scan.
 
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
-state `start` with the message `Kernel has no MPLS`. A router which cannot forward must not announce
+state `start` with the message `Kernel has no MPLS`: there is no module, or `platform_labels` is zero, as at the
+beginning, and nobody raises it. A router which cannot forward must not announce
 labels. Without such a protocol `kernel` there is only a warning, so tests need no MPLS.
 
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
@@ -572,7 +573,8 @@ impl Core {
 
 ```rust
 // crates/core/src/mpls/setup.rs: filled by protocol `kernel`
-/// `limit` is zero until there are labels when `mpls setup` cares for it, so wait for `present` only.
+/// `limit` is the first label which is too large, or would be so after `mpls setup` has done what it can. Wait while
+/// it is zero.
 pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool }
 impl Core {
     /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
@@ -580,7 +582,7 @@ impl Core {
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
-    /// with the protocol. An interface which was deleted and is there again has to be named again.
+    /// with the protocol. When the interface is deleted, one stays for another interface of the same name.
     pub fn mpls_use_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, on: bool);
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])>;
 }

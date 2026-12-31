@@ -109,11 +109,7 @@ def test_wrong_version(lab):
         return "only for the usual module"
     p = one_router(lab)
     # The daemon sees another description of the module than there is.
-    with open(p.path("bird"), "w") as f:
-        f.write("#!/bin/sh\nset -e\nmount -t tmpfs tmp /sys/module\nmkdir /sys/module/mpls_router\n")
-        f.write(f'echo 9.9 > /sys/module/mpls_router/version\nexec {lab.binaries["new"]} "$@"\n')
-    os.chmod(p.path("bird"), 0o755)
-    lab.binaries["new"] = p.path("bird")
+    fake(lab, p, "mount -t tmpfs tmp /sys/module", "mkdir /sys/module/mpls_router", "echo 9.9 > /sys/module/mpls_router/version")
     swaps = "route mpls 100 via 10.0.1.2 mpls 200 weight 3 via 10.0.1.3 mpls 300; route mpls 101 via 10.0.1.2;"
     p.start("new", conf(1, swaps=swaps, export="export filter { krt_mtu = 1400; accept; };"))
     lab.wait(lambda: len(label_routes(p)) == 2, 10, "label routes")
@@ -125,6 +121,14 @@ def test_wrong_version(lab):
     p.reconfigure(conf(1, swaps=swaps.replace("weight 3", "weight 2"), export="export filter { krt_mtu = 1300; accept; };"))
     lab.wait(lambda: label_routes(p)[100].count("as to 200") == 2, 10, "the changed route")
     check(p.log().count("Kernel refuses weights") == 1 and not refused(p), "the same is tried again")
+
+
+def fake(lab, node, *commands):
+    """Change what the daemon sees of the system by commands before its start."""
+    with open(node.path("bird"), "w") as f:
+        f.write("\n".join(["#!/bin/sh", "set -e", *commands, f'exec {lab.binaries["new"]} "$@"', ""]))
+    os.chmod(node.path("bird"), 0o755)
+    lab.binaries["new"] = node.path("bird")
 
 
 def one_router(lab):
@@ -163,7 +167,7 @@ def test_settings(lab):
     p.ip("link", "set", "d0", "up")
     check(settings(p) == (0, 0, 0), f"this kernel begins with {settings(p)}")
     swaps = "route mpls 100 via 10.0.1.2 mpls 200;"
-    more = swaps + "route mpls 5000 via 10.0.1.2; route mpls 5001 unreachable;"
+    more = swaps + "route mpls 20000 via 10.0.1.2; route mpls 20001 unreachable;"
     has = lambda *labels: lambda: sorted(label_routes(p)) == [*labels] and not refused(p)
 
     def stop():
@@ -184,19 +188,19 @@ def test_settings(lab):
     check("!" not in p.show("show route table mtab"), p.show("show route table mtab"))
     p.reconfigure(conf(1, swaps=more))
     lab.wait(lambda: len(message()) == 2, 10, "another message")
-    check(message()[1][0] == "Kernel accepts only labels below 128", f"messages are {message()}")
+    check(message()[1][0] == "Kernel accepts only labels below 10000", f"messages are {message()}")
     stop()
-    check(settings(p) == (128, 0, 0), f"settings are {settings(p)}")
+    check(settings(p) == (10000, 0, 0), f"settings are {settings(p)}")
 
     setting(p, "platform_labels", 0)
     p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
     lab.wait(has(100), 10, "the route")
     check(settings(p) == (128, 1, 0), f"settings are {settings(p)}")
     p.reconfigure(conf(1, swaps=more, options="mpls setup;"))
-    lab.wait(has(100, 5000), 10, "both routes")
-    check(settings(p) == (8192, 1, 0) and message() == [], f"{settings(p)} {message()}")
+    lab.wait(has(100, 20000), 10, "both routes")
+    check(settings(p) == (32768, 1, 0) and message() == [], f"{settings(p)} {message()}")
     text = p.show("show mpls kernel")
-    check(re.search(r"Labels: +below 8192\n", text) and re.search(r"\nlo +accepted +---", text), text)
+    check(re.search(r"Labels: +below 32768\n", text) and re.search(r"\nlo +accepted +---", text), text)
     check(re.search(r"Settings by: +BIRD\n", text) and "d0" not in text, text)
     stop()
     check(settings(p) == (0, 0, 0), f"settings are {settings(p)} at the end")
@@ -212,10 +216,10 @@ def test_settings(lab):
 
     # Settings which are left to the administrator, or changed by him
     p.start("new", conf(1, swaps=more, options="mpls setup;"))
-    lab.wait(has(100, 5000), 10, "the route")
-    setting(p, "platform_labels", 9000)
+    lab.wait(has(100, 20000), 10, "the route")
+    setting(p, "platform_labels", 40000)
     stop()
-    check(settings(p) == (9000, 0, 0), f"settings are {settings(p)}")
+    check(settings(p) == (40000, 0, 0), f"settings are {settings(p)}")
     setting(p, "platform_labels", 0)
     p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
     lab.wait(has(100), 10, "the route")
@@ -240,6 +244,45 @@ def test_settings(lab):
     lab.wait(lambda: p.proto_state("other")[0] == "up", 10, "the other protocol")
     stop()
     check(settings(p) == (0, 0, 0), f"settings are {settings(p)} after another protocol")
+
+
+def warnings(node):
+    return re.findall(r"<WARN> klabels: (.*)", node.log())
+
+
+def test_late_module(lab):
+    """The module is loaded after the start of the daemon."""
+    p = one_router(lab)
+    fake(lab, p, "mount -t tmpfs tmp /proc/sys/net/mpls")
+    setting(p, "platform_labels", 0)
+    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"))
+    lab.wait(lambda: scans(p) > 2, 10, "scans")
+    check(warnings(p) == ["Kernel has no MPLS, run: modprobe mpls_router"], f"messages are {warnings(p)}")
+    check("!" in p.show("show route table mtab") and not refused(p), f"{p.show('show route table mtab')} {refused(p)}")
+    check("Module: " in p.show("show mpls kernel") and "none" in p.show("show mpls kernel"), p.show("show mpls kernel"))
+    p.run("nsenter", "-t", p.proc.pid, "-m", "umount", "/proc/sys/net/mpls")
+    lab.wait(lambda: 100 in label_routes(p), 10, "the route")
+    check(len(warnings(p)) == 1 and not refused(p), f"{warnings(p)} {refused(p)}")
+    p.stop()
+    check(settings(p)[0] == 0 and not refused(p), f"{settings(p)} {refused(p)}")
+
+
+def test_read_only_settings(lab):
+    """The daemon has to change settings, but may not do that. This is usual in containers."""
+    p = one_router(lab)
+    fake(lab, p, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    setting(p, "platform_labels", 0)
+    setting(p, "conf/lo/input", 0)
+    p.start("new", conf(1, swaps="route mpls 100 via 10.0.1.2 mpls 200;", options="mpls setup;"))
+    lab.wait(lambda: scans(p) > 2, 10, "scans")
+    why = " and does not let us change that (Read-only file system), run: "
+    found = [w.split(why) for w in warnings(p)]
+    check([w[0] for w in found] == ["Kernel drops packets with labels from lo", "Kernel accepts no labels"], f"{warnings(p)}")
+    for _, command in found:
+        enter(p, command)
+    lab.wait(lambda: 100 in label_routes(p), 10, "the route")
+    p.stop()
+    check(settings(p) == (128, 1, 0) and len(warnings(p)) == 2 and not refused(p), f"{settings(p)} {p.log()}")
 
 
 def test_routes_to_nowhere(lab):

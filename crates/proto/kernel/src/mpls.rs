@@ -13,7 +13,7 @@ use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
 use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{Family, Route, RouteOp};
 use bird_core::sys::{errno_of, strerror};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The only table of the kernel with label routes
 pub(crate) const LABEL_TABLE: KernelTable = (Family::Mpls, libc::RT_TABLE_MAIN as u32);
@@ -28,12 +28,14 @@ pub(crate) struct Labels {
     /// Option `mpls setup`
     has_setup: bool,
     kernel: MplsKernel,
+    /// Present limit of labels
+    limit: u32,
     is_enhanced: bool,
     extras: Extras,
     /// The limit of labels has to be at least this one for routes out of all ranges.
     limit_needed: u32,
     /// Problems about which the administrator knows
-    problems: HashSet<String>,
+    problems: BTreeSet<String>,
     /// Labels which had a route of the previous daemon at the last scan. The kernel refuses to add
     /// another one, so it has to be replaced.
     kept: Bmap,
@@ -57,6 +59,16 @@ struct Change {
     old: u32,
     new: u32,
 }
+impl Changes {
+    fn add(&mut self, setting: &str, old: u32, new: u32) {
+        match self.0.iter_mut().find(|c| c.setting == setting) {
+            Some(c) if c.new == old => c.new = new,
+            // Somebody else has changed it meanwhile, or this is another interface of the same name.
+            Some(c) => (c.old, c.new) = (old, new),
+            None => self.0.push(Change { setting: setting.into(), old, new }),
+        }
+    }
+}
 
 impl Labels {
     pub fn new(pid: ProtoId, has_setup: bool) -> Labels {
@@ -64,10 +76,11 @@ impl Labels {
             pid,
             has_setup,
             kernel: MplsKernel::default(),
+            limit: 0,
             is_enhanced: false,
             extras: Extras::Untried,
             limit_needed: 0,
-            problems: HashSet::new(),
+            problems: BTreeSet::new(),
             kept: Bmap::new(),
         }
     }
@@ -94,8 +107,15 @@ impl Labels {
             self.extras = Extras::Untried;
         }
         let has_extras = is_enhanced && self.extras != Extras::Refused;
-        let (present, limit) = (limit.is_some(), limit.unwrap_or(0));
-        self.kernel = MplsKernel { present, limit, weights: has_extras, mtu: has_extras };
+        self.limit = limit.unwrap_or(0);
+        // The first label raises the limit, so nobody has to wait for that.
+        let is_raised = self.has_setup && limit.is_some() && self.limit >= self.wanted_limit(core);
+        self.kernel = MplsKernel {
+            present: limit.is_some(),
+            limit: if is_raised { MAX_LABEL_LIMIT } else { self.limit },
+            weights: has_extras,
+            mtu: has_extras,
+        };
         core.mpls_kernel_changed(self.pid, self.kernel);
     }
 
@@ -111,7 +131,7 @@ impl Labels {
             core.shared_state::<Changes>().0.clear();
         }
         let list = wanted.iter().filter_map(|(setting, value)| self.require(core, setting, *value));
-        let list: HashSet<_> = list.collect();
+        let list: BTreeSet<_> = list.collect();
         list.iter().for_each(|p| self.warn(core, p));
         self.problems = list;
         self.look(core);
@@ -135,22 +155,27 @@ impl Labels {
     /// Can the kernel have a route for the label? The limit is raised if possible.
     pub fn has_room(&mut self, core: &mut Core, n: &NetAddr) -> bool {
         let NetAddr::Mpls { label } = *n else { return true };
-        if label >= self.kernel.limit && label >= self.limit_needed {
+        if label >= self.limit && label >= self.limit_needed {
             // There may be many more of them.
             self.limit_needed = (label + 1).next_power_of_two();
             self.check(core);
         }
-        label < self.kernel.limit
+        label < self.limit
     }
 
-    /// Settings with their lowest useful values. The limit of labels is just as high as necessary,
-    /// because the kernel looks at all lower ones for each list of routes and each failed link.
+    /// Settings with their lowest useful values
     fn wanted(&self, core: &Core) -> BTreeMap<String, u32> {
-        let ranges = core.mpls_domains.iter().flat_map(|(_, d)| d.ranges());
-        let ends = ranges.filter(|r| r.label_count > 0).map(|r| r.hi);
-        let limit = ends.chain([self.limit_needed]).max().unwrap_or(0).min(MAX_LABEL_LIMIT);
         let ifaces = self.wanted_ifaces(core).map(|name| (mpls::input(name), 1));
-        ifaces.chain([(LABEL_LIMIT.to_string(), limit)]).collect()
+        ifaces.chain([(LABEL_LIMIT.to_string(), self.wanted_limit(core))]).collect()
+    }
+    /// The limit of labels is just as high as necessary, because the kernel looks at all lower ones
+    /// for each list of routes and each failed link.
+    fn wanted_limit(&self, core: &Core) -> u32 {
+        // Protocols do not take labels before the administrator has allowed any.
+        let is_waiting = !self.has_setup && self.limit == 0;
+        let ranges = core.mpls_domains.iter().flat_map(|(_, d)| d.ranges());
+        let ends = ranges.filter(|r| r.label_count > 0 || is_waiting).map(|r| r.hi);
+        ends.chain([self.limit_needed]).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
     }
     fn wanted_ifaces<'a>(&self, core: &'a Core) -> impl Iterator<Item = &'a str> {
         // Without the option, it is not known whether it is necessary.
@@ -175,11 +200,7 @@ impl Labels {
         if self.has_setup {
             match change(core, self.pid, setting, value) {
                 Ok(()) => {
-                    let Changes(list) = core.shared_state();
-                    match list.iter_mut().find(|c| c.setting == setting) {
-                        Some(c) => c.new = value,
-                        None => list.push(Change { setting: setting.into(), old, new: value }),
-                    }
+                    core.shared_state::<Changes>().add(setting, old, value);
                     return None;
                 }
                 Err(e) => problem += &format!(" and does not let us change that ({e})"),

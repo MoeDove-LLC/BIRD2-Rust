@@ -1070,14 +1070,15 @@ impl Kernel {
     /// Before any protocol starts, others have to know what the kernel can do with labels, and
     /// nobody may take those which the previous daemon has left.
     fn init_labels(&mut self, core: &mut Core) {
-        if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) {
-            self.serve_labels(core);
+        // An instance which is at work goes on until this one can replace it.
+        if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) && core.mpls_kernel().is_none() {
+            let l = self.serve_labels(core);
             if core.mpls_recovers() && core.krt_open() {
-                self.labels.iter_mut().for_each(|l| l.find_old(core));
+                l.find_old(core);
             }
         }
     }
-    fn serve_labels(&mut self, core: &mut Core) {
+    fn serve_labels(&mut self, core: &mut Core) -> &mut Labels {
         let (id, has_setup) = (self.id, self.config().mpls_setup);
         let hook = move |core: &mut Core, n: &MplsNotice| match n {
             MplsNotice::Iface(i) => {
@@ -1085,7 +1086,9 @@ impl Kernel {
             }
             MplsNotice::Relabelled => scan(core, id),
         };
-        self.labels.get_or_insert_with(|| Labels::new(id, has_setup)).serve(core, Rc::new(hook));
+        let l = self.labels.get_or_insert_with(|| Labels::new(id, has_setup));
+        l.serve(core, Rc::new(hook));
+        l
     }
     fn check_label_iface(&mut self, core: &mut Core, i: &Iface) {
         if let Some(l) = self.labels.as_mut().filter(|_| self.table.is_some()) {
@@ -1109,8 +1112,7 @@ impl Kernel {
         self.table = Some(table);
         self.has_inherited = self.config().has_inherited.take();
         if table == LABEL_TABLE {
-            self.serve_labels(core);
-            self.labels.iter_mut().for_each(|l| l.check(core));
+            self.serve_labels(core).check(core);
         }
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {
