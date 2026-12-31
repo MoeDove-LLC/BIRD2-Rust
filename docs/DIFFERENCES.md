@@ -903,6 +903,9 @@ Configuration, interfaces and neighbors:
 - An interface whose socket cannot be opened is a stub until the next `configure` in C.
   Here it is tried again, and `show ospf interface` tells the reason.
 - A change of `retransmit` affects also existing neighbors, not just new ones.
+- When the MTU of an interface changes while databases are exchanged, C repeats its last
+  Database Description packet with the old MTU, which the neighbor refuses for ever (`MTU mismatch`);
+  here with the present one.
 - Virtual links are identified also by their instance ID. C removes all but one of
   those to the same router during `configure`, and ignores a change of the ID.
 - When an address of a neighbor on a point-to-point link changes, the BFD session and
