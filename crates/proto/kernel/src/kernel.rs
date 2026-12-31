@@ -1134,6 +1134,9 @@ impl Kernel {
         self.has_inherited = self.config().has_inherited.take();
         if table == LABEL_TABLE {
             self.serve_labels(core).check(core);
+        } else if table.0 == Family::Mpls {
+            // Linux refuses all of its routes.
+            core.mpls_serve_nobody();
         }
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {

@@ -8,6 +8,7 @@ use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
+use std::cell::RefCell;
 
 /// A protocol which uses labels on some interfaces when the test wants it
 static PATHS: ProtoClass = DUMMY;
@@ -51,6 +52,16 @@ fn use_iface(l: &mut Lab, name: &str, on: bool) {
 /// Which interfaces accept labels
 fn open_ifaces() -> Vec<&'static str> {
     ["lo", "d0", "d1"].into_iter().filter(|i| mpls::get(&mpls::input(i)) == Some(1)).collect()
+}
+/// Limits of labels which a protocol hears from now on
+fn watch(l: &mut Lab, name: &str) -> Rc<RefCell<Vec<Option<u32>>>> {
+    let answers = Rc::new(RefCell::new(vec![]));
+    let (pid, list) = (l.proto(name).id, answers.clone());
+    l.run(|core| {
+        let hook = move |core: &mut Core| list.borrow_mut().push(core.mpls_kernel().map(|k| k.limit));
+        core.mpls_watch_kernel(pid, Rc::new(hook));
+    });
+    answers
 }
 fn has_mpls() -> bool {
     mpls::get(LABEL_LIMIT).is_some()
@@ -253,6 +264,24 @@ bird_core::sys::netns_tests! {
         assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
     }
 
+    /// Another protocol gets the label routes while labels are in use. Nobody hears from it that there may be none, before it
+    /// has raised the limit.
+    fn successor_with_labels_in_use() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let labelled = "protocol static s2 { ipv4; mpls { label policy prefix; }; route 10.1.0.0/16 via 10.0.0.2; }";
+        let text = config("mpls setup;") + labelled;
+        let mut l = lab_with(&text);
+        assert!(is_installed(&mut l));
+        l.command("disable k");
+        assert_eq!(mpls::get(LABEL_LIMIT), Some(0));
+        let answers = watch(&mut l, "s2");
+        l.configure(&text.replace("kernel k ", "kernel k2 "));
+        assert!(is_installed(&mut l));
+        assert_eq!((&answers.borrow()[..], mpls::get(LABEL_LIMIT)), (&[Some(MAX_LABEL_LIMIT)][..], Some(10000)));
+    }
+
     /// A protocol returns its labels when the limit cannot be raised, but will need as many again. So the command which the
     /// administrator has to enter stays the same.
     fn limit_which_cannot_be_raised() {
@@ -281,6 +310,20 @@ bird_core::sys::netns_tests! {
         cmd("mount -o remount,ro,bind /proc/sys");
         assert_eq!(commands(&mut l), [""; 0]);
         assert_eq!(l.core.mpls_kernel().unwrap().limit, MAX_LABEL_LIMIT);
+    }
+
+    /// Linux has just one table for labels. Who waits for a protocol with another one hears that there is no answer.
+    fn other_table() {
+        let mut l = lab("");
+        let answers = watch(&mut l, "static1");
+        l.configure(&config("kernel table 100;"));
+        l.wait(Btime::millis(20));
+        assert!(l.cli("show route table labels").contains('!'));
+        assert_eq!((l.proto("k").state, l.core.mpls_kernel_restarts()), (PState::Up, false));
+        // The end of the first one, and the beginning of the second one
+        assert_eq!(answers.borrow()[..], [None, None]);
+        l.command("disable k");
+        assert!(!l.core.mpls_kernel_restarts());
     }
 
     /// Without the option there is a message for each missing setting, once.

@@ -107,8 +107,8 @@ impl Labels {
         let is_enhanced = limit.is_some() && mpls::enhanced_version().is_some();
         let has_extras = is_enhanced && self.extras != Extras::Refused;
         self.limit = limit.unwrap_or(0);
-        // The first label raises the limit, so nobody has to wait for that.
-        let is_raised = self.has_setup && limit.is_some() && self.limit >= self.wanted_limit(core);
+        // The first label raises the limit, so nobody has to wait for that, unless it was refused.
+        let is_raised = self.has_setup && limit.is_some() && self.limit >= self.limit_refused;
         self.kernel = MplsKernel {
             present: limit.is_some(),
             limit: if is_raised { MAX_LABEL_LIMIT } else { self.limit },

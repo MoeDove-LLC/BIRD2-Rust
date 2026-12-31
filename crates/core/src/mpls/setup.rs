@@ -7,7 +7,7 @@
 
 use crate::evloop::Hook;
 use crate::iface::Iface;
-use crate::proto::{ProtoClassId, ProtoId, ProtoSlot};
+use crate::proto::{PState, ProtoClassId, ProtoId, ProtoSlot};
 use crate::Core;
 use bird_lib::NetType;
 use smallvec::SmallVec;
@@ -77,7 +77,8 @@ impl Core {
         let is_coming = |p: &ProtoSlot| {
             let cf = if p.reconfiguring { p.cf_new.as_ref() } else { Some(&p.cf) };
             let has_labels = cf.is_some_and(|c| c.channel(NetType::Mpls).is_some());
-            p.class.id == ProtoClassId::Kernel && !p.disabled && has_labels
+            // One which is up without an answer has another table, which Linux does not have for labels.
+            p.class.id == ProtoClassId::Kernel && !p.disabled && p.state != PState::Up && has_labels
         };
         self.mpls_kernel().is_none() && self.protos_iter().any(is_coming)
     }
@@ -118,6 +119,12 @@ impl Core {
     pub fn mpls_serve_no_more(&mut self, pid: ProtoId) {
         if self.mpls_setup.kernel.as_ref().is_some_and(|k| k.pid == pid) {
             self.mpls_set_server(None);
+        }
+    }
+    /// For one which begins, but cannot install label routes. Others may wait for it, see [`Core::mpls_kernel_restarts`].
+    pub fn mpls_serve_nobody(&mut self) {
+        if self.mpls_kernel().is_none() {
+            self.mpls_call_watchers();
         }
     }
     fn mpls_set_server(&mut self, new: Option<Server>) {
