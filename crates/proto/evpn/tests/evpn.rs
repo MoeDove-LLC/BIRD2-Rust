@@ -6,6 +6,7 @@ mod common;
 use bird_core::bus::VlanRequest;
 use bird_core::lib::evpn::EvpnNet;
 use bird_core::prelude::*;
+use bird_proto_bgp::attrs::EA_PREFIX_SID;
 use bird_proto_bgp::BGP;
 use bird_proto_bridge::BRIDGE;
 use bird_proto_evpn::EVPN;
@@ -195,6 +196,17 @@ fn imported_routes() {
             [format!("e: {msg} {}", NetAddr::Evpn(Rc::new(r.net.clone())))]
         );
         add(&mut l, &good);
+    }
+
+    // The label field has a part of an SRv6 SID (RFC 9252 6.2) and not a VNI. BGP tells the reason.
+    for r in [good.clone(), Remote::imet(2, 0)] {
+        let mut a = r.attrs();
+        a.eattrs.set_data(EA_PREFIX_SID, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::Opaque, &[6, 0, 1, 0]);
+        update(&mut l, &r.net, Some(a));
+        assert_eq!(eth(&l).len(), 1);
+        assert_eq!(l.log_level(bird_core::log::Level::Err), [""; 0]);
+        add(&mut l, &r);
+        assert_eq!(eth(&l).len(), 2);
     }
 
     // The next hop of BGP can not be reached.

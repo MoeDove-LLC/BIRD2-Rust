@@ -4,6 +4,7 @@
 use crate::attrs::*;
 use crate::config::{Interpret, Role};
 use crate::nexthop::Exported;
+use crate::prefix_sid;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
 use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
@@ -116,6 +117,11 @@ impl BgpProto {
         }
         let attrs = &r.attrs.eattrs;
         let src = r.src.info_ref::<SessionInfo>();
+        // The neighbor does not get the SID, so it would take a part of it for a label.
+        let c = &self.channels[channel];
+        if c.desc.mpls && !c.conf.prefix_sid && prefix_sid::has_service(c.afi, attrs) {
+            return false;
+        }
         // Validation of flowspec has failed.
         if src.is_some() && n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
             return false;
@@ -231,6 +237,11 @@ impl BgpProto {
 
         let exported = Exported { to: s, channel: c, src, route: r };
         let is_local_next_hop = exported.update_next_hop(core, &mut attrs)?;
+        if attrs.find(EA_PREFIX_SID).is_some() {
+            let new = attrs.find(EA_NEXT_HOP);
+            let is_kept = new.is_some_and(|a| !a.fresh && r.attrs.eattrs.find(EA_NEXT_HOP) == Some(a));
+            prefix_sid::finish_sent(c.afi, c.conf.prefix_sid, src.is_some() && !is_kept, &mut attrs)?;
+        }
 
         if s.is_interior && attrs.find(bgp_ea(BA_LOCAL_PREF)).is_none() {
             set_int(&mut attrs, BA_LOCAL_PREF, 0, s.conf.default_local_pref);

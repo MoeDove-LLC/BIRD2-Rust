@@ -25,6 +25,7 @@ use bird_core::lib::evpn::EvpnNet;
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use bird_core::{log_err, log_info, log_rl, log_warn, trace};
+use bird_proto_bgp::prefix_sid::is_srv6_service;
 use bird_vpn::*;
 use config::{Encap, EvpnConfig};
 use convert::{communities, Announcer, Receiver};
@@ -860,6 +861,8 @@ impl Proto for Evpn {
                 is_known
                     && self.import_target.as_ref().is_some_and(|t| t.matches(communities(&r.attrs)))
                     && self.vlans.by_tag(net.tag()).is_some()
+                    // Packets can be sent with a VNI only.
+                    && !is_srv6_service(&r.attrs.eattrs)
             }
             _ => false,
         };

@@ -678,6 +678,8 @@ pub struct BgpChannelConfig {
     pub ignore_otc: bool,
     pub aigp: bool,
     pub aigp_originate: bool,
+    /// Accept and send the attribute Prefix-SID.
+    pub prefix_sid: bool,
     pub cost: u32,
     /// Use routes whose next hop cannot be reached, as BIRD 2.20 does.
     pub allow_unresolved: bool,
@@ -710,6 +712,7 @@ struct Given {
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
     aigp: Option<bool>,
+    prefix_sid: Option<bool>,
     validate: Option<bool>,
     import_table: Option<bool>,
 }
@@ -749,6 +752,7 @@ impl BgpChannelConfig {
             ignore_otc: false,
             aigp: false,
             aigp_originate: false,
+            prefix_sid: false,
             cost: 0,
             allow_unresolved: false,
             allow_uninstalled: false,
@@ -1057,6 +1061,8 @@ impl BgpChannelConfig {
         self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
         self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);
         self.aigp = *g.aigp.get_or_insert(c.is_interior());
+        // RFC 8669 4, 5.1 and 8. A confederation is one AS with one administration.
+        self.prefix_sid = *g.prefix_sid.get_or_insert(c.is_interior());
         // RFC 8955 6. It is not a part of the given ones, see `set_tables`.
         self.validate = self.afi.is_flow() && g.validate.unwrap_or(!c.is_interior());
     }

@@ -82,6 +82,47 @@ Label   Protocol         Meaning
         dev red
 ```
 
+### The attribute Prefix-SID of BGP
+
+It has an index from which every router makes its label for a network (RFC 8669), or the SIDs of a
+service over SRv6, such as a VPN (RFC 9252). Interior neighbors get it as it was received. Others do
+not belong to the same domain of segment routing, unless the channel says so:
+
+```bird
+ipv4 table labelled;
+
+protocol static {
+        ipv4 { table labelled; };
+        route 192.0.2.1/32 via "lo" { bgp_prefix_sid_index = 1; };
+}
+
+protocol bgp pe9 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.9 as 65009;            # another AS of the same operator
+        ipv4 mpls {
+                table labelled;
+                import all;
+                export all;
+                prefix sid on;                  # accept and send the attribute
+        };
+}
+```
+
+Without the option, the attribute is removed from routes of an exterior neighbor and not sent to it,
+and routes of VPN and EVPN with a SID are neither accepted nor sent, because the neighbor would take
+parts of the SID for a label. `prefix sid off` does the same for an interior neighbor.
+
+`show route all` shows the contents:
+
+```
+BGP.prefix_sid: index 20, srgb 16000-23999
+BGP.prefix_sid: l3 2001:db8:a2:: End.DT4 structure 32/16/16/0 bits 48-63 in label
+```
+
+Filters know the whole attribute, `bgp_prefix_sid`, only for `defined` and `unset`. Its parts are
+`bgp_prefix_sid_index`, which can be set, also for an own route, and `bgp_srv6_l3_sid` and
+`bgp_srv6_l2_sid`, which can be read. Bits of a SID which are in the label are zero there.
+
 ## BFD
 
 ```bird

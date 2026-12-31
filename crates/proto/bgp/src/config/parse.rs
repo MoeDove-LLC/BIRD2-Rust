@@ -524,6 +524,8 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
         (c.given.aigp, c.aigp_originate) = (Some(true), true);
     } else if p.eat_kw("aigp")? {
         (c.given.aigp, c.aigp_originate) = (Some(p.bool()?), false);
+    } else if p.eat_kws(&["prefix", "sid"])? {
+        c.given.prefix_sid = Some(p.bool()?);
     } else if p.eat_kws(&["advertisement", "interval"])? {
         c.adv_interval = p.expr_s_or_us()?;
     } else if p.eat_kw("cost")? {

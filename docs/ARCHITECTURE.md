@@ -24,8 +24,8 @@ sources: it tells the allocator not to look for its options in the environment.
 Protocols depend on `bird-core` only. When one protocol needs another, it goes
 through an interface in the core: the BFD request registry (`core::bfd`), the
 message bus (`core::bus`), the database of link states (`core::linkstate`) or route
-attributes. BMP and MRT are an exception: they depend on the BGP crate, whose encoders they
-use. BGP does not know them and reports sessions, messages and states by functions of
+attributes. BMP, MRT, EVPN and L3VPN are an exception: they depend on the BGP crate, whose encoders
+and decoders they use. BGP does not know them and reports sessions, messages and states by functions of
 `core::bgpwatch`, which also writes the file of the option `mrtdump`.
 
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are

@@ -14,6 +14,8 @@ mod config;
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
 use bird_core::sets;
+use bird_proto_bgp::attrs::EA_PREFIX_SID;
+use bird_proto_bgp::prefix_sid::is_srv6_service;
 use bird_vpn::*;
 use config::{is_origin, L3vpnConfig};
 
@@ -150,8 +152,8 @@ impl L3vpn {
             ..Rta::new(Rts::L3vpn, Scope::Universe, old.dest)
         };
         // New labels may be assigned, and next hops of BGP are not valid in another
-        // VRF.
-        for id in [EA_MPLS_LABEL, EA_MPLS_POLICY, EA_BGP_NEXT_HOP, EA_BGP_MPLS_LABEL_STACK] {
+        // VRF. The same is true for SIDs.
+        for id in [EA_MPLS_LABEL, EA_MPLS_POLICY, EA_BGP_NEXT_HOP, EA_PREFIX_SID, EA_BGP_MPLS_LABEL_STACK] {
             a.eattrs.remove(id);
         }
         match dir {
@@ -282,6 +284,8 @@ impl Proto for L3vpn {
         let is_imported = || {
             let communities = r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY);
             self.import_target.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
+                // Packets can be sent with labels only.
+                && !is_srv6_service(&r.attrs.eattrs)
         };
         let is_accepted = match self.channels.iter().position(|c| *c == Some(ch)).map(|i| TYPES[i]) {
             Some(ty) if ty.is_ip() => true,

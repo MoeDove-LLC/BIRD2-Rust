@@ -4,6 +4,7 @@
 //! its session, so it works for sessions which are down.
 
 use crate::attrs::*;
+use crate::prefix_sid::is_srv6_service;
 use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::prelude::*;
@@ -370,7 +371,7 @@ pub fn igp_metric(r: &Rte) -> u32 {
 }
 
 /// Text in the first line of a route (`bgp_get_route_info`).
-pub fn route_info(_: &Core, r: &Rte, out: &mut String) {
+pub fn route_info(core: &Core, r: &Rte, out: &mut String) {
     let a = &r.attrs;
     let _ = write!(out, " ({}", a.pref);
     if is_suppressed(r) {
@@ -402,4 +403,8 @@ pub fn route_info(_: &Core, r: &Rte, out: &mut String) {
         });
     }
     out.push(']');
+    let is_vpn = |ty: NetType| ty.is_vpn() || ty == NetType::Evpn;
+    if is_srv6_service(&a.eattrs) && core.channels.get(r.sender(core)).is_some_and(|c| is_vpn(c.net_type)) {
+        out.push_str("\n\tnot used as an MPLS route: the service has an SRv6 SID");
+    }
 }
