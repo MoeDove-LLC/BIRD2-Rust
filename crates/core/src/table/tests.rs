@@ -130,7 +130,10 @@ impl Proto for Fake {
         // The core has to know exactly what it has exported.
         let known = rec.known.get(&place);
         assert_eq!(known.is_some(), old.is_some(), "{n}: {new:?} instead of {old:?}");
-        if core.channels[ch].ra_mode != RaMode::Merged {
+        // It hears about the best route before the change instead of the merged one unless it wants more.
+        let c = &core.channels[ch];
+        let compares = c.compares && c.export_state == ExportState::Ready && new.is_some();
+        if c.ra_mode != RaMode::Merged || compares {
             assert_eq!(known, old.map(describe).as_ref(), "{n}: other route was exported before");
         }
         match new {

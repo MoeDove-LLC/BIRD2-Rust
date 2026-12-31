@@ -214,6 +214,11 @@ pub struct Channel {
     /// for their MPLS channel too. Otherwise a change of the import filter
     /// restarts the protocol.
     pub reloadable: bool,
+    /// Give the protocol the previous version of a route as it was exported, with changes made
+    /// by the filter, and not as it is in the table. It may compare both versions then. The
+    /// filter runs once more for that, so it has to be the one which was used before: what
+    /// comes with a feed is not changed. For the modes `Optimal` and `Merged`.
+    pub compares: bool,
     pub gr_lock: bool,
     pub gr_wait: bool,
     pub last_state_change: Btime,

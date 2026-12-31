@@ -184,6 +184,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         export_state: ExportState::Down,
         refeeding: false,
         reloadable: false,
+        compares: false,
         gr_lock: false,
         gr_wait: false,
         last_state_change: Btime(0),

@@ -19,7 +19,7 @@ use bird_core::prelude::*;
 use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{DumpError, Event, Family, Route, RouteOp};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Class to be registered in the core.
@@ -85,6 +85,8 @@ struct KernelConfig {
     /// Kernel metric of all routes, zero to use attribute `krt_metric`.
     metric: u32,
     rx_buffer: u32,
+    /// The previous protocol has left its routes in the kernel to the one with this configuration.
+    has_inherited: Cell<bool>,
 }
 impl Default for KernelConfig {
     fn default() -> Self {
@@ -97,6 +99,7 @@ impl Default for KernelConfig {
             table: libc::RT_TABLE_MAIN.into(),
             metric: 32,
             rx_buffer: 0,
+            has_inherited: Cell::new(false),
         }
     }
 }
@@ -230,6 +233,8 @@ struct Kernel {
     /// The first scan with the export map is done. Kernel routes are not touched
     /// before.
     initialized: bool,
+    /// There may be routes of the previous protocol, which nobody looks after before the first scan.
+    has_inherited: bool,
     /// Announce all learned routes at the end of the next scan.
     reload: bool,
     /// Successive scans without a complete result.
@@ -237,6 +242,11 @@ struct Kernel {
     /// Start of the running scan and duration of the last one.
     scan_started: Btime,
     scan_cost: Btime,
+    /// A scan has compared all routes with the kernel, and the export filter is the same since then.
+    is_compared: bool,
+    /// Interfaces which went down or lost an address after the last scan. The kernel removes their
+    /// routes, and does not always tell that.
+    disturbed: Vec<u32>,
     /// Routes accepted by the kernel, by their identifiers in the table.
     sync: Rc<RefCell<Bmap>>,
     /// Routes which the kernel was asked to install, with any result.
@@ -344,6 +354,7 @@ impl Kernel {
         let main = cf.main_channel().map(|c| core.proto_add_channel(id, c));
         if let Some(ch) = main {
             core.channels[ch].reloadable = true;
+            core.channels[ch].compares = true;
         }
         Kernel {
             id,
@@ -355,10 +366,13 @@ impl Kernel {
             lost_timer: None,
             ready: false,
             initialized: false,
+            has_inherited: false,
             reload: false,
             failures: 0,
             scan_started: Btime(0),
             scan_cost: Btime(0),
+            is_compared: false,
+            disturbed: vec![],
             sync: Default::default(),
             tried: Bmap::new(),
             seen: Bmap::new(),
@@ -481,11 +495,44 @@ impl Kernel {
     }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
         self.tried.set(id);
+        self.sync.borrow_mut().clear(id);
         core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), id)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());
         }
+    }
+    /// The new version of a route is the same for the kernel, which has the old one. This is
+    /// usual when only the metric of an internal protocol has changed, or an attribute of BGP.
+    /// Then the new one inherits what is known about the old one.
+    fn keep_installed(&mut self, core: &Core, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
+        // What was exported before is known only when no feed is running.
+        let is_fed = self.main.is_some_and(|c| core.channels[c].export_state == ExportState::Ready);
+        if !self.is_compared || !is_fed || !self.sync.borrow().test(old.id) {
+            return false;
+        }
+        let (a, b) = (&new.attrs, &old.attrs);
+        // This is enough for most of other changes.
+        if a.dest != b.dest || a.nh != b.nh {
+            return false;
+        }
+        let is_calm = |i: &Rc<Iface>| i.has(IfFlags::ADMIN_UP) && !self.disturbed.contains(&i.index.get());
+        if !a.nh.iter().all(|h| h.iface.as_ref().is_some_and(is_calm)) {
+            return false;
+        }
+        let of = |r| self.encode(n, r).map(Route::as_reported);
+        // The kernel removes also routes whose source address is gone.
+        let is_there = |r: &Route| r.prefsrc.is_none() || self.disturbed.is_empty();
+        let is_same = of(new).filter(is_there).is_some_and(|r| Some(r) == of(old));
+        if is_same && new.id != old.id {
+            self.sync.borrow_mut().set(new.id);
+            for map in [&mut self.tried, &mut self.rewritten] {
+                if map.test(old.id) {
+                    map.set(new.id);
+                }
+            }
+        }
+        is_same
     }
 
     /// Remove all installed routes (`krt_flush_routes`).
@@ -497,24 +544,49 @@ impl Kernel {
             self.install(core, &n, None, true);
         }
     }
-    /// Should routes be removed from the kernel at shutdown? They may stay when
-    /// the daemon exits, but not when the protocol is removed from the
-    /// configuration, unless its successor takes them over.
-    fn flush_at_shutdown(&self, core: &Core) -> bool {
-        let slot = &core.protos[self.id];
-        if !self.initialized || slot.down_code == DownCode::CmdGrDown {
-            return false;
-        }
-        let same_routes = |new: &Rc<ProtoConfig>| {
-            let (o, n) = (self.config(), new.spec::<KernelConfig>());
-            new.net_type == self.cf.net_type && (o.table, o.metric) == (n.table, n.metric)
-        };
-        !self.config().persist
-            || match slot.down_code {
-                DownCode::CfRemove | DownCode::CfDisable => true,
-                DownCode::CfRestart => !slot.cf_new.as_ref().is_some_and(same_routes),
-                _ => false,
+    /// The same for routes of the previous protocol, which only the kernel knows.
+    fn flush_inherited(&mut self, core: &mut Core) {
+        let Some(table) = self.table else { return };
+        let mut found = vec![];
+        for _ in 0..MAX_FAILURES {
+            found.clear();
+            let result = core.krt_dump_routes(Some(table), |core, routes| {
+                for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
+                    match self.accept(core, r) {
+                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => found.push(r.into_owned()),
+                        _ => {}
+                    }
+                }
+            });
+            if result.is_ok() {
+                break;
             }
+        }
+        found.iter().for_each(|r| self.remove(core, r));
+    }
+    /// Should routes be removed from the kernel at shutdown? When the configuration has changed,
+    /// they are left to a successor. Otherwise, they may stay when the daemon exits, but not when
+    /// the protocol is removed from the configuration.
+    fn flush_at_shutdown(&self, core: &Core) -> bool {
+        match core.protos[self.id].down_code {
+            DownCode::CmdGrDown => false,
+            DownCode::CfRemove | DownCode::CfDisable | DownCode::CfRestart => !self.leave_to_successor(core),
+            _ => !self.config().persist,
+        }
+    }
+    /// The new configuration may have a protocol for the same routes of the kernel, perhaps with
+    /// another name: names of unnamed protocols depend on their order. Its first scan removes what
+    /// it does not export, and others are not interrupted.
+    fn leave_to_successor(&self, core: &Core) -> bool {
+        let routes = |c: &ProtoConfig| {
+            let k = c.spec::<KernelConfig>();
+            (c.net_type, k.table_number(), k.metric)
+        };
+        let is_active = |c: &&Rc<ProtoConfig>| c.class.id == ProtoClassId::Kernel && !c.disabled;
+        let mut all = core.config.iter().flat_map(|c| c.protos.iter().filter(is_active));
+        let Some(next) = all.find(|c| routes(c) == routes(&self.cf)) else { return false };
+        next.spec::<KernelConfig>().has_inherited.set(true);
+        true
     }
 
     // Scanning
@@ -604,7 +676,7 @@ impl Kernel {
         }
         let (is_accepted, same_dest) = (self.sync.borrow().test(new.id), r.same_dest(expected));
         let same = is_accepted && same_dest;
-        // The previous daemon has left the same route. A new installation would interrupt traffic,
+        // The previous daemon or protocol has left the same route. A new installation would interrupt traffic,
         // as IPv6 routes are not replaced at once.
         let is_inherited = same_dest && !self.tried.test(new.id) && r.same_attrs(expected);
         if is_inherited {
@@ -668,6 +740,10 @@ impl Kernel {
         }
         self.failures = 0;
         self.last_expected = None;
+        if result.is_ok() {
+            self.is_compared = self.ready;
+            self.disturbed.clear();
+        }
         self.remove_duplicates(core);
         self.prune(core);
     }
@@ -703,6 +779,7 @@ impl Kernel {
             self.check_down(core);
         }
         self.initialized |= self.ready;
+        self.has_inherited &= !self.ready;
     }
 
     fn check_down(&mut self, core: &mut Core) {
@@ -875,9 +952,27 @@ impl Kernel {
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
                 self.scan_soon(core)
             }
-            KernelNotice::Event(Event::Addr { new, addr }) => self.address_changed(core, *new, addr.index),
+            KernelNotice::Event(Event::Addr { new, addr }) => {
+                if !new {
+                    self.note_disturbed(addr.index);
+                }
+                self.address_changed(core, *new, addr.index)
+            }
+            KernelNotice::Event(Event::Link { new, link }) => {
+                if !new || link.flags & libc::IFF_UP as u32 == 0 {
+                    self.note_disturbed(link.index);
+                }
+            }
             KernelNotice::Event(_) => {}
-            KernelNotice::Overrun => self.scan_soon(core),
+            KernelNotice::Overrun => {
+                self.is_compared = false;
+                self.scan_soon(core)
+            }
+        }
+    }
+    fn note_disturbed(&mut self, ifindex: u32) {
+        if !self.disturbed.contains(&ifindex) {
+            self.disturbed.push(ifindex);
         }
     }
 
@@ -925,11 +1020,12 @@ impl Kernel {
             return false;
         }
         self.table = Some(table);
+        self.has_inherited = self.config().has_inherited.take();
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
         };
-        core.krt_watch(id, EventKinds::NEXTHOP | EventKinds::ADDR, Rc::new(watch));
+        core.krt_watch(id, EventKinds::NEXTHOP | EventKinds::ADDR | EventKinds::LINK, Rc::new(watch));
         let watch = move |core: &mut Core, is_new: bool, r: &Route| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notified(core, is_new, r));
         };
@@ -959,11 +1055,16 @@ impl Kernel {
 ///
 /// Replacement of IPv6 routes is reliable only for regular ones. With other
 /// types and with device routes, older kernels end up with both routes.
+///
+/// There is just one MPLS route for a label, and Linux replaces it at once by any other
+/// (mpls_route_update).
 fn may_replace(family: Family, new: &Route, old_metric: u32) -> bool {
-    if family != Family::Mpls && new.reported_priority() != old_metric {
-        return false;
+    match family {
+        Family::Mpls => true,
+        _ if new.reported_priority() != old_metric => false,
+        Family::Ip4 => true,
+        Family::Ip6 => new.nexthops.first().is_some_and(|nh| !nh.gw.is_zero()),
     }
-    family == Family::Ip4 || new.nexthops.first().is_some_and(|nh| !nh.gw.is_zero())
 }
 
 fn same_nexthop(a: &Nexthop, b: &Nexthop) -> bool {
@@ -1017,8 +1118,13 @@ impl Proto for Kernel {
             core.timer_free(t);
         }
         self.lost_addrs.clear();
-        if self.flush_at_shutdown(core) {
-            self.flush(core);
+        // Nothing was installed before the first scan.
+        if (self.initialized || self.has_inherited) && self.flush_at_shutdown(core) {
+            if self.initialized {
+                self.flush(core);
+            } else {
+                self.flush_inherited(core);
+            }
         }
         core.krt_unwatch(self.id);
         if let Some(table) = self.table.take() {
@@ -1026,6 +1132,8 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
+        (self.has_inherited, self.is_compared) = (false, false);
+        self.disturbed.clear();
         core.krt_flush();
         self.sync.borrow_mut().reset();
         self.rewritten.reset();
@@ -1052,6 +1160,7 @@ impl Proto for Kernel {
             return false;
         }
         self.cf = new.clone();
+        self.has_inherited |= n.has_inherited.take();
         // The preference may be different.
         self.last_aliens = LastAliens::default();
         if o.scan_time != n.scan_time {
@@ -1064,6 +1173,19 @@ impl Proto for Kernel {
         } else if o.learn != n.learn {
             self.scan_now(core);
         }
+        true
+    }
+
+    /// Another export filter need not be applied to old routes (`configure soft`).
+    fn channel_reconfigure(
+        &mut self,
+        _: &mut Core,
+        _: ChannelId,
+        _: &Rc<ChannelConfig>,
+        _: &mut bool,
+        export_changed: &mut bool,
+    ) -> bool {
+        self.is_compared &= !*export_changed;
         true
     }
 
@@ -1086,6 +1208,9 @@ impl Proto for Kernel {
     ) {
         // All routes were handled by the shutdown already.
         if core.config.as_ref().is_some_and(|c| c.shutdown) {
+            return;
+        }
+        if new.zip(old).is_some_and(|(new, old)| self.keep_installed(core, n, new, old)) {
             return;
         }
         for r in new.iter().chain(&old) {
@@ -1155,6 +1280,27 @@ mod tests {
         assert_eq!(delay_after(Btime(0)), SCAN_DELAY);
         assert_eq!(delay_after(Btime::millis(100)), SCAN_DELAY);
         assert_eq!(delay_after(Btime::secs(2)), Btime::secs(10));
+    }
+
+    #[test]
+    fn replacement_by_one_request() {
+        let to = |net: NetAddr, gw: &str| {
+            let mut r = Route::new(net, 254);
+            (r.priority, r.nexthops) = (32, route(1, gw).nexthops);
+            r
+        };
+        let v6 = |gw: &str| to(NetAddr::ip6(Ip6::NONE, 0), gw);
+        let label = |gw: &str| to(NetAddr::Mpls { label: 100 }, gw);
+        let direct = "0.0.0.0";
+        let v4 = |gw: &str| to(route(1, gw).net, gw);
+        assert!(may_replace(Family::Ip4, &v4("192.0.2.1"), 32) && may_replace(Family::Ip4, &v4(direct), 32));
+        assert!(may_replace(Family::Ip6, &v6("fe80::1"), 32) && !may_replace(Family::Ip6, &v6("::"), 32));
+        // The other one would stay.
+        assert!(!may_replace(Family::Ip4, &v4("192.0.2.1"), 5));
+        assert!(!may_replace(Family::Ip6, &v6("fe80::1"), 5));
+        // There are no metrics of MPLS routes.
+        assert!(may_replace(Family::Mpls, &label("192.0.2.1"), 0));
+        assert!(may_replace(Family::Mpls, &label(direct), 0));
     }
 
     /// Attributes of the previous route are used only when nothing else has changed.

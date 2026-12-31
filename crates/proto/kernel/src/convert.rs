@@ -6,12 +6,13 @@ use bird_core::sys::netlink::route::{METRICS_MAX, RTAX_CC_ALGO, RTAX_FEATURES, R
 use bird_core::sys::netlink::{Metric, NexthopObject, Route, RouteNexthop, RouteNexthops};
 
 /// Route to be installed with the given kernel metric (`nl_send_route`).
-/// `None` for destinations unknown to the kernel.
+/// `None` for destinations unknown to the kernel. Its MPLS routes are only unicast.
 pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option<Route> {
     let mut r = Route::new(n.clone(), table);
     r.priority = metric;
     r.ty = match a.dest {
         Rtd::Unicast => libc::RTN_UNICAST,
+        _ if n.net_type() == NetType::Mpls => return None,
         Rtd::Blackhole => libc::RTN_BLACKHOLE,
         Rtd::Unreachable => libc::RTN_UNREACHABLE,
         Rtd::Prohibit => libc::RTN_PROHIBIT,
@@ -243,6 +244,15 @@ mod tests {
         assert_eq!((r.ty, r.scope), (libc::RTN_PROHIBIT, 200));
         a.dest = Rtd::None;
         assert_eq!(to_kernel(&net(), 254, 0, &a), None);
+
+        // The kernel refuses labels with other destinations than a next hop.
+        let label = NetAddr::Mpls { label: 100 };
+        for dest in [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit] {
+            a.dest = dest;
+            assert!(to_kernel(&label, 254, 0, &a).is_none() && to_kernel(&net(), 254, 0, &a).is_some());
+        }
+        a.dest = Rtd::Unicast;
+        assert!(to_kernel(&label, 254, 0, &a).is_some());
     }
 
     #[test]

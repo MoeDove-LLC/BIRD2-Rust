@@ -1140,6 +1140,46 @@ fn announcement_is_repeated() {
     net.until_with("end of the protocol", &mut silence, |net| net.proto(1).goodbye.is_none());
 }
 
+/// Opaque LSAs come from a neighbor to which we help during its restart, and change. This is not a
+/// change of the topology.
+#[test]
+fn help_with_many_opaque_lsas() {
+    const COUNT: u32 = 1000;
+    let (mut net, _) = restarting_net(V2);
+    announce_restart(&mut net);
+    net.until("help", helps);
+    net.lab.log();
+    for body in [[1; 40], [2; 40]] {
+        net.with(1, |p, core| {
+            // The limit of their frequency
+            p.lsdb.let_time_pass(Btime::secs(10));
+            for id in 0..COUNT {
+                let (ty, mode) = (LsaType::OPAQUE_AREA, LsaMode::Basic);
+                p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id, opts: 0, body: &body });
+            }
+        });
+        net.until("opaque LSAs", |net| {
+            let is_it = |e: &lsdb::LsaEntry| e.ty == LsaType::OPAQUE_AREA && *e.body() == body;
+            net.proto(2).lsdb.iter().filter(|(_, e)| is_it(e)).count() == COUNT as usize
+        });
+        for i in [1, 2] {
+            net.with(i, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
+        }
+        net.lab.wait(Btime::millis(20));
+    }
+    assert!(helps(&net));
+    let mut log = net.lab.log();
+    log.retain(|l| l.contains("routing table calculation") || l.contains("Graceful restart"));
+    assert_eq!(log, [""; 0]);
+
+    // Another change ends the help and is used.
+    net.with(1, |p, core| p.originate_lsa(core, external_lsa(true, 1)));
+    net.until("the end of help", |net| !helps(net));
+    net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
+    net.lab.wait(Btime::millis(20));
+    assert!(net.lab.log().iter().any(|l| l.starts_with("r2: Starting routing table calculation")));
+}
+
 /// Own LSA of the tested router with an external route.
 fn external_lsa(ospf2: bool, i: u32) -> NewLsa<'static> {
     let (addr, pxlen, id): (IpAddr, _, _) = if ospf2 {

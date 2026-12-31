@@ -966,6 +966,9 @@ Graceful restart:
   C; here it is announced as soon as there is an address. Changes of the address
   are followed, too. When the only area of a router, an NSSA, is replaced by another one,
   C does not announce exported routes there before the next reload; here it does.
+- Every changed LSA starts a calculation of routes in C; here those which the calculation
+  does not read do not: opaque LSAs, such as those of traffic engineering, which may
+  change often, those with information about routers, and unknown types.
 - Requests for a calculation of routes which appear during the calculation are lost
   in C; here they start another one.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
@@ -1411,10 +1414,18 @@ Graceful restart:
 - Several protocols `kernel` may be connected to one table when their kernel tables
   differ; an error in C.
 - `persist` keeps routes also when the protocol is removed or gets another
-  kernel table or metric in C; here just when the daemon exits, the protocol is
-  disabled by a command, or the protocol of the same name has the same table and metric
-  in the new configuration. So after a protocol was renamed, also by a change of the order of
-  protocols without names, its routes are deleted and added again; C does not touch them.
+  kernel table or metric in C; here just when the daemon exits or the protocol is
+  disabled by a command.
+- When a protocol is restarted by a new configuration or gets another name, also by a change
+  of the order of protocols without names, C removes all of its routes and adds them again. With
+  `persist`, it just installs all of them again, which interrupts IPv6 routes without a gateway.
+  Here a protocol of the new configuration with the same kernel table and metric takes them
+  over, and those which stay the same are not touched.
+- A new version of a route is sent to the kernel in C even when it is the same for it, as after
+  a change of the metric of OSPF or of an attribute of BGP; IPv6 routes without a gateway are
+  deleted and added then. Here nothing is sent, unless the kernel may have lost the
+  route: it was refused, or an interface went down since the last scan. After a change of the
+  export filter, this begins with the next scan.
 - Changes of `scan time` and `learn` restart the protocol in C, which reinstalls
   all routes; here they take effect without a restart.
 - When the kernel cannot list a single table, one timer with the period of the
@@ -1437,7 +1448,10 @@ Graceful restart:
   resolved.
 - MPLS routes are sent to the kernel without weights and flags of next hops and
   without attributes, as it does not support them and refuses such routes; C
-  sends them.
+  sends them. Those with another destination than a next hop (`blackhole` and the like), which it
+  refuses too, are not sent; C tries it again at every scan. Both mark them by `!`.
+- An MPLS route without a gateway (`via "lo"`) replaces the previous one of the label at once. C
+  deletes that before, so packets are lost meanwhile.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
   here they are learned at once.
 

@@ -121,6 +121,7 @@ fn random_changes(sorted: bool, seed: u64) {
         for only_even in [false, true] {
             let l = w.listener(t, mode);
             w.fake(l.ch, |p| p.only_even = only_even);
+            w.core.channels[l.ch].compares = mode == RaMode::Merged || only_even;
             listeners.push((l, only_even));
         }
     }

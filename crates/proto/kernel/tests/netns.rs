@@ -2,7 +2,10 @@
 //! test and not from the kernel, so that both may differ for a while, as they do when the
 //! daemon is faster.
 
+use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
+use bird_core::sys::netlink::route::RTPROT_BIRD;
+use bird_core::sys::netlink::{Event, EventSocket, Events};
 use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
@@ -57,6 +60,51 @@ impl Setup {
             self.lab.wait(Btime::millis(10));
         }
         panic!("{want:?} {:?}", self.lab.routes(table));
+    }
+    /// Change a route of a static protocol without a new configuration.
+    fn change(&mut self, proto: &str, n: &str, change: impl FnOnce(&mut Rta)) {
+        let (ch, n) = (self.lab.proto(proto).channels[0], net(n));
+        self.lab.run(|core| {
+            let routes = core.tables[core.channels[ch].table].fib.find(&n).unwrap().routes.clone();
+            let r = routes.iter().find(|r| r.sender_proto(core) == core.channels[ch].proto).unwrap();
+            let mut a = (*r.attrs).clone();
+            change(&mut a);
+            core.rte_update(ch, &n, Some(Rte::new(a, &r.src)), &r.src);
+        });
+        self.lab.settle();
+    }
+}
+
+fn net(n: &str) -> NetAddr {
+    let (px, len) = n.split_once('/').unwrap();
+    NetAddr::from_ipa(IpAddr::parse(px).unwrap(), len.parse().unwrap())
+}
+
+/// Listener to changes of routes of BIRD in the kernel.
+struct Monitor(EventSocket);
+impl Monitor {
+    fn new() -> Monitor {
+        let sock = EventSocket::open().unwrap();
+        for group in [libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE] {
+            sock.join(group).unwrap();
+        }
+        Monitor(sock)
+    }
+    /// Changes since the last call: `+` for an added route or a new version of it, `-` for a removed
+    /// one.
+    fn changes(&mut self) -> Vec<String> {
+        let mut list = vec![];
+        while let Events::Msgs(mut msgs) = self.0.receive() {
+            for m in &mut msgs {
+                match Event::parse(&m) {
+                    Ok(Some(Event::Route { new, route })) if route.protocol == RTPROT_BIRD => {
+                        list.push(format!("{}{}", if new { '+' } else { '-' }, route.net));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        list
     }
 }
 
@@ -267,5 +315,153 @@ bird_core::sys::netns_tests! {
         let log = s.lab.log();
         assert!(log.iter().filter(|l| l.ends_with(" seen")).count() >= 6 && !log.iter().any(|l| l.ends_with("already seen") || l.ends_with("updating")), "{log:?}");
         assert_eq!(s.lab.cli("show route").matches(" ! (200)").count(), 0);
+    }
+
+    /// A new version of a route which is the same for the kernel is not sent to it, but only when
+    /// the kernel has the old one for sure. It tells about each request to replace an IPv6 route.
+    fn changes_unknown_to_the_kernel() {
+        let mut s = Setup::new();
+        let config = |mtu: u32| {
+            format!(
+                "ipv6 table m6;
+                 protocol kernel k {{ scan time 1000; ipv6 {{ export filter {{ if preference = 7 then krt_mtu = {mtu}; accept; }}; }}; }}
+                 protocol kernel k2 {{ scan time 1000; ipv6 {{ table m6; export all; }}; merge paths on; kernel table 77; }}
+                 protocol static st {{ ipv6; route 3000::/16 via 2001:db8:0::2; route 3001::/16 blackhole;
+                   route 3002::/16 via 2001:db8:1::2 {{ krt_prefsrc = 2001:db8:99::1; }}; }}
+                 protocol static a {{ ipv6 {{ table m6; }}; route 3009::/16 via 2001:db8:0::2 {{ igp_metric = 5; }}; }}
+                 protocol static b {{ ipv6 {{ table m6; }}; route 3009::/16 via 2001:db8:1::2 {{ igp_metric = 5; }}; }}"
+            )
+        };
+        let mut m = Monitor::new();
+        s.lab.configure(&config(1400));
+        s.lab.wait(Btime::millis(1300));
+        assert!(m.changes().len() >= 3);
+        let errors = |s: &mut Setup| s.lab.cli("show route").matches(" ! (").count();
+        assert_eq!(errors(&mut s), 1, "the kernel refuses one of them");
+
+        for net in ["3000::/16", "3001::/16"] {
+            for igp_metric in 1..5 {
+                s.change("st", net, |a| a.igp_metric = igp_metric);
+            }
+        }
+        assert_eq!((m.changes(), errors(&mut s)), (vec![], 1));
+        // An attribute added and removed by the filter
+        for pref in [7, 7, 200] {
+            s.change("st", "3000::/16", |a| (a.pref, a.igp_metric) = (pref, a.igp_metric + 1));
+        }
+        assert_eq!(m.changes(), ["+3000::/16"; 2]);
+        s.change("st", "3000::/16", |a| a.nh[0].gw = IpAddr::parse("2001:db8:0::3").unwrap());
+        assert_eq!(m.changes(), ["+3000::/16"]);
+        assert!(cmd("ip -6 route show 3000::/16").contains("via 2001:db8::3 "));
+
+        // The kernel gets a route which it has refused again.
+        cmd("ip addr add 2001:db8:99::1/128 dev d0 nodad");
+        s.change("st", "3002::/16", |a| a.igp_metric = 1);
+        assert_eq!((m.changes(), errors(&mut s)), (vec!["+3002::/16".to_string()], 0));
+
+        // Merged routes, whose next hops may be the same or not
+        let hops = || cmd("ip -6 route show table 77").matches(" via ").count();
+        assert_eq!(hops(), 2);
+        for (proto, metric, want, is_sent) in [
+            ("a", 5, 2, false),
+            ("b", 5, 2, false),
+            ("b", 6, 1, true),
+            ("b", 7, 1, false),
+            ("a", 7, 2, true),
+            ("a", 8, 1, true),
+        ] {
+            s.change(proto, "3009::/16", |a| {
+                a.eattrs.set_int(EA_GEN_IGP_METRIC, 0, EaType::Int, metric);
+                a.igp_metric += 1;
+            });
+            assert_eq!((hops(), !m.changes().is_empty()), (want, is_sent), "{proto} {metric}");
+        }
+
+        // Another route in a new configuration with the same filter
+        let changed = |mtu: u32| config(mtu).replace("3000::/16 via 2001:db8:0::2;", "3000::/16 via 2001:db8:0::3 { igp_metric = 3; };");
+        s.lab.configure(&changed(1400));
+        assert_eq!(m.changes(), [""; 0]);
+        assert!(s.lab.cli("show route").contains("(200/3)"));
+
+        // The kernel does not know about another filter.
+        s.change("st", "3000::/16", |a| a.pref = 7);
+        m.changes();
+        s.lab.commit(&changed(1300), Reconfig::Soft);
+        s.lab.settle();
+        assert_eq!(m.changes(), [""; 0]);
+        s.change("st", "3000::/16", |a| a.igp_metric = 10);
+        assert_eq!(m.changes(), ["+3000::/16"]);
+        assert!(cmd("ip -6 route show 3000::/16").contains("mtu 1300"));
+        s.lab.configure(&config(1400));
+        s.lab.wait(Btime::millis(100));
+        m.changes();
+
+        // A route gone with its interface, and another one which has lost its source address
+        cmd("ip addr del 2001:db8:99::1/128 dev d0");
+        cmd("ip link set d0 down");
+        cmd("ip link set d0 up");
+        cmd("ip addr add 2001:db8:0::1/64 dev d0 nodad");
+        s.lab.wait(Btime::millis(50));
+        assert!(!cmd("ip -6 route show").contains("3000::/16"));
+        assert!(!cmd("ip -6 route show 3002::/16").contains("src"));
+        m.changes();
+        s.change("st", "3001::/16", |a| a.igp_metric = 9);
+        assert_eq!(m.changes(), [""; 0]);
+        s.change("st", "3000::/16", |a| a.igp_metric = 9);
+        assert_eq!((m.changes(), errors(&mut s)), (vec!["+3000::/16".to_string()], 0));
+        s.change("st", "3002::/16", |a| a.igp_metric = 9);
+        assert_eq!(errors(&mut s), 1);
+    }
+
+    /// Another name of a protocol, or another order of those without names, does not touch routes
+    /// which stay the same.
+    fn successors_of_protocols() {
+        let mut s = Setup::new();
+        let mut m = Monitor::new();
+        let routes = |more: &str| format!(
+            "protocol static {{ ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }}
+             protocol static {{ ipv6; route 3000::/16 blackhole; route 3001::/16 via \"d0\"; }}
+             protocol static more {{ ipv4; {more} }}"
+        );
+        let kernel = |name: &str, v: u32, more: &str| format!("protocol kernel {name} {{ ipv{v} {{ export all; }}; scan time 1000; {more} }}\n");
+        let bird = |v: &str| cmd(&format!("ip {v} route show proto bird table all")).lines().count();
+        let counts = || (bird("-4"), bird("-6"));
+        let (old, new) = ("route 10.8.0.0/16 blackhole;", "route 10.9.0.0/16 blackhole;");
+        for option in ["", "persist;", "metric 0;"] {
+            s.lab.configure(&(kernel("", 4, option) + &kernel("", 6, option) + &routes(old)));
+            s.lab.wait(Btime::millis(200));
+            assert_eq!(counts(), (3, 2));
+            m.changes();
+            let mut change = |s: &mut Setup, text: String, wait| {
+                s.lab.configure(&text);
+                s.lab.wait(Btime::millis(wait));
+                m.changes()
+            };
+            assert_eq!(change(&mut s, kernel("", 6, option) + &kernel("", 4, option) + &routes(old), 200), [""; 0], "{option}");
+            assert_eq!(s.lab.routes("master4").len(), 3);
+            assert!(!s.lab.cli("show route").contains(" ! ("));
+            let text = kernel("a", 6, option) + &kernel("b", 4, option) + &routes(new);
+            assert_eq!(change(&mut s, text, 200), ["-10.8.0.0/16", "+10.9.0.0/16"], "{option}");
+            let text = |names: [&str; 2]| kernel(names[0], 4, option) + &kernel(names[1], 6, option) + &routes(new);
+            assert_eq!(change(&mut s, text(["c", "d"]), 0), [""; 0]);
+            assert_eq!(change(&mut s, text(["e", "f"]), 0), [""; 0]);
+            assert_eq!(counts(), (3, 2));
+            // Another table for one of them, and none for the other
+            let text = kernel("e", 4, &format!("{option} kernel table 77;")) + &routes(new);
+            assert_eq!(change(&mut s, text, 200).len(), 3 + 2 + 3, "{option}");
+            assert_eq!(cmd("ip route show table 77").lines().count(), 3);
+            change(&mut s, routes(new), 100);
+            assert_eq!(counts(), (0, 0));
+        }
+
+        // The successor is removed as well, before it has got all of many routes.
+        let many: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole;", 100 + i / 256, i % 256)).collect();
+        s.lab.configure(&(kernel("a", 4, "") + &routes(&many)));
+        s.lab.wait(Btime::millis(200));
+        assert_eq!(counts(), (5002, 0));
+        s.lab.commit(&(kernel("b", 4, "") + &routes(&many)), Reconfig::Hard);
+        s.lab.commit(&routes(&many), Reconfig::Hard);
+        s.lab.settle();
+        assert_eq!(counts(), (0, 0));
     }
 }

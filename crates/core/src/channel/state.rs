@@ -73,6 +73,7 @@ impl Core {
             export_state: ExportState::Down,
             refeeding: false,
             reloadable: false,
+            compares: false,
             gr_lock: false,
             gr_wait: false,
             last_state_change: now,
