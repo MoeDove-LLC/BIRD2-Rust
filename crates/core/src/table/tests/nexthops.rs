@@ -490,39 +490,46 @@ fn routes_which_resolve_each_other() {
     }
 }
 
-/// The same with many routes, so an update of them has several parts. Another change comes between
-/// the parts of the last one. It is followed, although changes caused by routes of the cycle are not.
+/// The same with many routes, so an update of them has several parts. Another change, which comes at any
+/// moment near the end, is followed, although changes caused by routes of the cycle are not any more.
 #[test]
 fn change_beside_routes_which_resolve_each_other() {
-    let mut s = setup_with_pipe(false);
     // Groups of 16 hosts, in the order in which routes to a half of each group are visited
     let mut groups: Vec<u32> = (0..240).step_by(16).collect();
     groups.sort_by_key(|g| hosts(*g, 29).order_hash());
     let (a, b, last, next) = (groups[12], groups[13], groups[14], groups[0]);
-    for (i, group) in [(1, a), (2, b)] {
-        s.resolve(&hosts(group, 28), |a| a.nh[0].gw = gateway(i));
-    }
-    (0..400).for_each(|i| s.update(&net(i), 0, [a, b][i as usize % 2] + 1));
-    // A route in the last part is the way to the next hop of another one.
-    s.resolve(&hosts(next, 28), |_| {});
-    s.update(&hosts(last, 29), 0, next + 1);
-    s.update(&net(400), 0, last + 1);
-    s.update(&hosts(a, 29), 0, b + 1);
-    s.update(&hosts(b, 29), 0, a + 1);
-    let nhu = |s: &Setup| (s.w.core.tables[s.t].nhu.rounds, s.w.core.tables[s.t].nhu.cursor.is_some());
-    s.w.core.run_deferred();
-    while nhu(&s) != (33, true) {
-        assert!(!s.w.core.tables[s.t].nhu.is_idle() || s.w.core.tables[s.igp].hcu_scheduled);
-        for t in [s.igp, s.t] {
+    let is_before_the_end = |moment: u32| {
+        let mut s = setup_with_pipe(false);
+        for (i, group) in [(1, a), (2, b)] {
+            s.resolve(&hosts(group, 28), |a| a.nh[0].gw = gateway(i));
+        }
+        (0..400).for_each(|i| s.update(&net(i), 0, [a, b][i as usize % 2] + 1));
+        // A route in the last part is the way to the next hop of another one.
+        s.resolve(&hosts(next, 28), |_| {});
+        s.update(&hosts(last, 29), 0, next + 1);
+        s.update(&net(400), 0, last + 1);
+        s.update(&hosts(a, 29), 0, b + 1);
+        s.update(&hosts(b, 29), 0, a + 1);
+        s.w.core.run_deferred();
+        let mut late_steps = 0;
+        for t in [s.igp, s.t].into_iter().cycle() {
+            let nhu = &s.w.core.tables[s.t].nhu;
+            late_steps += u32::from(nhu.rounds >= 32);
+            if late_steps > moment || nhu.is_idle() && nhu.rounds > 32 {
+                break;
+            }
             s.w.core.rt_event(t);
             s.w.core.run_deferred();
         }
-    }
-    s.resolve(&hosts(next, 28), |a| a.nh[0].gw = gateway(5));
-    assert!(settle(&mut s));
-    for n in [hosts(last, 29), net(400)] {
-        assert_eq!(s.attrs(&n).nh[0].gw, gateway(5), "{n}");
-    }
+        s.resolve(&hosts(next, 28), |a| a.nh[0].gw = gateway(5));
+        assert!(settle(&mut s));
+        for n in [hosts(last, 29), net(400)] {
+            assert_eq!(s.attrs(&n).nh[0].gw, gateway(5), "{n} {moment}");
+        }
+        late_steps > moment
+    };
+    let moments = (0..).take_while(|m| is_before_the_end(*m)).count();
+    assert!(moments > 5, "{moments}");
 }
 
 /// The work ends also in random networks with such routes. Otherwise all changes are followed,
