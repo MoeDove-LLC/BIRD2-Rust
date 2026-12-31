@@ -42,6 +42,34 @@ fn show_route(r: &Rte) -> String {
     format!("[{}] {}", r.src.proto_name.borrow(), colors.map(|c| c.to_string()).collect::<Vec<_>>().join("+"))
 }
 
+/// A newer member resolves through this very group. Its arrival cannot
+/// displace an independent way to the same gateway, nor can it replace it.
+#[test]
+fn last_independent_next_hop() {
+    for exit in ["via 192.0.2.7", "recursive 10.1.0.7"] {
+        let mut l = lab();
+        let merge = aggregator("aggregate on net, gw; merge by { accept; };");
+        configure(
+            &mut l,
+            &format!(
+                "
+            protocol static gate {{ ipv4 {{ table t; }}; route 10.1.0.7/32 via 192.0.2.7; }}
+            protocol static root {{ ipv4; igp table t; route 10.0.0.0/24 {exit}; }}
+            protocol static leaf {{ disabled; ipv4; igp table t; route 10.0.0.0/24 recursive 10.0.0.7; }}
+            {merge}"
+            ),
+        );
+        l.command("enable leaf");
+        let resolved =
+            |l: &Lab| l.routes("master4").iter().any(|r| r == "10.0.0.0/24 unicast 192.0.2.7%eth0 [leaf]");
+        assert!(resolved(&l));
+        l.command("disable root");
+        assert_eq!(l.routes("master4"), ["10.0.0.0/24 unreachable [leaf]"]);
+        l.command("enable root");
+        assert!(resolved(&l));
+    }
+}
+
 #[test]
 fn groups() {
     let mut l = lab();

@@ -130,9 +130,9 @@ tests = ["expired_keys", "messages_about_expired_keys", "no_valid_key", "rfc_rip
 title = "VPN routes with an unreachable next hop"
 rfc = "RFC 4271 9.1.2"
 before = "Among routes from several routers to one network of a VRF, the one with the better attributes of BGP or the lower metric won, even when its next hop could not be reached."
-now = "A route whose next hop cannot be reached is chosen only when there is no other. The comparison is one function for l3vpn and evpn (evpn puts MAC mobility after it)."
-files = ["crates/proto/vpn/src/compare.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/evpn/src/macs.rs"]
-tests = ["best_usable_route", "last_choice"]
+now = "L3VPN ranks usable imports across route distinguishers, comparing MED within each neighboring AS. If no path is usable, a local discard in the VRF prevents fallback to a less specific route. A failed site lookup cannot supply a VPN advertisement. An explicit discard remains a policy choice. EVPN compares reachable paths before considering MAC mobility. For a directly connected PE with a separate loopback, an LDP implicit null mapping for that host permits the VPN label alone. An ordinary IP route through the same gateway does not."
+files = ["crates/proto/l3vpn/src/select.rs", "crates/proto/l3vpn/src/lib.rs", "crates/proto/vpn/src/compare.rs", "crates/proto/evpn/src/macs.rs", "crates/core/src/hostcache.rs", "crates/proto/ldp/src/routes.rs"]
+tests = ["best_usable_route", "selection_and_withdrawals", "lost_next_hop_of_a_pe", "site_export_tracks_the_usable_path", "last_choice", "vpn_to_adjacent_loopback"]
 
 [["Protocol l3vpn"]]
 title = "Stale routes in L3VPN and EVPN"

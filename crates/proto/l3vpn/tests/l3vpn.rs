@@ -90,6 +90,26 @@ fn export_to_vpn() {
     assert!(l.routes("v4").is_empty() && l.routes("mt").is_empty());
 }
 
+/// The imported prefix covers its own PE. Losing the /32 must invalidate
+/// the path, even though the VRF still sees the covering prefix.
+#[test]
+fn imported_route_cannot_resolve_its_own_endpoint() {
+    let mut l = lab();
+    let endpoint = "
+        protocol static root { ipv4 { table t4; }; route 192.0.2.7/32 via 192.0.2.7; }
+        protocol static site { vpn4 { table v4; }; igp table t4;
+            route 7:1 192.0.2.0/24 recursive 192.0.2.7 { bgp_ext_community.add((rt,1,1)); };
+        }";
+    let attach = vpn(&format!("{MPLS} rd 5:6; import target (rt,1,1); export target (rt,1,1);"));
+    configure(&mut l, &format!("{endpoint} {attach}"));
+    let vrf = |l: &Lab| best(l, "t4", "192.0.2.0/24").attrs.dest;
+    assert_eq!(vrf(&l), Rtd::Unicast);
+    l.command("disable root");
+    assert_eq!(vrf(&l), Rtd::Unreachable);
+    l.command("enable root");
+    assert_eq!(vrf(&l), Rtd::Unicast);
+}
+
 #[test]
 fn import_by_targets() {
     let mut l = lab();
@@ -212,6 +232,34 @@ fn both_families() {
     assert_eq!(l.routes("v4"), ["5:6 10.1.0.0/16 blackhole [l]"]);
     assert_eq!(l.routes("v6"), ["5:6 2001:db8:1::/48 blackhole [l]", "7:1 2001:db8:2::/48 blackhole [r6]"]);
     assert_eq!(l.routes("t6"), ["2001:db8:1::/48 blackhole [s6]", "2001:db8:2::/48 blackhole [l]"]);
+}
+
+/// A VRF device is no substitute for a failed site lookup. Explicit
+/// discard routes still belong to the VRF, even with a live alternative.
+#[test]
+fn site_export_tracks_the_usable_path() {
+    let mut l = lab();
+    let share = vpn(&format!("{MPLS} rd 5:6; import target none; export target (rt,1,1); vrf \"vrf1\";"));
+    let sites = "
+        protocol static root { ipv4; route 10.8.0.0/24 via 192.0.2.9; }
+        protocol static leaf { ipv4 { table t4; }; igp table master4;
+            route 10.1.0.0/16 recursive 10.8.0.1;
+            route 10.2.0.0/16 unreachable;
+        }
+        protocol static spare { ipv4 { table t4; preference 50; };
+            route 10.1.0.0/16 via 192.0.2.8;
+            route 10.2.0.0/16 via 192.0.2.8;
+        }";
+    configure(&mut l, &format!("{sites} {share}"));
+    let direct = "5:6 10.1.0.0/16 unicast 192.0.2.9%eth0 [l]";
+    let discard = "5:6 10.2.0.0/16 unicast %vrf1 [l]";
+    assert_eq!(l.routes("v4"), [direct, discard]);
+    l.command("disable root");
+    assert_eq!(l.routes("v4"), ["5:6 10.1.0.0/16 unicast 192.0.2.8%eth0 [l]", discard]);
+    l.command("disable spare");
+    assert_eq!(l.routes("v4"), [discard]);
+    l.command("enable root");
+    assert_eq!(l.routes("v4"), [direct, discard]);
 }
 
 /// Two instances exchange routes through the VPN table.

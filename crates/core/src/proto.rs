@@ -639,10 +639,12 @@ pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> boo
     {
         return new.src.class.rte.better.is_some_and(|f| f(core, n, new, old));
     }
-    let failed = |r: &Rte| {
-        matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn) && r.attrs.resolution_failed
-    };
-    match failed(old).cmp(&failed(new)).then_with(|| rte_preference(new).cmp(&rte_preference(old))) {
+    // Only failed lookups yield to any usable path. An explicit discard
+    // is a valid policy choice with its configured preference.
+    if new.attrs.resolution_failed != old.attrs.resolution_failed {
+        return !new.attrs.resolution_failed;
+    }
+    match rte_preference(new).cmp(&rte_preference(old)) {
         Ordering::Greater => return true,
         Ordering::Less => return false,
         Ordering::Equal => {}

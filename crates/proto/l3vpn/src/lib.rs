@@ -140,6 +140,7 @@ impl L3vpn {
             eattrs: old.eattrs.clone(),
             pref: core.channels[dst].preference,
             nh: old.nh.clone(),
+            hostentry: old.hostentry.clone(),
             resolution_failed: old.resolution_failed,
             ..Rta::new(Rts::L3vpn, Scope::Universe, old.dest)
         };
@@ -183,6 +184,7 @@ impl L3vpn {
 
         // Packets to destinations impossible in MPLS are routed by the VRF.
         if let Some(vrf) = slot.vrf.clone().filter(|_| !is_mpls_nexthop(a)) {
+            a.clear_resolution();
             a.dest = Rtd::Unicast;
             a.nh.clear();
             a.nh.push(Nexthop { iface: Some(vrf), ..Nexthop::default() });
@@ -305,6 +307,12 @@ impl Proto for L3vpn {
         } else {
             PreExport::Process
         }
+    }
+    fn postexport(&mut self, _: &Core, _: ChannelId, n: &NetAddr, r: &Rte, _: bool) -> bool {
+        // A failed site lookup cannot supply a service label. The export
+        // filter may have chosen another next hop. Failed VPN imports still
+        // need local protection in the VRF.
+        !n.net_type().is_ip() || !r.attrs.resolution_failed
     }
     fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
         self.channels[opposite(core.channels[ch].net_type)?]

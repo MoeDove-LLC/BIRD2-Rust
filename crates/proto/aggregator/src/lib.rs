@@ -337,8 +337,7 @@ impl Aggregator {
         b.pending = None;
         let b = &self.buckets[id];
         let n = b.key.net.clone();
-        let newest = b.routes.newest().expect("the bucket is not empty");
-        let new = self.make_route(core, &n, newest, &b.routes, &b.src);
+        let new = self.make_route(core, &n, &b.routes, &b.src);
         if b.announced || new.is_some() {
             let src = b.src.clone();
             self.buckets[id].announced = new.is_some();
@@ -346,21 +345,14 @@ impl Aggregator {
         }
     }
 
-    fn make_route(
-        &self,
-        core: &Core,
-        n: &NetAddr,
-        newest: &Rte,
-        routes: &Routes,
-        src: &Rc<RteSrc>,
-    ) -> Option<Rte> {
+    fn make_route(&self, core: &Core, n: &NetAddr, routes: &Routes, src: &Rc<RteSrc>) -> Option<Rte> {
         let c = self.config();
         let no_dest = if n.net_type().is_in(NetMask::DEST) { Rtd::Unreachable } else { Rtd::None };
         let mut a = Rta::new(Rts::Aggregated, Scope::Universe, no_dest);
         if c.has_preference {
             a.pref = core.channels[self.destination].preference;
         }
-        copy_common(&c.keys, &newest.attrs, &mut a);
+        copy_common(&c.keys, routes.iter(), &mut a);
         let is_aggregate = routes.are_aggregated(n);
         if is_aggregate {
             // It tells who has made a component.

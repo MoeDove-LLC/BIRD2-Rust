@@ -184,8 +184,8 @@ impl FecMap {
     /// Attributes identifying next hops of a route (`mpls_get_key_rta`).
     fn key_rta(&self, core: &mut Core, src: &Rta) -> KeyRta {
         let mut a = Rta::new(self.rts, self.scope, src.dest);
-        if src.hostentry.is_some() {
-            a.hostentry = src.hostentry.clone();
+        if let Some(he) = src.recursive_hostentry() {
+            a.hostentry = Some(he.clone());
             a.requires_transport = src.requires_transport;
             a.dest = Rtd::None;
             a.nh.push(Nexthop { labels: original_labels(src).into(), ..Nexthop::default() });

@@ -175,19 +175,18 @@ impl HostEntry {
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
     fn is_reached_without(&self, host: &HostEntry) -> bool {
-        self.is_reached() && !self.may_lead_over(host)
+        self.anchor_depth().is_some() && !self.may_lead_over(host)
     }
-    /// Does the present way end with a route which has its next hop from its protocol?
-    fn is_reached(&self) -> bool {
+    /// Number of lookups before a protocol supplies an independent next hop.
+    pub(crate) fn anchor_depth(&self) -> Option<usize> {
         const MAX_DEPTH: usize = 32;
         let mut way = self.way().src.borrow().clone();
-        for _ in 0..MAX_DEPTH {
-            let Some(a) = way.filter(|a| !a.resolution_failed && !a.is_discard()) else { return false };
-            let Some(he) = &a.hostentry else { return true };
-            let next = he.way().src.borrow().clone();
-            way = next;
+        for depth in 1..=MAX_DEPTH {
+            let a = way.filter(|a| !a.resolution_failed && !a.is_discard())?;
+            let Some(he) = &a.hostentry else { return Some(depth) };
+            way = he.way().src.borrow().clone();
         }
-        false
+        None
     }
     /// Tables which are not used now count, too. Otherwise two hosts could begin to depend on each
     /// other when a way in the table before is lost, and nobody would look at them again.
@@ -195,28 +194,37 @@ impl HostEntry {
         /// More entries make no sense, and a neighbor could make very long ways.
         const MAX_ENTRIES: usize = 128;
         fn search(he: &HostEntry, host: &HostEntry, seen: &mut SmallVec<[*const HostEntry; 8]>) -> bool {
-            he.chain().any(|he| {
-                if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
-                    return true;
-                }
+            for he in he.chain() {
+                // The rest of a shared chain was counted on the first visit.
                 if seen.contains(&(he as *const HostEntry)) {
                     return false;
+                }
+                if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
+                    return true;
                 }
                 seen.push(he);
                 let way = he.src.borrow();
                 let next = way.as_ref().and_then(|a| a.hostentry.as_ref());
-                next.is_some_and(|next| search(next, host, seen))
-            })
+                if next.is_some_and(|next| search(next, host, seen)) {
+                    return true;
+                }
+            }
+            false
         }
         search(self, host, &mut SmallVec::new())
     }
 }
 impl Rta {
+    /// A VPN or aggregate tracks where the copied next hop came from, but its
+    /// protocol rebuilds it. Replaying the raw lookup would lose that transformation.
+    pub(crate) fn recursive_hostentry(&self) -> Option<&Rc<HostEntry>> {
+        self.hostentry.as_ref().filter(|_| !matches!(self.source, Rts::L3vpn | Rts::Aggregated))
+    }
     /// The entry which decides about the next hop of a route in the table. A copy which has
     /// come from another table through a pipe has the entry too, but it changes with the
     /// original.
     pub(crate) fn own_hostentry(&self, t: TableId) -> Option<&Rc<HostEntry>> {
-        self.hostentry.as_ref().filter(|he| he.dep == t)
+        self.recursive_hostentry().filter(|he| he.dep == t)
     }
 }
 
@@ -552,7 +560,7 @@ impl Core {
         let t = he.owner;
         // A copy of a route from another table is not a way when it leads to its own next hop, or
         // when it has none. The copy changes later than the entry, so both have to be reachable.
-        let is_copy = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t);
+        let is_copy = |r: &&Rte| r.attrs.hostentry.is_some() && r.attrs.own_hostentry(t).is_none();
         let is_reached = |a: &Rta| {
             !a.resolution_failed && !a.is_discard() && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
         };
@@ -814,7 +822,7 @@ impl Core {
 
 /// Has the way to the next hop another metric than the route, which is updated later?
 fn is_outdated(a: &Rta) -> bool {
-    a.hostentry.as_ref().is_some_and(|he| he.resolved().igp_metric.get() != a.igp_metric)
+    a.recursive_hostentry().is_some_and(|he| he.resolved().igp_metric.get() != a.igp_metric)
 }
 /// The route as it will be. If old metrics decided, two hosts which lead over each other could keep
 /// a metric which nothing else has, and change their ways forever.

@@ -148,7 +148,7 @@ protocol rip {
 
 - **VPN routes with an unreachable next hop** (RFC 4271 9.1.2)
   - Before: Among routes from several routers to one network of a VRF, the one with the better attributes of BGP or the lower metric won, even when its next hop could not be reached.
-  - Now: A route whose next hop cannot be reached is chosen only when there is no other. The comparison is one function for l3vpn and evpn (evpn puts MAC mobility after it).
+  - Now: L3VPN ranks usable imports across route distinguishers, comparing MED within each neighboring AS. If no path is usable, a local discard in the VRF prevents fallback to a less specific route. A failed site lookup cannot supply a VPN advertisement. An explicit discard remains a policy choice. EVPN compares reachable paths before considering MAC mobility. For a directly connected PE with a separate loopback, an LDP implicit null mapping for that host permits the VPN label alone. An ordinary IP route through the same gateway does not.
 - **Stale routes in L3VPN and EVPN** (RFC 9494 4.4)
   - Before: The community LLGR_STALE was not considered when routes of several routers were compared, so the route of a router whose session is down could win.
   - Now: Such a route is the last choice in l3vpn and evpn, before local preference and before the number of MAC mobility. In evpn it also loses against a local address, which is announced again. An address which comes here gets a number after the latest one of all routes, stale ones included.

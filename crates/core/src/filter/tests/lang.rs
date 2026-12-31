@@ -539,7 +539,7 @@ fn common_attributes() {
     let mut merge = |text: &str| {
         let keys: Vec<_> = text.split(' ').map(|k| grouping_key(&mut core, k).unwrap().unwrap()).collect();
         let mut to = Rta::new(Rts::Aggregated, Scope::Universe, Rtd::Unreachable);
-        copy_common(&keys, &r.attrs, &mut to);
+        copy_common(&keys, std::iter::once(&r), &mut to);
         let nh = to.nh.first().map(|n| format!("{} {} {:?}", n.gw, n.weight, &n.labels[..]));
         (to.dest, to.scope, to.pref, to.eattrs.iter().count(), nh)
     };

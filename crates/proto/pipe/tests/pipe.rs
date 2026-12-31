@@ -430,6 +430,35 @@ fn recursive_routes() {
     assert_eq!(copies(&l)[1], "10.9.0.0/16 unreachable [bgp1]");
 }
 
+/// Each copy through near and far uses the very same chain. At the
+/// 128-entry limit the two lookups add two entries, not two chains.
+#[test]
+fn shared_lookup_chain() {
+    for width in [126, 127] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.iface("lan", 1, &["192.168.0.1/24"]);
+        let tables = (1..=width).map(|i| format!("ipv4 table u{i};")).collect::<String>();
+        let chain = (1..=width).map(|i| format!("u{i}")).collect::<Vec<_>>().join(", ");
+        l.configure(&format!("{tables}
+            ipv4 table src; ipv4 table near; ipv4 table far; ipv4 table mid; ipv4 table last;
+            protocol static anchor {{ ipv4 {{ table u{width}; }}; route 10.0.0.0/24 via 192.168.0.2; }}
+            protocol static branch {{ ipv4 {{ table src; }}; igp table {chain}; route 10.0.1.0/24 recursive 10.0.0.1; }}
+            protocol pipe p1 {{ table src; peer table near; import none; export all; }}
+            protocol pipe p2 {{ table src; peer table far; import none; export all; }}
+            protocol static joiner {{ ipv4 {{ table mid; }}; igp table near, far; route 10.0.2.0/24 recursive 10.0.1.1; }}
+            protocol pipe p3 {{ table mid; peer table last; import none; export all; }}
+            protocol static leaf {{ ipv4; igp table last; route 192.0.2.0/24 recursive 10.0.2.1; }}"));
+        let reached = |l: &Lab| l.routes("master4") == ["192.0.2.0/24 unicast 192.168.0.2%lan [leaf]"];
+        assert_eq!(reached(&l), width == 126);
+        l.command("disable p1");
+        assert_eq!(reached(&l), width == 126);
+        l.command("disable anchor");
+        assert!(!reached(&l));
+        l.command("enable anchor");
+        assert_eq!(reached(&l), width == 126);
+    }
+}
+
 /// Copies of recursive routes may stay for longer than the table which resolves the original.
 #[test]
 fn removal_of_the_igp_table() {
