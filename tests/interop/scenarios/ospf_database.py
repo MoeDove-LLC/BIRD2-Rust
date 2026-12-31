@@ -214,7 +214,8 @@ class Model:
         is_nssa = area is not None
         a = area if is_nssa else rnd.choice(self.areas)
         addrs = ("0.0.0.0", "0.0.0.0", "10.50.4.9", "10.50.5.9", f"10.{a}.1.77", f"10.{a}.2.77", f"10.{a}.111.77", "10.99.0.1")
-        fwaddr = rnd.choice(addrs if is_nssa or not any(self.kinds.values()) else ("0.0.0.0", "10.99.0.1"))
+        # Any address may be reached by a default route of a stub area.
+        fwaddr = rnd.choice(addrs) if is_nssa or not any(self.kinds.values()) else "0.0.0.0"
         metric = rnd.choice((1, 2, 3, 4, 0, 0xFFFFFF)) | rnd.choice((0, 1 << 31))
         # The original overflows when such networks are aggregated.
         metric = rnd.choice((metric, metric, 0xFFFF00 | 1 << 31))
