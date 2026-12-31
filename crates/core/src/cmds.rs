@@ -10,7 +10,7 @@ use crate::conf::symbols::{hash_of, Name};
 use crate::conf::{CfResult, CommitResult, Parser, ReadError, Reconfig, SymClass, SymRef, Tok};
 use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
-use crate::proto::{ProtoClass, ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
+use crate::proto::{ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
 use crate::rtshow::{AddrMode, ExportMode, RtShow};
 use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
@@ -108,9 +108,9 @@ pub(crate) struct CommandIndex {
     next: Vec<(u64, &'static str, CommandIndex)>,
 }
 impl CommandIndex {
-    fn new(classes: &[&'static ProtoClass]) -> Rc<CommandIndex> {
+    fn new(commands: impl Iterator<Item = &'static CliCommand>) -> Rc<CommandIndex> {
         let mut root = CommandIndex::default();
-        for command in CORE_COMMANDS.iter().chain(classes.iter().flat_map(|c| c.commands)) {
+        for command in commands {
             let end = command.path.split(' ').fold(&mut root, CommandIndex::add);
             end.command.get_or_insert(command);
         }
@@ -134,7 +134,8 @@ impl CommandIndex {
 impl Parser<'_> {
     /// Parse a whole command except for the end of the line.
     pub(crate) fn command(&mut self) -> CfResult<CliAction> {
-        let index = self.core.cli.commands.get_or_init(|| CommandIndex::new(&self.core.classes)).clone();
+        let core = &*self.core;
+        let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands())).clone();
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
         let best = match self.find_command(&index, true)? {
@@ -166,12 +167,7 @@ impl Parser<'_> {
     }
     /// Report the first word which does not belong to any command.
     fn skip_command(&mut self) -> CfResult<CliAction> {
-        let of_classes: Vec<_> = self.core.classes.iter().map(|c| c.commands).collect();
-        let paths: Vec<Vec<&str>> = CORE_COMMANDS
-            .iter()
-            .chain(of_classes.iter().copied().flatten())
-            .map(|c| c.path.split(' ').collect())
-            .collect();
+        let paths: Vec<Vec<&str>> = self.core.all_commands().map(|c| c.path.split(' ').collect()).collect();
         let mut words: Vec<Rc<str>> = vec![];
         while let Tok::Ident(n) = self.peek().clone() {
             words.push(n.into());
@@ -550,8 +546,12 @@ impl Core {
         }
     }
 
+    fn all_commands(&self) -> impl Iterator<Item = &'static CliCommand> {
+        let of_classes: Vec<_> = self.classes.iter().map(|c| c.commands).collect();
+        [CORE_COMMANDS].into_iter().chain(of_classes).chain(self.libraries.iter().copied()).flatten()
+    }
     fn cmd_help(&mut self, cli: &CliRef) {
-        let commands = CORE_COMMANDS.iter().chain(self.classes.iter().flat_map(|c| c.commands));
+        let commands = self.all_commands();
         let mut lines: Vec<_> = commands.map(|c| (format!("{} {}", c.path, c.args), c.help)).collect();
         lines.sort_unstable();
         for (command, help) in lines {
@@ -682,7 +682,7 @@ mod tests {
         let hidden = ["all", "route", "dump", "protocols"];
         let names = Scope::root();
         hidden.iter().for_each(|n| names.insert(&Symbol::new(*n, SymClass::Constant(Val::Int(1)), 0, true)));
-        let index = CommandIndex::new(&core.classes);
+        let index = CommandIndex::new(core.all_commands());
         let mut words: Vec<&str> = CORE_COMMANDS.iter().flat_map(|c| c.path.split(' ')).chain(["sho", "x", "7"]).collect();
         words.sort_unstable();
         words.dedup();

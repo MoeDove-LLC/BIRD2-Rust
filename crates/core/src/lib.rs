@@ -22,6 +22,7 @@ pub mod filter;
 pub mod hostcache;
 pub mod iface;
 pub mod krt;
+pub mod linkstate;
 pub mod locks;
 pub mod log;
 pub mod mpls;
@@ -120,6 +121,8 @@ pub struct Core {
     pub(crate) pstate: proto::ProtoState,
     /// Registered protocol classes.
     pub classes: Vec<&'static ProtoClass>,
+    /// Commands of libraries which are common to several classes.
+    pub libraries: &'static [&'static [cli::CliCommand]],
     pub locks: locks::Locks,
     pub bfd: bfd::BfdRegistry,
     pub bus: bus::Bus,
@@ -130,6 +133,7 @@ pub struct Core {
     pub(crate) mpls_order: Vec<mpls::DomainId>,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
+    linkstate: linkstate::LinkState,
     /// Running configuration.
     pub config: Option<Rc<conf::Config>>,
     pub conf: conf::ConfState,

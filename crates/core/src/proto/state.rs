@@ -339,6 +339,7 @@ impl Core {
         if self.protos.get(pid).is_some_and(|p| p.state == PState::Down) {
             self.free_owned(pid);
             self.bfd_remove_handler(pid);
+            self.ls_leave(pid);
         }
     }
     /// The last channel of a protocol has been flushed.

@@ -308,6 +308,8 @@ mod tests {
             ("c so", "configure soft"),
             ("cl d", "clear damping"),
             ("show bg s", "show bgp statistics"),
+            ("sh te t", "show te topology"),
+            ("sh te p from 192.0.2.1 to 192.0.2.2", "show te path from 192.0.2.1 to 192.0.2.2"),
             ("conf so t 5", "configure soft timeout 5"),
             ("conf \"file\"", "configure \"file\""),
             ("gr res", "graceful restart"),

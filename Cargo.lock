@@ -133,6 +133,7 @@ dependencies = [
  "bird-proto-rpki",
  "bird-proto-static",
  "bird-sys",
+ "bird-te",
  "bird-testkit",
  "libc",
 ]
@@ -409,6 +410,12 @@ dependencies = [
 [[package]]
 name = "bird-te"
 version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-testkit",
+ "hashbrown",
+ "smallvec",
+]
 
 [[package]]
 name = "bird-testkit"

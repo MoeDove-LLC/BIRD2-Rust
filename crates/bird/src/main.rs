@@ -3,6 +3,7 @@
 #![cfg_attr(all(not(test), target_env = "gnu"), no_main)]
 
 mod classes;
+mod libraries;
 mod options;
 
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
@@ -81,6 +82,7 @@ fn run(opts: Options) {
         signals: true,
     };
     let mut core = Core::new(CLASSES.to_vec());
+    core.libraries = libraries::LIBRARIES;
     core.params = params;
     core.sysdep =
         SysdepHooks { commit: Some(Core::sysdep_commit), shutdown_done: Some(Core::sysdep_shutdown_done) };

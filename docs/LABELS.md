@@ -306,8 +306,12 @@ signalled otherwise.
 ### The database
 
 `core::linkstate` has one record for each router and area with everything it says, `Rc<LsNode>`, replaced
-as a whole. OSPF publishes only while somebody reads.
+as a whole. OSPF publishes only while somebody reads. It calls `ls_begin_area` at its start and when a hook
+says that readers have changed, and publishes the whole area when that returns true. `ls_put` stores nothing in an
+area which has not begun, and areas are dropped with the last reader.
 
+- Readers and wishes name the IGP by the name of the protocol. A changed configuration may replace
+  its instance, and the new one has another `ProtoId`. `LsArea` belongs to an instance.
 - A changed LSA marks its router. Marked routers are published after the calculation of routes, or
   after 50 ms when no calculation is needed.
 - Only prefixes with a SID are in the record.
@@ -343,8 +347,33 @@ for. `traffic engineering;` switches on LSAs about links, also without RSVP.
 
 `crates/proto/te` is a library like `bird-vpn`. It has the graph, trees of shortest paths in both directions,
 paths with constraints (CSPF), lists of segments for a path and repair paths. No sockets and no
-timers. Ties are always broken in the same way, so tests repeat. ARCHITECTURE.md gets one sentence:
-libraries used by several protocols are below `crates/proto` too.
+timers.
+
+- Ties are always broken in the same way, so tests repeat: fewer hops, then at each router from the end
+  the lower router ID and the lower address of the router before. Nothing depends on the order of LSAs.
+- A link is used when both routers are reachable and the other one has any link back (RFC 2328 16.1).
+  Which two directions belong together is found by addresses and matters when a link has to be avoided.
+- A metric of zero counts as one, otherwise equal paths could go round in circles. A link without a metric for
+  traffic engineering has that of the IGP, one without a delay cannot be used for paths by delay.
+- Reservations, also those of zero, are possible only on links which are announced for traffic engineering, as
+  routers which do not know it are missing pieces of its topology (RFC 3630 4). Lists of segments use all links.
+- An address means a reachable router if there is one: after a new router ID the old records stay for an hour.
+- A path must not depend on numbers of nodes for longer than the graph stays the same: RSVP keeps
+  addresses, SR segments.
+
+Commands of a library belong to no class. They are in `LIBRARIES` (`crates/bird/src/libraries.rs`).
+
+Measured by `cargo test --release -p bird-te bench -- --ignored --nocapture` on a Core i7-11800H which did other
+work, too, so times vary by a factor of two or three:
+
+| | 500 routers, 2000 links | 5000 routers, 20000 links |
+|---|---|---|
+| one tree, reverse tree | 0.06 to 0.09 ms, 0.06 to 0.1 ms | 0.7 to 2 ms, 1 to 3 ms |
+| path with constraints, reason why there is none | 0.05 to 0.07 ms, 0.05 to 0.08 ms | 0.5 to 2 ms, 0.6 to 3 ms |
+| path with a limit of hops: 5, or 255 where more hops are always cheaper | 0.08 ms, 11 ms | 0.7 ms, 180 ms |
+| another bandwidth of one link, a failed link | below 1 us, 3 to 6 us | below 1 us, 3 to 6 us |
+| new graph from the database | 0.6 to 1.5 ms | 10 to 30 ms |
+| memory: records, graph of each reader | 1.3 MB, 1.5 MB | 8 MB, 8 MB |
 
 ### SR-MPLS
 
@@ -544,10 +573,9 @@ impl Core {
 
 ```rust
 // crates/core/src/linkstate.rs
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LsArea { pub proto: ProtoId, pub area: u32 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LsKey { Router(u32), Network { dr: u32, id: u32 } }
+/// Addresses which are not known are `IpAddr::NONE`, numbers of interfaces 0.
 pub struct LsNode {
     pub key: LsKey, pub reachable: bool, pub te_addr: IpAddr,
     pub links: Vec<LsLink>, pub prefixes: Vec<LsPrefix>, pub sr: Option<Box<SrCaps>>,
@@ -555,45 +583,59 @@ pub struct LsNode {
 pub struct LsLink {
     pub to: LsKey, pub local: IpAddr, pub remote: IpAddr, pub local_id: u32, pub remote_id: u32,
     pub metric: u32, pub te: Option<Box<TeAttrs>>, pub sids: SmallVec<[AdjSid; 1]>,
+    pub max_depth: Option<u8>,                                              // before that of `SrCaps` (RFC 8476 4)
 }
+pub struct TeAttrs {
+    pub metric: Option<u32>, pub groups: Groups, pub srlg: Vec<u32>, pub bandwidth: Bandwidth, pub delay: Option<u32>,
+}
+/// Bandwidth is in octets per second, as in LSAs.
+pub struct Bandwidth { pub maximum: f32, pub reservable: f32, pub unreserved: [f32; 8] }
+/// Sets with `from_words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
+pub struct Groups(..);
+pub struct SrCaps {
+    pub algorithms: SmallVec<[u8; 4]>, pub global: LabelBlocks, pub local: LabelBlocks,
+    pub max_depth: Option<u8>, pub server_preference: Option<u8>,
+}
+/// `new` returns no blocks when any of them breaks RFC 8660 2.3, `label` follows 2.4.
+pub struct LabelBlocks(..);
+pub struct LabelBlock { pub start: u32, pub length: u32 }
 pub struct LsPrefix { pub net: NetAddr, pub flags: PrefixFlags, pub sids: SmallVec<[PrefixSid; 1]> }
-/// Prefixes from a mapping server have `count` above 1 or the flag `mapped`.
+/// ATTACHED, NODE, ANYCAST, ENTROPY, INTER_AREA; MAPPED: from a mapping server.
+pub struct PrefixFlags(u8);
 pub struct PrefixSid { pub algorithm: u8, pub flags: SidFlags, pub sid: SidValue, pub count: u32 }
 pub enum SidValue { Index(u32), Label(u32) }
 pub struct AdjSid { pub neighbor: u32, pub flags: SidFlags, pub weight: u8, pub label: u32 }
-pub struct SrCaps {
-    pub algorithms: SmallVec<[u8; 4]>, pub global: SmallVec<[LabelBlock; 1]>, pub local: SmallVec<[LabelBlock; 1]>,
-    pub max_depth: u8, pub server_preference: Option<u8>,
-}
-pub struct LabelBlock { pub start: u32, pub length: u32 }
-/// Bandwidth is in octets per second, as in LSAs.
-pub struct TeAttrs {
-    pub metric: Option<u32>, pub groups: Groups, pub srlg: Vec<u32>,
-    pub bandwidth: f32, pub reservable: f32, pub unreserved: [f32; 8], pub delay: Option<u32>,
-}
+/// NO_PHP, EXPLICIT_NULL of prefixes; PROTECTED, GROUP, PERSISTENT of links.
+pub struct SidFlags(u8);
 /// What `sr` wants the IGP to announce about this router.
 pub struct SrWish {
     pub caps: SrCaps, pub prefixes: Vec<LsPrefix>,
     pub adjacencies: Vec<(Rc<Iface>, IpAddr, AdjSid)>, pub mappings: Vec<LsPrefix>,
 }
-#[derive(Clone, Default)]
-pub struct IfaceState { pub ldp_ready: bool, pub bandwidth: Option<Rc<TeAttrs>> }
+pub struct IfaceState { pub ldp_ready: bool, pub bandwidth: Option<Bandwidth> }
+/// Records which have changed or are gone.
+pub struct LsChanges { pub area: LsArea, pub nodes: Vec<LsKey>, pub neighbors: bool }
 
 impl Core {
     // The IGP
-    pub fn ls_is_wanted(&self) -> bool;
+    pub fn ls_is_wanted(&self, igp: ProtoId) -> bool;
+    /// Called when an answer of `ls_is_wanted`, `ls_wish` or `ls_iface` may have changed.
+    pub fn ls_watch_wishes(&mut self, igp: ProtoId, hook: Hook);
+    /// True when the whole area has to be published now.
+    pub fn ls_begin_area(&mut self, a: LsArea) -> bool;
     pub fn ls_put(&mut self, a: LsArea, key: LsKey, node: Option<Rc<LsNode>>);
     pub fn ls_put_neighbor(&mut self, a: LsArea, i: &Rc<Iface>, addr: IpAddr, router: Option<u32>);
     /// Tell readers what has changed since the last call.
     pub fn ls_done(&mut self, a: LsArea);
-    pub fn ls_watch_wishes(&mut self, pid: ProtoId, hook: Rc<dyn Fn(&mut Core)>);
-    pub fn ls_wish(&self, igp: ProtoId) -> Option<Rc<SrWish>>;
+    pub fn ls_remove_area(&mut self, a: LsArea);
+    pub fn ls_wish(&self, igp: ProtoId) -> Option<&Rc<SrWish>>;
     pub fn ls_iface(&self, i: &Rc<Iface>) -> IfaceState;
-    // Readers
-    pub fn ls_subscribe(&mut self, pid: ProtoId, igp: ProtoId, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
-    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;
-    pub fn ls_neighbor(&self, igp: ProtoId, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
-    pub fn ls_set_wish(&mut self, pid: ProtoId, igp: ProtoId, w: Option<Rc<SrWish>>);
+    // Readers. Everything of a protocol is withdrawn when it goes down.
+    pub fn ls_subscribe(&mut self, pid: ProtoId, igp: &Rc<str>, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
+    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes()
+    pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)>;
+    pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
+    pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, w: Option<Rc<SrWish>>);
     pub fn ls_set_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, s: IfaceState);
 }
 ```
@@ -601,22 +643,44 @@ impl Core {
 ```rust
 // crates/proto/te (bird-te)
 impl Graph {
-    pub fn update(&mut self, t: &LsTopology, changes: &LsChanges) -> Effect;      // Nothing, Values, Topology
+    pub fn new(t: &LsTopology) -> Graph;
+    /// `area` is the result of `ls_area`. Returns `Nothing`, `Values` or `Topology`.
+    pub fn update(&mut self, area: Option<&LsTopology>, changes: &LsChanges) -> Effect;
+    /// Numbers of nodes and links are valid until an update returns `Topology`.
+    pub fn find(&self, key: LsKey) -> Option<NodeIx>;
+    pub fn find_router(&self, a: IpAddr) -> Option<NodeIx>;
+    pub fn record(&self, n: NodeIx) -> Option<&Rc<LsNode>>;                       // also key, link, end, twin, links
     pub fn tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree;         // all equal paths
-    pub fn reverse_tree(&self, to: NodeIx, m: Metric, without: &Avoid) -> Tree;
+    pub fn reverse_tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree;
     pub fn path(&self, d: &Demand<'_>) -> Result<Path, NoPath>;
+    /// Routers with incoming addresses, for an explicit route.
+    pub fn hops(&self, p: &Path) -> impl Iterator<Item = Hop>;
     /// Shortest list of SIDs which makes packets follow the path.
     pub fn segments(&self, p: &Path, max: usize) -> Option<Vec<Segment>>;
-    /// Repair paths to all routers for the loss of a link, or of the router behind it.
+    pub fn node_sid(&self, n: NodeIx) -> Option<(IpAddr, u32)>;                   // address and index
+    pub fn adjacency_sid(&self, l: LinkIx, to: NodeIx) -> Option<&AdjSid>;
+    /// Repair paths to all routers for the loss of a link, or of the router behind it (A2).
     pub fn repairs(&self, own: &Tree, broken: Broken) -> Vec<Option<Repair>>;
 }
+pub enum Metric { Igp, Te, Delay }
+/// Links in both directions, nodes, and shared risk link groups.
+pub struct Avoid { pub links: Vec<LinkIx>, pub nodes: Vec<NodeIx>, pub srlg: Vec<u32> }
 pub struct Demand<'a> {
-    pub from: NodeIx, pub to: NodeIx, pub metric: Metric, pub bandwidth: f64, pub priority: u8,
-    pub groups: GroupRules, pub avoid: &'a Avoid, pub held: &'a dyn Fn(LinkIx) -> f64, pub max_hops: u8,
+    pub from: NodeIx, pub to: NodeIx, pub metric: Metric,
+    /// `None` when nothing is reserved. `Some(0.0)` needs links which take reservations, too.
+    pub bandwidth: Option<f64>, pub priority: u8,
+    pub groups: &'a GroupRules, pub avoid: &'a Avoid, pub held: &'a dyn Fn(LinkIx) -> f64, pub max_hops: u8,
 }
-/// The rule which has removed the last way, for messages.
-pub enum NoPath { Unreachable, Bandwidth, Groups, Srlg, Hops, UnknownRouter }
+/// The first rule in this order which leaves no way, for messages.
+pub enum NoPath { UnknownRouter, Unreachable, Metric, Excluded, Srlg, Groups, Reservations, Bandwidth, Hops }
+pub enum Segment { Node(NodeIx), Adjacency(LinkIx, NodeIx) }
+/// `metric te; include any group 1; exclude group 3; exclude srlg 100; hop limit 20;` in
+/// configurations of `rsvp` and `sr` and in `show te path`.
+pub struct PathOptions { pub metric: Metric, pub groups: GroupRules, pub srlg: Vec<u32>, pub max_hops: u8 }
+pub fn parse_rate(p: &mut Parser<'_>) -> CfResult<f64>;                           // `500 mbit`
+```
 
+```rust
 // crates/core/src/srv6.rs
 pub enum SidBehavior {
     End { psp: bool }, EndX { iface: Rc<Iface>, gw: Ip6 },
@@ -787,7 +851,7 @@ VRF (not supported at first).
 | `show rsvp neighbors`, `interfaces`, `sessions`, `tunnels [<name>]` | reservations by priority; way, state, last error in words, next attempt |
 | `reoptimize rsvp <tunnel>` | |
 | `show sr nodes`, `sids`, `conflicts`, `policy [<name>]`, `repairs` | |
-| `show te topology`, `show te path from <a> to <b> [bandwidth ...] [exclude ...]` | the database; the calculation of a path without signalling |
+| `show te topology [<protocol>]`, `show te path from <a> to <b> [bandwidth ...] [exclude ...]` | the database; the calculation of a path without signalling |
 | `show srv6 locators`, `sids` | |
 | `show indirect` | egress routers, labels, users |
 
@@ -796,6 +860,22 @@ bird> show mpls path 192.0.2.9 table lsp4
 192.0.2.9: no path
   lsp4: no route
   ldp1: 192.0.2.9/32 via 10.0.1.2 on eth1: 192.0.2.5 has not announced a label (session up 0:01:12)
+```
+
+The constraints of `show te path` are written as in configurations: `metric (igp|te|delay)`, `bandwidth 500 mbit`,
+`priority 5`, `include (any|all) group 1, 2`, `exclude group 3`, `exclude srlg 100`, `exclude router 192.0.2.5`,
+`hop limit 20`. With `bandwidth`, also of `0 kbit`, the path is one for RSVP-TE, only over links which are announced
+for traffic engineering. Without a path, the first rule which leaves no way is the reason. The database exists while
+some protocol reads it.
+
+```
+bird> show te path from 192.0.2.1 to 192.0.2.4 exclude group 2 bandwidth 100 mbit
+ospf1, area 0.0.0.0: metric 25, hops 2
+        router 192.0.2.3 via 10.0.19.3
+        router 192.0.2.4 via 10.0.69.4
+        segments: node 192.0.2.3 index 3, node 192.0.2.4 index 4
+bird> show te path from 192.0.2.1 to 192.0.2.4 bandwidth 1 gbit
+ospf1, area 0.0.0.0: not enough bandwidth
 ```
 
 All are in the client's table with `.added()`. Sessions going up and down and changed tunnels are
@@ -943,7 +1023,8 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
   and no published record without a reader.
 
 **T2. Library bird-te.** 1600 lines. Needs only the types of T1.
-- Files: crate `te`; commands `show te`.
+- Files: crate `te`; commands `show te`. Repair paths belong to A2.
+- Fulfils: RFC 3209 4.7.4 (rules for groups); RFC 7308 2.3.2; RFC 8660 2.3 and 2.4.
 - Tests: exhaustive search in random graphs; the reason of a missing path; 500 routers in a given time.
 
 **S1. SR-MPLS in one area.** 2500 lines. Needs N1, N2, T1.

@@ -12,7 +12,7 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | `crates/lib` (`bird-lib`) | addresses, networks, time, checksums, MACs | `lib/` |
 | `crates/sys` (`bird-sys`) | wrappers of system calls, all `unsafe` code for the OS | `sysdep/` |
 | `crates/core` (`bird-core`) | event loop, configuration, filters, tables, channels, CLI | `nest/`, `conf/`, `filter/`, `sysdep/unix/{io,log}.c` |
-| `crates/proto/*` | one crate for each protocol | `proto/` |
+| `crates/proto/*` | one crate for each protocol, and libraries used by several of them (`vpn`, `te`) | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
 | `crates/client` | `birdc` and `birdcl` | `client/` |
 | `crates/testkit` | for tests only: a daemon in a test with simulated interfaces, and networks of them | |
@@ -23,10 +23,10 @@ sources: it tells the allocator not to look for its options in the environment.
 
 Protocols depend on `bird-core` only. When one protocol needs another, it goes
 through an interface in the core: the BFD request registry (`core::bfd`), the
-message bus (`core::bus`) or route attributes. BMP and MRT are an exception: they
-depend on the BGP crate, whose encoders they use. BGP does not know them and reports
-sessions, messages and states by functions of `core::bgpwatch`, which also writes
-the file of the option `mrtdump`.
+message bus (`core::bus`), the database of link states (`core::linkstate`) or route
+attributes. BMP and MRT are an exception: they depend on the BGP crate, whose encoders they
+use. BGP does not know them and reports sessions, messages and states by functions of
+`core::bgpwatch`, which also writes the file of the option `mrtdump`.
 
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
 designed in [LABELS.md](LABELS.md).
