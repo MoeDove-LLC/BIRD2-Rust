@@ -607,6 +607,7 @@ and all of them when it ends. Never remove one by hand: the kernel removes all r
 | `Kernel refuses next hop objects with labels` | `modprobe mpls_iptunnel` |
 | `Route of label ... is not in the kernel` | Another program has this label, or the export filter of protocol `kernel` refuses the route. `show mpls labels` and `show route table labels` show it |
 | `No label is free` | A longer `label range` in the MPLS domain |
+| `Kernel accepts only labels below ...` | The range is long enough: enter the command which protocol `kernel` has logged |
 | `Packets of ... octets do not fit into ...` | A lower `mtu` in protocol `indirect`, or a larger one of the interface |
 
 Large transfers stop while `ping` works: the option `mtu` is too large for some link behind the next router, which BIRD cannot see.
@@ -904,7 +905,7 @@ When it is another router, `show mpls path 192.0.2.2 table lsp4` there has the r
 | `The explicit route does not begin with this router` | The router in brackets stands before the next hop of the list, or it does not have the address which is meant for it. Add its own address, or use `loose`. It also comes from a router which is not in the list when the link to the hop is down, as the one before has tried another way |
 | `Bad loose node in the explicit route` | It has no route to the hop |
 | `Next router was lost` | Its Hellos or BFD have stopped, or the link is down |
-| `No free label` | The label range of the router in brackets is full |
+| `No free label` | The label range of the router in brackets is full, or its kernel accepts too few labels. Its log says which |
 | `More LSPs than a router allows` | Its option `limit` |
 | `Reservation was withdrawn` | The next router has ended the LSP. Its log says why |
 
@@ -1269,6 +1270,9 @@ ospf1, area 0.0.0.0: no way without excluded routers and links
 | `Kernel accepts only labels below ...` | The same for the labels of our blocks. The command is in the log |
 | `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block, or the block has moved while this one was started again. The start follows by itself, at the latest after 30 s when the other one has returned them |
 | `Waiting for ...` | The IGP does not run |
+
+`Kernel accepts only labels below ..., some adjacencies have none` in the log of a protocol which runs: the blocks are all right, and
+only labels for adjacencies are missing, which come from the range `dynamic`. The same command helps.
 
 A warning about a protocol `kernel` at `configure` means that labels do not get to the kernel: it has no channel `mpls`, one with another
 table, or one without `export all`.

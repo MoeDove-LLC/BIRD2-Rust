@@ -110,16 +110,24 @@ impl Rsvp {
             }
             return;
         }
-        let label = label.or_else(|| self.tables.new_label(core));
-        if let Some(l) = label {
-            self.labels.insert(l, LabelUse::Path(to));
-        }
         self.paths.insert(to, Path { hops, label });
         self.put_path(core, to);
+    }
+    /// The kernel accepts more labels now. Paths for which there was none get one.
+    pub(crate) fn give_missing_labels(&mut self, core: &mut Core) {
+        let lacking = self.paths.iter().filter(|(_, p)| p.label.is_none()).map(|(to, _)| *to);
+        for to in lacking.collect::<Vec<_>>() {
+            self.put_path(core, to);
+        }
     }
     /// Put the path to an egress router into the table of paths, for services which are resolved by it, and
     /// our label for it into the MPLS table.
     pub(crate) fn put_path(&mut self, core: &mut Core, to: Ip4) {
+        let Some(p) = self.paths.get_mut(&to) else { return };
+        if p.label.is_none() {
+            p.label = self.tables.new_label(core);
+            self.labels.extend(p.label.map(|l| (l, LabelUse::Path(to))));
+        }
         let Some(p) = self.paths.get(&to) else { return };
         let net = NetAddr::host(to.into());
         let attrs = self.tables.forward(core, p.hops.iter().map(|h| self.hop(&h.hop, h.weight)));

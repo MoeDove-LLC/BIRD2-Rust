@@ -813,11 +813,17 @@ fn kernel_with_few_labels() {
     assert!(labels.len() == 2 && labels[1] > 1000, "{labels:?}");
     let log = c.log(1);
     assert!(count_of(&log, "is down") == 0 && count_of(&log, "labels") == 0, "{log:?}");
+    // The next labels are higher, as those which were not used yet are given first.
+    c.net.lab_mut(c.nodes[1]).command("restart l");
+    c.wait_for_paths();
+    let labels = labels_from(&mut c, 0, "192.0.2.2");
+    c.log(0);
+    c.log(1);
     // Labels which are still in use are fine.
     c.configure(1, &with_kernel(labels[1] + 1, ""));
     c.net.run(secs(5));
     assert_eq!(count_of(&c.log(1), "is down"), 0);
-    // They are not any more, and there are lower ones, which nobody has got before.
+    // They are not any more, and there are lower ones.
     c.configure(1, &with_kernel(labels[1], ""));
     c.net.run(secs(2));
     let is_told = count_of(&c.log(0), "neighbor says: Shutdown") == 1;

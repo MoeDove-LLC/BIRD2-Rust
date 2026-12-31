@@ -49,8 +49,8 @@ impl Ranges {
         blocks.map(|b| b.start + b.length).max().unwrap_or(0)
     }
 
-    /// Reserve the blocks of the configuration. When others have labels there, the error tells who, and the old blocks
-    /// stay until it works.
+    /// Reserve the blocks of the configuration. When others have labels there, or the kernel does not accept them although
+    /// protocol `kernel` has tried to change that, the error tells why, and the old blocks stay until it works.
     pub fn reserve(&mut self, core: &mut Core, cf: &SrConfig) -> Result<(), String> {
         let mut new = [None, None];
         for (name, block) in cf.block_names().into_iter().zip(&mut new) {
@@ -61,16 +61,23 @@ impl Ranges {
                 }
                 Err(taken) => {
                     self.retry = Some(core.now() + RETRY);
-                    // We may wait for this one for a long time, so others may have the first one.
-                    self.former.extend(new.into_iter().flatten().map(|b| b.range));
-                    self.return_former(core);
+                    self.give_up(core, new);
                     return Err(describe(core, name, taken));
                 }
             }
         }
+        if let Some(why) = core.mpls_obstacle(cf.end_of_blocks()) {
+            self.give_up(core, new);
+            return Err(why);
+        }
         let old = std::mem::replace(&mut self.blocks, new);
         self.former.extend(old.into_iter().flatten().map(|b| b.range));
         Ok(())
+    }
+    /// We may wait for one of the new blocks for a long time, so others may have them.
+    fn give_up(&mut self, core: &mut Core, new: [Option<Block>; 2]) {
+        self.former.extend(new.into_iter().flatten().map(|b| b.range));
+        self.return_former(core);
     }
     fn bounds(&self, core: &Core, range: RangeId) -> (u32, u32) {
         let domain = core.channels[self.mpls].mpls.map(|m| m.domain);
@@ -82,10 +89,11 @@ impl Ranges {
         self.former.extend(old.filter(|r| self.dynamic != Some(*r)));
         old.is_some() && old != self.dynamic
     }
-    /// Does the label come from the present range for other labels?
-    pub fn is_dynamic(&self, core: &Core, label: u32) -> bool {
+    /// Can the label be used for an adjacency: does it come from the present range for other labels, and does the kernel
+    /// accept it?
+    pub fn is_usable(&self, core: &Core, label: u32) -> bool {
         let (lo, hi) = self.dynamic.map_or((0, 0), |r| self.bounds(core, r));
-        (lo..hi).contains(&label)
+        (lo..hi).contains(&label) && core.mpls_obstacle(label + 1).is_none()
     }
     /// Return ranges which are not used any more.
     pub fn return_former(&mut self, core: &mut Core) {
@@ -107,6 +115,11 @@ impl Ranges {
         if core.mpls_has_label(self.mpls, label) {
             core.mpls_label_free(self.mpls, label, rest);
         }
+    }
+    /// Why an adjacency has no label
+    pub fn why_no_label(&self, core: &Core) -> String {
+        let consequence = ", some adjacencies have none";
+        self.dynamic.map_or(String::new(), |r| core.mpls_why_no_label(self.mpls, r, consequence))
     }
     /// A label for an adjacency
     pub fn new_label(&self, core: &mut Core) -> Option<u32> {

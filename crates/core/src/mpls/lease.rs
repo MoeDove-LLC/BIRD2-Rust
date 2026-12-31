@@ -129,12 +129,18 @@ impl MplsDomain {
     /// one if it waits, or one which has waited long enough. When there is none, labels of the
     /// previous daemon are given up. Otherwise routes would be refused, and nobody would try them
     /// again after the recovery.
-    pub(super) fn take_waiting(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
+    pub(super) fn take_waiting(
+        &mut self,
+        range: RangeId,
+        wanted: Option<u32>,
+        now: Btime,
+        limit: u32,
+    ) -> Option<u32> {
         let r = self.range(range)?;
-        let (lo, hi) = (r.lo, r.hi);
+        let (lo, hi) = (r.lo, r.hi.min(limit));
         let label = match wanted {
             Some(l) => Some(l).filter(|l| r.contains(*l)),
-            None => self.leases.longest_free(range, now, u32::MAX),
+            None => self.leases.longest_free(range, now, limit),
         };
         if label.is_some_and(|l| self.leases.stop_waiting(l, &self.ranges)) {
             return label;
@@ -152,9 +158,16 @@ impl MplsDomain {
         let r = self.ranges.iter_mut().find(|r| r.id() == range);
         r.filter(|r| !r.lessees.contains(&ch)).map(|r| r.lessees.push(ch)).is_some()
     }
-    fn lease(&mut self, ch: ChannelId, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
+    fn lease(
+        &mut self,
+        ch: ChannelId,
+        range: RangeId,
+        wanted: Option<u32>,
+        now: Btime,
+        limit: u32,
+    ) -> Option<u32> {
         self.range(range).filter(|r| r.lessees.contains(&ch))?;
-        let label = self.new_label_for(range, wanted, Some(ch), now)?;
+        let label = self.new_label_for(range, wanted, Some(ch), now, limit)?;
         self.leases.labels.insert(label, Lease::Held { ch, range });
         Some(label)
     }
@@ -273,14 +286,15 @@ impl Core {
         let d = &mut self.mpls_domains[m.domain];
         let range = name.map_or(Some(m.range), |n| d.find_range(n))?;
         if d.lease_range(ch, range) {
-            self.mpls_tell_server(MplsNotice::Range);
+            self.mpls_ask_for_range();
         }
         Some(range)
     }
     /// Take a whole range by its name, for labels which others know before they are used, such as the global
     /// block of segment routing. From now on, only this channel gets labels from it, by
     /// [`Core::mpls_label_take`]. While others have some of them or have returned them just now, there is
-    /// an error, and the channel has to try again: nobody tells when they are free.
+    /// an error, and the channel has to try again: nobody tells when they are free. Protocol `kernel` has raised the
+    /// limit of labels after this if it may, so [`Core::mpls_obstacle`] says whether the kernel accepts all of them.
     ///
     /// Ask again after a reconfiguration, as for [`Core::mpls_range`]. When the range has other bounds, the
     /// new labels may be used by others.
@@ -290,7 +304,10 @@ impl Core {
         let d = &mut self.mpls_domains[m.domain];
         let Some(range) = d.find_range(name) else { return Err(RangeTaken { label: None, by: None }) };
         match d.reserve(ch, range, now) {
-            Ok(()) => Ok(range),
+            Ok(()) => {
+                self.mpls_ask_for_range();
+                Ok(range)
+            }
             Err(None) => {
                 let holder = d.range(range).and_then(|r| r.holder);
                 Err(RangeTaken { label: None, by: holder.map(|ch| self.channels[ch].proto) })
@@ -321,15 +338,7 @@ impl Core {
     ///
     /// Nobody gets a label which the kernel does not accept, as packets with it would be lost.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32> {
-        let label = self.mpls_lease(ch, range, None)?;
-        let limit = self.mpls_kernel().map_or(u32::MAX, |k| k.limit);
-        if label < limit {
-            return Some(label);
-        }
-        self.mpls_label_free(ch, label, Btime::ZERO);
-        let d = &self.mpls_domains[self.mpls_active_channel(ch)?.domain];
-        let lower = d.leases.longest_free(range, self.now(), limit)?;
-        self.mpls_lease(ch, range, Some(lower))
+        self.mpls_lease(ch, range, None)
     }
     /// Labels of a range got by [`Core::mpls_range`] which nobody can get now, and the size of the range.
     /// Besides leased ones, these are labels which rest or are left from before a restart.
@@ -381,7 +390,8 @@ impl Core {
     }
     fn mpls_lease(&mut self, ch: ChannelId, range: RangeId, wanted: Option<u32>) -> Option<u32> {
         let (m, now) = (self.mpls_active_channel(ch)?, self.now());
-        self.mpls_domains[m.domain].lease(ch, range, wanted, now)
+        let limit = self.mpls_kernel().map_or(MPLS_MAX_LABEL, |k| k.limit);
+        self.mpls_domains[m.domain].lease(ch, range, wanted, now, limit)
     }
     /// Protocol which has the label, by a lease or for a class of routes
     pub(super) fn mpls_label_owner(&self, domain: DomainId, label: u32) -> Option<ProtoId> {
@@ -421,6 +431,8 @@ mod tests {
         tests::config(&ranges.collect::<Vec<_>>())
     }
     const NOW: Btime = Btime::secs(1000);
+    /// No limit of the kernel
+    const ANY: u32 = MPLS_MAX_LABEL;
     fn at(s: i64) -> Btime {
         NOW + Btime::secs(s)
     }
@@ -430,9 +442,9 @@ mod tests {
         let ch = channels(2);
         let mut d = MplsDomain::new(&config(&[("a", 100, 104)]));
         let a = d.find_range("a").unwrap();
-        assert_eq!(d.lease(ch[0], a, None, NOW), None, "the channel has not asked for the range");
+        assert_eq!(d.lease(ch[0], a, None, NOW, ANY), None, "the channel has not asked for the range");
         d.lease_range(ch[0], a);
-        let get = |d: &mut MplsDomain, s| d.lease(ch[0], a, None, at(s));
+        let get = |d: &mut MplsDomain, s| d.lease(ch[0], a, None, at(s), ANY);
         assert_eq!((get(&mut d, 0), get(&mut d, 0)), (Some(100), Some(101)));
         assert!(d.end_lease(ch[0], 101, at(30)) && d.end_lease(ch[0], 100, at(1)));
         assert!(!d.end_lease(ch[0], 100, at(1)) && !d.end_lease(ch[1], 101, at(1)));
@@ -454,17 +466,17 @@ mod tests {
         d.lease_range(ch, a);
         d.mark_found(100);
         d.mark_found(101);
-        assert_eq!(d.lease(ch, a, None, NOW), Some(102));
+        assert_eq!(d.lease(ch, a, None, NOW, ANY), Some(102));
         assert!(d.end_lease(ch, 102, at(30)));
         assert_eq!(d.last_label(d.range(a).unwrap()), 0);
         for label in [100, 102] {
-            assert_eq!(d.lease(ch, a, Some(label), NOW), Some(label));
-            assert_eq!(d.lease(ch, a, Some(label), NOW), None);
+            assert_eq!(d.lease(ch, a, Some(label), NOW, ANY), Some(label));
+            assert_eq!(d.lease(ch, a, Some(label), NOW, ANY), None);
         }
-        assert_eq!((d.lease(ch, a, Some(99), NOW), d.lease(ch, a, Some(200), NOW)), (None, None));
+        assert_eq!((d.lease(ch, a, Some(99), NOW, ANY), d.lease(ch, a, Some(200), NOW, ANY)), (None, None));
         // Only the one which nobody has taken is free after the recovery.
         assert!(d.forget_found(0, MPLS_MAX_LABEL) && !d.forget_found(0, MPLS_MAX_LABEL));
-        assert_eq!((d.lease(ch, a, None, NOW), d.lease(ch, a, None, NOW)), (Some(101), Some(103)));
+        assert_eq!((d.lease(ch, a, None, NOW, ANY), d.lease(ch, a, None, NOW, ANY)), (Some(101), Some(103)));
     }
 
     /// What a label is in the simple reference. Ranges are numbers of [`Reference::ranges`].
@@ -533,21 +545,31 @@ mod tests {
             let is_reserved = r.bounds.1 < MPLS_FIRST_LABEL || r.holder.is_some_and(|h| h != c);
             !is_reserved && !self.labels_in(i).any(|(_, s)| is_others(s))
         }
-        fn get(&mut self, i: usize, wanted: Option<u32>, c: Option<ChannelId>, now: Btime) -> Option<u32> {
+        fn get(
+            &mut self,
+            i: usize,
+            wanted: Option<u32>,
+            c: Option<ChannelId>,
+            now: Btime,
+            limit: u32,
+        ) -> Option<u32> {
             if self.ranges[i].holder.is_some() && self.ranges[i].holder != c {
                 return None;
             }
-            let first = |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0);
+            let is_low = |label: &u32| *label < limit;
+            let first =
+                |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0).filter(is_low);
             if let Some(w) = wanted {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
                 return self.labels_in(i).find(|(l, s)| *l == w && !is_used(*s)).map(|x| x.0);
             }
-            let oldest = self.returned(i).filter(|x| x.0 <= now).min();
+            let oldest = self.returned(i).filter(|x| x.0 <= now && is_low(&x.1)).min();
             if let Some(l) = first(self, State::Free).or(oldest.map(|x| x.1)) {
                 return Some(l);
             }
             let found = first(self, State::Found);
-            let all: Vec<_> = self.labels_in(i).filter(|x| x.1 == State::Found).map(|x| x.0).collect();
+            let all = self.labels_in(i).filter(|x| x.1 == State::Found && is_low(&x.0));
+            let all: Vec<_> = all.map(|x| x.0).collect();
             all.iter().for_each(|l| self.labels[*l as usize] = State::Free);
             found
         }
@@ -632,17 +654,19 @@ mod tests {
             match below(17) {
                 0..=2 => {
                     let l = d.new_label(id, wanted, now);
-                    assert_eq!(l, r.get(i, wanted, None, now));
+                    assert_eq!(l, r.get(i, wanted, None, now, ANY));
                     l.into_iter().for_each(|l| r.labels[l as usize] = State::Class(i));
                 }
                 3..=6 => {
                     if !r.ranges[i].lessees.contains(&c) {
-                        assert_eq!(d.lease(c, id, wanted, now), None);
+                        assert_eq!(d.lease(c, id, wanted, now, ANY), None);
                         r.ranges[i].lessees.push(c);
                     }
                     d.lease_range(c, id);
-                    let l = d.lease(c, id, wanted, now);
-                    assert_eq!(l, r.get(i, wanted, Some(c), now));
+                    // The kernel does not accept all labels at some times.
+                    let limit = [ANY, ANY, 25, 45][below(4)];
+                    let l = d.lease(c, id, wanted, now, limit);
+                    assert_eq!(l, r.get(i, wanted, Some(c), now, limit));
                     l.into_iter().for_each(|l| r.labels[l as usize] = State::Held(c, i));
                     (given, refused) = (given + l.is_some() as u32, refused + l.is_none() as u32);
                 }

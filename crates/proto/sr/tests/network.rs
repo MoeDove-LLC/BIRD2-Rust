@@ -1158,6 +1158,94 @@ fn limits_of_the_kernel() {
     assert!(c.cli(2, "show sr sids 192.0.2.2").contains("index 22 from 192.0.2.2"));
 }
 
+/// It turns out when we need labels that the kernel does not accept them, although protocol `kernel` may change its
+/// settings, as in a container. Nobody hears of a block before that.
+#[test]
+fn settings_cannot_be_changed() {
+    let mut c = Chain::new(3);
+    let text = |c: &Chain, limit: &str, start: u32| {
+        let more = format!("protocol forwarder f {{ mpls {{ table mtab; export all; }}; limit {limit}; }}");
+        let ranges = format!("label range srgb {{ start {start}; length 1000; }};");
+        Options { more, ranges, ..c.usual(1) }
+    };
+    let igp = c.net.lab(1).proto("o").id;
+    let wish = |c: &Chain| c.net.lab(1).core.ls_wish(igp).map(|w| w.caps.global.to_string());
+    let command = |log: &[String], end: u32| {
+        let command = format!("run: sysctl -w net.mpls.platform_labels={end}");
+        log.iter()
+            .filter(|m| m.starts_with("s: Kernel accepts only labels below ") && m.ends_with(&command))
+            .count()
+    };
+    // At the beginning
+    c.configure(1, text(&c, "0", 18000));
+    c.net.run(secs(40));
+    for (present, why) in [(0, "Kernel has no MPLS"), (10000, "Kernel accepts only labels below 10000")] {
+        c.log(1);
+        c.configure(1, text(&c, &format!("1000000; read only {present}"), 18000));
+        for _ in 0..50 {
+            c.net.run(Btime::millis(100));
+            assert_eq!((c.net.lab(1).state("s"), status(&c.net, 1).as_str(), wish(&c)), ("start", why, None));
+        }
+        assert_eq!(command(&c.log(1), 19000), usize::from(present > 0), "limit {present}");
+    }
+    c.configure(1, text(&c, "19000", 18000));
+    c.wait_for_paths();
+    c.net.run(secs(5));
+    // Another block. Everybody goes on with the old one, until the administrator has entered the command.
+    c.log(1);
+    c.configure(1, text(&c, "1000000; read only 19000", 40000));
+    for _ in 0..100 {
+        c.net.run(Btime::millis(100));
+        assert_eq!((c.net.lab(1).state("s"), wish(&c)), ("up", Some("18000-18999".into())));
+        c.check_paths();
+    }
+    let log = c.log(1);
+    assert!(
+        command(&log, 41000) == 1 && log.iter().any(|m| m.contains("so our blocks stay as they were")),
+        "{log:?}"
+    );
+    c.configure(1, text(&c, "41000", 40000));
+    c.net.run(secs(40));
+    assert_eq!(wish(&c), Some("40000-40999".into()));
+    c.check_paths();
+}
+
+/// The kernel accepts the blocks, but not all labels of adjacencies. These get lower ones or none, and the rest works.
+#[test]
+fn labels_of_adjacencies_beyond_the_limit() {
+    let mut c = Chain::new(3);
+    let text = |c: &Chain, limit: u32| {
+        let more = format!("protocol forwarder f {{ mpls {{ table mtab; export all; }}; limit {limit}; }}");
+        let ranges = format!("{} label range dynamic {{ start 30000; length 100; }};", c.usual(1).ranges);
+        Options { more, ranges, ..c.usual(1) }
+    };
+    let adjacencies = |c: &mut Chain| {
+        let labels = labels(&mut c.net, 1).into_iter().filter(|l| *l >= 30000);
+        let used: BTreeSet<_> = labels.collect();
+        let entries = c.routes(1, "mtab").into_iter().filter(|r| r.starts_with("300")).count();
+        (used.into_iter().collect::<Vec<_>>(), entries)
+    };
+    c.configure(1, text(&c, 1 << 20));
+    c.net.run(secs(40));
+    assert_eq!(adjacencies(&mut c), (vec![30000, 30001], 2));
+    c.log(1);
+    // Others get no label which the kernel would drop.
+    c.configure(1, text(&c, 30001));
+    c.net.run(secs(70));
+    assert_eq!(adjacencies(&mut c), (vec![30000], 1));
+    let why = "s: Kernel accepts only labels below 30001, some adjacencies have none. Protocol kernel has logged the command";
+    let log = c.log(1);
+    assert!(
+        log.iter().filter(|m| *m == why).count() == 1 && !log.iter().any(|m| m.contains("our labels")),
+        "{log:?}"
+    );
+    assert!(c.cli(1, "show sr sids").contains("no label, there is no free one"));
+    c.check_paths();
+    c.configure(1, text(&c, 1 << 20));
+    c.net.run(secs(70));
+    assert_eq!(adjacencies(&mut c).1, 2);
+}
+
 /// A restart of protocol `kernel`, or another name for it, is no news: who waits goes on waiting, and who is up says
 /// nothing.
 #[test]

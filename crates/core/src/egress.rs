@@ -361,8 +361,14 @@ impl Core {
             return None;
         }
         let loopback = s.loopback.clone();
-        let Some(label) = self.egress_new_label() else {
-            self.egress_have_none("No label is free for", router.addr);
+        let (ch, range) = (s.ch, s.range);
+        // Protocol `kernel` makes the label route, so none is above its limit.
+        let Some(label) = self.mpls_label_new(ch, range) else {
+            let reason = match self.mpls_exceeded_limit(ch, range) {
+                Some(limit) => format!("Kernel accepts only labels below {limit}, so there is none for"),
+                None => "No label is free for".into(),
+            };
+            self.egress_have_none(&reason, router.addr);
             return None;
         };
         let hop =
@@ -382,15 +388,6 @@ impl Core {
         self.egress.routers.remove(&router);
         self.egress_have_none("A filter or a limit refuses the label route for", router.addr);
         self.egress_end_label(label, router);
-        None
-    }
-    fn egress_new_label(&mut self) -> Option<u32> {
-        let (ch, range) = self.egress.server.as_ref().map(|s| (s.ch, s.range))?;
-        let label = self.mpls_label_new(ch, range)?;
-        if self.mpls_kernel().is_none_or(|k| label < k.limit) {
-            return Some(label);
-        }
-        self.mpls_label_free(ch, label, Btime::ZERO);
         None
     }
     /// The same will happen to others, so it is said once.

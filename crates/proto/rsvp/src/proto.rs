@@ -302,7 +302,12 @@ impl Rsvp {
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => drop(self.try_begin(core)),
-            PState::Up => _ = self.tables.kernel_changed(core, self.tables.labels_end(core)),
+            PState::Up => {
+                let goes_on = self.tables.kernel_changed(core, self.tables.labels_end(core));
+                if goes_on {
+                    self.give_missing_labels(core);
+                }
+            }
             _ => {}
         }
     }
@@ -392,7 +397,11 @@ impl Rsvp {
                 let text = format!("Bad message from {}: {why}", hop_text(core, from));
                 self.log_limited(core, Level::Remote, format_args!("{text}"))
             }
-            Report::NoLabels | Report::TooMany => self.log_limited(core, Level::Warn, format_args!("{r}")),
+            Report::NoLabels => {
+                let text = self.tables.why_no_label(core, "");
+                self.log_limited(core, Level::Warn, format_args!("{text}"))
+            }
+            Report::TooMany => self.log_limited(core, Level::Warn, format_args!("{r}")),
         }
     }
     fn report_tunnel(&mut self, core: &Core, number: u16, r: &Report) {

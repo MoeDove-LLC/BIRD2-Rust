@@ -1,6 +1,7 @@
 //! Stands for protocol `kernel` with label routes. The log says when requests about a label have been sent, and the
 //! kernel accepts labels below the option `limit`. With the option `read only`, it turns out when somebody needs labels
-//! that `mpls setup` cannot change settings, as in a container, and that the kernel accepts none.
+//! that `mpls setup` cannot change settings, as in a container, and that the kernel accepts none, or just those below
+//! the number behind the option.
 //!
 //! ```text
 //! protocol forwarder { mpls { table mtab; export all; }; limit 100000; }
@@ -15,7 +16,7 @@ use bird_core::sys::netlink::Request;
 #[derive(Clone)]
 struct ForwarderConfig {
     limit: u32,
-    is_read_only: bool,
+    present_limit: Option<u32>,
 }
 pub static FORWARDER: ProtoClass = ProtoClass {
     name: "Forwarder",
@@ -23,7 +24,7 @@ pub static FORWARDER: ProtoClass = ProtoClass {
     id: ProtoClassId::Kernel,
     start_keywords: &["forwarder"],
     parse_start: |_, cf, _| {
-        cf.spec = Box::new(ForwarderConfig { limit: 1 << 20, is_read_only: false });
+        cf.spec = Box::new(ForwarderConfig { limit: 1 << 20, present_limit: None });
         Ok(())
     },
     parse_item: |p, cf| {
@@ -31,7 +32,7 @@ pub static FORWARDER: ProtoClass = ProtoClass {
         if p.eat_kw("limit")? {
             cf.limit = p.expr()?;
         } else if p.eat_kws(&["read", "only"])? {
-            cf.is_read_only = p.bool()?;
+            cf.present_limit = Some(if p.at(";") { 0 } else { p.expr()? });
         } else {
             return Ok(false);
         }
@@ -61,8 +62,9 @@ fn serve(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) {
     let state = kernel(cf);
     let cf = cf.clone();
     let hook = move |core: &mut Core, n: &MplsNotice| {
-        if matches!(n, MplsNotice::Range) && cf.spec::<ForwarderConfig>().is_read_only {
-            core.mpls_kernel_changed(id, MplsKernel { limit: 0, ..kernel(&cf) });
+        let present = cf.spec::<ForwarderConfig>().present_limit.filter(|_| matches!(n, MplsNotice::Range));
+        if let Some(limit) = present {
+            core.mpls_kernel_changed(id, MplsKernel { limit, ..kernel(&cf) });
         }
     };
     core.mpls_serve(id, state, Rc::new(hook));

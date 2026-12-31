@@ -291,6 +291,22 @@ fn limit_of_the_kernel() {
     assert_eq!([get(&mut l), get(&mut l)], [Some(502), None]);
 }
 
+/// Who takes a whole range uses its labels at once, so protocol `kernel` has raised the limit before, or cannot do it.
+#[test]
+fn limit_for_a_whole_range() {
+    let mut l = lab("protocol lessee a { mpls; } protocol lessee k { mpls; }");
+    let k = l.proto("k").id;
+    for (raised, obstacle) in [(502, Some("Kernel accepts only labels below 502")), (503, None)] {
+        let hook = move |core: &mut Core, _: &MplsNotice| core.mpls_kernel_changed(k, below(raised));
+        let ch = channel(&l, "a");
+        l.run(|core| {
+            core.mpls_serve(k, below(1 << 20), Rc::new(hook));
+            core.mpls_range_reserve(ch, "small").unwrap();
+            assert_eq!(core.mpls_obstacle(503).as_deref(), obstacle);
+        });
+    }
+}
+
 /// Classes of routes get the lowest free label as in the original, unless somebody leases from
 /// the same range. He would get a label which neighbors of the other protocol still use.
 #[test]

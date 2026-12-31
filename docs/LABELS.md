@@ -313,10 +313,13 @@ labels. `sr` waits for all labels of its blocks, as others compute them without 
 
 - All three ask `mpls_obstacle` with the end of their labels, before they begin and whenever the kernel has changed
   (`PathTables::kernel_changed`). When the limit becomes zero later, they go down, which tells their neighbors at once, and wait.
-  The same happens when some of their labels are not accepted any more. `ldp` and `rsvp` take others then.
-- With a low limit, `ldp` uses the labels below it. Other networks have no label then, and the log has the command.
-- With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `MplsNotice::Range`). So it is
-  known before the first label whether that was refused, and neighbors hear of none then.
+  The same happens when some of their labels are not accepted any more. `ldp` and `rsvp` take others then. Labels of adjacencies
+  are replaced by lower ones without that, as neighbors do not compute them.
+- With a low limit, `mpls_label_new` gives the labels below it. Other networks, LSPs, adjacencies and egress routers have none
+  then, and the log has the command (`mpls_why_no_label`). They get one when the kernel accepts more.
+- With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `mpls_range_reserve`,
+  `MplsNotice::Range`). It answers at once, so it is known before the first label whether that was refused, and neighbors hear of none
+  then. `sr` keeps its old blocks when it cannot have the new ones.
 - `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
 - An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
   taken out of the configuration is not.
@@ -703,6 +706,8 @@ impl Core {
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32>;
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken>;
+    /// Why there is none, for the log: the range is full, or the kernel accepts no more.
+    pub fn mpls_why_no_label(&self, ch: ChannelId, range: RangeId, consequence: &str) -> String;
     /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
     /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
@@ -812,7 +817,7 @@ pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // f
 
 // crates/core/src/paths/tables.rs: tables and labels while the protocol is up
 pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }
-// new (makes the channels), begin, reconfigure, new_label, free_label, label_usage, has_free_labels, check_labels
+// new (makes the channels), begin, reconfigure, new_label, why_no_label, free_label, label_usage, check_labels
 impl PathTables {
     /// While the protocol is up. It goes down when the kernel does not accept all labels below `end` any more, usually `labels_end`.
     pub fn kernel_changed(&self, core: &mut Core, end: u32) -> bool;

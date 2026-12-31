@@ -606,16 +606,60 @@ fn kernel_with_few_labels() {
         assert!(labels.iter().all(|l| *l < limit), "{labels:?}, limit {limit}");
         (up, labels, c.log(1))
     };
-    assert_eq!(set(&mut c, 1002).0, "2");
-    let (up, labels, log) = set(&mut c, 5000);
+    let (up, _, log) = set(&mut c, 1002);
+    assert_eq!(up, "2");
+    let why = "r: Kernel accepts only labels below 1002. Protocol kernel has logged the command";
+    assert!(has(&log, why) && !has(&log, "No free labels"), "{log:?}");
+    let (up, _, log) = set(&mut c, 5000);
     assert_eq!(up, "3");
     assert!(!has(&log, "r: "), "{log:?}");
+    // The next labels are higher, as those which were not used yet are given first.
+    c.net.lab_mut(1).command("restart r");
+    let (up, labels, _) = set(&mut c, 5001);
+    assert_eq!((up.as_str(), labels.len()), ("3", 3));
     let highest = *labels.iter().max().unwrap();
     // Labels which are in use are fine.
     assert!(!has(&set(&mut c, highest + 1).2, "r: "));
     let (up, labels, log) = set(&mut c, highest);
     assert_eq!((up.as_str(), labels.len()), ("3", 3));
     assert!(has(&log, "r: Kernel does not accept our labels"), "{log:?}");
+}
+
+/// It turns out when we need labels that the kernel accepts none, although protocol `kernel` may change its settings. No
+/// neighbor hears about any.
+#[test]
+fn settings_cannot_be_changed() {
+    let mut c = Chain::new(3, "");
+    // Without Hellos, Path is sent to neighbors which do not answer.
+    let silent = |options: &str| rsvp(options).replace("hello 1;", "hello off;");
+    c.net.configure(0, &silent("debug { packets }; tunnel \"one\" { to 192.0.2.3; };"));
+    let text = |options: &str| format!("{} {}", silent(""), forwarder(5000).replace("5000;", options));
+    c.net.configure(1, &text("0;"));
+    c.net.run(secs(20));
+    c.log(0);
+    c.net.configure(1, &text("5000; read only;"));
+    c.net.run(secs(20));
+    assert_eq!((c.net.lab(1).state("r"), status(&c.net, 1)), ("start", "Kernel has no MPLS".into()));
+    let log = c.log(0);
+    assert!(has(&log, "Path for") && !has(&log, "Resv for"), "{log:?}");
+    c.net.configure(1, &text("5000;"));
+    c.wait_for_path(2);
+}
+
+/// Our path has a label for others as soon as the kernel accepts one.
+#[test]
+fn late_label_of_a_path() {
+    let mut c = Chain::new(2, "");
+    let label = |c: &Chain| c.routes(0, "mtab").first().cloned();
+    let text = |limit: u32| format!("{} {}", rsvp("tunnel \"one\" { to 192.0.2.2; };"), forwarder(limit));
+    c.net.configure(0, &text(500));
+    c.wait_for_path(1);
+    assert_eq!(label(&c), None);
+    c.net.configure(0, &text(5000));
+    c.net.run(secs(1));
+    assert_eq!(label(&c).as_deref(), Some("1000 unicast 10.0.0.2%l0 [r]"), "{:?}", c.routes(0, "mtab"));
+    let route = c.cli(0, "show route all table lsp4");
+    assert!(route.contains("mpls_label: 1000"), "{route}");
 }
 
 /// A neighbor uses a label as soon as it knows it. So the entry is in the kernel before.

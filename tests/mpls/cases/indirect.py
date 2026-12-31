@@ -319,7 +319,7 @@ def test_missing_label_route(lab):
     a.start("new", config(2).replace(" mpls setup;", ""))
     lab.wait(lambda: len(d.routes()) == 3 * COUNT and len(of(1000)) == COUNT, 10, "routes with the only label")
     check(not of(1001) and len(d.objects()) == 1, f"routes are {d.routes()}")
-    check(a.log().count("No label is free for") == 1 and "Kernel accepts only labels below 1001" not in refused(a), a.log())
+    check(a.log().count("i: Kernel accepts only labels below 1001, so there is none for") == 1 and not refused(a), a.log())
     a.run("sh", "-c", "echo 100000 > /proc/sys/net/mpls/platform_labels")
     d.wait_for_objects("more labels")
     a.stop()

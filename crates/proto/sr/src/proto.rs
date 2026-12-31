@@ -201,7 +201,7 @@ impl Sr {
             // Any router of the area can cause them again and again.
             Report::Unused { .. } => log_rl!(&mut self.log, Warn, "{name}: {r}, see show sr conflicts"),
             Report::NewBlock { .. } => log_warn!("{name}: {r}"),
-            Report::NoLabels => log_warn!("{name}: No free labels, some adjacencies have none"),
+            Report::NoLabels => log_warn!("{name}: {}", self.ranges.why_no_label(core)),
         }
     }
 
@@ -250,14 +250,13 @@ impl Sr {
         let cf = cf.spec::<SrConfig>();
         self.ranges.retry = None;
         let end = cf.end_of_blocks();
-        let of_kernel = core.mpls_obstacle(end);
+        let old = self.waits_for.take();
+        self.waits_for = core.mpls_obstacle(end).or_else(|| self.ranges.reserve(core, cf).err());
         let advice = match core.mpls_kernel() {
             // Protocol `kernel` tells about other cases.
-            Some(k) if of_kernel.is_some() && k.limit > 0 => format!(", run: {}", command(LABEL_LIMIT, end)),
+            Some(k) if k.limit > 0 && k.limit < end => format!(", run: {}", command(LABEL_LIMIT, end)),
             _ => String::new(),
         };
-        let old = self.waits_for.take();
-        self.waits_for = of_kernel.or_else(|| self.ranges.reserve(core, cf).err());
         if let Some(why) = self.waits_for.as_ref().filter(|why| old.as_ref() != Some(why)) {
             log_warn!("{}: {why}{consequence}{advice}", self.name(core));
         }
@@ -317,8 +316,12 @@ impl Sr {
         match core.protos[self.id].state {
             PState::Start => _ = self.try_begin(core),
             PState::Up => {
-                let goes_on = self.tables.kernel_changed(core, self.ranges.end_of_blocks());
-                if goes_on && self.waits_for.is_some() {
+                if !self.tables.kernel_changed(core, self.ranges.end_of_blocks()) {
+                    return;
+                }
+                // Neighbors compute labels of blocks, but hear of those of adjacencies, so these can be others.
+                self.replace_labels(core);
+                if self.waits_for.is_some() {
                     self.update_blocks(core);
                 }
             }
@@ -326,6 +329,12 @@ impl Sr {
         }
     }
 
+    /// Adjacencies get other labels in place of those which cannot be used any more.
+    fn replace_labels(&mut self, core: &mut Core) {
+        let ranges = &self.ranges;
+        self.speaker.replace_labels(|label| ranges.is_usable(core, label));
+        self.wake(core);
+    }
     /// Use the blocks of the configuration as soon as we can have them.
     fn update_blocks(&mut self, core: &mut Core) {
         if !self.take_blocks(core, ", so our blocks stay as they were until then") {
@@ -402,8 +411,7 @@ impl Proto for Sr {
         trace!(core, id, D_EVENTS, "Reconfiguring");
         self.cf = new.clone();
         if self.ranges.update_dynamic(core) {
-            let ranges = &self.ranges;
-            self.speaker.replace_labels(|label| ranges.is_dynamic(core, label));
+            self.replace_labels(core);
         }
         // The old blocks count for the other options until the new ones are free.
         let options = self.options(core, new.spec());

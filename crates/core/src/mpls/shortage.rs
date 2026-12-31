@@ -29,3 +29,21 @@ impl LabelShortage {
         self.is_reported = is_above(if self.is_reported { ENOUGH_LEFT } else { FEW_LEFT });
     }
 }
+
+impl Core {
+    /// Why [`Core::mpls_label_new`] has given no label from a range, for the log. The consequence follows the reason,
+    /// from which a comma separates it.
+    pub fn mpls_why_no_label(&self, ch: ChannelId, range: RangeId, consequence: &str) -> String {
+        match self.mpls_exceeded_limit(ch, range) {
+            Some(limit) => format!(
+                "Kernel accepts only labels below {limit}{consequence}. Protocol kernel has logged the command"
+            ),
+            None => format!("No free labels{consequence}"),
+        }
+    }
+    /// The limit of the kernel, when that is why there is no label: the range has free ones above it.
+    pub(crate) fn mpls_exceeded_limit(&self, ch: ChannelId, range: RangeId) -> Option<u32> {
+        let (used, size) = self.mpls_range_usage(ch, range)?;
+        self.mpls_kernel().filter(|_| used < size).map(|k| k.limit)
+    }
+}

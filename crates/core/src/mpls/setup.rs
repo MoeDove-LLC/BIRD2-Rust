@@ -38,8 +38,8 @@ pub struct MplsKernel {
 pub enum MplsNotice {
     /// Somebody has begun or ceased to use labels on the interface.
     Iface(Rc<Iface>),
-    /// Somebody begins to take labels from a range, and has to hear whether the kernel accepts them before
-    /// neighbors get any.
+    /// Somebody begins to take labels from a range, or takes a whole one, and has to know whether the kernel accepts
+    /// them before neighbors get any.
     Range,
     /// Neighbors have new labels now. Routes of the previous daemon have to be removed at once, as
     /// others may get their labels after the hook.
@@ -179,7 +179,14 @@ impl Core {
         let k = self.mpls_setup.kernel.as_ref()?;
         Some((k.pid, k.hook.clone()?))
     }
-    pub(super) fn mpls_tell_server(&mut self, notice: MplsNotice) {
+    /// Raise the limit for a range, if possible. The answer is there at once, unless protocol `kernel` itself is running.
+    pub(super) fn mpls_ask_for_range(&mut self) {
+        match self.mpls_server() {
+            Some((pid, hook)) if !self.is_running(pid) => hook(self, &MplsNotice::Range),
+            _ => self.mpls_tell_server(MplsNotice::Range),
+        }
+    }
+    fn mpls_tell_server(&mut self, notice: MplsNotice) {
         if let Some((pid, hook)) = self.mpls_server() {
             self.defer_for(pid, move |core| hook(core, &notice));
         }

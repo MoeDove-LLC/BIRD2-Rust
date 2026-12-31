@@ -371,14 +371,9 @@ impl Ldp {
             Report::Down { router, cause, was_up, delay } => {
                 self.report_down(&name, *router, *cause, *was_up, *delay)
             }
-            Report::NoLabels => match core.mpls_kernel().filter(|_| self.tables.has_free_labels(core)) {
-                Some(k) => log_warn!(
-                    "{name}: Kernel accepts only labels below {}, some networks have none. Protocol kernel has logged the \
-                     command",
-                    k.limit
-                ),
-                None => log_warn!("{name}: No free labels, some networks have none"),
-            },
+            Report::NoLabels => {
+                log_warn!("{name}: {}", self.tables.why_no_label(core, ", some networks have none"))
+            }
             Report::Complete { .. } => trace!(core, self.id, D_EVENTS, "{r}"),
             Report::Refused { .. } | Report::Complaint { .. } | Report::TooMany { .. } => {
                 self.log_limited(core, Level::Remote, format_args!("{r}"))

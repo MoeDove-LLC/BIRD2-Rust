@@ -84,9 +84,9 @@ impl PathTables {
     pub fn label_usage(&self, core: &Core) -> Option<(u32, u32)> {
         core.mpls_range_usage(self.mpls, self.range?)
     }
-    /// Are there labels which nobody has, whether the kernel accepts them or not?
-    pub fn has_free_labels(&self, core: &Core) -> bool {
-        self.label_usage(core).is_some_and(|(used, size)| used < size)
+    /// See [`Core::mpls_why_no_label`].
+    pub fn why_no_label(&self, core: &Core, consequence: &str) -> String {
+        self.range.map_or(String::new(), |r| core.mpls_why_no_label(self.mpls, r, consequence))
     }
     /// Tell the administrator in time that there will be no labels. To be called after each piece of work.
     pub fn check_labels(&mut self, core: &Core) {

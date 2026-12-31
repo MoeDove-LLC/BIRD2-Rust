@@ -170,15 +170,16 @@ impl MplsDomain {
     /// Allocate the given label or the lowest free one in the range
     /// (`mpls_new_label`). Those which wait in `leases` are the last ones.
     pub(super) fn new_label(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
-        self.new_label_for(range, wanted, None, now)
+        self.new_label_for(range, wanted, None, now, MPLS_MAX_LABEL)
     }
-    /// The same for a channel which leases the label.
+    /// The same for a channel which leases the label. One which is not given has to be below a limit.
     pub(super) fn new_label_for(
         &mut self,
         range: RangeId,
         wanted: Option<u32>,
         ch: Option<ChannelId>,
         now: Btime,
+        limit: u32,
     ) -> Option<u32> {
         let r = self.ranges.iter_mut().find(|r| r.id == range)?;
         if r.holder.is_some() && r.holder != ch {
@@ -192,8 +193,9 @@ impl MplsDomain {
                 r.first_free
             }
         };
-        let is_free = r.contains(label) && !self.labels.test(label);
-        let label = if is_free { Some(label) } else { self.take_waiting(range, wanted, now) };
+        let is_allowed = wanted.is_some() || label < limit;
+        let is_free = r.contains(label) && is_allowed && !self.labels.test(label);
+        let label = if is_free { Some(label) } else { self.take_waiting(range, wanted, now, limit) };
         let r = self.range_mut(range)?;
         let Some(label) = label else {
             r.exhausted |= wanted.is_none();
