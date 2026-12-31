@@ -145,9 +145,6 @@ impl Outside for Eyes<'_> {
     fn neighbors(&mut self, to: Prefix) -> NextHops {
         self.view.neighbor(self.me, to.address, self.count).into_iter().map(|(_, hop)| hop).collect()
     }
-    fn is_far(&mut self, to: Prefix) -> bool {
-        self.neighbors(to).is_empty()
-    }
     fn admit(&mut self, demand: &Demand) -> Result<(), Error> {
         self.world.admit(demand)
     }
@@ -428,7 +425,8 @@ impl Network {
             println!("{:.3}   {from} to {to:?} on {}: {} {more}", self.now, d.to.iface, short(&m));
         }
         let Some(to) = to.filter(|_| !self.real.links[link].is_cut) else { return };
-        let at = Arrival { iface: d.to.iface, from: d.source, to: d.to.address, ttl: d.ttl };
+        let Header { source, ttl, .. } = header_of(d);
+        let at = Arrival { iface: d.to.iface, from: source, to: d.to.address, ttl };
         let copies = if self.loss > 0 && self.random.chance(5) { 2 } else { 1 };
         for _ in 0..copies {
             if !self.random.chance(self.loss) {

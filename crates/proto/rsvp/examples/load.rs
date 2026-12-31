@@ -71,10 +71,7 @@ impl Load {
                 Action::Write { iface } => {
                     while let Some(d) = self.speaker.transmit(self.now, iface) {
                         self.messages += 1;
-                        self.sent += match d.packet {
-                            Packet::Message(m) => m.len(),
-                            Packet::Whole(p) => p.iter().map(Vec::len).sum(),
-                        };
+                        self.sent += d.packets.iter().map(Vec::len).sum::<usize>();
                     }
                 }
                 _ => {}

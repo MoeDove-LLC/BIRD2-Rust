@@ -74,8 +74,6 @@ pub(crate) struct Rsvp {
     pub links: BTreeMap<u32, Link>,
     /// Interfaces whose sockets have something to send
     pub writers: Vec<u32>,
-    /// Number of the last message with an IP header which we have made for it
-    pub packet_id: u16,
     /// When to open sockets again which could not be opened.
     pub sockets_retry: Option<Btime>,
     /// Commands for settings of the kernel which the log has already
@@ -130,7 +128,6 @@ impl Rsvp {
             ifaces_changed: false,
             links: BTreeMap::new(),
             writers: vec![],
-            packet_id: 0,
             sockets_retry: None,
             logged_commands: BTreeSet::new(),
             neighbors: BTreeMap::new(),

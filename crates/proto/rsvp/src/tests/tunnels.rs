@@ -121,7 +121,7 @@ fn from_the_beginning_to_the_end() {
 #[test]
 fn attempts() {
     let mut lab = with_tunnel(|o| {
-        let nowhere = vec![Step::strict(ip4("10.0.1.77"))];
+        let nowhere = vec![Step::strict(NOWHERE)];
         o.paths = vec![via("10.0.1.2"), nowhere, via("10.0.2.2"), vec![]];
     });
     let first = lab.path(A);
@@ -442,7 +442,7 @@ fn routes_during_an_attempt() {
 /// The IGP changes the way of an LSP which is being set up: it begins again there, and that is not a failure.
 #[test]
 fn routes_during_the_setup() {
-    let nowhere = vec![Step::strict(ip4("10.0.1.77"))];
+    let nowhere = vec![Step::strict(NOWHERE)];
     let mut lab = with_tunnel(|o| o.paths = vec![nowhere.clone(), vec![], nowhere.clone()]);
     let first = lab.path(A);
     lab.reports();

@@ -664,16 +664,15 @@ fn answers_to_hellos() {
     let mut lab = Lab::new();
     lab.hello(X, true, 5, 0);
     let sent = lab.sent.pop().unwrap();
-    assert_eq!((sent.ttl, sent.to, sent.source), (1, X, ip4("10.0.9.2")));
-    let Packet::Message(m) = &sent.packet else { panic!() };
-    let first = get!(Hello, m);
+    assert_eq!((header_of(&sent).ttl, sent.to, header_of(&sent).source), (1, X, ip4("10.0.9.2")));
+    let first = get!(Hello, &message_of(&sent));
     assert_eq!((first.is_request, first.destination), (false, 5));
     assert_ne!(first.source, 0);
     let at = Arrival { iface: 9, from: X.address, to: ip4(WE), ttl: 1 };
     let request = Hello { ttl: 1, is_request: true, source: 6, destination: 77 };
     lab.speaker.receive(lab.now, &mut lab.world, &at, &request.encode());
     lab.settle();
-    assert_eq!(lab.sent.pop().unwrap().source, ip4(WE));
+    assert_eq!(header_of(&lab.sent.pop().unwrap()).source, ip4(WE));
     lab.hello(X, false, 5, first.source);
     assert_eq!((lab.speaker.neighbors(), lab.sent.len()), (vec![], 0));
 

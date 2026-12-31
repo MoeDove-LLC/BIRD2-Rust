@@ -4,9 +4,9 @@
 
 use crate::config::IfaceConfig;
 use crate::options::InterfaceOptions;
-use crate::packet::{ip_packets, IP_PROTOCOL};
+use crate::packet::IP_PROTOCOL;
 use crate::proto::Rsvp;
-use crate::speaker::{Arrival, Datagram, Packet};
+use crate::speaker::Arrival;
 use crate::trace;
 use bird_core::log::Level;
 use bird_core::prelude::*;
@@ -185,7 +185,12 @@ impl Rsvp {
         }
         if link.is_none_or(|l| l.unsent.1.is_empty()) {
             let Some(d) = self.speaker.transmit(core.now(), iface) else { return false };
-            self.divide(core, iface, d);
+            trace::sent(core, self.id, &d);
+            if let Some(l) = self.links.get_mut(&iface) {
+                l.unsent = (d.to.address, d.packets);
+                // They are taken from the end.
+                l.unsent.1.reverse();
+            }
         }
         // What the kernel refuses is lost. Neighbors get everything which matters again.
         let Some(l) = self.links.get_mut(&iface) else { return true };
@@ -193,27 +198,6 @@ impl Rsvp {
             l.is_blocked = core.sk_send_to(sk, &packet, l.unsent.0.into(), 0) == SkSend::Sleep;
         }
         true
-    }
-    /// Make the packets of a message.
-    fn divide(&mut self, core: &Core, iface: u32, d: Datagram) {
-        let Some(link) = self.links.get_mut(&iface) else { return };
-        let to = d.to.address;
-        let mut packets = match d.packet {
-            Packet::Message(m) => {
-                trace::message(core, self.id, "Sending to", to, &m);
-                self.packet_id = self.packet_id.checked_add(1).unwrap_or(1);
-                ip_packets(d.source, to, d.ttl, self.packet_id, &m, link.mtu as usize, false)
-            }
-            Packet::Whole(packets) => {
-                if let Some(first) = packets.first() {
-                    trace::packet(core, self.id, to, first);
-                }
-                packets
-            }
-        };
-        // They are taken from the end.
-        packets.reverse();
-        link.unsent = (to, packets);
     }
     fn has_space(&mut self, core: &mut Core, iface: u32) {
         if let Some(l) = self.links.get_mut(&iface) {

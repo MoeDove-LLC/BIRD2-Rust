@@ -119,9 +119,9 @@ fn at_a_router_on_the_way() {
         // 5: the way leads through the present node.
         ("10.0.0.0/8, 192.0.2.4", Ok(go(to_a(), "10.0.0.0/8, 192.0.2.4"))),
         ("10.0.0.0/8, loose 192.0.2.4", Ok(go(to_a(), "10.0.0.0/8, loose 192.0.2.4"))),
-        // 5a: nobody may stand between.
-        ("10.0.9.2, 192.0.2.4", Err(E::BAD_STRICT_NODE)),
-        ("10.0.9.2, 10.0.3.2", Err(E::BAD_STRICT_NODE)),
+        // 5a: nobody may stand between. The next router looks whether it is meant.
+        ("10.0.9.2, 192.0.2.4", Ok(go(to_a(), "192.0.2.4"))),
+        ("10.0.9.2, 10.0.3.2, 192.0.2.4", Ok(go(to_a(), "10.0.3.2, 192.0.2.4"))),
         ("10.0.9.2, 198.51.100.1", Err(E::BAD_STRICT_NODE)),
         ("10.0.9.2, ip6", Err(E::BAD_STRICT_NODE)),
         ("10.0.9.2, as", Err(E::BAD_STRICT_NODE)),
@@ -160,7 +160,9 @@ fn at_the_ingress() {
         ("192.0.2.3, 192.0.2.4", Ok(go(to_b(), "192.0.2.3, 192.0.2.4"))),
         ("10.0.2.1, 10.0.2.2", Ok(go(to_b(), "10.0.2.2"))),
         ("loose 192.0.2.4", Ok(go(to_a(), "10.0.1.2, loose 192.0.2.4"))),
-        ("192.0.2.4", Err(E::BAD_STRICT_NODE)),
+        ("192.0.2.4, 198.51.100.1", Ok(go(to_a(), "192.0.2.4, 198.51.100.1"))),
+        ("10.0.1.0/30, 192.0.2.4", Ok(go(to_a(), "10.0.1.0/30, 192.0.2.4"))),
+        ("198.51.100.1", Err(E::BAD_STRICT_NODE)),
         ("loose 198.51.100.1", Err(E::BAD_LOOSE_NODE)),
     ] {
         check("192.0.2.4", Some(steps), true, expected);
@@ -172,25 +174,9 @@ fn at_the_ingress() {
 fn details() {
     let error = |steps| follow("192.0.2.4", Some(steps), false).unwrap_err();
     assert_eq!(error("10.0.9.2, new, 10.0.1.2"), (Error::BAD_ROUTE, Some(route("new, 10.0.1.2"))));
-    assert_eq!(error("10.0.9.2, 192.0.2.4"), (Error::BAD_STRICT_NODE, None));
+    assert_eq!(error("10.0.9.2, 198.51.100.1"), (Error::BAD_STRICT_NODE, None));
     let asked = |steps| follow("192.0.2.4", Some(steps), false).unwrap().asked;
     assert_eq!(asked("10.0.9.2, 10.0.1.2, 10.0.3.2"), Some(Prefix::host(ip4("10.0.1.2"))));
     assert_eq!(asked("10.0.9.2, loose 10.0.4.0/30"), Some(Prefix::new(ip4("10.0.4.0"), 30)));
     assert_eq!(asked("10.0.9.2"), Some(Prefix::host(ip4("192.0.2.4"))));
-}
-
-/// When nobody knows whether the next router on the way is the one of a strict step, it has to look itself. One in the
-/// same abstract node goes first.
-#[test]
-fn unknown_neighbors() {
-    let is_ours = |p: &Prefix| OURS.iter().any(|a| p.contains(ip4(a)));
-    let mut way = |to: Prefix, ask: Ask| way(to, if ask == Ask::Perhaps { Ask::Way } else { ask });
-    let mut follow = |steps: &str| {
-        let endpoint = ip4("192.0.2.4");
-        let mut here = Position { endpoint, is_ingress: true, is_ours: &is_ours, way: &mut way };
-        here.follow(Some(&route(steps))).map(|d| Decision { asked: None, ..d }).map_err(|e| e.error)
-    };
-    assert_eq!(follow("192.0.2.4, 198.51.100.1"), Ok(go(to_a(), "192.0.2.4, 198.51.100.1")));
-    assert_eq!(follow("10.0.1.0/30, 192.0.2.4"), Ok(go(to_a(), "10.0.1.0/30, 192.0.2.4")));
-    assert_eq!(follow("198.51.100.1"), Err(Error::BAD_STRICT_NODE));
 }

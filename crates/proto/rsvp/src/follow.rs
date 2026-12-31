@@ -61,8 +61,6 @@ pub enum Ask {
     Way,
     /// See [`crate::Outside::neighbors`].
     Neighbor,
-    /// The first one on the way, unless somebody else is known to have the address.
-    Perhaps,
 }
 
 impl Position<'_> {
@@ -125,9 +123,9 @@ impl Position<'_> {
                 route.extend_from_slice(rest);
                 route
             }
-            // 5a: nobody may stand between.
-            None if (self.way)(to, Ask::Perhaps) == Some(hop) => rest.to_vec(),
-            None => return Err(error),
+            // 5a: nobody may stand between. We do not know all addresses of the next router, so it says whether
+            // it is meant.
+            None => rest.to_vec(),
         };
         Ok(Decision { next: Next::Hop(hop), route: Some(route), asked: Some(to) })
     }

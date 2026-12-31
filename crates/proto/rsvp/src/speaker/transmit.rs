@@ -3,23 +3,13 @@
 
 use super::*;
 
-/// Contents of a packet, and how it is sent.
-#[derive(Clone, PartialEq, Debug)]
-pub enum Packet {
-    /// A message for the neighbor itself. The system makes the IP header.
-    Message(Vec<u8>),
-    /// One or more packets with IP headers. Their destination is another one than the neighbor to
-    /// which they are sent.
-    Whole(Vec<Vec<u8>>),
-}
+/// A message for the network.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Datagram {
-    /// Where it is sent. There is no search for a route.
+    /// Where it is sent. There is no search for a route, and the destination in the IP header may be another one.
     pub to: NextHop,
-    /// Address of ours, and TTL, for the IP header of a [`Packet::Message`].
-    pub source: Ip4,
-    pub ttl: u8,
-    pub packet: Packet,
+    /// One packet with its IP header, or several ones when the message does not fit into it.
+    pub packets: Vec<Vec<u8>>,
 }
 
 /// What waits for the socket of an interface. One which is full, as its neighbors do not answer the kernel, does
@@ -94,7 +84,7 @@ impl Speaker {
     // Messages which are made at once
 
     /// Send an answer or news to a neighbor, unless too many messages wait.
-    pub(super) fn send_answer(&mut self, to: NextHop, message: Vec<u8>) {
+    pub(super) fn send_answer(&mut self, to: NextHop, message: &[u8]) {
         let datagram = self.direct(to, None, TTL, message);
         self.send(datagram);
     }
@@ -112,17 +102,16 @@ impl Speaker {
     }
     /// A message for the neighbor itself. `source` is the address of the interface when it is not given.
     pub(super) fn direct(
-        &self,
+        &mut self,
         to: NextHop,
         source: Option<Ip4>,
         ttl: u8,
-        message: Vec<u8>,
+        message: &[u8],
     ) -> Option<Datagram> {
         let source = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address))?;
-        let is_possible = message.len() <= MAX_MESSAGE;
-        is_possible.then_some(Datagram { to, source, ttl, packet: Packet::Message(message) })
+        self.datagram(to, source, to.address, ttl, message, false)
     }
-    /// A message to somebody behind the neighbor.
+    /// A message to somebody behind the neighbor, which has to look at it nevertheless.
     pub(super) fn alert(
         &mut self,
         to: NextHop,
@@ -131,10 +120,21 @@ impl Speaker {
         ttl: u8,
         message: &[u8],
     ) -> Option<Datagram> {
+        self.datagram(to, source, destination, ttl, message, true)
+    }
+    fn datagram(
+        &mut self,
+        to: NextHop,
+        source: Ip4,
+        destination: Ip4,
+        ttl: u8,
+        message: &[u8],
+        has_alert: bool,
+    ) -> Option<Datagram> {
         let mtu = self.ifaces.get(&to.iface).filter(|_| message.len() <= MAX_MESSAGE)?.mtu;
         self.packet_id = self.packet_id.checked_add(1).unwrap_or(1);
-        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu, true);
-        Some(Datagram { to, source, ttl, packet: Packet::Whole(packets) })
+        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu, has_alert);
+        Some(Datagram { to, packets })
     }
 
     // Messages from states
@@ -292,7 +292,7 @@ impl Speaker {
             }
             self.check_record(now, *member, n, &members, refresh);
         }
-        Some(Datagram { to, source: iface.address, ttl: TTL, packet: Packet::Message(message) })
+        self.direct(to, None, TTL, &message)
     }
 
     /// LSPs for one Resv, beginning with this one: those with a label whose Path came with the same handle, as

@@ -164,8 +164,8 @@ impl World {
     }
     /// A neighbor may use a label as soon as it knows it.
     fn check_labels(&self, d: &Datagram) {
-        let Packet::Message(m) = &d.packet else { return };
-        let Ok(Message::Resv(r)) = decode(m) else { return };
+        let octets = octets_of(d);
+        let Ok(Message::Resv(r)) = decode(&octets) else { return };
         for label in r.filters.iter().filter_map(|f| f.label).filter(|l| *l >= FIRST_LABEL) {
             assert!(self.entries.contains_key(&label), "label {label} is not in the table yet");
         }
@@ -183,9 +183,6 @@ impl Outside for World {
     }
     fn neighbors(&mut self, to: Prefix) -> NextHops {
         self.find_way(to).into_iter().filter(|(_, is_member)| *is_member).map(|(hop, _)| hop).collect()
-    }
-    fn is_far(&mut self, to: Prefix) -> bool {
-        self.neighbors(to).is_empty()
     }
     fn admit(&mut self, d: &Demand) -> Result<(), Error> {
         let limit = self.capacity.get(&d.iface).copied().unwrap_or(f32::INFINITY);
@@ -224,6 +221,8 @@ pub struct Lab {
     pub sent: Vec<Datagram>,
 }
 pub const WE: &str = "192.0.2.1";
+/// The way there has an interface without RSVP.
+pub const NOWHERE: Ip4 = Ip4::new(198, 51, 100, 77);
 pub const X: NextHop = NextHop { iface: 9, address: Ip4::new(10, 0, 9, 1) };
 pub const A: NextHop = NextHop { iface: 1, address: Ip4::new(10, 0, 1, 2) };
 pub const B: NextHop = NextHop { iface: 2, address: Ip4::new(10, 0, 2, 2) };
@@ -262,6 +261,8 @@ impl Lab {
         for hop in [X, A, B] {
             lab.world.ways.insert(Prefix::host(hop.address), (hop, true));
         }
+        let without_rsvp = NextHop { iface: 8, address: Ip4::new(10, 0, 8, 2) };
+        lab.world.ways.insert(Prefix::host(NOWHERE), (without_rsvp, false));
         lab.settle();
         lab
     }
@@ -335,39 +336,46 @@ impl Lab {
     }
 }
 
+/// What the IP header of the first packet says
+pub struct Header {
+    pub source: Ip4,
+    pub destination: Ip4,
+    pub ttl: u8,
+    pub has_alert: bool,
+}
+pub fn header_of(d: &Datagram) -> Header {
+    let p = &d.packets[0];
+    let address = |at: usize| Ip4::from_bytes(p[at..at + 4].try_into().unwrap());
+    assert_eq!(p[9], IP_PROTOCOL);
+    let has_alert = p[0] == 0x46 && p[20..24] == [0x94, 4, 0, 0];
+    assert!(has_alert || p[0] == 0x45);
+    Header { source: address(12), destination: address(16), ttl: p[8], has_alert }
+}
 /// The octets of a message, which may have several packets.
 pub fn octets_of(d: &Datagram) -> Vec<u8> {
-    match &d.packet {
-        Packet::Message(m) => m.clone(),
-        Packet::Whole(packets) => packets.iter().flat_map(|p| p[24..].iter().copied()).collect(),
-    }
+    d.packets.iter().flat_map(|p| p[usize::from(p[0] & 15) * 4..].iter().copied()).collect()
 }
 /// The same, when the headers fit to it.
 pub fn message_of(d: &Datagram) -> Vec<u8> {
     let message = octets_of(d);
-    if let Packet::Whole(packets) = &d.packet {
-        let header = &packets[0][..24];
-        assert_eq!((header[9], header[8], &header[20..]), (IP_PROTOCOL, d.ttl, &[0x94, 4, 0, 0][..]));
-        assert_eq!(header[12..16], d.source.octets());
-    }
-    assert_eq!(message[4], d.ttl, "Send_TTL");
+    let Header { source, destination, ttl, has_alert } = header_of(d);
+    assert_eq!(message[4], ttl, "Send_TTL");
+    // Routers look at a message for somebody else because of the option only.
+    assert!(has_alert || destination == d.to.address);
+    let destination = Some(destination).filter(|_| has_alert);
     let m = decode(&message).unwrap();
-    let destination = match &d.packet {
-        Packet::Whole(p) => Some(Ip4::from_bytes(p[0][16..20].try_into().unwrap())),
-        Packet::Message(_) => None,
-    };
     // RFC 2205 3.1.3 to 3.1.9: who gets the packet, and whose address it has
     match &m {
         Message::Path(p) => {
-            assert_eq!((destination, d.source), (Some(p.session.endpoint), p.sender.address));
+            assert_eq!((destination, source), (Some(p.session.endpoint), p.sender.address));
         }
         Message::PathTear(p) => {
-            assert_eq!((destination, d.source), (Some(p.session.endpoint), p.sender.address));
+            assert_eq!((destination, source), (Some(p.session.endpoint), p.sender.address));
         }
         Message::ResvConf(c) => assert_eq!(destination, Some(c.confirm)),
-        Message::Resv(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
-        Message::ResvTear(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
-        Message::ResvErr(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
+        Message::Resv(r) => assert_eq!((destination, source), (None, r.hop.address)),
+        Message::ResvTear(r) => assert_eq!((destination, source), (None, r.hop.address)),
+        Message::ResvErr(r) => assert_eq!((destination, source), (None, r.hop.address)),
         Message::PathErr(_) | Message::Hello(_) => assert_eq!(destination, None),
     }
     message

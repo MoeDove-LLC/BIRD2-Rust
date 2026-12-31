@@ -63,7 +63,7 @@ impl Speaker {
                 filters: part.iter().map(|f| bare_filter(f.flow, f.sender)).collect(),
             };
             let message = message.encode();
-            self.send_answer(NextHop { iface: at.iface, address: m.hop.address }, message);
+            self.send_answer(NextHop { iface: at.iface, address: m.hop.address }, &message);
         }
     }
 
@@ -276,7 +276,7 @@ impl Speaker {
             filters: vec![bare_filter(flow.unwrap_or(&r.flow), lsp.sender)],
         };
         let message = message.encode();
-        self.send_answer(to, message);
+        self.send_answer(to, &message);
     }
 
     /// The reservation has reached its end here, and its receiver wants to know that (RFC 2205 3.1.9).

@@ -270,7 +270,7 @@ impl Speaker {
     /// The answer comes from the address which was asked (RFC 3209 5.4).
     fn send_hello(&mut self, at: &Arrival, h: packet::Hello) {
         let source = if self.is_ours(at.to) { Some(at.to) } else { None };
-        let datagram = self.direct(at.sender(), source, h.ttl, h.encode());
+        let datagram = self.direct(at.sender(), source, h.ttl, &h.encode());
         self.send(datagram);
     }
     /// Ask a neighbor when it is time for that, and see whether it was silent for too long.
@@ -291,7 +291,7 @@ impl Speaker {
         let Some(interval) = self.ifaces.get(&address.iface).and_then(|i| i.hello) else { return };
         let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval));
         if let Some(h) = request {
-            let datagram = self.direct(address, None, h.ttl, h.encode());
+            let datagram = self.direct(address, None, h.ttl, &h.encode());
             self.send(datagram);
         }
     }

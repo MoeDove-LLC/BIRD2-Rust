@@ -25,7 +25,6 @@
 //! | [`Outside::new_label`] | a label of the range of the MPLS channel |
 //! | [`Outside::ways`], [`Outside::neighbors`] | next hops by routes of the IGP, never those of tunnels |
 //! | [`Outside::admit`], [`Outside::release`] | is there bandwidth? Without limits, they need not be written |
-//! | [`Outside::is_far`] | an address of a hop belongs to a router behind others |
 //!
 //! After every event, or after several of them, [`Speaker::next_action`] is called until it returns nothing.
 //!
@@ -62,9 +61,8 @@
 //! assert_eq!(speaker.next_action(), Some(Action::Write { iface: 2 }));
 //! let path = speaker.transmit(now, 2).unwrap();
 //! assert_eq!(path.to, OTHER);
-//! // It goes to the egress, so its IP header is ours, and the neighbor takes it because of its option.
-//! let Packet::Whole(packets) = path.packet else { panic!() };
-//! let Ok(Message::Path(path)) = decode(&packets[0][24..]) else { panic!() };
+//! // It goes to the egress, and the neighbor takes it because of the option in its IP header.
+//! let Ok(Message::Path(path)) = decode(&path.packets[0][24..]) else { panic!() };
 //! assert_eq!((path.session.endpoint, path.session.tunnel), (Ip4::new(192, 0, 2, 9), 1));
 //! assert_eq!(speaker.transmit(now, 2), None);
 //! ```
@@ -76,8 +74,8 @@
 //! times is sent once.
 //!
 //! What the outside has to care for:
-//! - Path is addressed to the egress. Sockets need the option router alert to get it, and send it with an IP header
-//!   of ours to the next hop, as the kernel would look for a route to the egress ([`Packet::Whole`]). The IP
+//! - Path is addressed to the egress. Sockets need the option router alert to get it, and send all messages with the
+//!   IP headers of [`Datagram`] to the next hop, as the kernel would look for a route to the egress. The IP
 //!   header is removed before [`Speaker::receive`]. Every interface has a socket and a queue of messages, so
 //!   neighbors which do not answer the kernel hold up nobody on other links.
 //! - The metric of a path, and `mpls_label`. [`Action::Path`] has all tunnels to one egress router.
@@ -141,4 +139,4 @@ mod trace;
 pub use follow::NextHop;
 pub use options::*;
 pub use proto::RSVP;
-pub use speaker::{Arrival, Datagram, LspView, NeighborView, Packet, Speaker, TunnelView};
+pub use speaker::{Arrival, Datagram, LspView, NeighborView, Speaker, TunnelView};

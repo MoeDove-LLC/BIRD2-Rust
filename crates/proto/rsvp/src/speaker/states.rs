@@ -525,7 +525,7 @@ impl Speaker {
             filters: vec![filter],
         };
         let (message, style, ended) = (message.encode(), input.style, lsp.sender);
-        let datagram = self.direct(to, None, TTL, message);
+        let datagram = self.direct(to, None, TTL, &message);
         self.send_tear(datagram);
         if style == Style::Shared {
             self.mark_sharer(&session, from.neighbor, |lsp| lsp.sender != ended);
@@ -585,7 +585,7 @@ impl Speaker {
         let message = PathErr { ttl: TTL, session, error, passed, sender, traffic };
         let message = message.encode();
         if let Some(to) = self.neighbors.get(from.neighbor).map(|n| n.address) {
-            self.send_answer(to, message);
+            self.send_answer(to, &message);
         }
     }
     /// The LSP cannot go on from this input: tell it to the routers before us and forget the input (RFC 5711

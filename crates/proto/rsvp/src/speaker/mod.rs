@@ -13,7 +13,7 @@ mod tunnels;
 mod view;
 mod ways;
 
-pub use transmit::{Datagram, Packet};
+pub use transmit::Datagram;
 pub use view::{LspView, NeighborView, TunnelView};
 
 use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
@@ -192,7 +192,7 @@ impl Speaker {
             Err(Fault::Malformed(why)) => self.report(Report::Malformed { from: at.sender(), why }),
             Err(Fault::Refused(r)) => {
                 let to = NextHop { iface: at.iface, address: r.from.address };
-                self.send_answer(to, r.answer(iface, TTL));
+                self.send_answer(to, &r.answer(iface, TTL));
             }
             Ok(m) => match m {
                 Message::Path(p) => self.receive_path(now, outside, at, &p),

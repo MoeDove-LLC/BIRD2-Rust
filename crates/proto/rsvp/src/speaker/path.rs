@@ -164,8 +164,7 @@ impl Speaker {
         let mut way = |to: Prefix, ask: Ask| {
             let mut hops = match ask {
                 Ask::Neighbor => outside.neighbors(to),
-                Ask::Perhaps if outside.is_far(to) => return None,
-                Ask::Perhaps | Ask::Way => outside.ways(to),
+                Ask::Way => outside.ways(to),
             };
             hops.retain(|h| is_usable(h));
             hops.iter().find(|h| Some(Next::Hop(**h)) == present).or(hops.first()).copied()
@@ -188,7 +187,7 @@ impl Speaker {
             traffic,
         };
         let message = message.encode();
-        self.send_answer(NextHop { iface: at.iface, address: p.hop.address }, message);
+        self.send_answer(NextHop { iface: at.iface, address: p.hop.address }, &message);
     }
 
     /// Routers behind us hear it, unless another previous hop still wants the LSP (RFC 2205 3.1.5).

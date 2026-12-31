@@ -1,16 +1,16 @@
 //! Messages in the log, for `debug { packets }`, and words for LSPs.
 
 use crate::packet::*;
+use crate::speaker::Datagram;
 use bird_core::prelude::*;
 
-/// The header with the option router alert, before our messages for others.
-const HEADER: usize = 24;
-
-/// Log a message which has its own IP header.
-pub(crate) fn packet(core: &Core, pid: ProtoId, to: Ip4, packet: &[u8]) {
-    message(core, pid, "Sending to", to, packet.get(HEADER..).unwrap_or_default());
+/// Log a message of ours by its first packet, behind the IP header.
+pub(crate) fn sent(core: &Core, pid: ProtoId, d: &Datagram) {
+    let Some(first) = d.packets.first() else { return };
+    let header = usize::from(first[0] & 15) * 4;
+    message(core, pid, "Sending to", d.to.address, &first[header..]);
 }
-/// Log a received message, or one for the neighbor itself.
+/// Log a received message, or one of ours.
 pub(crate) fn message(core: &Core, pid: ProtoId, what: &str, who: Ip4, data: &[u8]) {
     if core.protos[pid].debug & D_PACKETS == 0 {
         return;

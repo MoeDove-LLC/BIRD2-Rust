@@ -934,15 +934,15 @@ fn refused_paths() {
         e.error.error
     };
     let with = |steps: &[Step]| TestPath { route: Some(route(steps)), ..path.clone() };
-    let (us, nowhere) = (Step::strict(ip4("10.0.9.2")), ip4("10.0.1.77"));
-    assert_eq!(answer(&mut lab, &with(&[Step::strict(nowhere)])), Error::BAD_FIRST_NODE);
-    assert_eq!(answer(&mut lab, &with(&[us, Step::strict(nowhere)])), Error::BAD_STRICT_NODE);
+    let us = Step::strict(ip4("10.0.9.2"));
+    assert_eq!(answer(&mut lab, &with(&[Step::strict(NOWHERE)])), Error::BAD_FIRST_NODE);
+    assert_eq!(answer(&mut lab, &with(&[us, Step::strict(NOWHERE)])), Error::BAD_STRICT_NODE);
     assert_eq!(answer(&mut lab, &with(&[])), Error::BAD_ROUTE);
     let looping = TestPath { record: Some(record(&["10.0.9.1", "10.0.2.1"])), ..path.clone() };
     assert_eq!(answer(&mut lab, &looping), Error::LOOP);
     lab.world.ways.remove(&Prefix::new(Ip4::NONE, 0));
     assert_eq!(answer(&mut lab, &path), Error::NO_ROUTE);
-    assert_eq!(answer(&mut lab, &with(&[us, Step::loose(nowhere)])), Error::BAD_LOOSE_NODE);
+    assert_eq!(answer(&mut lab, &with(&[us, Step::loose(NOWHERE)])), Error::BAD_LOOSE_NODE);
     // Back to where it came from
     lab.world.ways.insert(host("192.0.2.9"), (X, false));
     assert_eq!(answer(&mut lab, &path), Error::NO_ROUTE);

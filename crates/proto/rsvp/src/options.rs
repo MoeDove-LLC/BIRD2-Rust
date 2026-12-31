@@ -151,12 +151,6 @@ pub trait Outside {
     /// Routers on links of ours which are known to have an address in this network, maybe another one than that on
     /// the link.
     fn neighbors(&mut self, to: Prefix) -> NextHops;
-    /// Is it known that no neighbor has an address in this network? Otherwise the next router on the way there
-    /// refuses the path if it is not meant.
-    fn is_far(&mut self, to: Prefix) -> bool {
-        let _ = to;
-        false
-    }
     /// May the LSP have this bandwidth? It replaces what the same LSP had on this interface before, which
     /// stays after an error.
     fn admit(&mut self, demand: &Demand) -> Result<(), Error> {
@@ -191,9 +185,8 @@ pub struct TunnelHop {
     pub hop: Hop,
     /// Share of the traffic, less one, as next hops have it. It follows from the bandwidths of the tunnels.
     pub weight: u8,
-    /// The largest packet which the reservation allows. Labels have to be subtracted from it (RFC 3209 2.6).
-    /// It is the MTU of our interface, or what the egress knows of the path: our Path has no ADSPEC, so routers
-    /// cannot tell a smaller one.
+    /// The largest packet which the reservation allows: the smallest MTU of the path, as our Path has an ADSPEC.
+    /// Labels have to be subtracted from it (RFC 3209 2.6), which Linux does.
     pub mtu: u32,
 }
 
