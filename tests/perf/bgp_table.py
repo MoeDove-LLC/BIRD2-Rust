@@ -20,7 +20,6 @@ PERF_RECORD="NUMBER perf record ..." runs a profiler with `-p PID` during the ph
 that number.
 """
 
-import argparse
 import ctypes
 import os
 import random
@@ -30,7 +29,7 @@ import struct
 import subprocess
 import time
 
-from benchmark import Lab, count, enter_namespace
+from benchmark import Lab, common_arguments, count, enter_namespace, implementations, positive
 from netlab import check  # noqa: E402
 
 
@@ -231,19 +230,10 @@ class Meter:
         self.t, self.cpu = time.monotonic(), self.cpu_time()
 
 
-def common_arguments(description):
-    p = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ref", required=True)
-    p.add_argument("--ref-libs")
-    p.add_argument("--new")
-    p.add_argument("--repeat", type=int, default=1)
-    return p
-
-
 def compare(args, run):
     """Run a load with all programs in turns. When it is repeated, compare the lowest
     values."""
-    impls = ["ref"] + (["new"] if args.new else [])
+    impls = implementations(args)
     Meter.results = {}
     for _ in range(args.repeat):
         for impl in impls:
@@ -362,12 +352,16 @@ def run(args, impl, nets):
         lab.close()
 
 
+def add_tables(parser):
+    parser.add_argument("--tables", default="", choices=["import", "export", "import,export", "export,import"])
+
+
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=200_000)
-    p.add_argument("--senders", type=int, default=2)
+    p.add_argument("--routes", type=positive, default=200_000)
+    p.add_argument("--senders", type=positive, default=2)
     p.add_argument("--ipv6", action="store_true")
-    p.add_argument("--tables", default="", help="import, export or both, separated by a comma")
+    add_tables(p)
     args = p.parse_args()
     check(args.senders >= 2, "at least two senders are needed")
     enter_namespace()

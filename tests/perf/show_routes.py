@@ -12,7 +12,7 @@ import os
 import random
 import time
 
-from bgp_table import attributes, networks
+from bgp_table import networks, static_routes
 from benchmark import drain
 from phases import measure_program, parse_arguments, run_loads, start_measured
 
@@ -21,12 +21,7 @@ HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
 def table(nets):
     """Routes with attributes of BGP. Seven in a row share them on average."""
-    rnd = random.Random(5)
-    routes, attrs = [], attributes(rnd)
-    for n in nets:
-        if rnd.random() < 1 / 7:
-            attrs = attributes(rnd)
-        routes.append(f"route {n} blackhole {attrs};")
+    routes = static_routes(random.Random(5), nets)
     others = "ipv4 table t2; protocol pipe p { table master4; peer table t2; export where net.len > 20; import none; }\n"
     return HEAD + others + "\n".join(["protocol static { ipv4;", *routes, "}\n"])
 

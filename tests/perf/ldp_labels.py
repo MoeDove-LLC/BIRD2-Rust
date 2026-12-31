@@ -15,7 +15,7 @@ import threading
 import time
 
 from meter import Meter, check, enter_namespace
-from benchmark import Lab
+from benchmark import Lab, positive
 from scenarios import _ldp_speaker as ldp
 from scenarios import others
 from scenarios._raw import inside
@@ -223,9 +223,9 @@ def run(args, lab, program):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--new", default="target/release/bird")
-    p.add_argument("--networks", type=int, default=20000)
-    p.add_argument("--neighbors", type=int, default=20)
-    p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--networks", type=positive, default=20000)
+    p.add_argument("--neighbors", type=positive, default=20)
+    p.add_argument("--repeat", type=positive, default=1)
     p.add_argument("--ldpd", action="store_true", help="measure ldpd of FRR, too")
     # Given to all load tests by tools/original.py
     p.add_argument("--ref", help=argparse.SUPPRESS)

@@ -10,9 +10,9 @@ sizes of sets are multiplied by `--size`, so two runs show what grows faster tha
 
 import random
 
-from bgp_table import common_arguments, compare, networks
+from bgp_table import compare, networks
 from filters import run, wrapped
-from benchmark import enter_namespace
+from benchmark import common_arguments, enter_namespace, parse_loads, positive, scale
 
 TESTS = {
     "true": "true",
@@ -102,11 +102,10 @@ function choose(int x) -> int {{
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=5_000)
-    p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("--size", type=float, default=1)
-    p.add_argument("names", nargs="*")
-    args = p.parse_args()
+    p.add_argument("--routes", type=positive, default=5_000)
+    p.add_argument("--rounds", type=positive, default=5)
+    p.add_argument("--size", type=scale, default=1)
+    args = parse_loads(p, TESTS)
     enter_namespace()
     rnd, nets, length = random.Random(1), networks(args.routes), round(100 * args.size)
     routes = "".join(

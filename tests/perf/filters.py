@@ -13,8 +13,8 @@ is used by the export to another table.
 import random
 import time
 
-from bgp_table import Meter, common_arguments, compare, networks, static_routes
-from benchmark import Lab, count, enter_namespace
+from bgp_table import Meter, compare, networks, static_routes
+from benchmark import Lab, common_arguments, count, enter_namespace, parse_loads, positive
 from netlab import check
 
 # Conditions; none of them holds for all routes or for no one.
@@ -182,10 +182,9 @@ def run(args, impl, config, tests, has_pipe=True):
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=50_000)
-    p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("names", nargs="*")
-    args = p.parse_args()
+    p.add_argument("--routes", type=positive, default=50_000)
+    p.add_argument("--rounds", type=positive, default=5)
+    args = parse_loads(p, [*TESTS, "filter of a pipe"])
     enter_namespace()
     rnd, nets = random.Random(1), networks(args.routes)
     config = "\n".join(

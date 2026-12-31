@@ -9,7 +9,6 @@ import random
 
 from bgp_table import attributes, networks
 from kernel_table import gateways, prepare
-from benchmark import drain
 from phases import parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
@@ -21,20 +20,14 @@ def phases(node, impl, config, changed):
     meter.wait_idle()
     meter.report("start")
 
-    def command(cmd, what):
-        meter.restart()
-        drain(node, cmd)
-        meter.wait_idle()
-        meter.report(what)
-
     log = f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n'
-    command("configure check", "configure check")
-    command("configure", "configure without changes")
+    meter.commands("configure check", "configure check")
+    meter.commands("configure without changes", "configure")
     node.write("bird.conf", log + changed)
-    command("configure", "configure with a small change")
-    command("configure undo", "configure undo")
+    meter.commands("configure with a small change", "configure")
+    meter.commands("configure undo", "configure undo")
     node.write("bird.conf", log + HEAD)
-    command("configure", "everything is removed")
+    meter.commands("everything is removed", "configure")
     return [meter]
 
 

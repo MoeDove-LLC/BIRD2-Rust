@@ -13,8 +13,8 @@ import random
 import struct
 
 from bgp_replay import DUT_AS, UPDATE, Family, Neighbor, attribute, lab_link, message, nlri, remove_link
-from bgp_table import Meter, common_arguments, compare, finish, networks
-from benchmark import Lab, count, enter_namespace
+from bgp_table import Meter, compare, finish, networks
+from benchmark import Lab, common_arguments, count, enter_namespace, parse_loads, scale
 from netlab import check, sh
 
 ADD_PATH = b"\x45\x04\0\x01\x01\x03"
@@ -473,11 +473,8 @@ def run(args, impl, name):
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--size", type=float, default=1)
-    p.add_argument("names", nargs="*", help=", ".join(SHAPES))
-    args = p.parse_args()
-    unknown = [n for n in args.names if n not in SHAPES]
-    check(not unknown, f"unknown shapes: {unknown}")
+    p.add_argument("--size", type=scale, default=1)
+    args = parse_loads(p, SHAPES)
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
     for name in args.names or SHAPES:

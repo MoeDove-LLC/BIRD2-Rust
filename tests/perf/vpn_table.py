@@ -11,7 +11,7 @@ have many instances with a few routes each, as routers of providers do.
 
 import random
 
-from benchmark import count, drain
+from benchmark import count
 from bgp_table import networks
 from phases import check, parse_arguments, run_loads, start_measured
 
@@ -20,13 +20,6 @@ HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
 def static(name, channel, routes, options="disabled;"):
     return "\n".join([f"protocol static {name} {{ {options} {channel}", *routes, "}\n"])
-
-
-def step(node, meter, what, *commands, quiet=0.7):
-    meter.restart()
-    drain(node, *commands)
-    meter.wait_idle(quiet)
-    meter.report(what)
 
 
 def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None):
@@ -38,29 +31,30 @@ def phases(args, node, impl, config, restarted, tables, expected, names=("s1",),
     others = results()  # Routes for multicast of EVPN
 
     def has(n):
-        check(results() - others == n, f"{results()} routes instead of {n}")
+        found = results() - others
+        check(found == n, f"{found} routes instead of {n}")
 
     meter.report("configuration only")
     for p in names:
-        step(node, meter, f"routes of {p}", f"enable {p}", quiet=quiet)
+        meter.commands(f"routes of {p}", f"enable {p}", quiet=quiet)
         has(expected)
-    step(node, meter, "changes of a part", "enable changes", quiet=quiet)
-    step(node, meter, "changes are taken back", "disable changes", quiet=quiet)
+    meter.commands("changes of a part", "enable changes", quiet=quiet)
+    meter.commands("changes are taken back", "disable changes", quiet=quiet)
     has(expected)
-    step(node, meter, "reload of s1", "reload s1", quiet=quiet)
+    meter.commands("reload of s1", "reload s1", quiet=quiet)
     has(expected)
-    step(node, meter, "restart of the protocol", f"restart {restarted}", quiet=quiet)
+    meter.commands("restart of the protocol", f"restart {restarted}", quiet=quiet)
     has(expected)
     # Protocols enabled by a command would be disabled again.
     for p in names:
         config = config.replace(f"protocol static {p} {{ disabled;", f"protocol static {p} {{")
     node.write("bird.conf", HEAD + config)
-    step(node, meter, "configure", "configure", quiet=quiet)
+    meter.commands("configure", "configure", quiet=quiet)
     has(expected)
-    step(node, meter, "show route", *[f"show route table {t}" for t in tables])
-    step(node, meter, "show route all", *[f"show route table {t} all" for t in tables])
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "removal", *[f"disable {p}" for p in names], quiet=quiet)
+    meter.commands("show route", *[f"show route table {t}" for t in tables], quiet=0.7)
+    meter.commands("show route all", *[f"show route table {t} all" for t in tables], quiet=0.7)
+    meter.commands("show protocols all", *["show protocols all"] * 5, quiet=0.7)
+    meter.commands("removal", *[f"disable {p}" for p in names], quiet=quiet)
     has(0)
     return [meter]
 
@@ -113,11 +107,11 @@ def many(args, node, impl, config, restarted):
     meter = start_measured(node, impl, HEAD + config)
     meter.wait_idle(1.5)
     meter.report("start")
-    step(node, meter, "a route comes and goes, 20 times", *["enable single", "disable single"] * 20)
-    step(node, meter, "configure", "configure")
-    step(node, meter, "restart of a protocol, 5 times", *[f"restart {restarted}"] * 5)
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "configure undo", "configure undo")
+    meter.commands("a route comes and goes, 20 times", *["enable single", "disable single"] * 20, quiet=0.7)
+    meter.commands("configure", "configure", quiet=0.7)
+    meter.commands("restart of a protocol, 5 times", *[f"restart {restarted}"] * 5, quiet=0.7)
+    meter.commands("show protocols all", *["show protocols all"] * 5, quiet=0.7)
+    meter.commands("configure undo", "configure undo", quiet=0.7)
     return [meter]
 
 

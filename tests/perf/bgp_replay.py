@@ -25,9 +25,9 @@ import struct
 import threading
 import time
 
-from bgp_table import Meter, common_arguments, compare, finish, networks
-from benchmark import Lab, count, enter_namespace
-from netlab import Failure, check, sh
+from bgp_table import Meter, add_tables, compare, finish, networks
+from benchmark import Lab, common_arguments, count, enter_namespace, positive, scale
+from netlab import Failure, check, same_binary, sh
 from tools.bgp_wire import KEEPALIVE, OPEN, UPDATE, Wrong, attributes, message, messages, nlris, parts
 
 DUT_AS = 65000
@@ -364,7 +364,7 @@ class Load:
         self.tables = [table(family, i, nets, args.group) for i in range(1, args.senders + 1)]
         # Ten times a twentieth of the table, at first there and then back
         rnd = random.Random(1)
-        parts = [sorted(rnd.sample(nets, len(nets) // 20)) for _ in range(5)]
+        parts = [sorted(rnd.sample(nets, max(1, len(nets) // 20))) for _ in range(5)]
         self.changes, self.other_changes = (
             [table(family, i, p, args.group, seed) for p in parts for seed in (1, 2)] for i in (args.senders, 1)
         )
@@ -374,25 +374,25 @@ class Load:
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=200_000)
-    p.add_argument("--group", type=float, default=5)
-    p.add_argument("--senders", type=int, default=2)
-    p.add_argument("--receivers", type=int, default=1)
+    p.add_argument("--routes", type=positive, default=200_000)
+    p.add_argument("--group", type=scale, default=5)
+    p.add_argument("--senders", type=positive, default=2)
+    p.add_argument("--receivers", type=positive, default=1)
     p.add_argument("--filter", choices=["none", "import", "clients"], default="import")
-    p.add_argument("--tables", default="", help="import, export or both, separated by a comma")
+    add_tables(p)
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--check", action="store_true")
     p.add_argument("--later", action="store_true", help="show also memory some time after each phase")
     args = p.parse_args()
-    if min(args.senders, args.receivers, args.routes) < 1 or not 0 < args.group < float("inf"):
-        p.error("positive sender, receiver, route and group sizes are required")
+    if args.check and (not args.new or same_binary(args.new, args.ref)):
+        p.error("--check requires distinct --ref and --new daemons")
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
     load, results = Load(args), {}
     compare(args, lambda impl: run(args, impl, load, results))
-    if args.check and len(results) == 2:
-        for a, b in zip(results["ref"], results["new"]):
-            for i, (x, y) in enumerate(zip(a, b)):
+    if args.check:
+        for a, b in zip(results["ref"], results["new"], strict=True):
+            for i, (x, y) in enumerate(zip(a, b, strict=True)):
                 differences = [n for n in x if x[n] != y.get(n)]
                 if differences:
                     n = differences[0]

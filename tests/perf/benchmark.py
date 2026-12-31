@@ -1,5 +1,6 @@
 """Process and control contracts for the load tests."""
 
+import argparse
 import os
 import re
 import sys
@@ -7,6 +8,52 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interop"))
 import netlab  # noqa: E402
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def scale(value):
+    number = float(value)
+    if not 0 < number < float("inf"):
+        raise argparse.ArgumentTypeError("expected a finite positive number")
+    return number
+
+
+def common_arguments(description, *, require_ref=True):
+    def program(path):
+        if not path:
+            raise argparse.ArgumentTypeError("expected a daemon path")
+        return path
+
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    parser.add_argument("--ref", type=program, required=require_ref, help="the original daemon")
+    parser.add_argument("--ref-libs", help="directory with libraries for it")
+    parser.add_argument("--new", type=program, help="the daemon of this repository")
+    parser.add_argument("--repeat", type=positive, default=1, help="how many times to run each program, in turns")
+    return parser
+
+
+def parse_loads(parser, names, *, dest="names"):
+    """Validate every requested load before creating a namespace or starting a daemon."""
+    names = list(names)
+    parser.add_argument(dest, nargs="*", metavar="load", help=", ".join(names))
+    args = parser.parse_args()
+    if not (args.ref or args.new):
+        parser.error("--ref or --new is needed")
+    unknown = [name for name in getattr(args, dest) if name not in names]
+    if unknown:
+        parser.error("unknown loads: " + ", ".join(unknown))
+    return args
+
+
+def implementations(args):
+    only = getattr(args, "only", None)
+    return [name for name in ("ref", "new") if getattr(args, name) and only in (None, name)]
 
 
 def enter_namespace():

@@ -11,8 +11,8 @@ and announces one network of each client.
 import random
 import time
 
-from bgp_table import Meter, common_arguments, compare, networks, static_routes
-from benchmark import Lab, enter_namespace
+from bgp_table import Meter, compare, networks, static_routes
+from benchmark import Lab, common_arguments, enter_namespace, positive
 from netlab import check
 
 
@@ -75,8 +75,8 @@ def run(args, impl, nets):
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--sessions", type=int, default=300)
-    p.add_argument("--routes", type=int, default=5_000)
+    p.add_argument("--sessions", type=positive, default=300)
+    p.add_argument("--routes", type=positive, default=5_000)
     args = p.parse_args()
     enter_namespace()
     nets = networks(args.routes)

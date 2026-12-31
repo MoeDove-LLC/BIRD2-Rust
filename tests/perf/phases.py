@@ -8,7 +8,6 @@ PERF_RECORD="NUMBER perf record ..." runs a profiler with `-p PID` during the ph
 number. PERF_WAIT is the time in seconds which it needs to start.
 """
 
-import argparse
 import ctypes
 import os
 import shlex
@@ -21,7 +20,7 @@ import sys
 import threading
 import time
 
-from benchmark import Lab, enter_namespace
+from benchmark import Lab, common_arguments, drain, enter_namespace, implementations, parse_loads, positive
 from netlab import Failure, check
 
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -60,6 +59,7 @@ class Meter:
     is_profiled = False
 
     def __init__(self, node, on_exec=False):
+        self.node = node
         self.pid = node.proc.pid
         tasks = os.listdir(f"/proc/{self.pid}/task")
         self.counters = [[counter(int(t), e, on_exec) for t in tasks] for e in (INSTRUCTIONS, CYCLES)]
@@ -124,6 +124,13 @@ class Meter:
                 self.last_activity = now
             cpu = new
         self.end = self.cpu_time(), self.read()
+
+    def commands(self, what, *commands, quiet=0.5, tables=None):
+        """Run a batch and check each reply before reporting the phase."""
+        self.restart()
+        drain(self.node, *commands, tables=tables)
+        self.wait_idle(quiet)
+        self.report(what)
 
     def wait_activity(self, timeout=900, restart=True):
         """Wait until the daemon starts to do something, a scan for example. The phase begins
@@ -255,26 +262,17 @@ class Sink(threading.Thread):
 
 def parse_arguments(description, loads, **numbers):
     """Options common for all load tests. `loads` are the functions which may be chosen."""
-    p = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--ref", help="the original daemon")
-    p.add_argument("--ref-libs", help="directory with libraries for it")
-    p.add_argument("--new", help="the daemon of this repository")
-    p.add_argument("--repeat", type=int, default=1, help="how many times to measure, by turns; the median is compared")
+    p = common_arguments(description, require_ref=False)
     for name, default in numbers.items():
-        p.add_argument("--" + name.replace("_", "-"), type=int, default=default)
-    p.add_argument("loads", nargs="*", metavar="load", help=", ".join(f.__name__ for f in loads))
-    args = p.parse_args()
-    check(args.ref or args.new, "--ref or --new is needed")
-    unknown = set(args.loads) - {f.__name__ for f in loads}
-    check(not unknown, f"unknown loads: {', '.join(unknown)}")
-    return args
+        p.add_argument("--" + name.replace("_", "-"), type=positive if default > 0 else int, default=default)
+    return parse_loads(p, (f.__name__ for f in loads), dest="loads")
 
 
 def run_loads(args, loads):
     """Run every load with every implementation. A load is a function (args, node, impl)
     which returns its meters."""
     enter_namespace()
-    impls = [i for i in ("ref", "new") if getattr(args, i)]
+    impls = implementations(args)
     for load in loads:
         if args.loads and load.__name__ not in args.loads:
             continue

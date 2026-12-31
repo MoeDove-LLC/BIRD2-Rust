@@ -11,8 +11,8 @@ import sys
 import time
 
 from bgp_table import Meter as BaseMeter
-from bgp_table import common_arguments, compare
-from benchmark import Lab, enter_namespace
+from bgp_table import compare
+from benchmark import Lab, common_arguments, enter_namespace
 from netlab import Failure, check
 
 __all__ = ["Meter", "check", "common_arguments", "main"]
@@ -96,6 +96,8 @@ def main(parser, run):
     """Main program of a load test."""
     parser.add_argument("--only", choices=["ref", "new"], help="run just one of the programs")
     args = parser.parse_args()
+    if args.only == "new" and not args.new:
+        parser.error("--only new requires --new")
     enter_namespace()
     # The original needs space on its stack for every changed route of OSPF. With the
     # usual limit, it crashes when there are about 85 000 of them.
@@ -105,8 +107,6 @@ def main(parser, run):
     name = os.path.splitext(os.path.basename(sys.argv[0]))[0]
 
     def run_one(impl):
-        if args.only not in (None, impl):
-            return
         print(f"{name}, {impl}:", flush=True)
         lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
         try:

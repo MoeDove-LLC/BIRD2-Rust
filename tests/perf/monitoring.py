@@ -12,8 +12,8 @@ import socket
 import struct
 import sys
 
-from bgp_table import Meter, common_arguments, compare, networks
-from benchmark import Lab, count as route_count, enter_namespace
+from bgp_table import Meter, compare, networks
+from benchmark import Lab, common_arguments, count as route_count, enter_namespace, parse_loads, positive
 from netlab import check
 
 HEAD = "router id 192.0.2.1; protocol device {}\n"
@@ -125,11 +125,11 @@ def main():
     if sys.argv[1:2] == ["--tool"]:
         return cache(int(sys.argv[3])) if sys.argv[2] == "cache" else station()
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=300_000)
-    p.add_argument("names", nargs="*")
-    args = p.parse_args()
+    p.add_argument("--routes", type=positive, default=300_000)
+    tests = (rpki, mrt, bmp)
+    args = parse_loads(p, (t.__name__ for t in tests))
     enter_namespace()
-    for test in (rpki, mrt, bmp):
+    for test in tests:
         if not args.names or test.__name__ in args.names:
             compare(args, lambda impl: run(args, impl, test))
 
