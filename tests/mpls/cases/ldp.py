@@ -1,6 +1,7 @@
 """Label switched paths made by LDP, with OSPF below and VPNs above them."""
 
 import os
+import re
 import time
 
 from netlab import check
@@ -144,6 +145,43 @@ def test_vpn(lab):
     lab.wait(lambda: exchange(5, 0.3) == [5, 5], 20, "packets of the VPN")
     net.stop()
     return f"{2 * COUNT} packets of a VPN over three links"
+
+
+def test_documented_vpn(lab):
+    """The example of docs/MPLS.md with its settings of the kernel, as somebody would do it who reads it."""
+    with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
+        text = f.read()
+    configs = [part.split("```")[0] for part in text.split("```bird complete\n")[1:]]
+    # What is for `explicit null` only is left out.
+    settings = re.findall(r"sysctl -w (\S+)=(\d+)(?!.*explicit null)", text)
+    check(len(configs) == len(settings) == 3, f"{len(configs)} configurations and the settings {settings}")
+    pe1, p, pe2 = nodes = [lab.node(n) for n in ("pe1", "p", "pe2")]
+    addresses = dict(zip(nodes, ("192.0.2.1", "192.0.2.9", "192.0.2.2")))
+    lab.link(pe1, p, ("10.0.1.1/24", "10.0.1.9/24"), names=("eth0", "eth0"))
+    lab.link(p, pe2, ("10.0.2.9/24", "10.0.2.2/24"), names=("eth1", "eth0"))
+    customers = [lab.node(n) for n in ("c1", "c2")]
+    for i, (c, pe) in enumerate(zip(customers, (pe1, pe2)), 1):
+        pe.ip("link", "add", "red", "type", "vrf", "table", "100")
+        pe.ip("link", "set", "red", "up")
+        lab.link(c, pe, (f"10.{i}.0.2/24", f"10.{i}.0.1/24"), names=("eth0", "eth1"))
+        pe.ip("link", "set", "eth1", "master", "red")
+        c.ip("route", "add", "default", "via", f"10.{i}.0.1")
+    for n, config in zip(nodes, configs):
+        check(f"router id {addresses[n]};" in config, f"the configuration of {n.name} is that of another router")
+        n.ip("addr", "add", f"{addresses[n]}/32", "dev", "lo")
+        for iface in ("eth0", "eth1") if n is p else ("eth0",):
+            for name, value in settings:
+                n.run("sh", "-c", f"echo {value} > /proc/sys/{name.replace('eth0', iface).replace('.', '/')}")
+        n.start("new", config)
+    c1, c2 = customers
+    lab.wait(lambda: "encap mpls" in pe1.ip("route", "show", "table", "100", "10.2.0.0/24"), 45, "the route of the VPN")
+    lab.wait(lambda: "encap mpls" in pe2.ip("route", "show", "table", "100", "10.1.0.0/24"), 45, "the route back")
+    came = len(send(c1, c2, "10.1.0.2", "10.2.0.2", COUNT)), len(send(c2, c1, "10.2.0.2", "10.1.0.2", COUNT))
+    check(came == (COUNT, COUNT), f"{came} packets of {COUNT} came")
+    for n in nodes:
+        n.stop()
+        check(label_routes(n) == {} and not refused(n), f"{n.name}: {label_routes(n)} {refused(n)}")
+    return f"{2 * COUNT} packets between customers"
 
 
 def test_equal_paths(lab):
