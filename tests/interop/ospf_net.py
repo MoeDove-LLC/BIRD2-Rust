@@ -118,7 +118,7 @@ class Router(frozen.Daemon):
         return (
             f'log "{self.node.path("bird.log")}" all;\nrouter id {self.rid};\nwatchdog warning 100000 s;\n'
             "debug protocols { states, events };\n"
-            f"graceful restart wait 60;\nprotocol device {{ scan time 100000; }}\nprotocol static st {{ check link off; {fam}; {routes} }}\n"
+            f"graceful restart wait 60;\nprotocol device {{ scan time 100000; }}\nprotocol static st {{ {fam}; {routes} }}\n"
             + (f"protocol kernel {{ scan time 20; {fam} {{ export where source != RTS_STATIC; }}; }}\n" if s.vlinks else "")
             + f"protocol ospf v{s.ver} o {{ {fam} {{ import all; export {exp}; }}; {gr} {self.opts} {body} }}\n"
         )
