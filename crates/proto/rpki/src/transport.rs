@@ -61,6 +61,7 @@ impl Rpki {
     pub fn open_connection(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Opening a connection");
         let server = self.current_server();
+        self.is_origin = self.origin.as_ref() == Some(&server);
         self.addrs.clear();
         self.start_connect_timer(core);
         if let Some(a) = server.address() {

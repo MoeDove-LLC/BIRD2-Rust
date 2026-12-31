@@ -377,17 +377,19 @@ fn notification_of_another_session() {
     assert_eq!(l.routes("r4").len(), 1);
 
     // When the new data do not come, the old ones do not stay.
-    for has_answer in [false, true] {
+    for (answer, status) in [
+        (None, "Transport-Error"),
+        (Some(error(1, 2, "")), "Cache-Error-No-Data-Available"),
+        (Some(cache_reset(1)), "No-Increment-Update-Available"),
+    ] {
         let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
         p.send(&notify);
         assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
-        if has_answer {
-            p.send(&error(1, 2, ""));
-            wait_status(&mut l, "Cache-Error-No-Data-Available");
-        } else {
-            drop(p);
-            wait_status(&mut l, "Transport-Error");
+        match answer {
+            Some(a) => p.send(&a),
+            None => drop(p),
         }
+        wait_status(&mut l, status);
         assert_eq!(l.routes("r4"), Vec::<String>::new());
         let out = l.cli("show protocols all r");
         assert!(out.contains("  Expire timer    : ---") && out.contains("  Last update:      ---"), "{out}");
@@ -577,6 +579,101 @@ fn wrong_session() {
         assert!(cache.try_accept().is_none());
         assert!(info(&mut l, "Retry timer").ends_with("/600"));
     }
+}
+
+/// Data of another cache have nothing to do with a wrong session of this one.
+#[test]
+fn wrong_session_of_another_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let options = format!("backup remote 127.0.0.1 port {}; retry keep 1;", backup.port);
+    let (mut l, p) = synchronized(&main, &options, 2, &["10.0.0.0/8-16 AS1"]);
+    drop(p);
+    // One of the first synchronisation, and of the second one, which replaced those of the main server
+    for (has_data, count) in [(false, 1), (true, 0)] {
+        let mut p = backup.accept_query(&mut l, 2);
+        if has_data {
+            p.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+            wait_status(&mut l, "Established");
+            assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+            p.send(&notify(2, 2));
+            p.recv(&mut l);
+        }
+        p.send(&[response(2), pdu(2, 7, 9, &[0; 16])].concat());
+        assert_eq!(p.recv_error(&mut l).0, 0);
+        p.expect_close(&mut l);
+        l.settle();
+        assert_eq!(l.routes("r4").len(), count);
+    }
+}
+
+/// The connection to a backup server ends after its session, and the main server is next.
+#[test]
+fn end_of_the_session_of_a_backup_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let options = format!("backup remote 127.0.0.1 port {};", backup.port);
+    let (mut l, p) = synchronized(&main, &options, 2, &["10.0.0.0/8-16 AS1"]);
+    drop(p);
+    let mut p = backup.accept_query(&mut l, 2);
+    p.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+    p.send(&notify(2, 2));
+    assert_eq!(p.recv(&mut l), serial_query(2, 1));
+    p.send(&pdu(2, 0, SESSION + 1, &1u32.to_be_bytes()));
+    p.send(&cache_reset(2));
+    main.accept_query(&mut l, 2);
+    l.settle();
+    assert_eq!(l.routes("r4"), Vec::<String>::new());
+}
+
+/// Changes which came with a configuration needing all data again are not compared by its rules.
+#[test]
+fn changes_during_reconfiguration() {
+    for (old, new) in [("", "ignore max length;"), ("ignore max length;", "")] {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, old, 1, &["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS1"]);
+        p.send(&notify(1, 2));
+        p.recv(&mut l);
+        p.send(&response(1));
+        wait_status(&mut l, "Sync-Running");
+        l.configure(&conf(cache.port, new));
+        p.send(&roa(1, "-10.0.0.0/8-16 AS1"));
+        p.send(&end(1, 2));
+        assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+        p.send(&data(1, 2, &["11.0.0.0/8-16 AS1"]));
+        wait_serial(&mut l, "2");
+        l.settle();
+        assert_eq!(l.routes("r4").len(), 1);
+    }
+}
+
+/// The use of a complete set of records does not end in the middle when the server is changed.
+#[test]
+fn reconfiguration_during_use() {
+    let (cache, other) = (Cache::new(), Cache::new());
+    let port = other.port;
+    drop(other);
+    let quiet = |port| conf(port, "").replace("debug all;", "");
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&quiet(cache.port));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    let nets = |first: u32| (first..first + 15_000).map(|i| format!("{}/24-24 AS1", Ip4(0x0a00_0000 + (i << 8))));
+    send_records(&mut l, &mut p, nets(0));
+    p.send(&cache_reset(1));
+    p.recv(&mut l);
+    p.send(&response(1));
+    send_part(&mut l, &mut p, nets(10_000));
+    p.send(&end(1, 2));
+    let count = |l: &mut Lab| l.run(|core| core.tables.iter().map(|(_, t)| t.fib.iter().count()).sum::<usize>());
+    let start = std::time::Instant::now();
+    while count(&mut l) == 15_000 {
+        assert!(start.elapsed() < PATIENCE);
+        l.run(|core| core.run_once(Btime::ZERO));
+    }
+    assert!(count(&mut l) < 25_000);
+    l.commit(&quiet(port), Reconfig::Hard);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(count(&mut l), 15_000);
+    assert!(l.routes("r4").contains(&"10.97.167.0/24-24 AS1 [r]".to_owned()));
 }
 
 /// Other errors do not take routes away (RFC 8210 6 and 10).

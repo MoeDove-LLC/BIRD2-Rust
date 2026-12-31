@@ -124,6 +124,7 @@ impl Rpki {
                 } else if old == State::Established || self.query == Query::Serial {
                     self.change_state(core, State::Reset);
                 } else {
+                    self.flush_old_session(core);
                     self.start_timer(core, self.retry_timer, self.intervals.retry);
                 }
             }
@@ -158,6 +159,13 @@ impl Rpki {
     fn close_connection(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Closing a connection");
         self.close_socket(core);
+        if self.end.is_some() {
+            // All records are here, and some of them are used already.
+            while !self.use_part(core) {}
+            self.end_refresh(core);
+            self.last_update = Some(core.now());
+            self.schedule_expire(core);
+        }
         self.drop_records();
         self.flush_old_session(core);
         self.session = None;
@@ -171,9 +179,14 @@ impl Rpki {
             self.start_timer(core, self.expire_timer, self.intervals.expire);
         }
     }
-    /// Remove all routes.
+    /// Remove all routes from the current server. Those of another one are used until there is
+    /// something better (RFC 8210 10).
     fn flush(&mut self, core: &mut Core) {
-        (self.is_session_over, self.is_refreshing) = (false, false);
+        self.is_session_over = false;
+        if !self.is_origin {
+            return;
+        }
+        self.is_refreshing = false;
         if std::mem::take(&mut self.has_routes) {
             let name = &core.protos[self.id].name;
             let text = format_args!("{name}: Records of the last session of the cache are removed");
@@ -535,10 +548,11 @@ impl Rpki {
         }
         self.end = Some(End { serial, intervals });
         self.begin_use(core);
-        if self.is_complete {
+        // It does not matter whether changes are right when all data are requested anyway.
+        if self.is_complete || self.reset_pending {
             return Ok(());
         }
-        self.check_changes(core)
+        self.check_changes(core).inspect_err(|_| self.drop_records())
     }
     /// All data are in the table.
     fn finish(&mut self, core: &mut Core, end: End) {
@@ -546,9 +560,7 @@ impl Rpki {
         if let Some(i) = end.intervals {
             self.set_intervals(core, i);
         }
-        if std::mem::take(&mut self.is_refreshing) {
-            self.for_channels(core, Core::rt_refresh_end);
-        }
+        self.end_refresh(core);
         self.is_session_over &= !self.is_complete || self.reset_pending;
         (self.is_complete, self.has_begun) = (false, false);
         self.log_wrong_records(core);
@@ -768,6 +780,7 @@ impl Rpki {
         self.is_using = true;
         self.records.sort();
         if self.is_complete && !std::mem::replace(&mut self.has_begun, true) {
+            (self.origin, self.is_origin) = (Some(self.current_server()), true);
             // What is not among all data has to be removed at the end.
             if self.has_routes {
                 self.is_refreshing = true;
@@ -777,20 +790,32 @@ impl Rpki {
             self.kept_lengths = 0;
         }
     }
+    /// Remove what is not among all data.
+    fn end_refresh(&mut self, core: &mut Core) {
+        if std::mem::take(&mut self.is_refreshing) {
+            self.for_channels(core, Core::rt_refresh_end);
+        }
+    }
     /// Use some of the records. After all of them, finish the synchronisation.
     fn use_records(&mut self, core: &mut Core) {
-        let mut r = std::mem::take(&mut self.records);
-        let is_done = self.use_roas(core, &mut r.roa4)
-            && self.use_roas(core, &mut r.roa6)
-            && self.use_aspas(core, &mut r.aspa);
-        if !is_done {
-            self.records = r;
+        if !self.use_part(core) {
             return;
         }
         self.is_using = false;
         if let Some(end) = self.end.take() {
             self.finish(core, end);
         }
+    }
+    /// Returns whether all records are used.
+    fn use_part(&mut self, core: &mut Core) -> bool {
+        let mut r = std::mem::take(&mut self.records);
+        let is_done = self.use_roas(core, &mut r.roa4)
+            && self.use_roas(core, &mut r.roa6)
+            && self.use_aspas(core, &mut r.aspa);
+        if !is_done {
+            self.records = r;
+        }
+        is_done
     }
     /// Returns whether there are no more of them.
     fn use_roas<A: Address>(&mut self, core: &mut Core, list: &mut Queue<A>) -> bool

@@ -27,7 +27,7 @@ mod transport;
 use bird_core::conf::TcpAuth;
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
-use config::{RpkiConfig, Transport};
+use config::{RpkiConfig, Server, Transport};
 use hashbrown::HashMap;
 use records::Records;
 use session::{End, Query, State};
@@ -113,6 +113,9 @@ pub struct Rpki {
 
     /// The table may contain routes of the protocol.
     has_routes: bool,
+    /// The server from which they are, and whether it is that of the connection.
+    origin: Option<Server>,
+    is_origin: bool,
     /// A refresh cycle of the channels is in progress.
     is_refreshing: bool,
     /// Records of the present synchronisation, and whether they are all what the cache has.
@@ -183,6 +186,8 @@ impl Rpki {
             last_update: None,
             last_error: None,
             has_routes: false,
+            origin: None,
+            is_origin: false,
             is_refreshing: false,
             records: Records::default(),
             is_complete: false,
