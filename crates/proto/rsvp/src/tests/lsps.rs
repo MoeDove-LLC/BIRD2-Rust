@@ -410,10 +410,11 @@ fn times_of_refreshes() {
         times.push(lab.now);
     }
     let pauses: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).0 as f64 / 1e6).collect();
-    for (pause, usual) in pauses.iter().zip([1.0, 2.0, 4.0, 8.0, 16.0]) {
+    // Nobody answers, so the first ones come sooner.
+    for (pause, usual) in pauses.iter().zip([0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]) {
         assert!((usual * 0.5..=usual * 1.5 + 0.05).contains(pause), "{pause} instead of {usual}");
     }
-    let later = &pauses[5..];
+    let later = &pauses[7..];
     assert!(later.iter().all(|p| (15.0..=45.05).contains(p)));
     // All of this range is used, evenly.
     for part in 0..3 {
@@ -425,6 +426,22 @@ fn times_of_refreshes() {
     lab.receive(X, &TestPath { refresh: 10_000_000, rate: 5.0, ..TestPath::new(1) }.from(X));
     lab.log();
     assert!(lab.speaker.next_time() < lab.now + secs(2));
+
+    // An answer does not cost more messages than without this.
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath { refresh: 10_000_000, ..TestPath::new(1) }.from(X));
+    lab.receive(A, &TestResv { refresh: 10_000_000, ..TestResv::new(&[(1, 500)]) }.from(A));
+    lab.log();
+    let mut times = vec![lab.now];
+    while times.len() < 6 {
+        lab.pass(Btime::millis(50));
+        let paths = lab.log().iter().filter(|m| m.starts_with("a: Path")).count();
+        times.extend(std::iter::repeat_n(lab.now, paths));
+    }
+    let pauses = times.windows(2).map(|t| (t[1] - t[0]).0 as f64 / 1e6);
+    for (pause, usual) in pauses.zip([0.25, 2.0, 4.0, 8.0, 16.0]) {
+        assert!((usual * 0.5..=usual * 1.5 + 0.1).contains(&pause), "{pause} instead of {usual}");
+    }
 
     // Without early ones
     let mut lab = Lab::with(crate::Options { first_refresh: Btime::ZERO, ..Lab::options() }, |_| {});
