@@ -91,13 +91,8 @@ impl LsaType {
             _ => LsaScope::Reserved,
         }
     }
-    /// LSAs with topology and routes, which must not change during a graceful
-    /// restart.
-    pub fn is_topology(self) -> bool {
-        self.function() <= LsaType::NSSA.function()
-    }
-    /// Does the calculation of routes use such LSAs? Others are just stored and flooded: opaque
-    /// ones, those about routers and restarts, and unknown types.
+    /// LSAs used in route calculation and protected during graceful restart.
+    /// This includes OSPFv3 next hops (Link) and intra-area prefixes.
     pub fn affects_routes(self) -> bool {
         const USED: [LsaType; 8] = [
             LsaType::RT,

@@ -85,6 +85,10 @@ impl TestNet {
     fn new(items: &str, ospf2: bool) -> TestNet {
         let mut lab = Lab::new(&[&OSPF, &bird_proto_static::STATIC]);
         lab.configure(&TestNet::config(items, ospf2));
+        Self::from_lab(lab, ospf2)
+    }
+    /// Take over a configured instance named `o`, including one started with `-R`.
+    pub fn from_lab(lab: Lab, ospf2: bool) -> TestNet {
         let mut net = TestNet { lab, ospf2 };
         net.with(|p, core| {
             core.timer_stop(p.disp_timer);
@@ -147,6 +151,17 @@ impl TestNet {
 
     /// Receive an LSA, a newer instance of the previous one with the same key.
     pub fn lsa(&mut self, key: LsaKey, options: u32, body: Vec<u8>) -> LsaId {
+        self.install(key, options, body).0
+    }
+    pub fn flood(&mut self, key: LsaKey, options: u32, body: Vec<u8>) -> LsaId {
+        let (id, changed) = self.install(key, options, body);
+        self.with(|p, core| {
+            p.flood_lsa(core, id, None, changed);
+            p.flood_queued(core);
+        });
+        id
+    }
+    fn install(&mut self, key: LsaKey, options: u32, body: Vec<u8>) -> (LsaId, bool) {
         self.with(|p, core| {
             assert!(lsa_validate(key.ty, p.ospf2, &body), "wrong LSA {key:?}");
             let old = p.lsdb.find(key).map(|id| p.lsdb[id].lsa.sn);
@@ -163,8 +178,8 @@ impl TestNet {
             }
             h.generate_checksum(&body);
             let id = p.lsdb.get_or_insert(key);
-            p.install_lsa(core, id, &h, body.into());
-            id
+            let changed = p.install_lsa(core, id, &h, body.into());
+            (id, changed)
         })
     }
     /// Receive an instance with the maximal age.

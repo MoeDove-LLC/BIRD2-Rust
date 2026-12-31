@@ -646,14 +646,13 @@ fn router_information() {
 fn flooding_to_present_neighbors() {
     let mut n = router();
     let check = |n: &mut TestNet, metric, expected: &[u32]| {
-        let id = n.lsa(LsaKey { rt: r(9), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
-        n.with(|p, core| {
-            p.flood_lsa(core, id, None);
+        let body = ext2("172.16.0.0/16", metric).body(true);
+        let id = n.flood(LsaKey { rt: r(9), ..EXT }, OPT_E, body.to_vec());
+        n.with(|p, _| {
             let waiting = p.neighbors.iter().filter(|(x, _)| p.lsdb[id].waiting.contains(x.index()));
             let mut rids: Vec<_> = waiting.map(|x| x.1.rid).collect();
             rids.sort_unstable();
             assert_eq!(rids, expected);
-            p.flood_queued(core);
             assert_eq!(p.lsdb[id].ret_count as usize, expected.len());
         });
     };
@@ -672,34 +671,214 @@ fn flooding_to_present_neighbors() {
     check(&mut n, 6, &[r(4), r(5)]);
 }
 
-/// It is known whether a neighbor has not got a change, or just a new instance with the same
-/// content, which does not prevent helping it in a restart.
+/// Receive a Grace-LSA from a full neighbor on a point-to-point link.
+fn ask_for_help(n: &mut TestNet, x: neighbor::NeighId) {
+    let p = n.proto();
+    let peer = &p.neighbors[x];
+    let domain = p.ifaces[peer.ifa].iface_id;
+    let id = if p.ospf2 { 3 << 24 } else { peer.iface_id };
+    let key = LsaKey { domain, ty: LsaType::GR, id, rt: peer.rid };
+    let mut body = vec![];
+    put_tlv(&mut body, LSA_GR_PERIOD, &120u32.to_be_bytes());
+    put_tlv(&mut body, LSA_GR_REASON, &[1]);
+    let en = n.lsa(key, OPT_O, body);
+    n.with(|p, core| p.neigh_notify_grace_lsa(core, x, en));
+}
+
+/// Both neighbors have a refresh on the retransmission list. Only one acknowledged
+/// the previous change of metric, so only that one may receive help.
 #[test]
-fn changes_on_the_way() {
+fn help_after_a_refresh() {
+    let mut n = router();
+    let first = n.proto().iface_list[0];
+    let second = n.iface(2, Ptp);
+    n.neighbor(first, r(2), "10.1.1.2", 0);
+    n.neighbor(second, r(3), "10.1.2.2", 0);
+    let [a, b] = [first, second].map(|i| n.proto().ifaces[i].neighbors[0]);
+    for (metric, acks) in [(1, &[a, b][..]), (2, &[a][..]), (2, &[][..])] {
+        let body = ext2("172.16.0.0/16", metric).body(true);
+        let id = n.flood(LsaKey { rt: r(9), ..EXT }, OPT_E, body.to_vec());
+        n.with(|p, core| {
+            for &x in acks {
+                assert!(p.lsa_acked(core, x, id));
+            }
+        });
+    }
+    for x in [a, b] {
+        ask_for_help(&mut n, x);
+    }
+    assert!(n.proto().neighbors[a].gr_active);
+    assert!(!n.proto().neighbors[b].gr_active);
+}
+
+#[test]
+fn help_ends_in_the_flooding_scope() {
+    let mut n = TestNet::v3(
+        r#"area 0 { interface "eth1", "eth2" { type ptp; }; };
+           area 1 { interface "eth3" { type ptp; }; };"#,
+    );
+    let peers = [1, 2, 3].map(|i| {
+        let ifa = n.iface(i, Ptp);
+        n.neighbor(ifa, r(i + 1), "fe80::2", 7);
+        n.proto().ifaces[ifa].neighbors[0]
+    });
+    let active = |n: &TestNet| peers.map(|x| n.proto().neighbors[x].gr_active);
+    let restart = |n: &mut TestNet| {
+        for x in peers {
+            ask_for_help(n, x);
+        }
+        assert_eq!(active(n), [true; 3]);
+    };
+    let domain = n.proto().ifaces[n.proto().neighbors[peers[0]].ifa].iface_id;
+    let link = LsaKey { domain, ty: LsaType::LINK, id: 7, rt: r(2) };
+    let addr = ip("fe80::2").to_ip6();
+    restart(&mut n);
+    n.lsa(link, 0, link_lsa_body(OPT_V6, 1, addr, &[]));
+    assert_eq!(active(&n), [false, true, true]);
+    restart(&mut n);
+    n.lsa(link, 0, link_lsa_body(OPT_V6, 1, addr, &[]));
+    assert_eq!(active(&n), [true; 3]);
+    n.lsa(link, 0, link_lsa_body(OPT_V6, 1, ip("fe80::3").to_ip6(), &[]));
+    assert_eq!(active(&n), [false, true, true]);
+    restart(&mut n);
+    let prefix = n.prefixes(0, r(2), &[px("2001:db8:2::/48", 10)]);
+    assert_eq!(active(&n), [false, false, true]);
+    restart(&mut n);
+    n.withdraw(prefix);
+    assert_eq!(active(&n), [false, false, true]);
+}
+
+#[test]
+fn help_ends_on_a_local_export() {
     let mut n = router();
     let ifa = n.proto().iface_list[0];
     n.neighbor(ifa, r(2), "10.1.1.2", 0);
-    let x = n.proto().neighbors.ids()[0];
-    let flood = |n: &mut TestNet, metric, is_acked| {
-        let id = n.lsa(LsaKey { rt: r(3), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
-        n.with(|p, core| {
-            p.flood_lsa(core, id, None);
-            p.flood_queued(core);
-            let is_change = p.lsdb[id].is_change_waiting;
-            if is_acked {
-                p.lsa_acked(core, x, id);
-                assert!(!p.lsdb[id].is_change_waiting);
-            }
-            is_change
-        })
-    };
-    assert!(flood(&mut n, 1, true));
-    assert!(!flood(&mut n, 1, true));
-    assert!(!flood(&mut n, 1, true));
-    assert!(flood(&mut n, 2, false));
-    // The change has not been acknowledged yet.
-    assert!(flood(&mut n, 2, true));
-    assert!(!flood(&mut n, 2, true));
+    let x = n.proto().ifaces[ifa].neighbors[0];
+    // Router information is flooded but does not change routes.
+    let ri = LsaKey { domain: 0, ty: LsaType::RI_AREA, id: 4 << 24, rt: r(3) };
+    n.with(|p, _| p.neighbors[x].options |= OPT_O);
+    let id = n.flood(ri, OPT_O, vec![0, 1, 0, 4, 0, 0, 0, 0]);
+    assert!(n.proto().neighbors[x].unacked > 0);
+    ask_for_help(&mut n, x);
+    assert!(n.proto().neighbors[x].gr_active);
+    n.withdraw(id);
+    assert!(n.proto().neighbors[x].gr_active);
+    n.with(|p, core| {
+        let export = NewLsa { mode: LsaMode::Export, ..external(1) };
+        let id = p.originate_lsa(core, export).unwrap();
+        assert!(!p.neighbors[x].gr_active);
+        assert!(p.lsa_acked(core, x, id));
+    });
+    ask_for_help(&mut n, x);
+    assert!(n.proto().neighbors[x].gr_active);
+    n.with(|p, core| p.flush_lsa(core, p.lsdb.find(EXT).unwrap()));
+    assert!(!n.proto().neighbors[x].gr_active);
+}
+
+/// A restarting router must not refresh the Link-LSA it learns back
+/// from its peer, nor originate its own Intra-Area-Prefix-LSA.
+#[test]
+fn recovering_v3_topology() {
+    let mut lab = bird_testkit::Lab::new(&[&OSPF]);
+    lab.core.params.graceful_recovery = true;
+    lab.configure(
+        r#"graceful restart wait 1;
+           protocol ospf v3 o { graceful restart yes; graceful restart time 120;
+             ipv6 { import all; }; area 0 { interface "eth1" { type ptp; }; }; }"#,
+    );
+    let mut n = TestNet::from_lab(lab, false);
+    let ifa = n.iface(1, Ptp);
+    n.lab.advance(Btime::secs(2));
+    let domain = n.proto().ifaces[ifa].iface_id;
+    let key = LsaKey { domain, ty: LsaType::LINK, id: domain, rt: r(1) };
+    let link = link_lsa_body(OPT_V6, 1, ip("fe80::1").to_ip6(), &[]);
+    n.lsa(key, 0, link.clone());
+    n.pass(LSREFRESHTIME as i64);
+    n.with(|p, core| p.update_lsadb(core));
+    assert_eq!(state(&n, key), (FIRST, LSREFRESHTIME));
+    n.with(|p, core| {
+        let body = prefix_lsa_body(LsaType::RT, 0, r(1), &[px("2001:db8:1::/64", 10)]);
+        let new =
+            NewLsa { domain: 0, ty: LsaType::PREFIX, id: 0, mode: LsaMode::Basic, opts: 0, body: &body };
+        p.originate_lsa(core, new);
+    });
+    assert!(n.own(0, LsaType::PREFIX).is_empty());
+
+    // The daemon has stopped waiting, but OSPF is still recovering.
+    n.neighbor(ifa, r(2), "fe80::2", 7);
+    let x = n.proto().ifaces[ifa].neighbors[0];
+    ask_for_help(&mut n, x);
+    assert!(!n.proto().neighbors[x].gr_active);
+
+    // Reasserting the same content after recovery is a refresh. Our peer
+    // can restart even if it has yet to acknowledge the new sequence number.
+    n.with(|p, core| {
+        p.update_gr_recovery(core);
+        let new = NewLsa { domain, ty: key.ty, id: key.id, mode: LsaMode::Basic, opts: 0, body: &link };
+        p.originate_lsa(core, new);
+        p.cleanup_gr_recovery(core);
+        p.flood_queued(core);
+    });
+    assert_eq!(state(&n, key), (FIRST + 1, 0));
+    assert!(n.proto().neighbors[x].unacked > 0);
+    ask_for_help(&mut n, x);
+    assert!(n.proto().neighbors[x].gr_active);
+}
+
+#[test]
+fn recovery_exports_after_both_waits() {
+    for wait in [1, 10] {
+        let mut lab = bird_testkit::Lab::new(&[&OSPF, &bird_proto_static::STATIC]);
+        lab.core.params.graceful_recovery = true;
+        let config = |net| {
+            format!(
+                "graceful restart wait {wait};
+                 protocol static {{ ipv4; route 172.{net}.0.0/16 blackhole; }}
+                 protocol ospf v2 o {{ graceful restart yes; graceful restart time 5;
+                   ipv4 {{ export all; }}; area 0 {{}}; }}"
+            )
+        };
+        lab.configure(&config(16));
+        lab.advance(Btime::secs(2));
+        lab.configure(&config(19));
+        assert!(!lab.cli("show ospf state all o").contains("external "));
+        lab.advance(Btime::secs(4));
+        let state = lab.cli("show ospf state all o");
+        assert!(state.contains("external 172.19.0.0/16"), "wait {wait}: {state}");
+        assert!(!state.contains("172.16.0.0/16"), "wait {wait}: {state}");
+    }
+}
+
+/// Restarting an instance neither ends a sibling's recovery nor renews
+/// the local grace period. Only a router still able to recover must wait.
+#[test]
+fn recovery_after_local_restart() {
+    for mode in ["no", "aware", "yes"] {
+        let mut lab = bird_testkit::Lab::new(&[&OSPF, &bird_proto_static::STATIC]);
+        lab.core.params.graceful_recovery = true;
+        let config = |mode| {
+            format!(
+                "graceful restart wait 100;
+                 protocol static {{ ipv4; route 172.16.0.0/16 blackhole; }}
+                 protocol ospf v2 o {{ graceful restart {mode}; graceful restart time 5;
+                   ipv4 {{ export all; }}; area 0 {{}}; }}
+                 protocol ospf v3 other {{ graceful restart yes; graceful restart time 3;
+                   ipv6 {{}}; area 0 {{}}; }}"
+            )
+        };
+        let waiting = |lab: &mut bird_testkit::Lab| lab.cli("show status").contains("recovery in progress");
+        lab.configure(&config("yes"));
+        lab.advance(Btime::secs(2));
+        lab.configure(&config(mode));
+        lab.command("restart o");
+        assert!(waiting(&mut lab), "{mode}");
+        lab.advance(Btime::secs(2));
+        assert_eq!(waiting(&mut lab), mode == "yes", "{mode}");
+        lab.advance(Btime::secs(2));
+        assert!(!waiting(&mut lab), "{mode}");
+        let state = lab.cli("show ospf state all o");
+        assert!(state.contains("external 172.16.0.0/16"), "{mode}: {state}");
+    }
 }
 
 /// A neighbor which has described a newer instance does not have to acknowledge the
@@ -711,12 +890,7 @@ fn acknowledgement_by_description() {
     n.neighbor(ifa, r(2), "10.1.1.2", 0);
     let flood = |n: &mut TestNet, metric| {
         let key = LsaKey { rt: r(3), ..EXT };
-        let id = n.lsa(key, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
-        n.with(|p, core| {
-            p.flood_lsa(core, id, None);
-            p.flood_queued(core);
-        });
-        id
+        n.flood(key, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec())
     };
     let id = flood(&mut n, 1);
     let x = n.proto().neighbors.ids()[0];

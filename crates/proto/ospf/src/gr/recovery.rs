@@ -16,17 +16,20 @@ impl OspfProto {
     /// `ospf_start_gr_recovery`
     pub fn start_gr_recovery(&mut self, core: &mut Core) {
         ptrace!(self, core, D_EVENTS, "Graceful restart started");
-        let period = Btime::secs(self.gr_time as i64);
         self.gr_recovery = true;
-        self.gr_timeout = core.now() + period;
+        if self.gr_timeout == Btime::ZERO {
+            self.gr_timeout = core.now() + Btime::secs(self.gr_time as i64);
+        }
         if let Some(ch) = core.protos[self.id].main_channel {
             core.channel_graceful_restart_lock(ch);
             core.channels[ch].gr_wait = true;
+            // The daemon may stop waiting before OSPF can originate external LSAs.
+            core.channel_disable_export(ch);
         }
         // Check it as soon as the time is over.
         let hook = proto_hook(self.id, |p: &mut OspfProto, core| core.timer_start(p.disp_timer, Btime::ZERO));
         let timer = core.timer_new(Owner::Proto(self.id), Btime::ZERO, Btime::ZERO, hook);
-        core.timer_start(timer, period);
+        core.timer_set(timer, self.gr_timeout);
     }
     /// The rest is done in [`Self::cleanup_gr_recovery`]. Reorigination of router
     /// and network LSAs is already scheduled (`ospf_stop_gr_recovery`).
@@ -45,9 +48,10 @@ impl OspfProto {
                 self.flush_lsa(core, en);
             }
         }
-        // End graceful restart on channel, will also schedule feed
+        // Start the initial feed once both OSPF and the daemon have finished.
         if let Some(ch) = core.protos[self.id].main_channel {
             core.channel_graceful_restart_unlock(ch);
+            core.channel_enable_export(ch);
         }
         self.gr_cleanup = false;
     }

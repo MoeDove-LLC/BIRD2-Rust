@@ -83,8 +83,7 @@ impl OspfProto {
     /// Wait for an acknowledgement of an LSA (`ospf_lsa_lsrt_up`).
     fn lsa_sent(&mut self, core: &mut Core, en: LsaId, n: NeighId, is_changed: bool) {
         let Some(e) = self.lsdb.get_quietly(en) else { return };
-        e.is_change_waiting |= is_changed;
-        if !e.waiting.insert(n.index()) {
+        if !e.waiting.insert(n.index(), is_changed) {
             return;
         }
         e.ret_count += 1;
@@ -352,10 +351,9 @@ impl OspfProto {
     /// Send an LSA to neighbors, RFC 2328 13.3 (`ospf_flood_lsa`). `from` is the
     /// neighbor who sent it to us. Returns whether it was flooded back to the
     /// network it came from.
-    pub fn flood_lsa(&mut self, core: &mut Core, en: LsaId, from: Option<NeighId>) -> bool {
+    pub fn flood_lsa(&mut self, core: &mut Core, en: LsaId, from: Option<NeighId>, changed: bool) -> bool {
         let e = &self.lsdb[en];
         let (key, lsa) = (e.key(), e.lsa);
-        let is_changed = self.refreshed_lsa.take() != Some((en, lsa.sn));
         let from_ifa = from.map(|n| self.neighbors[n].ifa);
         let mut is_back = false;
         for pos in 0.. {
@@ -369,7 +367,7 @@ impl OspfProto {
                 let Some(n) = self.ifaces[ifa].neighbors.get(pos).copied() else { break };
                 if self.flood_to_neighbor(core, en, key, &lsa, n) && Some(n) != from {
                     // 13.3 (1d) - add LSA to the link state retransmission list
-                    self.lsa_sent(core, en, n, is_changed);
+                    self.lsa_sent(core, en, n, changed);
                     is_used = true;
                 }
             }
@@ -613,7 +611,7 @@ impl OspfProto {
 
         // 13. (5d) - install new LSA into database
         let en = entry.unwrap_or_else(|| self.lsdb.insert(key));
-        self.install_lsa(core, en, lsa, body);
+        let changed = self.install_lsa(core, en, lsa, body);
 
         // RFC 5340 4.4.3 Events 6+7 - new Link LSA received
         if key.ty == LsaType::LINK {
@@ -630,7 +628,7 @@ impl OspfProto {
 
         // 13. (5b) - flood new LSA
         let from = self.neighbors.contains(n).then_some(n);
-        let is_back = self.flood_lsa(core, en, from);
+        let is_back = self.flood_lsa(core, en, from, changed);
 
         // 13.5. - schedule ACKs (tbl 19, cases 1+2)
         let i = &self.ifaces[ifa];

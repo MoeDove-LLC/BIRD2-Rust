@@ -1154,8 +1154,8 @@ fn help_with_pending_lsas() {
             let mut lsa = e.lsa;
             lsa.sn += 1;
             lsa.generate_checksum(&body);
-            p.install_lsa(core, en, &lsa, body.into());
-            p.flood_lsa(core, en, None);
+            let changed = p.install_lsa(core, en, &lsa, body.into());
+            p.flood_lsa(core, en, None, changed);
         });
         net.lab.advance(Btime::millis(2));
         SENT.take();

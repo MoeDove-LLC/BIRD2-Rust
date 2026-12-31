@@ -211,14 +211,24 @@ impl OspfProto {
     /// RFC 3623 3.1
     fn can_help(&self, core: &Core, n: NeighId) -> bool {
         let x = &self.neighbors[n];
-        let is_change = |e: &lsdb::LsaEntry| e.is_change_waiting && e.waiting.contains(n.index());
+        let has_change = || {
+            let mut cursor = x.unacked_span.cursor();
+            while let Some(en) = self.lsdb.next_in(x.unacked_span, &mut cursor) {
+                let e = &self.lsdb[en];
+                if e.waiting.has_change(n.index()) && e.ty.affects_routes() {
+                    return true;
+                }
+            }
+            false
+        };
         // (1) - full adjacency
         x.state == NeighState::Full
             // (2) - no changes in LSADB
-            && !(x.unacked > 0 && self.lsdb.iter().any(|(_, e)| is_change(e)))
+            && !(x.unacked > 0 && has_change())
             // (4) - helper mode allowed
             && self.gr_mode != GrMode::Off
             // (5) - no local graceful restart
+            && !self.gr_recovery
             && !core.protos[self.id].gr_recovery
     }
 
@@ -227,7 +237,7 @@ impl OspfProto {
     /// topology LSA changes.
     pub fn neigh_lsadb_changed(&mut self, core: &mut Core, en: LsaId) {
         let (ty, domain) = (self.lsdb[en].ty, self.lsdb[en].domain);
-        if self.gr_count == 0 || !ty.is_topology() {
+        if self.gr_count == 0 || !ty.affects_routes() {
             return;
         }
         // RFC 3623 3.2 (3) - cancel graceful restart when LSdb changed
