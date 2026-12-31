@@ -12,6 +12,7 @@ mod rfc;
 mod selection;
 mod sessions;
 
+use crate::caps::Caps;
 use crate::proto::{BgpProto, LabelStacks, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use crate::BGP;
 use bird_core::prelude::*;
@@ -45,7 +46,6 @@ impl Proto for Offline {
         }
         p.as4_session = conf.enable_as4;
         p.conn = Some(Side::Out);
-        p.conns[Side::Out].remote_caps.llgr_aware = conf.llgr_time != 1;
         if conf.multihop.is_none() {
             p.neigh = core.neigh_find(p.id, p.remote_ip, None, NeighFlags::STICKY);
         }
@@ -73,7 +73,6 @@ impl Proto for Offline {
         }
         core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);
-        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         PState::Up
     }
     fn rt_notify(
@@ -116,7 +115,7 @@ impl Wire {
     /// Interfaces `eth0` with 10.0.0.1/24 and 2001:db8::1/64, `eth1` with
     /// 10.0.1.1/24.
     fn new(others: &[&'static ProtoClass], config: &str) -> Wire {
-        let bgp = ProtoClass {
+        static OFFLINE: ProtoClass = ProtoClass {
             init: |core, pid, cf| {
                 let mut p = BgpProto::new(core, pid, cf);
                 p.remote_id = p.remote_ip.to_ip4().0;
@@ -124,7 +123,7 @@ impl Wire {
             },
             ..BGP
         };
-        let mut classes: Vec<&'static ProtoClass> = vec![Box::leak(Box::new(bgp))];
+        let mut classes = vec![&OFFLINE];
         classes.extend(others);
         let mut lab = Lab::new(&classes);
         lab.iface("eth0", 1, &["10.0.0.1/24", "2001:db8::1/64", "fe80::1/64"]);
@@ -142,6 +141,12 @@ impl Wire {
     }
     fn info(&mut self, name: &str) -> Rc<SessionInfo> {
         self.with(name, |p, _| p.info.clone())
+    }
+
+    /// Declare the peer's OPEN before injecting routes.
+    fn peer_caps(&mut self, name: &str, mut caps: Caps) {
+        caps.finish();
+        self.with(name, |p, _| p.conns[Side::Out].remote_caps = caps);
     }
 
     /// Whole UPDATE with the given body

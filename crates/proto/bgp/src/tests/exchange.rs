@@ -171,8 +171,7 @@ fn reflection_and_communities() {
     assert_eq!(test("ffffff03"), [true, false, false], "no-export-subconfed");
     assert!(community("ffffff01", "as 65002; interpret communities off"));
     // LLGR_STALE needs a neighbor which knows about it.
-    assert!(community("ffff0006", "as 65002"));
-    assert!(!community("ffff0006", "as 65002; long lived stale time 1"));
+    assert!(!community("ffff0006", "as 65002"));
 }
 
 #[test]

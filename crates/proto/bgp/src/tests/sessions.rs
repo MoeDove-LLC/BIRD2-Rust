@@ -144,13 +144,16 @@ fn listen() -> TcpListener {
 /// sockets by the system, as they would be taken sometimes before it is used.
 fn free_port() -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    loop {
+    for _ in 0..20_000 {
         let i = std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
         let port = 10_000 + (i % 20_000) as u16;
-        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
-            return port;
+        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(_) => return port,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("cannot bind test listener on port {port}: {e}"),
         }
     }
+    panic!("no free test ports in 10000..30000")
 }
 fn standard_open() -> Vec<u8> {
     open_msg(65002, 90, [2, 2, 2, 2], CAPS)

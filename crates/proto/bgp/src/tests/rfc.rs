@@ -2,6 +2,7 @@
 
 use super::{update, Wire};
 use crate::attrs::*;
+use crate::caps::Caps;
 use crate::proto::LabelStacks;
 use bird_core::prelude::*;
 use bird_proto_static::STATIC;
@@ -248,12 +249,13 @@ fn atomic_aggregate() {
 #[test]
 fn route_server() {
     // Options of the neighbor which sends the route, and of the one which should get it
-    let run = |from: &str, to: &str, more: &str| {
+    let send = |from: &str, to: &str, more: &str, caps: Caps| {
         let config = format!(
             "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {from} ipv4 {{ import all; export none; }}; }}
              protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {to} ipv4 {{ import none; export all; }}; }}"
         );
         let mut w = Wire::new(&[], &config);
+        w.peer_caps("b2", caps);
         let base = "40010100 40020602010000fdea 4003040a000002";
         w.receive("b1", &update("", &format!("{base}{more}"), "180a0102")).unwrap();
         let msgs = w.sent("b2");
@@ -261,6 +263,7 @@ fn route_server() {
         assert!(msgs.len() <= 1);
         msgs.first().map(|m| m[start..m.len() - 4].to_vec())
     };
+    let run = |from: &str, to: &str, more: &str| send(from, to, more, Caps::default());
     let (rs, none) = ("rs client;", "");
     let community = |c: &str| format!("c00804{c}");
     for c in ["ffffff01", "ffffff02", "ffffff03"] {
@@ -273,10 +276,13 @@ fn route_server() {
         assert!(run(rs, "interpret communities off;", &c).is_some());
     }
     // It is our own mark, whose meaning does not depend on the kind of the neighbor, RFC 9494 4.3.
-    let (stale, not_aware) = (community("ffff0006"), "rs client; long lived stale time 1;");
-    assert!(run(rs, rs, &stale).is_some());
-    assert_eq!(run(rs, not_aware, &stale), None);
-    assert!(run(rs, &format!("{not_aware} interpret communities off;"), &stale).is_some());
+    let stale = community("ffff0006");
+    let peer = |llgr_aware| Caps { announced: true, gr_aware: true, llgr_aware, ..Caps::default() };
+    for to in [rs, none] {
+        assert!(send(rs, to, &stale, peer(true)).is_some());
+        assert_eq!(send(rs, to, &stale, peer(false)), None);
+    }
+    assert!(send(rs, "rs client; interpret communities off;", &stale, peer(false)).is_some());
 
     // MED, a community which is not transitive, and unknown attributes
     let more = "80040400000005 c010104002000100000001 0002000100000002 80630107 c0640107";
