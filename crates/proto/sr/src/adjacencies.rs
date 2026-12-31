@@ -10,7 +10,7 @@ use crate::conflicts::AdjacencyFec;
 use crate::options::{Entry, Hop, InterfaceOptions, NextHop, Outside, RouteHop};
 use bird_core::lib::Btime;
 use bird_core::linkstate::{AdjSid, LabelBlocks, SidFlags};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const SHORTAGE_RETRY: Btime = Btime::secs(5);
 
@@ -35,6 +35,10 @@ pub struct Adjacencies {
     /// There were no labels, so this is tried again then.
     retry: Option<Btime>,
     is_due: bool,
+    /// The outside has to hear everything again.
+    is_repeated: bool,
+    /// Dynamic labels which get replaced by new ones.
+    refused: BTreeSet<u32>,
 }
 
 /// What [`Adjacencies::update`] has changed.
@@ -70,6 +74,16 @@ impl Adjacencies {
     pub fn set_due(&mut self) {
         self.is_due = true;
     }
+    /// Tell the outside once more about all entries.
+    pub fn repeat(&mut self) {
+        (self.is_repeated, self.is_due) = (true, true);
+    }
+    /// Take new labels in place of the dynamic ones which are not wanted any more.
+    pub fn replace_labels(&mut self, is_kept: impl Fn(u32) -> bool) {
+        let dynamic = self.given.values().filter(|g| g.is_dynamic).map(|g| g.label);
+        self.refused = dynamic.filter(|l| !is_kept(*l)).collect();
+        self.is_due |= !self.refused.is_empty();
+    }
     pub fn next_time(&self) -> Btime {
         let rests = self.meaning.values().map(|(_, until)| *until);
         rests.chain(self.retry).min().unwrap_or(Btime::INFINITY)
@@ -93,7 +107,9 @@ impl Adjacencies {
             if given.contains_key(at) {
                 continue;
             }
-            let old = self.given.get(at).filter(|g| g.is_dynamic && g.router == *router);
+            let is_kept =
+                |g: &&Given| g.is_dynamic && g.router == *router && !self.refused.contains(&g.label);
+            let old = self.given.get(at).filter(is_kept);
             match old.map(|g| g.label).or_else(|| outside.new_label()) {
                 Some(label) => _ = given.insert(*at, Given { router: *router, label, is_dynamic: true }),
                 None => changes.lacks_labels = true,
@@ -106,6 +122,7 @@ impl Adjacencies {
         let old = std::mem::replace(&mut self.given, given);
         self.note_meanings(&old, now + rest);
         self.compare(&old, &mut changes);
+        self.refused.clear();
         Some(changes)
     }
     /// Labels of the configuration for those links which get them.
@@ -139,7 +156,10 @@ impl Adjacencies {
     fn compare(&mut self, old: &BTreeMap<NextHop, Given>, changes: &mut Changes) {
         let mut links = BTreeMap::<u32, Vec<NextHop>>::new();
         self.given.iter().for_each(|(at, g)| links.entry(g.label).or_default().push(*at));
-        for (label, list) in links.iter().filter(|(label, list)| self.links.get(label) != Some(list)) {
+        let is_repeated = std::mem::take(&mut self.is_repeated);
+        let is_new =
+            |(label, list): &(&u32, &Vec<NextHop>)| is_repeated || self.links.get(label) != Some(list);
+        for (label, list) in links.iter().filter(is_new) {
             let to = |at: &NextHop| Hop {
                 to: RouteHop { gateway: at.address, iface: at.iface, weight: 0, onlink: false },
                 label: None,

@@ -26,6 +26,7 @@ bird-proto-mrt = { path = "../proto/mrt" }
 bird-proto-radv = { path = "../proto/radv" }
 bird-proto-rip = { path = "../proto/rip" }
 bird-proto-rpki = { path = "../proto/rpki" }
+bird-proto-sr = { path = "../proto/sr" }
 bird-proto-static = { path = "../proto/static" }
 bird-proto-perf = { path = "../proto/perf" }
 bird-proto-pipe = { path = "../proto/pipe" }

@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(texts("foo "), (4, "".into()));
         assert_eq!(texts("show foo "), (9, "".into()));
         // An ambiguous word before the last one
-        assert_eq!(texts("show s x"), (5, "status x symbols x static x".into()));
+        assert_eq!(texts("show s x"), (5, "status x symbols x static x sr x".into()));
         // Keywords among arguments
         assert_eq!(texts("show route pr"), (11, "primary preexport protocol".into()));
         assert_eq!(texts("show route all f"), (15, "for filter filtered".into()));

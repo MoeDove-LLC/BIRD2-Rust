@@ -1,0 +1,257 @@
+Protocol sr of the branch bird5
+
+== all options of segment routing
+ipv4 table lsp4;
+ipv4 table igp4;
+mpls domain labels { label range far { start 100000; length 5000; }; label range near { start 90000; length 100; }; }
+mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol sr {
+  igp core;
+  ipv4 { table lsp4; igp table igp4; import all; export where net.len = 32 && source ~ [ RTS_OSPF ]; preference 165; };
+  mpls { table mtab; label range dynamic; };
+  global block far;
+  local block near;
+  prefix sid 192.0.2.1/32 index 1;
+  prefix sid 192.0.2.2 index 2 { php off; };
+  prefix sid 192.0.2.3/32 index 3 { explicit null; };
+  prefix sid 192.0.2.100/32 index 100 { anycast; php on; explicit null off; };
+  prefix sid 198.51.100.0/24 index 4999;
+  interface "eth1", "eth2" { adjacency sid 90001; };
+  interface "eth*";
+}
+protocol ospf v2 core { ipv4 { table igp4; import all; }; area 0 { interface "eth*"; interface "lo" { stub; }; }; }
+<< t.conf:6:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== segment routing with the usual blocks
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth*"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 7999; interface "eth1" { adjacency sid 15999; }; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== segment routing from a template
+ipv4 table lsp4; mpls domain labels { label range srgb { start 400000; length 10000; }; } mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 customer { vrf "red"; ipv4; area 0 { interface "eth9"; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth*"; }; }
+template sr core { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 1; prefix sid 192.0.2.100/32 index 100 { anycast; }; }
+protocol sr a from core { prefix sid 192.0.2.1/32 index 9001 { php off; }; interface "eth0"; }
+<< t.conf:3:27: Symbol 'customer' overrides existing keyword
+<< t.conf:5:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:18: Symbol 'customer' overrides existing keyword
+== names of segment routing are not reserved
+ipv4 table sid; mpls domain srlb; mpls table srgb;
+define anycast = 9;
+protocol kernel { mpls { table srgb; export all; }; }
+protocol ospf v2 igp { ipv4; area 0 { interface "eth*"; }; }
+protocol sr adjacency { ipv4 { table sid; }; mpls { table srgb; }; prefix sid 192.0.2.1/32 index anycast; }
+<< t.conf:4:22: Symbol 'igp' overrides existing keyword
+<< t.conf:5:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:4:18: Symbol 'igp' overrides existing keyword
+>> t.conf:5:75 syntax error, unexpected symbol sid, expecting SID
+== segment routing beside LDP
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth*"; }; }
+protocol ldp { ipv4 { table lsp4; }; mpls { table mtab; }; interface "eth*"; }
+protocol sr { ipv4 { table lsp4; preference 165; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 1; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== two instances of segment routing with blocks of their own
+ipv4 table lsp4; ipv4 table igp5;
+mpls domain labels { label range srgb5 { start 30000; length 8000; }; label range srlb5 { start 29000; length 1000; }; }
+mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 o4 { ipv4; area 0 { interface "eth1"; }; }
+protocol ospf v2 o5 { ipv4 { table igp5; }; area 0 { interface "eth2"; }; }
+protocol sr s4 { igp o4; ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol sr s5 { igp o5; ipv4 { table lsp4; igp table igp5; }; mpls { table mtab; }; global block srgb5; local block srlb5; }
+<< t.conf:7:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== two instances of segment routing with one block
+ipv4 table lsp4; ipv4 table igp5; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 o4 { ipv4; area 0 { interface "eth1"; }; }
+protocol ospf v2 o5 { ipv4 { table igp5; }; area 0 { interface "eth2"; }; }
+protocol sr s4 { igp o4; ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol sr s5 { igp o5; ipv4 { table lsp4; igp table igp5; }; mpls { table mtab; }; }
+<< t.conf:5:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:5:70 Protocols s4 and s5 use the same label range srgb, choose others by 'global block' and 'local block'
+== a second instance of segment routing which is disabled
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr s4 { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol sr s5 { disabled; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== two instances of segment routing with one IGP
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr s4 { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol sr s5 { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:4:62 Protocols s4 and s5 use the same IGP ospf1
+== segment routing without an IGP
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol static { ipv4; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 Protocol sr1 needs the link states of an IGP, define a protocol 'ospf v2'
+== segment routing with an IGP which does not exist
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ospf v2 core { ipv4; area 0 { interface "eth*"; }; }
+protocol sr { igp ospf1; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:70 Protocol sr1 needs the link states of ospf1, but there is no such protocol
+== segment routing with an IGP without link states
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol rip core { ipv4; interface "eth*"; }
+protocol sr { igp core; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:69 Protocol core has no link states for sr1, only OSPFv2 has them yet
+== segment routing with OSPFv3
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ospf v3 core { ipv6; area 0 { interface "eth*"; }; }
+protocol sr { igp core; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:69 Protocol core has no link states for sr1, only OSPFv2 has them yet
+== segment routing with two IGPs
+ipv4 table lsp4; ipv4 table igp5; mpls domain labels; mpls table mtab;
+protocol ospf v2 o4 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol ospf v2 o5 { ipv4 { table igp5; }; area 0 { interface "eth2"; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 Protocol sr1 can use the link states of o4 or o5, choose one by the option 'igp <name>;'
+== segment routing with an IGP in a VRF
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ospf v2 o4 { vrf "red"; ipv4; area 0 { interface "eth1"; }; }
+protocol sr { igp o4; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:67 Protocols o4 and sr1 are not in the same VRF
+== segment routing with several areas
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ospf v2 core { ipv4; area 0 { interface "eth1"; }; area 1 { interface "eth2"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 Protocol core has 2 areas, but protocol sr works in one area only yet
+== segment routing which looks for routes in another table than those of the IGP
+ipv4 table lsp4; ipv4 table igp4; mpls domain labels; mpls table mtab;
+protocol ospf v2 core { ipv4 { table igp4; }; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59: Protocol sr1 looks for routes in table master4, but those of core are in igp4, see option igp table
+>> t.conf:3:59: No protocol 'kernel' has a channel 'mpls', so packets with labels of protocol sr1 are lost here
+== a long dynamic range and segment routing
+ipv4 table lsp4; mpls domain labels { label range dynamic { start 1000; length 100000; }; } mpls table mtab;
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 Label range srgb (16000-23999) belongs to protocol sr1 alone, but overlaps with range dynamic (1000-100999). Change one of them in MPLS domain labels: 'label range srgb { start <n>; length <n>; };'
+== blocks of segment routing which overlap
+ipv4 table lsp4; mpls domain labels { label range srgb { start 15500; length 8000; }; } mpls table mtab;
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 The global and the local block overlap
+== somebody else with labels of the global block
+ipv4 table lsp4; mpls domain labels { label range srgb { start 16000; length 8000; }; } mpls table mtab;
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol ldp { ipv4 { table lsp4; }; mpls { table mtab; label range srgb; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:59 Label range srgb belongs to protocol sr1 alone, so the channel 'mpls' of ldp1 needs another one
+== segment routing with a block which is a range for others
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; global block dynamic; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:72 A block needs a label range of its own, others get labels from this one
+== segment routing with a block of another domain
+ipv4 table lsp4; mpls domain labels; mpls domain others { label range far { start 30000; length 100; }; } mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; global block far; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:77 MPLS label range from different MPLS domain
+== segment routing with a block which is not a range
+ipv4 table lsp4;
+protocol sr { global block lsp4; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:28 MPLS range name required
+== segment routing with an index which is too large
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 8000; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:95 Index 8000 of 192.0.2.1/32 is not below 8000, the size of the global block
+== segment routing with two networks with one index
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 8; prefix sid 192.0.2.2/32 index 8; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:125 Two networks have the index 8
+== segment routing with two indexes for one network
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; prefix sid 192.0.2.1/32 index 8; prefix sid 192.0.2.1 index 9; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:122 192.0.2.1/32 has two SIDs
+== segment routing with a label of an adjacency out of the local block
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; interface "eth1" { adjacency sid 16001; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:102 Label 16001 is not in the local block 15000-15999
+== a SID of an IPv6 network
+protocol sr { prefix sid 2001:db8::1/128 index 1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:38 SIDs of IPv6 networks are not supported yet
+== a SID without an index
+protocol sr { prefix sid 192.0.2.1/32; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:38 syntax error, unexpected ';', expecting INDEX
+== a SID with explicit null and without a label
+protocol sr { prefix sid 192.0.2.1/32 index 1 { php on; explicit null; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:72 With 'explicit null', the router before does not remove the label, so 'php' is off
+== segment routing without a table for paths
+mpls domain labels; mpls table mtab;
+protocol sr { ipv4; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:15 Table for paths not specified: define `ipv4 table <name>;` and use `table <name>;` in the channel
+== segment routing without a channel for paths
+mpls domain labels; mpls table mtab;
+protocol sr { mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:37 Protocol sr needs the channel 'ipv4 { table <name>; }' for its paths
+== segment routing without a channel for labels
+ipv4 table lsp4;
+protocol sr { ipv4 { table lsp4; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:37 Protocol sr needs the channel 'mpls { table <name>; }' for its labels
+== segment routing in a VRF
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol sr { vrf "red"; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:70 Protocol sr works outside of VRFs only, remove the option 'vrf'
+== segment routing with a router ID
+protocol sr { router id 192.0.2.1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:22 Protocol sr has the router ID of its IGP, remove the option 'router id'
+== segment routing for IPv6
+protocol sr { ipv6; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:15 Segment routing for IPv6 is not supported yet, remove the channel 'ipv6'
+== segment routing with a mapping server
+protocol sr { mapping 10.9.0.0/24 index 200 size 50 length 32; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:15 SIDs for routers without segment routing ('mapping') are not supported yet
+== segment routing with a policy
+protocol sr { policy "gold" { color 100; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:15 Policies of segment routing ('policy') are not supported yet
+== segment routing with repair paths
+protocol sr { interface "eth*" { protect; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Repair paths ('protect') are not supported yet
+== segment routing with a delay against loops
+protocol sr { micro loop delay 5; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:26 The option 'micro loop delay' is not supported yet

@@ -1,10 +1,11 @@
-//! Protocol `sr`: segment routing over MPLS (RFC 8660) and its policies (RFC 9256).
+//! Protocol `sr`: segment routing over MPLS (RFC 8660) in one area of an IGP.
 //!
-//! Here is everything about SIDs in one area which needs no sockets, timers or tables: SIDs of others with
-//! their conflicts, our own ones, and entries and paths made of them. The parts which connect it to the
-//! daemon, areas, policies and repair paths are not written yet, see `docs/LABELS.md`.
+//! There are two layers. The lower one is everything about SIDs which needs no timers, tables or link states: SIDs
+//! of others with their conflicts, our own ones, and entries and paths made of them. The upper one connects it
+//! to the daemon. The design is in `docs/LABELS.md`, options and commands are in `docs/MPLS.md`. Several areas, mapping
+//! servers, policies (RFC 9256) and repair paths are not written yet.
 //!
-//! # The interface
+//! # The interface between the layers
 //!
 //! One [`Speaker`] is the whole of segment routing on a router. It is told what happens, and says what
 //! has to be done. While it makes entries, it asks its [`Outside`] for labels.
@@ -80,7 +81,7 @@
 //! - One area. Records of several areas belong to several routers with the same ID, which is not written yet.
 //! - Routes come from the IGP only, never from a protocol of paths. A network of an interface of ours is
 //!   [`Route::Local`]. The origin of others is the attribute `ospf_router_id` of routes inside of the area.
-//! - Leases of labels in both blocks: they begin with the entry of a label and end with it. While
+//! - Labels of both blocks have to be ours. They are leased when they get an entry and returned with it. While
 //!   [`Speaker::block_change`] tells a time, there are labels of two global blocks.
 //! - [`Announcement::into_wish`] makes a wish for the IGP. SIDs of networks which are not on this router are not
 //!   in it, as there is no entry for them.
@@ -126,19 +127,34 @@
 //! | `adjacencies` | labels for neighbors |
 //! | `database` | classes, their SIDs and routes, next hops and the routers behind them |
 //! | `speaker` | connects them |
+//! | `proto` | the instance: hooks, the timer, what follows from actions, waiting for the kernel, restarts |
+//! | `igp` | records and neighbors from the IGP, and what it shall announce |
+//! | `routes` | from routes to networks with SIDs, from paths and entries to the tables, labels of LDP |
+//! | `labels` | reservation of blocks, leases |
+//! | `config` | options |
+//! | `show` | commands |
+//!
+//! `tests/network.rs` runs networks of daemons.
 //!
 //! `cargo run --release -p bird-proto-sr --example load` measures time and memory.
 
 mod adjacencies;
 mod blocks;
+mod config;
 mod conflicts;
 mod database;
+mod igp;
+mod labels;
 mod options;
+mod proto;
+mod routes;
+mod show;
 mod sids;
 mod speaker;
 #[cfg(test)]
 mod tests;
 
 pub use options::*;
+pub use proto::SR;
 pub use sids::Unused;
 pub use speaker::*;

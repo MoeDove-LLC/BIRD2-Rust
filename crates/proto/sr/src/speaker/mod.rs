@@ -141,6 +141,16 @@ impl Speaker {
         }
     }
 
+    /// Tell the outside once more about all entries and paths, as after a change of its filters.
+    pub fn repeat(&mut self) {
+        self.db.repeat();
+        self.adjacencies.repeat();
+    }
+    /// Others than those of [`Outside::new_label`] are wanted for adjacencies now, except for the given ones.
+    pub fn replace_labels(&mut self, is_kept: impl Fn(u32) -> bool) {
+        self.adjacencies.replace_labels(is_kept);
+    }
+
     /// When to call [`Self::timeout`] at the latest.
     pub fn next_time(&self) -> Btime {
         self.blocks.next_time().min(self.adjacencies.next_time())

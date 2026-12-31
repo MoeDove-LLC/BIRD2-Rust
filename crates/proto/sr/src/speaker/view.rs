@@ -5,7 +5,8 @@ use super::*;
 use crate::database::{Class, ClassHop, Sent};
 use crate::sids::{announced, Announced, Candidate, Unused};
 use bird_core::lib::ip::{RouterId, MPLS_NULL};
-use bird_core::linkstate::{AdjSid, PrefixFlags, PrefixSid};
+use bird_core::linkstate::{AdjSid, PrefixFlags, PrefixSid, SrCaps};
+use std::borrow::Cow;
 use std::fmt;
 
 /// SID of a prefix as one router announces it.
@@ -19,6 +20,16 @@ pub struct SidView {
     pub label: Result<u32, Unused>,
 }
 
+/// A router of the area.
+pub struct NodeView<'a> {
+    pub router: u32,
+    pub is_reachable: bool,
+    /// `None` when it does not do segment routing. Those of this router are as we announce them.
+    pub caps: Option<Cow<'a, SrCaps>>,
+    /// Number of its SIDs for prefixes
+    pub sids: usize,
+}
+
 /// SIDs which cannot be used together.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Conflict {
@@ -28,6 +39,18 @@ pub enum Conflict {
     Index { index: u32, used: NetAddr, others: Vec<NetAddr> },
     /// A label is configured for links to several routers. The others have dynamic labels.
     Label { label: u32, used: Option<u32>, routers: Vec<u32> },
+}
+impl Conflict {
+    /// Why this one is used, in words.
+    pub fn rule(&self) -> &'static str {
+        match self {
+            Conflict::Prefix { .. } => "the lowest router ID counts, as all routers have to use the same SID",
+            Conflict::Index { .. } => "the shorter prefix counts, then the lower address (RFC 8660 2.5.1)",
+            Conflict::Label { .. } => {
+                "one link counts before several ones, then the lower address of the neighbor (RFC 8660 2.5.1)"
+            }
+        }
+    }
 }
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -137,6 +160,21 @@ impl Speaker {
     /// Until when old labels stay beside new ones after a change of the global block.
     pub fn block_change(&self) -> Option<Btime> {
         Some(self.blocks.next_time()).filter(|t| *t != Btime::INFINITY)
+    }
+    /// Networks with a SID or a route.
+    pub fn count_classes(&self) -> usize {
+        self.db.count()
+    }
+    /// All routers of the area which the IGP knows, ordered by their IDs, and this one.
+    pub fn nodes(&self) -> impl Iterator<Item = NodeView<'_>> + '_ {
+        self.records.iter().map(|(router, record)| {
+            let own = || self.options.caps(self.blocks.global.clone(), self.blocks.local.clone());
+            let is_ours = *router == self.options.router_id;
+            let caps =
+                if is_ours { Some(Cow::Owned(own())) } else { record.sr.as_deref().map(Cow::Borrowed) };
+            let sids = record.prefixes.iter().map(|p| p.sids.len()).sum();
+            NodeView { router: *router, is_reachable: record.reachable, caps, sids }
+        })
     }
     /// All SIDs of prefixes, ordered by routers.
     pub fn sids(&self) -> impl Iterator<Item = SidView> + '_ {

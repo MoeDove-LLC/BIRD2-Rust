@@ -98,7 +98,16 @@ impl Options {
     pub fn check_label(&self, label: u32) -> Result<(), String> {
         match crate::blocks::index_of(&self.local, label) {
             Some(_) => Ok(()),
-            None => Err(format!("Label {label} is not in the local block")),
+            None => Err(format!("Label {label} is not in the local block {}", self.local)),
+        }
+    }
+    /// What we shall say when all networks and entries are there, apart from adjacencies.
+    pub(crate) fn announcement(&self) -> Announcement {
+        let prefixes = self.prefixes.iter().map(OwnPrefix::announced).collect();
+        Announcement {
+            caps: self.caps(self.global.clone(), self.local.clone()),
+            prefixes,
+            adjacencies: vec![],
         }
     }
     pub(crate) fn caps(&self, global: LabelBlocks, local: LabelBlocks) -> SrCaps {
