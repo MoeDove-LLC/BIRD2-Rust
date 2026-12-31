@@ -477,7 +477,7 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
 - Each adjacency has one SID. It is dynamic, or configured from the local block. The label of an interface with
   several neighbors goes to one of them by RFC 8660 2.5.1.
 - A SID outside of our block, a contradiction or a lost index are in the log once for all networks which
-  changed together.
+  changed together. Those of our own which OSPF does not announce follow 15 s after a change of the configuration.
 - The first announcement comes when all routes and records which exist are known, otherwise neighbors send labels without an entry.
   After a graceful restart of the daemon, the previous announcement is repeated already in the hook `start`, since the kernel still
   has its entries. All configured SIDs stay in it until the end, as OSPF tells which networks are ours only when it has
@@ -711,6 +711,8 @@ impl Core {
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte>;
     /// The same with what is on this router: `Way::Local` or `Way::Via(route)`.
     pub fn path_way(&self, igp: ChannelId, own: &OwnAddresses, n: &NetAddr) -> Option<Way<'_>>;
+    /// Why there is none, for commands: no route, only those of others, or our own filter.
+    pub fn path_no_route(&self, c: PathChannels, n: &NetAddr) -> String;
     /// The active path of a policy; dependent routes are updated.
     pub fn policy_path_set(&mut self, pid: ProtoId, color: u32, endpoint: IpAddr, path: Option<Rc<Rta>>);
 }
