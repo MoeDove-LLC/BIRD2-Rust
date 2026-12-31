@@ -7,6 +7,7 @@ import signal
 import time
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import bgp
 from scenarios.bgp_state import UNNUMBERED, UP, edited, is_down, restart, start, up, wait_log
 
@@ -319,7 +320,7 @@ def test_random_events(lab, a, b):
     """Restarts, losses of the link, frozen daemons, commands and changes of options in any
     order. All routes and nothing else are there in the end. For a longer test, there are
     the variables BGP_ROUNDS and BGP_SEED."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 2), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 2)
     n1, n2, *base = bgp.pair(lab, a, b, start=False)
     base = ['protocol bfd { interface "*" { interval 100 ms; multiplier 3; }; }\n' + c for c in base]
     nodes, impls, confs, history = (n1, n2), (a, b), ["", ""], []

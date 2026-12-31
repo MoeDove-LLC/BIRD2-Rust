@@ -11,6 +11,7 @@ import threading
 import time
 
 from netlab import Failure, check
+from scenarios import rounds
 
 HEAD = """router id 10.0.0.1;
 protocol device { scan time 1; }
@@ -93,6 +94,7 @@ def state(node):
 
 
 def test_same_as_fresh(lab, a, b):
+    steps = rounds("BIRD_PROGRAMS", 100)
     rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
     changed, fresh = lab.node("n1"), lab.node("n2")
     for n in (changed, fresh):
@@ -105,7 +107,6 @@ def test_same_as_fresh(lab, a, b):
     clients = [threading.Thread(target=client, args=(changed, random.Random(rnd.random()), stop)) for _ in range(3)]
     for t in clients:
         t.start()
-    steps = int(os.environ.get("BIRD_PROGRAMS", 100))
     try:
         for _ in range(steps):
             kind, config = rnd.random(), configuration(rnd)

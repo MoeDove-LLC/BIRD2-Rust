@@ -7,6 +7,7 @@ import random
 import re
 
 from netlab import check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios._bmp_model import decode
 from scenarios.bgp_update import CHANNELS, Speaker
@@ -194,7 +195,7 @@ ALL_VIEWS = "monitoring rib in pre_policy; monitoring rib in post_policy; monito
 
 
 def test_station(lab, a):
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BMP_ROUNDS", 12), ("BMP_SEED", 1)))
+    rounds, seed = seeded_rounds("BMP", 12)
     w = World(lab, "1", a, seed, ALL_VIEWS)
     history = []
     for _ in range(rounds):
@@ -250,7 +251,7 @@ test_station.weight = 4
 
 def test_same_as_original(lab, a, b):
     """The initial synchronisation after random messages."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BMP_ROUNDS", 6), ("BMP_SEED", 1)))
+    rounds, seed = seeded_rounds("BMP", 6)
     out = []
     for i, impl in enumerate((a, b)):
         w = World(lab, str(i), impl, seed, "monitoring rib in pre_policy; monitoring rib in post_policy;")

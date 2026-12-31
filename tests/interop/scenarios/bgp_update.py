@@ -10,6 +10,7 @@ import sys
 import time
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios import bgp
 
@@ -127,7 +128,7 @@ def test_random_messages(lab, a, b):
     routes and what is announced to others. For a longer test, there are the variables
     BGP_ROUNDS and BGP_SEED; it may find known defects of the original, see
     `docs/DIFFERENCES.md`."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 20), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 20)
     nodes, speakers = twins(lab, a, b)
     rnd = random.Random(seed)
     different, count, refused, shown_nets, sent_nets = [], 0, 0, 0, 0
@@ -255,7 +256,7 @@ def candidate(rnd, v, j):
 def test_random_selection(lab, a, b):
     """Both implementations choose the same routes among those of several neighbors,
     whatever the order of changes is."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 60), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 60)
     nodes, speakers = [], []
     for name, impl in (("n1", a), ("n2", b)):
         n, p = lab.node(name), lab.node("p" + name[1:])
@@ -357,7 +358,7 @@ def dependence_step(rnd):
 def test_random_dependences(lab, a, b, copts=("", ""), hole=()):
     """Recursive next hops follow changes of the IGP table, and validation of flowspec
     rules follows unicast routes, in the same way."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 60), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 60)
     nodes, speakers = [], []
     for name, impl, options in (("n1", a, copts[0]), ("n2", b, copts[1])):
         n, p = lab.node(name), lab.node("p" + name[1:])

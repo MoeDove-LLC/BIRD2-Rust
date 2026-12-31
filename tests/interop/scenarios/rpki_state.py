@@ -6,6 +6,7 @@ import re
 import time
 
 from netlab import check
+from scenarios import rounds
 from scenarios.services import tool
 
 CONF = """
@@ -219,7 +220,9 @@ def many_routers(count, rnd=None):
 def damaged(lab, a, change):
     """Whatever a cache sends, the tables are right after it is in order again, and
     memory is not lost."""
-    count, seed, duration = (int(os.environ.get(n, d)) for n, d in (("RPKI_COUNT", 30), ("RPKI_SEED", 1), ("RPKI_TIME", 12)))
+    count = rounds("RPKI_COUNT", 30)
+    duration = rounds("RPKI_TIME", 12)
+    seed = int(os.environ.get("RPKI_SEED", 1))
     n, srv = router(lab)
     srv.write("data", DATA + "".join(f"4 11.{i}.0.0/16 {16 + i % 9} {65100 + i}\naspa {66000 + i} {i + 1} {i + 7}\n" for i in range(20)))
     tool(srv, "rtr_fuzz.py", srv.path("data"), seed)

@@ -5,6 +5,7 @@ import re
 import time
 
 from netlab import check
+from scenarios import rounds
 from scenarios.services import tool
 
 COUNT = 400
@@ -30,7 +31,8 @@ protocol mrt d {{ table "t*"; filename "/run/cycle-%N"; period 1000; messages to
 
 
 def test_memory(lab, a, b):
-    rounds = int(os.environ.get("CYCLES", 60))
+    count = rounds("CYCLES", 60)
+    check(count >= 4, "CYCLES needs separate early and late memory samples")
     n, p = lab.node("n1"), lab.node("p1")
     lab.link(n, p, ("192.0.2.1/24", "192.0.2.2/24"))
     n.ip("addr", "add", "192.0.2.3/24", "dev", "to-p1")
@@ -67,14 +69,14 @@ def test_memory(lab, a, b):
 
     names = ["l1", "l2", "g", "n1", "n2", "b2", "r", "m", "b", "st", "se"]
     values = []
-    for i in range(rounds):
+    for i in range(count):
         lab.wait(is_ready, 40, f"everything before the cycle {i}")
         values.append(memory())
         name = names[i % len(names)]
         n.cli(f"restart {name}")
         n.cli("reload all")
         check(n.reconfigure(conf(f"# {i}\nprotocol static x{i} {{ ipv4 {{ table t2; }}; }}"))[-1][0] in (3, 4), "configure")
-    first, last = max(values[rounds // 3 : rounds // 2]), max(values[-rounds // 6 :])
+    first, last = max(values[count // 3 : count // 2]), max(values[-count // 6 :])
     check(last < first * 1.04 + 300, f"memory grows: {values}")
     return f"{values[0]} kB at the beginning, {first} kB, {last} kB at the end"
 

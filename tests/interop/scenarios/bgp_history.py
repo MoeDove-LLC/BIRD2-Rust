@@ -11,6 +11,7 @@ import time
 import zlib
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 
 SPEAKER = os.path.join(os.path.dirname(__file__), "../tools/bgp_live.py")
@@ -638,7 +639,7 @@ def difference(pick, shown, states):
 
 def run(lab, a, b, setup, sizes=(1, 2, 5, 15), has_errors=True):
     """Compare both daemons after each round, which has one of the given numbers of events."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 12), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 12)
     rnd = random.Random(seed)
     w = World(lab, a, b, setup)
     history, state = [], {"off": False, "paused": None, "closed": set(), "conf": (1, 4)}

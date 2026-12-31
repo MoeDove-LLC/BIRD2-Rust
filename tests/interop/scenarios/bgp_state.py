@@ -202,11 +202,22 @@ def test_no_unneeded_reload(lab, a, b):
     bgp.exchange(lab, n1, n2)
     debug = "debug protocols { packets, events };\n"
     n2.reconfigure(debug + c2)
-    n1.reconfigure(c1.replace("ipv4 { import all;", "ipv4 { import filter { bgp_med = 77; accept; };"))
-    lab.wait(lambda: "BGP.med: 77" in "\n".join(n1.routes("protocol b1 all").get("10.2.0.0/16", [])), 10, "effect of the filter")
-    check("Got ROUTE-REFRESH" not in n2.log(), "route refresh was sent")
+
+    def has_med(med):
+        routes = n1.routes("protocol b1 all")
+        return all(
+            any(line.strip() == f"BGP.med: {med}" for line in routes.get(net, ()))
+            for net in ("10.2.0.0/16", "10.12.0.0/16")
+        )
+
+    policy = c1.replace("ipv4 { import all;", "ipv4 { import filter { bgp_med = 77; accept; };")
+    n1.reconfigure(policy)
+    lab.wait(lambda: has_med(77), 10, "effect of the filter")
+    n1.reconfigure(policy.replace("bgp_med = 77", "bgp_med = 88"), "configure soft")
+    check(has_med(77), "soft reconfiguration changed existing routes")
     n1.cli("reload in b1")
-    lab.wait(lambda: "10.2.0.0/16" in n1.routes("protocol b1"), 10, "routes")
+    lab.wait(lambda: has_med(88), 10, "local replay under the new filter")
+    check("Got ROUTE-REFRESH" not in n2.log(), "route refresh was sent")
     s = n1.show("show route import table b1.ipv4")
     check("10.2.0.0/16" in s and "10.12.0.0/16" in s, s)
     s = n1.show("show route export table b1.ipv4")
@@ -600,210 +611,117 @@ def test_two_instances(lab, a, b):
     up(lab, n2)
 
 
+def check_capabilities(lines, host, rx):
+    for item in ("Multiprotocol", "AF announced: ipv4 ipv6", "Route refresh", "Enhanced refresh",
+                 "Extended message", "4-octet AS numbers", "ADD-PATH", rx, "TX: ipv6",
+                 "Graceful restart", "Restart time: 120", "Long-lived graceful restart",
+                 "LL stale time: 3600", f"Hostname: {host}", "Role: peer"):
+        check(item in lines, f"missing {item} in {lines}")
+    # Both GR capabilities describe both families, without a forwarding claim.
+    for field in ("AF supported: ipv4 ipv6", "AF preserved:"):
+        check(lines.count(field) == 2, lines)
 
 
-def general(text):
-    """Replace times and addresses which are different in each run."""
-    text = re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", text)
-    text = re.sub(r"fe80::[0-9a-f:]+", "LINK", text)
-    text = re.sub(r"\d+\.\d{3}/(\d+|-)", r"N/\1", text)
-    # Attempts to connect to a neighbor which does not run
-    text = re.sub(r"(start  TIME) .*", r"\1", text)
-    text = re.sub(r"\n    (Connect delay|Last error): .*", "", text)
-    # A route which comes from the neighbor during the feed is announced, and maybe fed too.
-    text = re.sub(r"(Export updates: ) +\d+ +\d+", r"\1 N N", text)
-    return "\n".join(line.rstrip() for line in text.splitlines())
+def check_channel_output(lines, state, table, count, gr, import_table=None):
+    def field(name, expected):
+        values = [line.partition(":")[2].strip() for line in lines if line.startswith(name + ":")]
+        check(values == ([] if expected is None else [expected]), f"{table} expected {name} {expected}, got {values}")
+
+    field("State", state.upper())
+    field("Table", table)
+    field("Preference", "100")
+    field("Input filter", "ACCEPT")
+    field("Output filter", "(unnamed)")
+    field("Neighbor GR", gr)
+    field("Import table", import_table)
+    field("BGP Next hop", "192.0.2.1" if state == "up" else None)
+    limits = [(limit, action) for limit, action in zip(lines, lines[1:]) if " limit:" in limit]
+    expected = [("Receive limit: 100", "Action: warn"), ("Import limit: 50", "Action: block"),
+                ("Export limit: 70", "Action: disable")]
+    check(limits == (expected if table == "master6" else []), lines)
+    if state == "down":
+        field("Routes", None)
+        return
+    exported = count if state == "up" else 0
+    field("Routes", f"{count} imported, {exported} exported, {count} preferred")
+    # Feed and peer updates can overlap. Only accepted changes are deterministic.
+    for direction in ("Import", "Export"):
+        for kind, accepted in (("updates", count), ("withdraws", 0)):
+            rows = [line.split()[-1] for line in lines if line.startswith(f"{direction} {kind}:")]
+            check(rows == [str(accepted)], lines)
+
+
+def check_output(node, state):
+    reply = node.cli("show protocols all b1")
+    check(len(reply) > 3 and reply[0][0] == 2002 and reply[1][0] == 1002 and reply[-1] == (0, ""), reply)
+    status = reply[1][1].split()
+    check(status[:4] == ["b1", "BGP", "---", state], status)
+    info, channels = [], {}
+    lines = info
+    for code, text in reply[2:-1]:
+        check(code == 1006, (code, text))
+        line = " ".join(text.split())
+        if line.startswith("Channel "):
+            family = line.split()[1]
+            check(family not in channels, line)
+            lines = channels[family] = []
+        else:
+            lines.append(line)
+    check(channels.keys() == {"ipv4", "ipv6"}, channels)
+
+    established, restarting, down = state == "up", state == "start", state == "down"
+    # During reconnect the socket may be idle or attempting a new connection.
+    bgp_state = "Down" if down else UP
+    if restarting:
+        check(len(status) > 5 and status[5] in ("Idle", "Connect", "Active", "Close"), status)
+        bgp_state = status[5]
+    elif established:
+        check(status[5:] == [UP], status)
+    for item in ("Description: a session", f"BGP state: {bgp_state}", "Neighbor address: 192.0.2.2",
+                 "Neighbor AS: 65002", "Local AS: 65001"):
+        check(item in info, info)
+    active = "Neighbor graceful restart active" in info
+    # C may leave the session flag set after disable, with both families at None.
+    leftover = node.impl == "ref" and down and active
+    check(active == (restarting or leftover), info)
+    timers = dict(re.findall(r"(?m)^(.+) timer: \d+(?:\.\d+)?/(\d+|-)$", "\n".join(info)))
+    if established:
+        check(timers == {"Hold": "30", "Keepalive": "10", "Send hold": "60"}, info)
+        for item in ("Neighbor ID: 2.2.2.2", "Local capabilities",
+                     "Neighbor capabilities", "Session: external AS4", "Source address: 192.0.2.1"):
+            check(item in info, info)
+        split = info.index("Neighbor capabilities")
+        check_capabilities(info[info.index("Local capabilities"):split], "one.example", "RX:")
+        check_capabilities(info[split:], "two", "RX: ipv6")
+    else:
+        check("Local capabilities" not in info and "Neighbor capabilities" not in info, info)
+        check(timers == ({"Restart": "-"} if restarting else {}), info)
+
+    gr = "Regular" if restarting else "None" if leftover else None
+    input_state = "Retired" if down else "Complete"
+    check_channel_output(channels["ipv4"], state, "master4", 2, gr)
+    check_channel_output(channels["ipv6"], state, "master6", 1, gr, input_state if node.impl == "new" else None)
+    return True
 
 
 def test_output(lab, a, b):
-    """Everything about a session in all its states."""
+    """The session and both channels through establishment, graceful restart and disable."""
     opts = (
         "/* as original */ graceful restart on; long lived graceful restart on; enable extended messages; advertise hostname; "
-        "local role peer; require roles yes; hold time 30; description \"a session\"; start delay time 1; "
+        'local role peer; require roles yes; hold time 30; description "a session"; start delay time 1;'
     )
     copts = "add paths tx; extended next hop; import table; receive limit 100 action warn; import limit 50 action block; export limit 70;"
     n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
-    c1, c2 = (edited(c, ("hold time 9;", opts), ("next hop self;", copts)) for c in (c1, c2.replace("local role peer", "local role peer")))
-    c1, c2 = f'hostname "one.example";\n{c1}', f'hostname "two";\n{c2}'.replace("add paths tx;", "add paths;")
-    n1.start(a, c1)
-    n2.start(b, c2)
+    c1, c2 = (edited(c, ("hold time 9;", opts), ("next hop self;", copts)) for c in (c1, c2))
+    n1.start(a, f'hostname "one.example";\n{c1}')
+    n2.start(b, f'hostname "two";\n{c2}'.replace("add paths tx;", "add paths;"))
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
-    lab.wait(lambda: "2 imported, 2 exported" in n1.show("show protocols all b1"), 10, "all routes")
-    lab.wait(lambda: "1 imported, 1 exported" in n1.show("show protocols all b1"), 10, "all routes")
-    outputs = [n1.show("show protocols all b1")]
+    lab.wait(lambda: check_output(n1, "up"), 10, "completed exchange")
     n2.stop(signal.SIGKILL)
-    lab.wait(lambda: "Neighbor GR" in n1.show("show protocols all b1") and is_down(n1), 10, "restart")
-    outputs.append(re.sub(r"(?m)^( +BGP state: +)\w+$", r"\1STATE", n1.show("show protocols all b1")))
+    lab.wait(lambda: check_output(n1, "start"), 10, "neighbor restart")
     n1.cli("disable b1")
-    lab.wait(lambda: n1.proto_state("b1")[0] == "down", 10, "end")
-    # The original still shows the restart, although it is over.
-    outputs.append(re.sub(r"\n +Neighbor (graceful restart active|GR: .*)", "", n1.show("show protocols all b1")))
-    for i, (found, wanted) in enumerate(zip(outputs, OUTPUTS)):
-        found = general(found)
-        diff = [f"-{w}\n+{f}" for f, w in zip(found.splitlines(), wanted.strip("\n").splitlines()) if f != w]
-        check(found == wanted.strip("\n"), f"output {i}:\n" + "\n".join(diff) + "\n" + found)
-
-
-OUTPUTS = (
-    """
-Name       Proto      Table      State  Since         Info
-b1         BGP        ---        up     TIME  Established
-  Description:    a session
-  BGP state:          Established
-    Neighbor address: 192.0.2.2
-    Neighbor AS:      65002
-    Local AS:         65001
-    Neighbor ID:      2.2.2.2
-    Local capabilities
-      Multiprotocol
-        AF announced: ipv4 ipv6
-      Route refresh
-      Extended message
-      Graceful restart
-        Restart time: 120
-        AF supported: ipv4 ipv6
-        AF preserved:
-      4-octet AS numbers
-      ADD-PATH
-        RX:
-        TX: ipv6
-      Enhanced refresh
-      Long-lived graceful restart
-        LL stale time: 3600
-        AF supported: ipv4 ipv6
-        AF preserved:
-      Hostname: one.example
-      Role: peer
-    Neighbor capabilities
-      Multiprotocol
-        AF announced: ipv4 ipv6
-      Route refresh
-      Extended message
-      Graceful restart
-        Restart time: 120
-        AF supported: ipv4 ipv6
-        AF preserved:
-      4-octet AS numbers
-      ADD-PATH
-        RX: ipv6
-        TX: ipv6
-      Enhanced refresh
-      Long-lived graceful restart
-        LL stale time: 3600
-        AF supported: ipv4 ipv6
-        AF preserved:
-      Hostname: two
-      Role: peer
-    Session:          external AS4
-    Source address:   192.0.2.1
-    Hold timer:       N/30
-    Keepalive timer:  N/10
-    Send hold timer:  N/60
-  Channel ipv4
-    State:          UP
-    Table:          master4
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-    Routes:         2 imported, 2 exported, 2 preferred
-    Route change stats:     received   rejected   filtered    ignored   accepted
-      Import updates:              2          0          0          0          2
-      Import withdraws:            0          0        ---          0          0
-      Export updates:  N N          0        ---          2
-      Export withdraws:            0        ---        ---        ---          0
-    BGP Next hop:   192.0.2.1
-  Channel ipv6
-    State:          UP
-    Table:          master6
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-    Receive limit:  100
-      Action:       warn
-    Import limit:   50
-      Action:       block
-    Export limit:   70
-      Action:       disable
-    Routes:         1 imported, 1 exported, 1 preferred
-    Route change stats:     received   rejected   filtered    ignored   accepted
-      Import updates:              1          0          0          0          1
-      Import withdraws:            0          0        ---          0          0
-      Export updates:  N N          0        ---          1
-      Export withdraws:            0        ---        ---        ---          0
-    BGP Next hop:   192.0.2.1
-""",
-    """
-Name       Proto      Table      State  Since         Info
-b1         BGP        ---        start  TIME
-  Description:    a session
-  BGP state:          STATE
-    Neighbor address: 192.0.2.2
-    Neighbor AS:      65002
-    Local AS:         65001
-    Neighbor graceful restart active
-    Restart timer:    N/-
-  Channel ipv4
-    State:          START
-    Table:          master4
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-    Routes:         2 imported, 0 exported, 2 preferred
-    Route change stats:     received   rejected   filtered    ignored   accepted
-      Import updates:              2          0          0          0          2
-      Import withdraws:            0          0        ---          0          0
-      Export updates:  N N          0        ---          2
-      Export withdraws:            0        ---        ---        ---          0
-    Neighbor GR:    Regular
-  Channel ipv6
-    State:          START
-    Table:          master6
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-    Receive limit:  100
-      Action:       warn
-    Import limit:   50
-      Action:       block
-    Export limit:   70
-      Action:       disable
-    Routes:         1 imported, 0 exported, 1 preferred
-    Route change stats:     received   rejected   filtered    ignored   accepted
-      Import updates:              1          0          0          0          1
-      Import withdraws:            0          0        ---          0          0
-      Export updates:  N N          0        ---          1
-      Export withdraws:            0        ---        ---        ---          0
-    Neighbor GR:    Regular
-""",
-    """
-Name       Proto      Table      State  Since         Info
-b1         BGP        ---        down   TIME
-  Description:    a session
-  BGP state:          Down
-    Neighbor address: 192.0.2.2
-    Neighbor AS:      65002
-    Local AS:         65001
-  Channel ipv4
-    State:          DOWN
-    Table:          master4
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-  Channel ipv6
-    State:          DOWN
-    Table:          master6
-    Preference:     100
-    Input filter:   ACCEPT
-    Output filter:  (unnamed)
-    Receive limit:  100
-      Action:       warn
-    Import limit:   50
-      Action:       block
-    Export limit:   70
-      Action:       disable
-""",
-)
+    lab.wait(lambda: check_output(n1, "down"), 10, "disabled session")
 
 
 def test_keys(lab, a, b):
@@ -889,23 +807,53 @@ def test_damping_and_refresh(lab, a, b):
 
 
 def test_rpki_reload(lab, a, b):
-    """Changes of ROA tables are applied by a route refresh when it is allowed."""
-    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
-    roa = "roa4 table r { min settle time 10 ms; max settle time 20 ms; };\n"
-    static = "protocol static roas { roa4 { table r; }; route 10.2.0.0/16 max 24 as 64999; }\n"
-    c1 = edited(c1, ("ipv4 { import all;", "ipv4 { import where roa_check(r, net, bgp_path.last) != ROA_INVALID; rpki reload interval 1;"))
-    n1.start(a, c1.replace("protocol device", roa + static + "protocol device", 1))
-    n2.start(b, c2)
-    up(lab, n1, n2)
-    has = lambda: "10.2.0.0/16" in n1.routes("protocol b1")
-    lab.wait(lambda: "10.12.0.0/16" in n1.routes("protocol b1"), 10, "routes")
-    check(not has(), "an invalid route")
-    for _ in range(2):
-        n1.cli("disable roas")
-        lab.wait(has, 10, "unknown route")
-        n1.cli("enable roas")
-        lab.wait(lambda: not has(), 10, "removal of the invalid route")
-    check("reload not active" not in n1.log(), "warning")
+    """ROA and ASPA changes revalidate retained inputs without asking the sender.
+    Each authority controls a separate prefix. Check both ends of the relay."""
+    relay, sender, c1, c2 = bgp.pair(lab, a, b, start=False)
+    sink = lab.node("sink")
+    lab.link(relay, sink, ("198.51.100.1/30", "198.51.100.2/30"))
+    policy = """
+roa4 table r;
+aspa table authorizations;
+protocol static roas { roa4 { table r; }; route 10.2.0.0/16 max 24 as 65002; }
+protocol static aspas { aspa { table authorizations; }; route aspa 65012 providers 65002; }
+function authorized() -> bool {
+    if net = 10.2.0.0/16 then return roa_check(r, net, bgp_path.last) = ROA_VALID;
+    return aspa_check_upstream(authorizations) = ASPA_VALID;
+}
+"""
+    downstream = """
+protocol bgp output_peer {
+    local 198.51.100.1 as 65001; neighbor 198.51.100.2 as 65003;
+    ipv4 { import none; export where source = RTS_BGP; };
+}
+"""
+    c1 = edited(c1, ("ipv4 { import all;", "ipv4 { import where authorized(); rpki reload interval 1;"))
+    c2 = edited(c2, ("bgp_med = 50;", "if net = 10.12.0.0/16 then bgp_path.prepend(65012);"))
+    relay.start(a, policy + c1 + downstream)
+    sender.start(b, "debug protocols { packets };\n" + c2)
+    sink.start(b, """
+router id 198.51.100.2;
+protocol device {}
+protocol bgp b1 {
+    local 198.51.100.2 as 65003; neighbor 198.51.100.1 as 65001;
+    ipv4 { import all; export none; };
+}
+""")
+    up(lab, sender, sink)
+    nets = {"10.2.0.0/16", "10.12.0.0/16"}
+
+    def expect(expected):
+        lab.wait(lambda: set(relay.routes("table master4 protocol b1")) == expected
+                 and set(sink.routes("protocol b1")) == expected, 10, f"routes {expected}")
+        check(set(relay.routes("import table b1.ipv4")) == nets, "lost retained inputs")
+
+    expect(nets)
+    for authority, net in (("roas", "10.2.0.0/16"), ("aspas", "10.12.0.0/16")):
+        for action in ("disable", "enable", "disable", "enable"):
+            relay.cli(f"{action} {authority}")
+            expect(nets if action == "enable" else nets - {net})
+    check("Got ROUTE-REFRESH" not in sender.log(), "route refresh was sent")
 
 
 FLOW = """flow4 table f4;
