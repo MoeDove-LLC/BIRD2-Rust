@@ -18,6 +18,7 @@ Python anyway, and nothing has to be compiled first.
 | `tools/original.py verify BIRD` | run everything which compares us with it |
 | `tools/bird5.py news` | commits of `main` to merge, and what they could break here |
 | `tools/bird5.py check` | every change of `bird5` has its files and tests |
+| `tools/testkernel/build.sh` | build kernels with MPLS for tests, see "Tests without the original" |
 | `tools/ci.sh [STEP...]` | what CI runs |
 
 | Data | Content |
@@ -157,7 +158,7 @@ also follows the stable branch of Y, when there is one, instead of an older one.
 
 ## Release
 
-1. `tools/upstream.py ledger --check`, `tools/ci.sh`, `tools/original.py verify` with
+1. `tools/upstream.py ledger --check`, `tools/ci.sh` with test kernels, `tools/original.py verify` with
    the base version. The step `load` compares times and memory of both programs, and
    fails where ours needs more. Run it on a computer which does nothing else.
 2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
@@ -168,7 +169,7 @@ also follows the stable branch of Y, when there is one, instead of an older one.
    tag when it has passed. CI then builds, tests and publishes the packages, see
    `docs/INSTALL.md`. Programs for other systems are built with
    `cargo build --release --locked -p bird -p bird-client`. A build of the whole workspace
-   would give programs with the movable clock for tests.
+   would give programs with the movable clock and the network of tests.
 
 ## Where a change belongs
 
@@ -277,6 +278,29 @@ input is chosen by `BIRD_SEED=N`, more of it by `BIRD_PROGRAMS=N`. Run them with
 seeds after a change of the parser or of the interpreter of filters, whose mistakes are
 often in combinations which nobody has thought of. The message has the shortest failing
 input.
+
+## Tests without the original
+
+Protocols which the original does not have need other partners. New tests of label switched paths are made
+with these, the quickest one which is sufficient first:
+
+- **`bird_testkit::net::Net`** runs several daemons in one Rust test. Their sockets belong to a simulated
+  network, whose links lose, delay and reorder packets, and the clock is moved, so a minute of ten routers
+  takes a fraction of a second. `check_paths("lsp4")` follows the labels of every path in a table through all
+  nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
+  knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
+  hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
+- **`_ldp_speaker.py` and `_rsvp_speaker.py`** in `tests/interop/scenarios` are neighbors for scenarios. They
+  follow the RFC and break the rules which a test names, by options which can be changed at any time.
+  Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
+  MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
+- **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
+  `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
+  rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with
+  mpls-router-enhanced, `linux-enhanced`; names of others, for Linux 6.12, are in its head. It takes some
+  minutes, 2 GB and the network. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in
+  one of them. Versions and checksums of the sources are in `build.sh`. The step `mpls` of `tools/ci.sh` is
+  skipped when no kernel was built, and `ci.yml` does not have it, so run it before a release.
 
 ## CI
 

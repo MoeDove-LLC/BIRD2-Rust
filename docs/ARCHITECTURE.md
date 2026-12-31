@@ -15,7 +15,7 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | `crates/proto/*` | one crate for each protocol | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
 | `crates/client` | `birdc` and `birdcl` | `client/` |
-| `crates/testkit` | for tests only: a daemon in a test with simulated interfaces | |
+| `crates/testkit` | for tests only: a daemon in a test with simulated interfaces, and networks of them | |
 
 Programs start without the runtime of Rust (`bird_sys::program!`) and contain the unwinder of
 GCC, which costs less than what they do for one command. `.cargo/config.toml` belongs to the

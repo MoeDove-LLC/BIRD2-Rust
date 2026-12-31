@@ -784,21 +784,25 @@ logged with their reason. Single classes and LSPs are not, except by `debug`.
    and restart.
 2. **Models.** Paths and repairs against an exhaustive search in random graphs; reservations against
    a simple sum; conflicts of SIDs in all orders; chains of host entries against a plain lookup.
-3. **Networks in one process.** `testkit::Net`: several `Lab`s with the movable clock, links which pass
-   datagrams and streams with loss, delay and another order, like `babel/src/simulation.rs`. After every
+3. **Networks in one process.** `testkit::net::Net`: several `Lab`s with the movable clock, links which pass
+   datagrams and streams with loss, delay and another order. Daemons use their real sockets, which ask a
+   trait of `bird_sys::test_net` instead of the system. New kinds of sockets (router alert, an own IP header) need
+   a hook there and a few lines in `testkit/src/net/sockets.rs`. BFD, passwords of TCP and VRFs are not simulated.
+   A node has the tables `master4`, `master6` and those of MPLS for its kernel. After every
    event at rest, a walker follows the labels from each ingress through the tables of all nodes: it must end at the right
    router, without a loop and without a label left. Random failures of links and restarts.
 4. **Nothing without the feature.** Sizes of `Rte`, `Net`, `Eattr` and `Nexthop` at compile time; the same LSAs as before;
    `tools/original.py verify BIRD load`.
-5. **Namespaces with scripted neighbors** for LDP and RSVP in Python, `new_only`. They need no MPLS in the
+5. **Namespaces with scripted neighbors** for LDP and RSVP in Python, `new_only`. They have lists of mistakes
+   with the right answers (`MISTAKES`), for one test which sends all of them to the daemon. They need no MPLS in the
    kernel, so they run in CI and cover most rules, also those which FRR breaks.
 6. **FRR** in `scenarios/others.py` (`OTHERS`): ldpd, ospfd with SR, bgpd with VPN over SRv6. When ldpd
    does not work without MPLS in the kernel, its scenarios run in the test kernels.
-7. **Forwarding.** `tests/mpls/run.py` starts scenarios in both test kernels: chains with implicit null,
+7. **Forwarding.** `tests/mpls/run.py` starts scenarios (`tests/mpls/cases`) in all test kernels: chains with implicit null,
    explicit null and a real label, equal paths, weights by counting packets, VPN over LDP, SR, RSVP and
    SRv6, restart with `-R` under traffic, loss when a link is cut by carrier, by `down` and by BFD only.
-   With the usual module, no weight and no MTU may be sent. The scripts which build the kernels move from
-   `target/kernel` to `tools/testkernel`, as `target` is not in git.
+   With the usual module, no weight and no MTU may be sent. `tools/testkernel` builds the kernels, Linux 6.18 and
+   6.12 with both modules.
 8. **Load,** against ldpd and ospfd of FRR where possible: 20000 classes with 20 neighbors, 10000 LSPs, 500 routers
    with SR, a million VPN routes over 5000 egress routers with one link cut. Time, memory, number of
    requests and of messages, lost packets.
@@ -875,7 +879,8 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
   restart with `-R` without loss.
 
 **N4. Tools for tests.** 1500 lines. Needs N0.
-- Files: `testkit`, `tests/mpls/`, `tests/interop/scenarios/_ldp_speaker.py`, `_rsvp_speaker.py`, `tools/testkernel/`.
+- Files: `testkit`, `sys/src/{test_net,sock}.rs`, `tests/mpls/`, `tests/interop/scenarios/_ldp_speaker.py`, `_rsvp_speaker.py`,
+  `_speaker.py`, `tests/interop/test_speakers.py`, `tools/testkernel/`.
 - Content: `testkit::Net` with the walker, scripted neighbors, scenarios in test kernels, a step `mpls` in `tools/ci.sh`
   which is skipped without a test kernel.
 - Tests: the walker finds a loop and a wrong egress made on purpose.
