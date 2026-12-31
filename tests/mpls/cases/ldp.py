@@ -97,6 +97,13 @@ class Network:
         want = {f"{LOOPBACK.format(i)}/32" for i in self.routers}
         return all(want - {f"{LOOPBACK.format(i)}/32"} <= set(n.routes("table lsp4")) for i, n in self.routers.items())
 
+    def wait_for_entries(self, *numbers):
+        """These routers can forward packets to all others by their labels. They announce labels before that, as they do not
+        wait for those of the next router."""
+        for i in numbers:
+            can_forward = lambda: {self.label(i, to) for to in self.routers if to != i} <= label_routes(self.routers[i]).keys()
+            self.lab.wait(can_forward, 30, f"label routes of r{i}, they are {label_routes(self.routers[i])}")
+
     def stop(self, others=()):
         """End all daemons. Nothing is left of them, but `others` have not made their settings, or do not know that."""
         for n in self.routers.values():
@@ -248,6 +255,7 @@ def test_equal_paths(lab):
     target = LOOPBACK.format(4)
     lab.wait(lambda: "encap mpls" in r1.ip("route", "show", target), 30, "a path")
     lab.wait(lambda: len(label_routes(net.routers[2]).get(net.label(2, 4), "").split("nexthop")) == 3, 10, "both next hops")
+    net.wait_for_entries(3)
     counts = Capture(*((net.routers[i], net.names[k, i]) for k, i in net.names))
     counts.read()
     # The kernel looks at addresses to choose a link.
@@ -372,6 +380,7 @@ def test_late_module(lab):
     began = time.monotonic()
     lab.wait(lambda: "encap mpls" in r1.ip("route", "show", LOOPBACK.format(3)), 15, "a path")
     after = time.monotonic() - began
+    net.wait_for_entries(2)
     check(len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)) == COUNT, "packets were lost")
     net.stop()
     return f"a path {after:.1f} s after the module"
@@ -443,6 +452,7 @@ def test_reconfiguration(lab):
     ends = LOOPBACK.format(1), LOOPBACK.format(3)
     lab.wait(lambda: "encap mpls" in r1.ip("route", "show", ends[1]) and "encap mpls" in r3.ip("route", "show", ends[0]), 30, "paths")
     net.wait_for_settings({"lo"})
+    net.wait_for_entries(2)
     before = accepting(r2)
     stream = Stream((r1, r3, *ends, None), (r3, r1, *ends[::-1], None))
     text = configs[2]
@@ -553,6 +563,7 @@ def test_fallback(lab):
     for is_up in (True, False, True):
         r2.cli("enable l" if is_up else "disable l")
         lab.wait(lambda: route() and ("encap mpls" in route()) == is_up, 40, f"the route {'with' if is_up else 'without'} a path")
+        net.wait_for_entries(*[2] * is_up)
         text = r1.show(f"show mpls path {LOOPBACK.format(3)}")
         result = "path in table lsp4" if is_up else "path without labels in table master4"
         check(f"192.0.2.3 for routes in master4: {result}\n" in text, text)
