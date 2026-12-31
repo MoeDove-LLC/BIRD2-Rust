@@ -5,14 +5,16 @@ everything again after a change, so this verifies also what is remembered here.
 
 The seed is in BIRD_SEED, the number of changes in BIRD_PROGRAMS."""
 
+import difflib
 import os
 import random
 import re
 import time
 
-from netlab import Failure, sh
+from netlab import Failure, check, sh
+from scenarios import rounds
 from scenarios._ospf_original import as_original
-from scenarios.ospf_networks import FAMILIES, PROTOS, normalize, protocols, sort_runs
+from scenarios.ospf_networks import PROTOS, command, configure, normalize, outputs, protocols, sort_runs
 
 HEAD = """
 router id 10.255.0.{i};
@@ -154,6 +156,17 @@ class Model:
     def weight_of(self, link):
         return ""
 
+    def step(self):
+        """Change a rendered configuration or a link, even on hidden interfaces."""
+        before = self.up.copy(), [self.config(i) for i in self.routers]
+        changes = [self.change() for _ in range(self.rnd.randrange(1, 4))]
+        if before == (self.up, [self.config(i) for i in self.routers]):
+            # Changing a hidden area or choosing an old cost can be a no-op.
+            key = self.rnd.choice(sorted(self.up))
+            self.up[key] = not self.up[key]
+            changes.append(f"up {key} {self.up[key]}")
+        return "; ".join(changes)
+
     def change(self):
         """Returns a description of the change."""
         rnd = self.rnd
@@ -287,68 +300,45 @@ class Side:
             if old is None:
                 n.start(self.impl, config)
             elif old != config:
-                n.reconfigure(config)
+                configure(n, config)
 
     def help_original(self):
         """It finds usable next hops of exported routes only when its interfaces are known
         already, and forgets requests for a calculation which come during another one."""
         for n in self.nodes.values():
-            n.cli('reload "o*"')
+            command(n, 'reload "o*"')
 
     def view(self):
         lines = {}
+        commands = {c.format(p): p for p in PROTOS for c in COMMANDS}
         for i, n in self.nodes.items():
-            replies = n.session([c.format(p) for p in PROTOS for c in COMMANDS])
-            for j, r in enumerate(replies):
-                p = PROTOS[j // len(COMMANDS)]
-                text = normalize("\n".join(t for c, t in r if c != 0), p)
+            for c, reply in outputs(n, commands):
+                p = commands[c]
+                text = normalize(reply, p)
                 # Whether the kernel has accepted the route
                 text = re.sub(r"(\[o\w+\]) [*!]", r"\1", text)
-                lines[i, p, COMMANDS[j % len(COMMANDS)]] = text
+                lines[i, p, c] = text
         return lines
 
 
-def routes_of(text):
-    """Routes without next hops, and lists of next hops."""
-    routes, hops, net = [], {}, ""
-    for line in text.splitlines():
-        if re.match(r"\t(via|dev) ", line):
-            hops.setdefault(net, []).append(line.replace(" weight 1", ""))
-        else:
-            routes.append(line)
-            net = line if line[:1].strip() else net
-    return routes, hops
+def canonical_routes(text):
+    """Compare all paths within each route, ignoring display order and default weight."""
+    text = re.sub(r"^(\t(?:via|dev) .*) weight 1$", r"\1", text, flags=re.M)
+    return sort_runs(text, r"\t(?:via|dev) ")
 
 
-def is_equal(model, i, command, ref, new):
-    if ref == new:
-        return True
-    if "show route" not in command:
-        return False
-    if "virtual link" in model.config(i):
-        # Of equal paths through virtual links, the original takes that which comes first.
-        ref, new = (re.sub(r"\[[\d.]+\]$|(router_id: ).*", r"\1", t, flags=re.M) for t in (ref, new))
-    (r1, h1), (r2, h2) = routes_of(ref), routes_of(new)
-    if r1 != r2:
-        return False
-    if "ecmp no" in model.options[i]:
-        # One of equal paths depends on the order of routers in network-LSAs, and that on the
-        # order of their discovery.
-        return all(len(h) == 1 for h in h2.values())
-    # The original does not find all paths of the same cost.
-    limit = 2 if "limit 2" in model.options[i] else 16
-    hops = lambda h, net: set(h.get(net, []))
-    return all(hops(h1, net) <= hops(h2, net) or len(hops(h2, net)) == limit for net in h1)
-
-
-def differences(model, ref, new):
+def differences(ref, new):
+    check(ref.keys() == new.keys() and ref, "empty or mismatched OSPF views")
     out = []
     for key in ref:
-        if not is_equal(model, key[0], key[2], ref[key], new[key]):
-            import difflib
-
-            diff = difflib.unified_diff(ref[key].splitlines(), new[key].splitlines(), "original", "new", lineterm="", n=5)
-            out.append(f"r{key[0]}: {key[2].format(key[1])}\n" + "\n".join(diff))
+        r, n = ref[key], new[key]
+        command = key if isinstance(key, str) else key[2].format(key[1])
+        if command.startswith("show route"):
+            r, n = canonical_routes(r), canonical_routes(n)
+        if r != n:
+            diff = difflib.unified_diff(r.splitlines(), n.splitlines(), "original", "new", lineterm="", n=5)
+            label = command if isinstance(key, str) else f"r{key[0]}: {command}"
+            out.append(label + "\n" + "\n".join(diff))
     return out
 
 
@@ -372,104 +362,91 @@ def seed_for(a, b):
     return int(os.environ.get("BIRD_SEED", 1 + (a == "ref") + 2 * (a == b)))
 
 
-def has_more_vlinks(ref, new):
-    """A virtual link of OSPFv2 does not come up in the original when one of the best paths ends
-    by a point-to-point link."""
-    count = lambda view: sum(len(re.findall(r"\tvlink ", t)) for t in view.values())
-    return count(new) > count(ref)
+def restart_ospf(nodes):
+    for node in nodes:
+        command(node, 'disable "o*"')
+    time.sleep(1)
+    for node in nodes:
+        command(node, 'enable "o*"')
 
 
-def test_networks(lab, a, b):
+def compare_networks(lab, a, b, model_type):
+    steps = rounds("BIRD_PROGRAMS", 6)
     seed = seed_for(a, b)
-    model = Model(random.Random(seed))
+    model = model_type(random.Random(seed))
+    compare = differences if model.is_original else differences_of_history
     sides = [Side(lab, model, impl, "xy"[i]) for i, impl in enumerate(original_first(a, b))]
     history = []
-    for step in range(int(os.environ.get("BIRD_PROGRAMS", 6)) + 1):
+    for step in range(steps + 1):
         if step:
-            history.append("; ".join(model.change() for _ in range(model.rnd.randrange(1, 4))))
+            history.append(model.step())
         for s in sides:
             s.apply()
+        if not model.is_original:
+            time.sleep(1)
+            restart_ospf(sides[1].nodes.values())
         time.sleep(4)
         end, reloaded = time.monotonic() + 70, 0
         while True:
-            if time.monotonic() - reloaded > 10:
-                [s.help_original() for s in sides if s.impl == "ref"]
+            if model.is_original and time.monotonic() - reloaded > 10:
+                sides[0].help_original()
                 reloaded = time.monotonic()
-            views = [s.view() for s in sides]
-            found = differences(model, *views)
+            found = compare(*(s.view() for s in sides))
             if not found:
                 break
             if time.monotonic() > end:
-                if has_more_vlinks(*views):
-                    break
                 text = "\n".join(found[:12])
                 if directory := os.environ.get("BIRD_KEEP"):
                     keep(directory, sides)
                 raise Failure(f"seed {seed}, step {step}, changes: {history}\n{text}")
             time.sleep(0.5)
     return f"seed {seed}"
+
+
+def test_networks(lab, a, b):
+    return compare_networks(lab, a, b, Model)
 
 
 test_networks.weight = 5
+test_networks.differential = True
 
 
-def test_history(lab, a, b):
+def test_history(lab, a):
     """Changes of configuration lead to the same state as a new start with the last one. All
     routers of the second network are restarted after each change."""
-    seed = seed_for(a, b)
-    model = ModelOfAreas(random.Random(seed))
-    sides = [Side(lab, model, a, name) for name in "xy"]
-    history = []
-    for step in range(int(os.environ.get("BIRD_PROGRAMS", 6)) + 1):
-        if step:
-            history.append("; ".join(model.change() for _ in range(model.rnd.randrange(1, 4))))
-        for s in sides:
-            s.apply()
-        time.sleep(1)
-        for n in sides[1].nodes.values():
-            n.cli('disable "o*"')
-        time.sleep(1)
-        for n in sides[1].nodes.values():
-            n.cli('enable "o*"')
-        time.sleep(4)
-        end = time.monotonic() + 70
-        while found := differences_of_history(model, *(s.view() for s in sides)):
-            if time.monotonic() > end:
-                if directory := os.environ.get("BIRD_KEEP"):
-                    keep(directory, sides)
-                text = "\n".join(found[:12])
-                raise Failure(f"seed {seed}, step {step}, changes: {history}\n{text}")
-            time.sleep(0.5)
-    return f"seed {seed}"
+    return compare_networks(lab, a, a, ModelOfAreas)
 
 
 test_history.weight = 5
 test_history.new_only = True
 
 
-def differences_of_history(model, old, new):
+def differences_of_history(old, new):
     # Interfaces and their networks are in the order of creation. External LSAs stay in a part of
     # the backbone which has lost the connection to their router.
     in_order = lambda text: sort_runs(re.sub(r"\n\t\texternal .*", "", text), r"\t\t(stubnet|address|network) ")
     old, new = ({key: in_order(text) for key, text in v.items()} for v in (old, new))
-    found = differences(model, old, new)
-    return found or differences(model, new, old)
+    return differences(old, new)
 
 
 MANY = 6000
-CHURN = """
-protocol device {{ scan time 1; }}
-protocol static s4 {{ disabled {off}; ipv4; {routes4} }}
-protocol static s6 {{ disabled {off}; ipv6; {routes6} }}
-"""
+
+
+def churn_networks():
+    return {
+        "o4": [f"100.{64 + n // 256}.{n % 256}.0/24" for n in range(MANY)],
+        "o6": ["3fff::/32"] + [f"3fff:{n:x}::/32" for n in range(1, MANY)],
+    }
 
 
 def churn_config(i, rnd=None):
     """Routers 1 - 2 - 3 with an NSSA and the backbone. The first one exports many routes, and the
     second one, whose options are random, translates them."""
-    net4, net6 = (lambda n: f"100.{64 + n // 256}.{n % 256}.0/24"), (lambda n: f"3fff:{n:x}::/32")
-    routes = [" ".join(f"route {net(n)} blackhole;" for n in range(MANY if i == 1 else 0)) for net in (net4, net6)]
-    text = f"router id 10.255.0.{i};" + CHURN.format(off="no", routes4=routes[0], routes6=routes[1])
+    text = f"router id 10.255.0.{i}; protocol device {{ scan time 1; }}\n"
+    inputs = churn_networks() if i == 1 else {"o4": (), "o6": ()}
+    for proto, nets in inputs.items():
+        routes = " ".join(f"route {net} blackhole;" for net in nets)
+        text += f"protocol static s{proto[1]} {{ ipv{proto[1]}; {routes} }}\n"
     choose = lambda *list: rnd.choice(list) if rnd else ""
     preference = choose("", "preference 140;", "preference 160;")
     area1 = f"nssa; {choose('', 'external { 100.64.0.0/12; 3fff::/20; };', 'default nssa; summary;', 'networks { 192.0.2.0/24; };')}"
@@ -490,6 +467,7 @@ def churn_config(i, rnd=None):
 def test_churn(lab, a, b):
     """Commands come while thousands of changes are being announced. At the end, routes are the
     same as those after a new start."""
+    steps = rounds("BIRD_PROGRAMS", 40)
     rnd = random.Random(seed_for(a, b))
     nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
     lab.link(nodes[0], nodes[1], ("192.0.2.1/30", "192.0.2.2/30"), ("2001:db8:12::1/64", "2001:db8:12::2/64"))
@@ -497,55 +475,58 @@ def test_churn(lab, a, b):
     # The original forgets routes exported to an NSSA before its interfaces are up.
     for i, (n, impl) in enumerate(zip(nodes, (a, a, b)), 1):
         n.start(impl, churn_config(i))
-    count = lambda n, proto: int(re.search(r"(\d+) of \d+ routes", n.show(f"show route protocol {proto} count"))[1])
-    has_all = lambda: all(count(n, p) >= MANY for n in nodes[1:] for p in ("o4", "o6"))
+    expected = {p: set(nets) for p, nets in churn_networks().items()}
+
+    def has_all():
+        for n in nodes[1:]:
+            for p, nets in expected.items():
+                missing = nets.difference(n.routes(f"protocol {p}"))
+                if missing:
+                    raise Failure(f"{n.name} {p} missing {len(missing)} routes, including {min(missing)}")
+        return True
+
     lab.wait(has_all, 120, "all routes")
     middle = nodes[1]
-    for _ in range(int(os.environ.get("BIRD_PROGRAMS", 40))):
+    for _ in range(steps):
         kind, proto = rnd.randrange(8), rnd.choice(("o4", "o6"))
         if kind < 2:
-            nodes[0].cli(f"{rnd.choice(('disable', 'enable'))} s{proto[1]}")
+            command(nodes[0], f"{rnd.choice(('disable', 'enable'))} s{proto[1]}")
         elif kind < 4:
-            middle.reconfigure(churn_config(2, rnd))
+            configure(middle, churn_config(2, rnd), may_queue=True)
         elif kind == 4:
-            middle.cli(f"disable {proto}")
+            command(middle, f"disable {proto}")
             time.sleep(rnd.random() / 5)
-            middle.cli(f"enable {proto}")
+            command(middle, f"enable {proto}")
         elif kind == 5:
-            nodes[rnd.randrange(3)].cli(f"reload {rnd.choice(('', 'in ', 'out '))}{proto}")
+            command(nodes[rnd.randrange(3)], f"reload {rnd.choice(('', 'in ', 'out '))}{proto}")
         else:
-            middle.cli(rnd.choice(("show ospf state {}", "show ospf lsadb {}", "show ospf topology all {}")).format(proto))
+            command(middle, rnd.choice(("show ospf state {}", "show ospf lsadb {}", "show ospf topology all {}")).format(proto))
         time.sleep(rnd.choice((0, 0.01, 0.1, 1, 3)))
-    nodes[0].cli('enable "s*"')
-    middle.reconfigure(churn_config(2))
+    command(nodes[0], 'enable "s*"')
+    configure(middle, churn_config(2), may_queue=True)
     lab.wait(has_all, 120, "all routes after the churn")
     time.sleep(3)
 
     def state():
-        texts = [n.show(f"show route protocol {p} all") for n in nodes[1:] for p in ("o4", "o6")]
-        texts += [n.show(f"show ospf state {p}") for n in nodes for p in ("o4", "o6")]
-        return [normalize(t, "o6") for t in texts]
+        result = {}
+        for i, n in enumerate(nodes, 1):
+            cmds = ["show ospf state {}"]
+            if i > 1:
+                cmds.append("show route protocol {} all")
+            queries = {cmd.format(p): p for cmd in cmds for p in expected}
+            for cmd, text in outputs(n, queries):
+                p = queries[cmd]
+                result[i, p, cmd] = normalize(text, "o2" if p == "o4" else "o3")
+        return result
 
     old = state()
-    for n in nodes:
-        n.cli('disable "o*"')
-    time.sleep(1)
-    for n in nodes:
-        n.cli('enable "o*"')
+    restart_ospf(nodes)
     lab.wait(has_all, 120, "all routes after a restart")
-    new = []
-
-    def is_same():
-        new[:] = state()
-        return new == old
-
-    try:
-        lab.wait(is_same, 60, "the same state")
-    except Failure:
-        import difflib
-
-        diff = [line for x, y in zip(old, new) for line in difflib.unified_diff(x.splitlines(), y.splitlines(), "after changes", "after a start", lineterm="", n=2)]
-        raise Failure("\n".join(diff[:80])) from None
+    end = time.monotonic() + 60
+    while found := differences(old, state()):
+        if time.monotonic() > end:
+            raise Failure("\n".join(found[0].splitlines()[:80]))
+        time.sleep(0.5)
 
 
 test_churn.weight = 5

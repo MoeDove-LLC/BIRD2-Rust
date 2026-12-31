@@ -122,20 +122,25 @@ class Node:
         if impl == "ref" and self.lab.ref_libs:
             env["LD_LIBRARY_PATH"] = self.lab.ref_libs
         self.proc = self.popen(*before, binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
-        self.lab.wait(lambda: self.proc.poll() is not None or self.is_listening(), 10, f"{self.name} to start")
+
+        def ready():
+            # SIGKILL leaves the previous socket in place. Wait for a valid greeting.
+            if self.proc.poll() is None:
+                self.session(())
+            return True
+
+        self.lab.wait(ready, 10, f"{self.name} to start")
         if self.proc.poll() is not None:
             raise Failure(f"{self.name} ({impl}) exited at start:\n" + open(self.path("stderr")).read()[-2000:])
 
+        self.note_started(impl)
+
+    def note_started(self, impl):
         if impl in ("new", "ref"):
+            binary = self.lab.binaries[impl]
             check(os.path.samefile(f"/proc/{self.proc.pid}/exe", shutil.which(binary)),
                   f"{self.name} did not start {binary}")
             self.lab.started.add(impl)
-
-    def is_listening(self):
-        """Clients can connect. The file of the socket is there a moment before that."""
-        with open(f"/proc/{self.proc.pid}/net/unix") as f:
-            sockets = [line.split() for line in f]
-        return any(s[3] == "00010000" and s[-1] == self.path("ctl") for s in sockets)
 
     def stop(self, sig=signal.SIGTERM, timeout=15):
         if self.proc and self.proc.poll() is None:

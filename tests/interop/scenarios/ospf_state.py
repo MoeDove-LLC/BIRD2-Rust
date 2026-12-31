@@ -3,9 +3,12 @@ changes of configuration."""
 
 import os
 import re
+import select
+import subprocess
 import sys
 
 from netlab import Failure, check
+from scenarios.ospf_networks import command, configure
 
 HEAD = """
 router id {rid};
@@ -58,9 +61,13 @@ def interface(node, proto, name):
     return dict(re.split(r":\s*", x.strip(), maxsplit=1) for x in lines)
 
 
+def advertised_routes(i, protos=BOTH):
+    return {x for p, x in (("o2", f"10.{i}.0.0/16"), ("o3", f"2001:db8:{i}::/48")) if p in protos}
+
+
 def has_routes(lab, node, others, protos=BOTH, timeout=20):
-    want = [x for i in others for p, x in (("o2", f"10.{i}.0.0/16"), ("o3", f"2001:db8:{i}::/48")) if p in protos]
-    lab.wait(lambda: set(want) <= set(node.routes("where source != RTS_STATIC")), timeout, f"routes {want} of {node.name}")
+    want = {x for i in others for x in advertised_routes(i, protos)}
+    lab.wait(lambda: want <= set(node.routes("where source != RTS_STATIC")), timeout, f"routes {want} of {node.name}")
 
 
 def two(lab):
@@ -124,17 +131,16 @@ def test_auth_change(lab, a, b):
         lab.wait(lambda: n.log().count("Authentication failed") >= 4, 20, f"refused packets on {n.name}")
         check(not neighbors(n, "o2") and not neighbors(n, "o3"), "there is a neighbor in spite of a wrong password")
     # The first key is used for sending
-    n2.reconfigure(c(2, crypt + 'password "one" { id 1; }; password "two" { id 2; };'))
+    configure(n2, c(2, crypt + 'password "one" { id 1; }; password "two" { id 2; };'))
     full(lab, n1, 1)
     full(lab, n2, 1)
-    n1.reconfigure(c(1, crypt + 'password "two" { id 2; }; password "one" { id 1; };'))
-    n2.reconfigure(c(2, crypt + 'password "two" { id 2; }; password "one" { id 1; };'))
-    n1.reconfigure(c(1, crypt + 'password "two" { id 2; };'))
-    n2.reconfigure(c(2, crypt + 'password "two" { id 2; };'))
+    configure(n1, c(1, crypt + 'password "two" { id 2; }; password "one" { id 1; };'))
+    configure(n2, c(2, crypt + 'password "two" { id 2; }; password "one" { id 1; };'))
+    configure(n1, c(1, crypt + 'password "two" { id 2; };'))
+    configure(n2, c(2, crypt + 'password "two" { id 2; };'))
     n1.cli("disable s4")
     n1.cli("disable s6")
-    old = {"10.1.0.0/16", "2001:db8:1::/48"}
-    lab.wait(lambda: not old & set(n2.routes()), 15, "withdraw with the new key")
+    lost_routes(lab, n2, 1)
     for n in (n1, n2):
         full(lab, n, 1)
         for p in BOTH:
@@ -275,11 +281,11 @@ def test_vlink_auth(lab, a, b):
 GR = "graceful restart yes; graceful restart time 20;"
 
 
-LSA = re.compile(r": +LSA +Type: (\w+), Id: (\S+), Rt: (\S+), Seq: (\w+)")
+LSA = re.compile(r": +(Originating LSA:|LSA) +Type: (\w+), Id: (\S+), Rt: (\S+), Seq: (\w+)")
 
 
-def acknowledged(lab, node, protos, *peers):
-    """Wait until peers have all LSAs of a node, otherwise it would not help them.
+def acknowledged(lab, node, protos, peer):
+    """Wait until the peer acknowledges the helper's own LSAs for each protocol.
 
     An LSA is acknowledged also by receiving the same one. Packets of OSPFv2 have
     just the last digits of types."""
@@ -289,13 +295,15 @@ def acknowledged(lab, node, protos, *peers):
         for line in node.log().splitlines():
             line = line.split("> ", 1)[-1]
             name = line.split(":")[0]
-            if m := re.match(r"\w+: Originating LSA: Type: (\w+), Id: (\S+), Rt: \S+, Seq: (\w+)", line):
-                own[name, m[1][2:], m[2]] = m[3]
-            elif m := re.match(r"\w+: \w+ packet (?:received from nbr (\S+))?", line):
-                source = m[1]
-            elif (m := LSA.search(line)) and source:
-                seen.add((source, name, m[1][2:], m[2], m[4]))
-        return all((p, *k, seq) in seen for p in peers for k, seq in own.items() if k[0] in protos)
+            if m := re.match(r"\w+: (\w+) packet (?:received from nbr (\S+))?", line):
+                source = name if m[1] in ("LSACK", "LSUPD") and m[2] == peer else None
+            elif name in protos and (m := LSA.search(line)):
+                key = (name, m[2][-2:] if name == "o2" else m[2], m[3], m[4])
+                if m[1] == "Originating LSA:":
+                    own[key] = m[5]
+                elif source == name:
+                    seen.add((key, m[5]))
+        return {key[0] for key in own} == set(protos) and own.items() <= seen
 
     lab.wait(check_log, 20, f"acknowledgements of LSAs of {node.name}")
 
@@ -310,6 +318,9 @@ def leave(node):
 def restart(lab, helper, node, impl, config, protos, peers=1):
     """Restart gracefully. The helper must not lose any route."""
     acknowledged(lab, helper, protos, f"{node.name[1]}." * 3 + node.name[1])
+    routes = "where source != RTS_STATIC"
+    before = set(helper.routes(routes))
+    check(advertised_routes(node.name[1], protos) <= before, f"missing routes before restart on {helper.name}")
     start = len(helper.log())
     def seen(text, node=helper):
         return re.search(text, node.log()[start if node is helper else 0 :])
@@ -317,6 +328,7 @@ def restart(lab, helper, node, impl, config, protos, peers=1):
     leave(node)
     for p in protos:
         lab.wait(lambda: seen(rf"{p}: Neighbor \S+ on \S+ started graceful restart"), 10, f"{p}: helper mode of {helper.name}")
+    check(before <= set(helper.routes(routes)), f"routes lost on {helper.name} while {node.name} was down")
     node.start(impl, config, "-R")
     lab.wait(lambda: "Graceful restart done" in node.log(), 40, f"end of the restart of {node.name}")
     # The original flushes its router-LSA at the end of a restart, which may be
@@ -328,7 +340,10 @@ def restart(lab, helper, node, impl, config, protos, peers=1):
     full(lab, node, peers, protos)
     # The original forgets routes when it calculates them during the restart
     if helper.impl == node.impl == "new":
-        check(not seen("removed"), f"routes or neighbors were lost on {helper.name}")
+        full(lab, helper, peers, protos)
+        removed = set(re.findall(r"> removed \[\w+\] (\S+)", helper.log()[start:]))
+        lost = (before - set(helper.routes(routes))) | (before & removed)
+        check(not lost, f"routes lost on {helper.name}: {lost}")
 
 
 def gr_conf(i, areas):
@@ -369,7 +384,7 @@ test_graceful_restart_dr.new_only = True
 
 
 def lost_routes(lab, node, i):
-    lab.wait(lambda: not {f"10.{i}.0.0/16", f"2001:db8:{i}::/48"} & set(node.routes()), 20, f"removal of routes of n{i} on {node.name}")
+    lab.wait(lambda: not advertised_routes(i) & set(node.routes()), 20, f"removal of routes of n{i} on {node.name}")
 
 
 def test_graceful_restart_fails(lab, a, b):
@@ -383,8 +398,8 @@ def test_graceful_restart_fails(lab, a, b):
     leave(n1)
     helps = lambda: [p for p in BOTH if re.search(rf"{p}: Neighbor \S+ on \S+ started graceful restart", n2.log())]
     lab.wait(lambda: len(helps()) == 2, 10, "helper mode")
-    check({"10.1.0.0/16", "2001:db8:1::/48"} <= set(n2.routes()), "routes were lost at once")
-    n2.reconfigure(gr_conf(2, area(opts="type ptp; cost 33;")))
+    check(advertised_routes(1) <= set(n2.routes()), "routes were lost at once")
+    configure(n2, gr_conf(2, area(opts="type ptp; cost 33;")))
     lost_routes(lab, n2, 1)
     for p in BOTH:
         check(f"{p}: Graceful restart canceled for nbr 1.1.1.1 on eth0" in n2.log(), n2.log()[-3000:])
@@ -399,15 +414,31 @@ def test_graceful_restart_fails(lab, a, b):
         check(f"{p}: Graceful restart timer expired for nbr 1.1.1.1 on eth0" in n2.log(), n2.log()[-3000:])
 
 
-def statics(count):
-    """Static routes to be exported."""
-    v4 = " ".join(f"route 10.{100 + i // 256}.{i % 256}.0/24 blackhole;" for i in range(count))
-    v6 = " ".join(f"route 2001:db8:9:{i:x}::/64 blackhole;" for i in range(count))
-    return f"protocol static m4 {{ ipv4; {v4} }}\nprotocol static m6 {{ ipv6; {v6} }}\n"
+def bulk_routes(count):
+    v4 = [f"10.{100 + i // 256}.{i % 256}.0/24" for i in range(count)]
+    v6 = ["2001:db8:9::/64"] + [f"2001:db8:9:{i:x}::/64" for i in range(1, count)]
+    return v4, v6
 
 
-def many(node):
-    return tuple(int(re.search(r"(\d+) of", node.show(f"show route table {t} where source ~ [RTS_OSPF_EXT1, RTS_OSPF_EXT2] count")).group(1)) for t in ("master4", "master6"))
+def statics(routes):
+    return "".join(
+        f"protocol static m{family} {{ ipv{family}; " + "".join(f"route {n} blackhole; " for n in nets) + "}\n"
+        for family, nets in zip((4, 6), routes, strict=True)
+    )
+
+
+def check_flooding(lab, n1, n2, routes, timeout):
+    def external(node):
+        return set(node.routes("where source ~ [RTS_OSPF_EXT1, RTS_OSPF_EXT2]"))
+
+    # The original per-router routes stay after the bulk inputs go away.
+    permanent = advertised_routes(1)
+    all_routes = permanent.union(*routes)
+    lab.wait(lambda: external(n2) == all_routes, timeout, "all external routes")
+    lab.wait(lambda: external(n1) == advertised_routes(2), timeout, "routes of n2")
+    command(n1, "disable m4")
+    command(n1, "disable m6")
+    lab.wait(lambda: external(n2) == permanent, timeout, "withdrawal of the extra routes")
 
 
 def test_large_database(lab, a, b):
@@ -421,34 +452,50 @@ def test_large_database(lab, a, b):
 
     v4 = V2.format(opts="", areas=area(opts="type ptp;", more=stubs("172.16.{0}.{1}/32")))
     v6 = V3.format(opts="", areas=area(opts="type ptp;", more=stubs("2001:db8:77:{2:x}::/64")))
-    n1.start(a, conf(1, "", v2=False, v3=False) + statics(3000) + v4 + v6)
+    routes = bulk_routes(3000)
+    n1.start(a, conf(1, "", v2=False, v3=False) + statics(routes) + v4 + v6)
     n2.start(b, conf(2, "", v2=False, v3=False) + v4.replace("172.16.", "172.18.") + v6.replace(":77:", ":78:"))
-    lab.wait(lambda: many(n2) == (3001, 3001) or check(False, str(many(n2))), 60, "all external routes")
-    lab.wait(lambda: many(n1) == (1, 1), 20, "routes of n2")
+    check_flooding(lab, n1, n2, routes, 60)
     lab.wait(lambda: {"172.18.1.43/32", "2001:db8:78:12b::/64"} <= set(n1.routes("where source = RTS_OSPF")), 20, "stub networks of n2")
-    n1.cli("disable m4")
-    n1.cli("disable m6")
-    lab.wait(lambda: many(n2) == (1, 1) or check(False, str(many(n2))), 60, "withdraw")
-    lab.wait(lambda: "Number of LSAs in DB:\t4" in n2.show("show ospf o2"), 30, "removal of flushed LSAs")
+
+    def flushed():
+        # Only one permanent external LSA per router should remain.
+        for p in BOTH:
+            text = n2.show(f"show ospf lsadb global {p}")
+            routers = re.findall(r"^ [04]005 +\S+ +(\S+)", text, re.M)
+            if sorted(routers) != ["1.1.1.1", "2.2.2.2"]:
+                return False
+        return True
+
+    lab.wait(flushed, 30, "removal of flushed LSAs")
 
 
-def test_loss(lab, a, b):
-    """Lost packets are sent again."""
+def lossy_link(lab):
     n1, n2, sw = lab.node("n1"), lab.node("n2"), lab.node("sw")
     for i, n in enumerate((n1, n2), 1):
         lab.link(n, sw, names=("eth0", f"p{i}"))
         n.ip("addr", "add", f"192.0.2.{i}/24", "dev", "eth0")
         sw.ip("link", "set", f"p{i}", "promisc", "on")
-    tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "lossy.py")
+    tool = os.path.join(os.path.dirname(__file__), "../tools/lossy.py")
+
+    def connect(pattern):
+        wire = sw.popen(sys.executable, tool, "p1", "p2", pattern, stdout=subprocess.PIPE)
+        with wire.stdout:
+            check(select.select([wire.stdout], [], [], 5)[0] and wire.stdout.readline() == b"ready\n", "lossy link failed")
+        return wire
+
+    return n1, n2, connect
+
+
+def test_loss(lab, a, b):
+    """Lost packets are sent again."""
+    n1, n2, connect = lossy_link(lab)
+    connect(".x.")
+    routes = bulk_routes(400)
     ar = area(opts="type ptp;").replace("dead count 4", "dead count 8")
     for i, (n, impl) in enumerate(((n1, a), (n2, b)), 1):
-        n.start(impl, conf(i, ar) + (statics(400) if i == 1 else ""))
-    sw.popen(sys.executable, tool, "p1", "p2", ".x.")
-    lab.wait(lambda: many(n2) == (401, 401) or check(False, str(many(n2))), 90, "all routes")
-    has_routes(lab, n1, (2,), timeout=60)
-    n1.cli("disable m4")
-    n1.cli("disable m6")
-    lab.wait(lambda: many(n2) == (1, 1) or check(False, str(many(n2))), 90, "withdraw")
+        n.start(impl, conf(i, ar) + (statics(routes) if i == 1 else ""))
+    check_flooding(lab, n1, n2, routes, 90)
 
 
 def test_link(lab, a, b):
@@ -466,12 +513,12 @@ def test_link(lab, a, b):
     check(not neighbors(n1, "o2") and not neighbors(n1, "o3"), "neighbors without a link")
     n2.ip("link", "set", "eth0", "up")
     full(lab, n1, 1)
-    n1.reconfigure(conf(1, area(opts="check link no;")))
+    configure(n1, conf(1, area(opts="check link no;")))
     n2.ip("link", "set", "eth0", "down")
     # The link is not checked, so it is the end of neighbors which matters
     lab.wait(lambda: not neighbors(n1, "o2") and not neighbors(n1, "o3"), 20, "inactivity")
     check(not states("Loopback")(), "link was checked")
-    n1.reconfigure(conf(1, area()))
+    configure(n1, conf(1, area()))
     lab.wait(states("Loopback"), 10, "check of the link after a change")
     n2.ip("link", "set", "eth0", "up")
     full(lab, n1, 1)
@@ -489,7 +536,7 @@ def test_instances(lab, a, b):
     for n in (n1, n2):
         full(lab, n, 1, protos)
     # An ID known just to one side
-    n2.reconfigure(conf(2, area('"eth0" instance 7', "type ptp;")))
+    configure(n2, conf(2, area('"eth0" instance 7', "type ptp;")))
     for p in protos:
         lab.wait(lambda: not neighbors(n1, p), 20, f"no neighbors of {p}")
 
@@ -520,7 +567,7 @@ def test_secondary(lab, a, b):
     n2.start(b, conf(2, area(opts="type ptp;"), v3=False))
     full(lab, n2, 1, ("o2",))
     check("192.0.2.5" in n2.show("show ospf neighbors o2"), n2.show("show ospf neighbors o2"))
-    n1.reconfigure(conf(1, area(opts="type ptp; secondary;"), v3=False))
+    configure(n1, conf(1, area(opts="type ptp; secondary;"), v3=False))
     lab.wait(lambda: "192.0.2.1" in n2.show("show ospf neighbors o2"), 20, "the primary address")
     full(lab, n2, 1, ("o2",))
 
@@ -553,9 +600,9 @@ def test_ttl_security(lab, a, b):
     full(lab, n1, 1)
     full(lab, n2, 1)
     # Without it, packets are sent with TTL 1
-    n2.reconfigure(c(2, "no"))
+    configure(n2, c(2, "no"))
     lab.wait(lambda: "wrong TTL (1)" in n1.log() and not neighbors(n1, "o2") and not neighbors(n1, "o3"), 20, "check of TTL")
-    n2.reconfigure(c(2, "tx only"))
+    configure(n2, c(2, "tx only"))
     full(lab, n1, 1)
     full(lab, n2, 1)
 
@@ -582,42 +629,44 @@ def test_reconfigure(lab, a, b):
     has_routes(lab, n2, (1,))
 
     def soft(opts, more="", **what):
-        n1.reconfigure(conf(1, area(opts=base + opts), more))
+        configure(n1, conf(1, area(opts=base + opts), more))
         for p in BOTH:
-            lab.wait(lambda: {k: v for k, v in interface(n1, p, "eth0").items() if k in what} == what, 5, f"new values of {opts}")
-        lost = re.findall(r"changed state from Full", n1.log())
-        check(not lost, f"adjacency was lost by {opts}")
+            lab.wait(lambda: what.items() <= interface(n1, p, "eth0").items(), 5, f"new values of {opts}")
+        full(lab, n1, 1)
+        check("changed state from Full" not in n1.log(), f"adjacency was lost by {opts}")
 
     soft("cost 77;", Cost="77")
     lab.wait(lambda: "(150/77)" in str(n1.routes("where source != RTS_STATIC")), 15, "the new cost")
     soft("cost 77; priority 9; ecmp weight 3; transmit delay 3; retransmit 3;", Priority="9")
-    soft("rx buffer large; tx length 600;")
+    soft("rx buffer large; tx length 600;", Cost="10")
     soft("", "ecmp no; stub router; merge external; tick 2; graceful restart no;")
     soft("", "", Cost="10")
     # The type changes the interface
-    n1.reconfigure(conf(1, area(opts="type broadcast;")))
-    lab.wait(lambda: "Restarting interface eth0" in n1.log(), 5, "restart")
-    n2.reconfigure(conf(2, area(opts="type broadcast;")))
+    configure(n1, conf(1, area(opts="type broadcast;")))
+    for p in BOTH:
+        lab.wait(lambda: interface(n1, p, "eth0").get("Type") == "broadcast", 5, f"broadcast {p}")
+    configure(n2, conf(2, area(opts="type broadcast;")))
     full(lab, n1, 1)
     # Different intervals refuse each other
-    n1.reconfigure(conf(1, area(opts="type broadcast;").replace("hello 1;", "hello 2;")))
+    configure(n1, conf(1, area(opts="type broadcast;").replace("hello 1;", "hello 2;")))
     lab.wait(lambda: "hello interval mismatch" in n2.log() and not neighbors(n2, "o2") and not neighbors(n2, "o3"), 25, "mismatch")
-    n2.reconfigure(conf(2, area(opts="type broadcast;").replace("hello 1;", "hello 2;")))
+    configure(n2, conf(2, area(opts="type broadcast;").replace("hello 1;", "hello 2;")))
     full(lab, n1, 1)
-    # Another type of area, and another area. The original exports nothing to stub areas.
-    for n, i in ((n1, 1), (n2, 2)):
-        n.reconfigure(conf(i, "area 0 { };" + area(id=1, more="nssa;")))
-    full(lab, n1, 1)
-    for n, i in ((n1, 1), (n2, 2)):
-        n.reconfigure(conf(i, "area 0 { };" + area(id=1)))
-    full(lab, n1, 1)
-    check("Restarting area 0.0.0.1" in n1.log() and "Restarting area 0.0.0.1" in n2.log(), "area was not restarted")
-    n1.reconfigure(conf(1, area(id=0)))
-    n2.reconfigure(conf(2, area(id=0)))
+    # Check the applied area type independently of how the daemon changes it.
+    for kind, nssa in (("nssa;", "Yes"), ("", "No")):
+        for i, node in enumerate((n1, n2), 1):
+            configure(node, conf(i, "area 0 { };" + area(id=1, more=kind)))
+        full(lab, n1, 1)
+        for node in (n1, n2):
+            for p in BOTH:
+                status = node.show(f"show ospf {p}").partition("Area: 0.0.0.1 ")[2]
+                check(f"NSSA:\t{nssa}" in status, f"{node.name} {p}: {status}")
+    for i, node in enumerate((n1, n2), 1):
+        configure(node, conf(i, area()))
     full(lab, n1, 1)
     has_routes(lab, n1, (2,))
     # Removal
-    n1.reconfigure(conf(1, "area 0 { };"))
+    configure(n1, conf(1, "area 0 { };"))
     lab.wait(lambda: not neighbors(n2, "o2") and not neighbors(n2, "o3"), 10, "goodbye")
 
 
@@ -737,9 +786,9 @@ def test_bfd(lab, a, b):
     # An administrative end of sessions is not a failure
     lost = lambda n: n.log().count("changed state from Full")
     before = [lost(n) for n in nodes]
-    n1.reconfigure(c(1, "no"))
+    configure(n1, c(1, "no"))
     lab.wait(lambda: " Up " not in n2.show("show bfd sessions"), 20, "end of sessions")
-    n2.reconfigure(c(2, "no"))
+    configure(n2, c(2, "no"))
     lab.wait(lambda: "192.0.2.1" not in n2.show("show bfd sessions"), 10, "removal of sessions")
     for n in nodes:
         full(lab, n, 1)
@@ -797,7 +846,7 @@ def test_neighbor_damping(lab, a, b):
     for p in BOTH:
         check(neighbors(n1, p) == {"2.2.2.2": "2-Way/PtP"}, n1.show(f"show ospf neighbors {p}"))
     # Without damping, there is no reason to wait
-    n1.reconfigure(conf(1, ar))
+    configure(n1, conf(1, ar))
     full(lab, n1, 1, timeout=8)
 
 

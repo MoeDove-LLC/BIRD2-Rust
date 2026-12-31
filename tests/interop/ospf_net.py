@@ -337,7 +337,6 @@ class Sim:
             return
         if kind == "kill":
             x.stop(signal.SIGKILL)
-            x.node.proc.wait(10)
             return self.note(f"r{x.n} ({x.impl}) killed")
         if kind == "term":
             x.stop(signal.SIGTERM)
@@ -389,6 +388,8 @@ class Sim:
             time.sleep(0.01)
             if time.monotonic() > end:
                 raise Failure(f"r{x.n} ({x.impl}) does not end")
+        if x.node.proc.returncode:
+            raise Failure(f"r{x.n} ({x.impl}) exited with {x.node.proc.returncode}")
 
     def heal(self):
         self.loss = self.dup = self.late = self.replay = 0

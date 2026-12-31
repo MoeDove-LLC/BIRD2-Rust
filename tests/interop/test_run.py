@@ -6,6 +6,7 @@ import sys
 import unittest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
 
 class Selection(unittest.TestCase):
@@ -39,6 +40,24 @@ class Selection(unittest.TestCase):
         result = self.invoke("ldp.vpn", "typo", runner=HERE.parent / "mpls/run.py")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("typo", result.stderr)
+
+
+class OspfComparison(unittest.TestCase):
+    def test_a_virtual_link_cannot_hide_a_wrong_or_missing_gateway(self):
+        from scenarios import ospf_database, ospf_random
+
+        route = "10.0.0.0/24 unicast [o2] * IA (150/10) [10.255.0.2]\n"
+        a, b = "\tvia 10.1.1.2 on l1", "\tvia 10.1.2.3 on l2"
+        for suite, key, state in [
+            (ospf_random, (2, "o2", "show route protocol {} all"), (1, "o2", "show ospf state {}")),
+            (ospf_database, "show route all", "show ospf state"),
+        ]:
+            original = {key: route + a + "\n" + b, state: ""}
+            reordered = {key: route + b + " weight 1\n" + a, state: ""}
+            self.assertFalse(suite.differences(original, reordered))
+            for hops in ("", a + "\n" + b.replace("2.3", "2.9")):
+                other = {key: route + hops, state: "\t\tvlink 10.255.0.4 metric 10"}
+                self.assertTrue(any("show route" in d for d in suite.differences(original, other)))
 
 
 if __name__ == "__main__":

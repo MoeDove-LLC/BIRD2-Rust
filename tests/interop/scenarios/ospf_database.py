@@ -8,7 +8,6 @@ Opaque LSAs of OSPFv2 are among them, many of them damaged. Only we refuse those
 
 The seed is in BIRD_SEED, the number of changes in BIRD_PROGRAMS."""
 
-import difflib
 import ipaddress
 import os
 import random
@@ -18,11 +17,12 @@ import struct
 import time
 
 from netlab import Failure
+from scenarios import rounds
 from scenarios._ospf_original import as_original
 from scenarios._ospf_speaker import EXT, LINK, MAX_AGE, NET, NSSA, PREFIX, RT, SUM_NET, SUM_RT, Peer, Speaker, ip, lsa
 from scenarios._raw import inside
-from scenarios.ospf_networks import normalize, sort_runs
-from scenarios.ospf_random import has_more_vlinks, original_first, seed_for
+from scenarios.ospf_networks import command, configure, normalize, outputs, sort_runs
+from scenarios.ospf_random import differences, original_first, seed_for
 
 HEAD = """
 router id 10.255.0.1;
@@ -305,6 +305,42 @@ class Model3(Model):
         text = to_ip6(super().config())
         return text.replace("ospf v2 o2 { ipv4", "ospf v3 o2 { ipv6").replace("static { ipv4", "static { ipv6")
 
+    def comparable_state(self, text, original):
+        """A cross-router prefix reference can split the referenced node
+        in the original's verbose display and hide its prefix list."""
+        affected = {}
+        for (area, ty, _, advertiser), (_, body) in self.lsas.items():
+            if ty != PREFIX:
+                continue
+            kind, index, owner = struct.unpack_from("!HII", body, 2)
+            if owner == advertiser:
+                continue
+            domain = f"area {ipaddress.IPv4Address(area)}"
+            router = ipaddress.IPv4Address(owner)
+            if kind == (0x2000 | NET):
+                affected[domain, f"\tnetwork [{router}-{index}]"] = "\t\taddress "
+            elif kind == (0x2000 | RT):
+                affected[domain, f"\trouter {router}"] = "\t\tstubnet "
+        if not affected:
+            return text
+
+        domain, node, repeated = "", "", False
+        seen, lines = {}, []
+        for line in text.splitlines():
+            if line.startswith("area "):
+                domain = line
+            if line and not line.startswith("\t\t"):
+                node = line
+                repeated = original and (domain, node) in seen
+            if field := affected.get((domain, node)):
+                block = seen.setdefault((domain, node), set())
+                if line.startswith(field) or (repeated and line in block):
+                    continue
+                block.add(line)
+            if line:
+                lines.append(line)
+        return "\n".join(lines)
+
     def options_of(self, area):
         return super().options_of(area) | 0x11
 
@@ -469,13 +505,10 @@ class Side:
 
     def view(self):
         texts = {}
-        for c, r in zip(COMMANDS, self.node.session(COMMANDS)):
-            text = "\n".join(t for code, t in r if code != 0)
+        for c, text in outputs(self.node, COMMANDS):
             text = re.sub(r"(\[\w+) \d\d:\d\d:\d\d\.\d+", r"\1", text)
             # Empty entries are included.
             text = re.sub(r"(Number of LSAs in DB:\t)\d+", r"\1", text)
-            # A virtual link which ends by a point-to-point one is always down in the original.
-            text = re.sub(r"(Number of neighbors:	)\d+", r"", text)
             # Words about opaque LSAs, and those which only the original has
             text = re.sub(r"^\t\t(te|capabilities|sr|prefix|adjacency|link|unusable)[ ,].*\n", "", text + "\n", flags=re.M)[:-1]
             text = re.sub(r"^( 000[ab]  .{51}[0-9a-f]{4}).*$", r"\1", text, flags=re.M)
@@ -488,32 +521,14 @@ class Side:
         own = sorted(self.speaker.own.items(), key=str)
         texts["own LSAs"] = "\n".join(f"{a} {ty} {id:08x} {o:02x} {b.hex(' ', 4)}" for (a, ty, id), (o, b) in own)
         if not self.is_v2:
+            for command in ("show ospf state", "show ospf state all"):
+                texts[command] = self.model.comparable_state(texts[command], self.impl == "ref")
             # LSAs of the same age are in the order of their arrival.
             for kind in ("stubnet|address", "router", "network"):
                 texts = {k: sort_runs(normalize(t, "o3"), rf"\t\t({kind}) ") for k, t in texts.items()}
             # Identifiers depend on the order of origination.
             texts["own LSAs"] = "\n".join(sorted(re.sub(r"^(\S+ [3457]) \S+", r"\1", x) for x in texts["own LSAs"].splitlines()))
         return texts
-
-
-def without_hops(text):
-    return "\n".join(x for x in text.splitlines() if not re.match(r"\t(via|dev) ", x))
-
-
-def differences(model, ref, new):
-    out = []
-    for c in ref:
-        r, n = ref[c], new[c]
-        if c.startswith("show ospf state") and model.has_wrong_refs:
-            continue
-        if c == "show route all" and ("ecmp yes" in model.options or model.has_fragments):
-            # The original does not find all paths of the same cost. When there are more LSAs of
-            # one router, it uses them in the order of their arrival.
-            r, n = without_hops(r), without_hops(n)
-        if r != n:
-            diff = difflib.unified_diff(r.splitlines(), n.splitlines(), "original", "new", lineterm="", n=5)
-            out.append(f"{c}\n" + "\n".join(diff))
-    return out
 
 
 def test_databases(lab, a, b):
@@ -525,6 +540,7 @@ def test_databases3(lab, a, b):
 
 
 def run(lab, a, b, kind):
+    steps = rounds("BIRD_PROGRAMS", 20)
     seed = seed_for(a, b)
     model = kind(random.Random(seed))
     sides = [Side(lab, model, impl, f"side{i}") for i, impl in enumerate(original_first(a, b))]
@@ -533,7 +549,7 @@ def run(lab, a, b, kind):
     [model.change() for _ in range(60)]
     sent, seqs = {}, {}
     try:
-        for step in range(int(os.environ.get("BIRD_PROGRAMS", 20)) + 1):
+        for step in range(steps + 1):
             if step:
                 [model.change() for _ in range(model.rnd.randrange(1, 9))]
             by_area = {area: [] for area in [*model.areas, *model.ifaces]}
@@ -550,22 +566,23 @@ def run(lab, a, b, kind):
             for s in sides:
                 for area, lsas in by_area.items():
                     s.speaker.update(s.main[area], sorted(lsas))
-            if step % 7 == 6:
+            # Removing an absent LSA or restoring one in the same batch
+            # can leave nothing to send. Exercise both reloads in that case.
+            if step % 7 == 6 or not any(by_area.values()):
                 model.new_options()
-                [s.node.reconfigure(s.config()) for s in sides]
+                for s in sides:
+                    configure(s.node, s.config())
             # MinLSArrival and the period of calculations
             time.sleep(1.5)
             end, reloaded = time.monotonic() + 30, time.monotonic()
-            while found := differences(model, *(views := [s.view() for s in sides])):
+            while found := differences(*(s.view() for s in sides)):
                 if time.monotonic() > end:
-                    if has_more_vlinks(*views):
-                        break
                     if directory := os.environ.get("BIRD_KEEP"):
                         keep(directory, model, sides)
                     raise Failure(f"seed {seed}, step {step}\n" + "\n".join(found) + "\n" + model.config())
                 if time.monotonic() - reloaded > 8:
                     # The original forgets some requests for a calculation.
-                    [s.node.cli("reload o2") for s in sides if s.impl == "ref"]
+                    command(sides[0].node, "reload o2")
                     reloaded = time.monotonic()
                 time.sleep(0.3)
     finally:
@@ -580,3 +597,4 @@ def keep(directory, model, sides):
 
 
 test_databases.weight = test_databases3.weight = 3
+test_databases.differential = test_databases3.differential = True

@@ -12,7 +12,7 @@ import os
 import re
 import time
 
-from netlab import Failure, check, sh
+from netlab import Failure, check, same_binary, sh
 from scenarios._ospf_original import as_original
 
 EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../expected")
@@ -36,6 +36,25 @@ protocol kernel {{ ipv4 {{ export all; }}; }}
 # Virtual links of OSPFv3 need routes to global addresses of their ends.
 protocol kernel {{ ipv6 {{ export all; }}; }}
 """
+
+
+def configure(node, config, *, may_queue=False):
+    reply = node.reconfigure(config)
+    accepted = (3, 4, 5) if may_queue else (3, 4)
+    check(reply[-1][0] in accepted and all(code < 8000 for code, _ in reply), f"{node.name}: {reply}")
+
+
+def command(node, cmd):
+    reply = node.cli(cmd)
+    check(reply[-1] == (0, "") and all(code < 8000 for code, _ in reply), f"{node.name}: {cmd}: {reply[-2:]}")
+
+
+def outputs(node, commands):
+    """Read every line, including intermediate errors before a successful terminator."""
+    for command, reply in zip(commands, node.session(commands), strict=True):
+        for code, line in reply:
+            check(code < 8000, f"{node.name}: {command}: {code} {line}")
+        yield command, "\n".join(line for code, line in reply if code)
 
 
 class Net:
@@ -94,7 +113,7 @@ class Net:
         self.prepare_iface(i, name, area, link, addr)
 
     def start(self, configs):
-        for i, (n, impl, c) in enumerate(zip(self.routers, self.impls, configs), 1):
+        for i, (n, impl, c) in enumerate(zip(self.routers, self.impls, configs, strict=True), 1):
             n.start(impl, HEAD.format(i=i) + self.for_impl(impl, c))
         self.export_again()
 
@@ -103,9 +122,8 @@ class Net:
         return as_original(config) if impl == "new" else config
 
     def reconfigure(self, configs):
-        for i, (n, c) in enumerate(zip(self.routers, configs), 1):
-            reply = n.reconfigure(HEAD.format(i=i) + self.for_impl(n.impl, c))
-            check(reply[-1][0] in (3, 4), f"{n.name}: {reply}")
+        for i, (n, c) in enumerate(zip(self.routers, configs, strict=True), 1):
+            configure(n, HEAD.format(i=i) + self.for_impl(n.impl, c))
         self.export_again()
 
     def export_again(self):
@@ -114,28 +132,33 @@ class Net:
         for n in self.routers:
             for p in PROTOS:
                 self.lab.wait_up(n, p, "Running", 60)
-            n.cli('reload out "o*"')
+            command(n, 'reload out "o*"')
 
     def view(self):
         """Outputs of all commands without parts which depend on time."""
+        queries = {c.format(p): p for p in PROTOS for c in self.commands}
         parts = []
         for n in self.routers:
-            for p in PROTOS:
-                for c in self.commands:
-                    c = c.format(p)
-                    parts.append(f"# {n.name}: {c}\n{normalize(n.show(c), p)}\n")
+            for cmd, reply in outputs(n, queries):
+                parts.append(f"# {n.name}: {cmd}\n{normalize(reply, queries[cmd])}\n")
+            # Unqualified queries deliberately include ambiguous and disabled
+            # protocols. Their diagnostics are part of the expected transcript.
             for c in self.commands2:
-                c = c.format("o2")
-                parts.append(f"# {n.name}: {c}\n{normalize(n.show(c), 'o2')}\n")
+                cmd = c.format("o2")
+                parts.append(f"# {n.name}: {cmd}\n{normalize(n.show(cmd), 'o2')}\n")
         return "\n".join(parts)
 
     def compare(self, name, timeout=90, owner=True):
         """Wait until all routers show what is expected. `owner` is false in
         scenarios which use a file of another one."""
         path = os.path.join(EXPECTED, f"ospf_networks.{name}.txt")
-        if owner and os.environ.get("NETLAB_BLESS"):
+        if owner and os.environ.get("NETLAB_BLESS") == "1":
+            binaries = self.lab.binaries
+            check(set(self.impls) == self.lab.started == {"ref"} and not same_binary(binaries["new"], binaries["ref"]),
+                  "recording requires an independent reference on every router")
+            view = self.stable_view()
             with open(path, "w") as f:
-                f.write(self.stable_view())
+                f.write(view)
             return
         with open(path) as f:
             expected = f.read()
@@ -149,12 +172,16 @@ class Net:
         try:
             self.lab.wait(is_equal, timeout, "the expected state")
         except Failure:
+            if not view:
+                raise
             diff = difflib.unified_diff(expected.splitlines(), view.splitlines(), "expected", "seen", lineterm="", n=30)
             raise Failure("another state than expected\n" + "\n".join(list(diff)[:120])) from None
 
     def stable_view(self):
-        view, since = "", time.monotonic()
+        view, since = self.view(), time.monotonic()
+        end = since + 90
         while time.monotonic() - since < 15:
+            check(time.monotonic() < end, "OSPF state did not stabilize for recording")
             time.sleep(1)
             new = self.view()
             if new != view:
@@ -469,7 +496,7 @@ def test_filters(lab, a, b):
     net.compare("filters")
     for n in net.routers:
         for p in PROTOS:
-            n.cli(f"disable {p}")
+            command(n, f"disable {p}")
     net.commands = ["show ospf {}", "show ospf state {}", "show ospf topology {}", "show ospf lsadb {}"]
     net.commands2 = ["show ospf", "show ospf state"]
     net.compare("disabled")

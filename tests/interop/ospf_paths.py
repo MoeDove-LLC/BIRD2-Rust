@@ -75,6 +75,8 @@ class Sim:
 
         core, border = routers(r.choice([1, 2, 3])), routers(r.choice([2, 2, 3]))
         inside, other = routers(r.choice([1, 2, 3])), routers(r.choice([0, 1]))
+        if name == "mixed" and len({x.impl for x in self.routers.values()}) == 1:
+            core[0].impl = "new" if core[0].impl == "ref" else "ref"
         for x, y in zip(core, core[1:]):
             self.link(0, x, y)
         if len(core) == 3 and r.random() < 0.5:
@@ -221,12 +223,14 @@ class Sim:
                 return f"link {n} down"
         elif kind == "up":
             down = [n for n, k in self.links.items() if not k["up"]]
-            [self.set_link(n, True) for n in down]
-            return f"links {down} up"
+            if down:
+                for n in down:
+                    self.set_link(n, True)
+                return f"links {down} up"
         elif kind == "cost":
             n, k = r.choice(list(self.links.items()))
             x = self.routers[r.choice(list(k["cost"]))]
-            k["cost"][x.n] = r.choice([1, 5, 10, 20, 50])
+            k["cost"][x.n] = r.choice([cost for cost in (1, 5, 10, 20, 50) if cost != k["cost"][x.n]])
             x.configure(self.config(x))
             return f"cost of link {n}"
         elif kind == "routes":
@@ -245,7 +249,10 @@ class Sim:
             x.node.ip("link", "set", "lan", "up")
             self.local_addresses(x)
             return f"network of {x.n} down and up"
-        return "nothing"
+        # No LAN to flap, working backbone or failed link to restore.
+        n = r.choice(list(self.links))
+        self.set_link(n, not self.links[n]["up"])
+        return f"link {n} toggled"
 
     def is_divided(self):
         """Some area is not connected, or a router with more areas has no link to the backbone."""
@@ -271,11 +278,23 @@ class Sim:
                     routes[net] = m[2], hops
             elif (m := re.match(r"\s+(?:via (\S+) on|dev) (\S+)", line)) and hops is not None:
                 hops.append((m[1], m[2]))
+        for net, (kind, hops) in routes.items():
+            if kind == "unicast" and not hops:
+                raise Failure(f"r{x.n}: no next hop for {net}")
+            for gw, dev in hops:
+                if not gw or dev in ("lan", "tunnel"):
+                    continue
+                peer, link = self.gateways.get(gw, (None, None))
+                if peer in (None, x.n) or dev != f"l{link}" or x.n not in self.links[link]["cost"]:
+                    raise Failure(f"r{x.n}: unexpected next hop for {net}: {gw} on {dev}")
         return routes
 
-    def loops(self):
+    def loops(self, *, initial):
         """Loops on paths of packets to all networks"""
         tables = {n: self.table(x) for n, x in self.routers.items()}
+        gateways = (gw for table in tables.values() for _, hops in table.values() for gw, _ in hops)
+        if initial and not any(gw in self.gateways for gw in gateways):
+            raise Failure("no next hop between routers before the first change")
         targets = [f"10.{k['area']}.{n}.77" for n, k in self.links.items()] + ["8.8.8.8"]
         for x in self.routers.values():
             targets += [f"10.{a}.{base + x.n}.77" for a, base in ((x.lan, 100), (x.stubnet, 200)) if a is not None]
@@ -316,14 +335,13 @@ def simulate(lab, seed, steps, name, note=lambda s, history, found: None):
         if step:
             history.append(s.change())
             s.wait(28)
-        found.append(s.loops())
+        found.append(s.loops(initial=not step))
         note(s, history, found)
     for x in s.routers.values():
         log = open(x.node.path("bird.log")).read()
         if x.impl == "new" and (m := re.search(".*(<BUG>|collision).*", log)):
             raise Failure(f"{name}: {m[0]}")
         x.stop(signal.SIGKILL)
-        x.node.proc.wait()
     return s, history, found
 
 

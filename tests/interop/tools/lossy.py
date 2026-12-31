@@ -30,6 +30,7 @@ def main():
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
         s.bind((n, 0))
         socks.append(s)
+    print("ready", flush=True)
     seen = Counter()
     while True:
         for s in select.select(socks, [], [])[0]:
