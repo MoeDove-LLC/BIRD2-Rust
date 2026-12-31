@@ -447,7 +447,14 @@ impl Bmp {
             }
         });
         let path_id = match m.source {
-            Source::Received => route.src.private_id as u32,
+            Source::Received => {
+                // The previous session's routes can still be draining.
+                let id = route.src.bgp_path_id();
+                if id.is_some() != s.format.add_path {
+                    return;
+                }
+                id.unwrap_or(0)
+            }
             _ => route.src.global_id,
         };
         let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod());

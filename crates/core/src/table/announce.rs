@@ -493,7 +493,7 @@ impl Core {
         };
         let from = self.protos.get(r.sender_proto(self)).map_or("", |p| &p.name);
         let (src, dest) = (&r.src, r.attrs.dest.name());
-        let ids = format_args!("{}L {}G", src.private_id, src.global_id);
+        let ids = format_args!("{}L {}G", src.local_id(), src.global_id);
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
     /// Account a change of the best route, given by the channels which imported them.

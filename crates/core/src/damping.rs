@@ -207,11 +207,13 @@ pub(crate) struct Key {
     net: NetAddr,
     proto: ProtoId,
     private_id: u64,
+    // The protocol can disappear before a pipe's history is displayed.
+    class: ProtoClassId,
 }
 
 impl Key {
     fn new(n: &NetAddr, src: &RteSrc) -> Key {
-        Key { net: n.clone(), proto: src.proto, private_id: src.private_id }
+        Key { net: n.clone(), proto: src.proto, private_id: src.private_id, class: src.class.id }
     }
 }
 
@@ -901,7 +903,7 @@ impl Core {
             -CODE_ROW,
             "{:<20} {:<10} {:<16} {:>8.0} {:>6} {:>8}  {}",
             key.net,
-            key.private_id,
+            RteSrc::source_number(key.class, key.private_id),
             format!("{}.{}", self.protos[c.proto].name, c.name),
             s.penalty,
             s.flaps,

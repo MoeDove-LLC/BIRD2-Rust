@@ -120,7 +120,7 @@ impl BgpProto {
     fn rx_withdrawn(&mut self, core: &mut Core, af: Afi, nlri: &[u8]) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(self.id, af);
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, false) {
             let n = n?;
             let src = sources.get(core, n.path_id);
@@ -150,7 +150,7 @@ impl BgpProto {
             Some(a) => self.received_base(core, i, a, err_withdraw)?,
             None => None,
         };
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(self.id, af);
         let channel = &core.channels[c.id];
         // Common attributes are found in the cache only once, unless every route gets a
         // changed copy.
@@ -233,21 +233,21 @@ impl BgpProto {
 /// Sources of routes from a message. Usually there is one, or paths alternate.
 struct Sources {
     pid: ProtoId,
-    path_id: u32,
-    src: Rc<RteSrc>,
+    af: Afi,
+    last: Option<Rc<RteSrc>>,
 }
 impl Sources {
-    fn new(core: &mut Core, pid: ProtoId) -> Sources {
-        let main = core.protos[pid].main_source.clone();
-        let src = main.unwrap_or_else(|| core.rt_get_source(pid, 0));
-        Sources { pid, path_id: 0, src }
+    fn new(pid: ProtoId, af: Afi) -> Sources {
+        Sources { pid, af, last: None }
     }
-    fn get(&mut self, core: &mut Core, path_id: u32) -> Rc<RteSrc> {
-        if path_id != self.path_id {
-            self.path_id = path_id;
-            self.src = core.rt_get_source(self.pid, path_id.into());
+    fn get(&mut self, core: &mut Core, path_id: Option<u32>) -> Rc<RteSrc> {
+        let key = RteSrc::bgp_source_key(self.af.afi(), self.af.safi(), path_id);
+        if let Some(src) = self.last.as_ref().filter(|src| src.private_id == key) {
+            return src.clone();
         }
-        self.src.clone()
+        let src = core.rt_get_source(self.pid, key);
+        self.last = Some(src.clone());
+        src
     }
 }
 

@@ -450,9 +450,9 @@ fn changes_of_worse_paths() {
     }
     let table = w.lab.table("master4");
     let net = &table.fib.iter().next().unwrap().routes;
-    let place = |id: u64| net.iter().position(|r| r.src.private_id == id).unwrap();
+    let place = |id: u32| net.iter().position(|r| r.src.bgp_path_id() == Some(id)).unwrap();
     // The old version, the new one, and the source of the one whose attributes it gets
-    let is_needed = |old: Option<u64>, new: Option<u64>| {
+    let is_needed = |old: Option<u32>, new: Option<u32>| {
         let mut new = new.map(|id| net[place(id)].clone());
         is_group_needed(&mut net.clone(), old.map(place), new.as_mut())
     };

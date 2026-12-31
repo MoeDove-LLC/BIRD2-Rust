@@ -872,7 +872,7 @@ impl Core {
     #[cold]
     fn rte_trace(&self, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
         let c = &self.channels[ch];
-        let ids = format_args!("{}L {}G", r.src.private_id, r.src.global_id);
+        let ids = format_args!("{}L {}G", r.src.local_id(), r.src.global_id);
         let (proto, dest) = (&self.protos[c.proto].name, r.attrs.dest.name());
         log_trace!("{proto}.{} {dir} {msg} {n} {ids} {dest}", c.name);
     }

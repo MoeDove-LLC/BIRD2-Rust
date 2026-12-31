@@ -50,6 +50,38 @@ fn announcement_and_withdrawal() {
 }
 
 #[test]
+fn families_sharing_a_table() {
+    for (options, nlri) in [("", "180a0102"), ("add paths rx;", "00000000 180a0102")] {
+        let mut w = external(&format!(
+            "ipv4 {{ import all; export none; {options} }};
+             ipv4 multicast {{ import where bgp_next_hop = 10.0.0.3; export none; {options} }};"
+        ));
+        let multicast = |hop| {
+            let mp = reach("000102", hop, nlri);
+            update("", &format!("{mp} 40010100 40020602010000fdea"), "")
+        };
+        let counts = |w: &Wire| {
+            let channels = &w.lab.proto("b1").channels;
+            ["ipv4", "ipv4-mc"].map(|name| {
+                let mut by_id = channels.iter().map(|id| &w.lab.core.channels[*id]);
+                by_id.find(|c| c.name == name).unwrap().stats.imp_routes
+            })
+        };
+        w.receive("b1", &update("", BASE, nlri)).unwrap();
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        assert_eq!(w.lab.routes("master4").len(), 2);
+        assert_eq!(counts(&w), [1, 1]);
+        w.receive("b1", &multicast("0a000004")).unwrap();
+        assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]"]);
+        assert_eq!(counts(&w), [1, 0]);
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        w.receive("b1", &update(nlri, "", "")).unwrap();
+        assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]"]);
+        assert_eq!(counts(&w), [0, 1]);
+    }
+}
+
+#[test]
 fn malformed_messages() {
     let mut w = ipv4();
     let good = update("", BASE, "180a0102");

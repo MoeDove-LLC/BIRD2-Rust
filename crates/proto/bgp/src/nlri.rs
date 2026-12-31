@@ -53,8 +53,8 @@ type Decoded<T> = Result<T, NlriError>;
 /// One network from a message.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Nlri {
-    /// 0 unless ADD-PATH is used.
-    pub path_id: u32,
+    /// ADD-PATH includes an identifier even when its value is zero.
+    pub path_id: Option<u32>,
     pub net: NetAddr,
     /// Nothing for networks of plain families, which are by far the most common.
     pub own: Option<Box<OwnAttrs>>,
@@ -98,7 +98,7 @@ impl<'a> NlriReader<'a> {
 
     fn read(&mut self) -> Decoded<Nlri> {
         let r = &mut self.data;
-        let path_id = if self.add_path { r.u32()? } else { 0 };
+        let path_id = if self.add_path { Some(r.u32()?) } else { None };
         let mut own = OwnAttrs::NONE;
         let net = match self.af.net {
             NetType::Ip4 | NetType::Ip6 if !self.af.mpls => {

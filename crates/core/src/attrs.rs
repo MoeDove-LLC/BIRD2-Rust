@@ -852,6 +852,40 @@ pub struct RteSrc {
 }
 
 impl RteSrc {
+    // The same prefix can be received on several SAFIs in one table. Use the
+    // reserved octet between AFI and SAFI to distinguish path zero from no ID.
+    const ADD_PATH: u64 = 1 << 40;
+
+    pub fn bgp_source_key(afi: u16, safi: u8, path_id: Option<u32>) -> u64 {
+        let family = (u64::from(afi) << 48) | (u64::from(safi) << 32);
+        family | path_id.map_or(0, |id| Self::ADD_PATH | u64::from(id))
+    }
+
+    /// Original BGP family, even after a route has passed through a pipe.
+    pub fn bgp_family(&self) -> Option<(u16, u8)> {
+        let afi = (self.private_id >> 48) as u16;
+        (self.class.id == ProtoClassId::Bgp && afi != 0).then_some((afi, (self.private_id >> 32) as u8))
+    }
+
+    /// Identifier carried by a received NLRI, including an explicit zero.
+    pub fn bgp_path_id(&self) -> Option<u32> {
+        (self.class.id == ProtoClassId::Bgp && self.private_id & Self::ADD_PATH != 0)
+            .then_some(self.private_id as u32)
+    }
+
+    /// Keep the internal family and encoding out of the CLI's source column.
+    pub(crate) fn source_number(class: ProtoClassId, key: u64) -> u64 {
+        if class == ProtoClassId::Bgp {
+            u64::from(key as u32)
+        } else {
+            key
+        }
+    }
+
+    pub(crate) fn local_id(&self) -> u64 {
+        Self::source_number(self.class.id, self.private_id)
+    }
+
     /// Published object of a known type.
     pub fn info<T: 'static>(&self) -> Option<Rc<T>> {
         self.info.borrow().clone()?.downcast().ok()
@@ -864,7 +898,7 @@ impl RteSrc {
 }
 impl std::fmt::Debug for RteSrc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.proto_name.borrow(), self.private_id)
+        write!(f, "{}:{}", self.proto_name.borrow(), self.local_id())
     }
 }
 

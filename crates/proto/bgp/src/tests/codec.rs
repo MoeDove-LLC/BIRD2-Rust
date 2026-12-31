@@ -359,7 +359,7 @@ fn own(n: &Nlri) -> &crate::nlri::OwnAttrs {
 fn show(list: &[Nlri]) -> String {
     let show = |n: &Nlri| {
         let labels = own(n).labels.as_ref().map_or(String::new(), |l| format!(" {}", format_labels(l)));
-        let id = if n.path_id != 0 { format!(" #{}", n.path_id) } else { String::new() };
+        let id = n.path_id.map_or_else(String::new, |id| format!(" #{id}"));
         format!("{}{labels}{id}", n.net)
     };
     list.iter().map(show).collect::<Vec<_>>().join(", ")
@@ -370,7 +370,7 @@ fn networks() {
     let rd = "0000fde800000001";
     let cases = [
         (Afi::IPV4, false, "00 080a 180a0102 200a010203", "0.0.0.0/0, 10.0.0.0/8, 10.1.2.0/24, 10.1.2.3/32"),
-        (Afi::IPV4, true, "00000007 180a0102 00000008 180a0102", "10.1.2.0/24 #7, 10.1.2.0/24 #8"),
+        (Afi::IPV4, true, "00000000 180a0102 ffffffff 180a0102", "10.1.2.0/24 #0, 10.1.2.0/24 #4294967295"),
         (Afi::IPV6, false, "00 2020010db8", "::/0, 2001:db8::/32"),
         (Afi::IPV4_MPLS, false, "300006410a0102", "10.1.2.0/24 100"),
         (Afi::IPV4_MPLS, false, "480006400000c10a0102", "10.1.2.0/24 100/12"),
@@ -380,7 +380,7 @@ fn networks() {
     for (af, add_path, text, expected) in &cases {
         let (list, err) = read_all(*af, text, *add_path, true);
         assert_eq!((show(&list).as_str(), err), (*expected, None), "{text}");
-        assert_eq!(write_all(*af, &list, *add_path), hex(text), "{text}");
+        assert_eq!(write_all(*af, &list), hex(text), "{text}");
     }
     // Bits behind the prefix are ignored.
     assert_eq!(show(&read_all(Afi::IPV4, "0f0a03", false, true).0), "10.2.0.0/15");
@@ -401,7 +401,7 @@ fn networks() {
 }
 
 /// Networks in the form of a message.
-fn write_all(af: Afi, list: &[Nlri], add_path: bool) -> Vec<u8> {
+fn write_all(af: Afi, list: &[Nlri]) -> Vec<u8> {
     let mut out = vec![];
     for n in list {
         let mut ea = EaList::new();
@@ -413,7 +413,7 @@ fn write_all(af: Afi, list: &[Nlri], add_path: bool) -> Vec<u8> {
         }
         let labels = own(n).labels.clone().unwrap_or_default();
         let labels = if af.desc().unwrap().mpls { LabelField::Stack(&labels) } else { LabelField::None };
-        assert!(write_nlri(&mut out, &n.net, add_path.then_some(n.path_id), labels, &ea, 5000));
+        assert!(write_nlri(&mut out, &n.net, n.path_id, labels, &ea, 5000));
     }
     out
 }
@@ -437,11 +437,11 @@ fn flowspec() {
     let long = format!("f0f6 {ports}");
     let (list, err) = read_all(Afi::FLOW4, "08 01180a0102 038106", false, true);
     assert_eq!((show(&list).as_str(), err), ("flow4 { dst 10.1.2.0/24; proto 6; }", None));
-    assert_eq!(write_all(Afi::FLOW4, &list, false), hex("08 01180a0102 038106"));
+    assert_eq!(write_all(Afi::FLOW4, &list), hex("08 01180a0102 038106"));
     // A length above 239 has two octets.
     let (list2, err) = read_all(Afi::FLOW4, &long, false, true);
     assert_eq!((list2.len(), err), (1, None));
-    assert_eq!(write_all(Afi::FLOW4, &list2, false), hex(&long));
+    assert_eq!(write_all(Afi::FLOW4, &list2), hex(&long));
     // The declared length does not match.
     assert!(read_all(Afi::FLOW4, "09 01180a0102 038106", false, true).1.is_some());
     // Wrong order of components
@@ -476,7 +476,7 @@ fn evpn() {
     for text in &cases {
         let (list, err) = read_all(Afi::EVPN, text, false, true);
         assert_eq!((list.len(), err), (1, None), "{text}");
-        assert_eq!(write_all(Afi::EVPN, &list, false), hex(text), "{text}");
+        assert_eq!(write_all(Afi::EVPN, &list), hex(text), "{text}");
     }
     let (list, _) = read_all(Afi::EVPN, &cases[2], false, true);
     assert_eq!(own(&list[0]).labels.as_deref(), Some(&[10, 0xff_ffff][..]));

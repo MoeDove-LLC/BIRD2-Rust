@@ -336,7 +336,7 @@ impl Current {
         let mut entries = std::mem::take(&mut self.entries);
         let mut has_new_peer = false;
         for r in net.routes.iter().filter(|r| !r.flags.contains(RteFlags::FILTERED)) {
-            let add_path = o.always_add_path || r.src.private_id != 0;
+            let add_path = o.always_add_path || r.src.bgp_path_id().is_some();
             let mut route = Cow::Borrowed(r);
             if core.f_run_shared(&o.filter, &net.addr, &mut route, false) != FilterResult::Accept {
                 continue;
@@ -410,7 +410,7 @@ impl Current {
             b.p16(e.peer);
             b.p32(((e.route.lastmod() + self.time_offset).0 / 1_000_000) as u32);
             if add_path {
-                b.p32(e.route.src.private_id as u32);
+                b.p32(e.route.src.bgp_path_id().unwrap_or(0));
             }
             let pos = b.len();
             b.p16(0);
