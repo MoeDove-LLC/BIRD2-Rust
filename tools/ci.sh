@@ -19,6 +19,15 @@ bird5() {
     tools/bird5.py check
     python3 tools/test_bird5.py
 }
+# Forwarding of labelled packets. The kernel of this computer does not matter, but others are needed.
+mpls() {
+    if [ -z "$(tools/testkernel/run.sh)" ]; then
+        echo "SKIPPED: there is no test kernel, tools/testkernel/build.sh builds them" >&2
+        return
+    fi
+    cargo build -p bird --locked
+    python3 tests/mpls/run.py --new "${CARGO_TARGET_DIR:-target}/debug/bird"
+}
 # Comparison with a build of the base version; needs the tools to build it. The step
 # `repaired` is for upgrades: some defects of the original do not show every time.
 original() {
@@ -28,9 +37,9 @@ original() {
 # For a scheduled run: work list of new versions
 news() { tools/upstream.py news; }
 
-for step in ${*:-build lint tests upstream bird5}; do
+for step in ${*:-build lint tests upstream bird5 mpls}; do
     case $step in
-    build | lint | tests | upstream | bird5 | original | news) ;;
+    build | lint | tests | upstream | bird5 | mpls | original | news) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
     esac
     echo "== $step" >&2
