@@ -5,7 +5,8 @@ Existing configuration files are valid without changes, apart from rare cases wh
 says that something is refused here. Options with values which cannot work, but do not
 prevent C from doing the rest, give just a warning.
 
-New options are listed with examples in [OPTIONS.md](OPTIONS.md).
+New options are listed with examples in [OPTIONS.md](OPTIONS.md). What the branch `bird5` does in
+another way is in [RFC.md](RFC.md).
 
 ## Library
 
