@@ -14,6 +14,8 @@ libmimalloc-sys = { version = "0.1", default-features = false, features = ["exte
 [features]
 # Allocator for programs which use this crate; needs a C compiler
 mimalloc = ["dep:libmimalloc-sys"]
+# Sockets may belong to a simulated network of a test.
+test-net = []
 
 [lints]
 workspace = true

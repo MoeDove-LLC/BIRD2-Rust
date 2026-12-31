@@ -8,6 +8,14 @@ license.workspace = true
 [dependencies]
 bird-core.workspace = true
 bird-lib = { workspace = true, features = ["test-clock"] }
+bird-sys = { workspace = true, features = ["test-net"] }
+libc.workspace = true
+
+[dev-dependencies]
+bird-proto-bgp = { path = "../proto/bgp" }
+bird-proto-ospf = { path = "../proto/ospf" }
+bird-proto-rip = { path = "../proto/rip" }
+bird-proto-static = { path = "../proto/static" }
 
 [lints]
 workspace = true

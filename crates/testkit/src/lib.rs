@@ -9,6 +9,8 @@
 //! assert!(lab.cli("show protocols").contains("d1"));
 //! ```
 
+pub mod net;
+
 use bird_core::cli::CliRef;
 use bird_core::attrs::ea_code;
 use bird_core::conf::{CommitResult, Reconfig};
@@ -22,16 +24,24 @@ const PATIENCE: Duration = Duration::from_secs(10);
 pub struct Lab {
     pub core: Core,
     log: Vec<(Level, String)>,
+    /// Added to every configuration
+    router_id: String,
+    /// Place in a simulated network, otherwise sockets are those of the system.
+    host: Option<net::Host>,
 }
 
 impl Lab {
     pub fn new(classes: &[&'static ProtoClass]) -> Lab {
-        Lab { core: Core::new(classes.to_vec()), log: vec![] }
+        Lab { core: Core::new(classes.to_vec()), log: vec![], router_id: "10.0.0.1".into(), host: None }
     }
     /// Run something and keep messages it logs.
     pub fn run<R>(&mut self, f: impl FnOnce(&mut Core) -> R) -> R {
         let core = &mut self.core;
+        let _running = self.host.as_ref().map(|h| h.enter(core));
         let (r, msgs) = log_capture(|| f(core));
+        if let Some(h) = &self.host {
+            h.trace(&msgs);
+        }
         self.log.extend(msgs);
         r
     }
@@ -51,7 +61,8 @@ impl Lab {
         self.run(|core| core.config_commit(cf, ty, Btime::ZERO))
     }
     fn parse(&mut self, text: &str) -> CfResult<bird_core::conf::Config> {
-        self.run(|core| core.config_parse_str("test.conf", &format!("router id 10.0.0.1; {text}")))
+        let text = format!("router id {}; {text}", self.router_id);
+        self.run(|core| core.config_parse_str("test.conf", &text))
     }
     /// Message about an error in a configuration.
     ///
