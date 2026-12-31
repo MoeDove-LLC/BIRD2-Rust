@@ -76,8 +76,7 @@ impl Speaker {
             Ok(d) if is_ready && lsp.clashes(&d, Some(i)) => {}
             // Our own LSPs get another one beside them.
             Ok(_) if input.from.is_none() => {
-                let (tunnel, lsp) = (lsp.session.tunnel, lsp.sender.lsp);
-                self.reroute_tunnel(now, tunnel, lsp);
+                self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::OtherWay));
             }
             Ok(d) => self.change_way(l, i, d),
         }
@@ -185,7 +184,7 @@ impl Speaker {
         while let Some(lsp) = self.lsps.get(l) {
             let Some(i) = lsp.inputs.iter().position(|i| i.next == next) else { return };
             if lsp.inputs[i].from.is_none() {
-                self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, Some(Cause::NeighborLost)));
+                self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::End(Cause::NeighborLost)));
                 self.remove_input(now, l, i);
             } else {
                 self.fail_input(now, l, i, Error::NO_ROUTE, &Objects::default());

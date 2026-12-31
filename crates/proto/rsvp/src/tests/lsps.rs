@@ -139,7 +139,7 @@ fn full_socket_for_long() {
         lab.receive(X, &TestPath { route: Some(vec![]), ..TestPath::new(2) }.from(X));
         lab.receive(X, &Hello { ttl: 1, is_request: true, source: 5, destination: 0 }.encode());
         // Labels rest for half a minute.
-        lab.now = lab.now + Btime::millis(if i % 40 == 0 { 31_000 } else { 0 });
+        lab.now += Btime::millis(if i % 40 == 0 { 31_000 } else { 0 });
     }
     assert!(lab.speaker.waiting() <= 4 * 10_010, "{}", lab.speaker.waiting());
     lab.world.space = usize::MAX;

@@ -91,7 +91,7 @@ impl Speaker {
     ) -> Option<Datagram> {
         let source = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address))?;
         let is_possible = message.len() <= MAX_MESSAGE;
-        is_possible.then(|| Datagram { to, source, ttl, packet: Packet::Message(message) })
+        is_possible.then_some(Datagram { to, source, ttl, packet: Packet::Message(message) })
     }
     /// A message to somebody behind the neighbor.
     pub(super) fn alert(

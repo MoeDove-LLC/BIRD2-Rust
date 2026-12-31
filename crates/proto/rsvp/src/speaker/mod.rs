@@ -28,7 +28,7 @@ use bird_lib::{Btime, Ip4};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use transmit::Out;
-use tunnels::Tunnel;
+use tunnels::{News, Tunnel};
 
 /// Where a message came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,8 +68,8 @@ pub struct Speaker {
     stuck: BTreeSet<u16>,
     /// When something is to be done for a tunnel.
     tunnel_times: BTreeSet<(Btime, u16)>,
-    /// LSPs of ours by tunnel and LSP ID: something has changed, or they have ended.
-    news: VecDeque<(u16, u16, Option<Cause>)>,
+    /// What has happened to LSPs of ours, by tunnel and LSP ID.
+    news: VecDeque<(u16, u16, News)>,
     /// Egress routers whose path has changed.
     changed_paths: BTreeSet<Ip4>,
 
@@ -229,8 +229,8 @@ impl Speaker {
 
     /// Everything which follows from the changes of LSPs which begin here.
     fn settle(&mut self, now: Btime, outside: &mut dyn Outside) {
-        while let Some((tunnel, lsp, end)) = self.news.pop_front() {
-            self.tunnel_news(now, outside, tunnel, lsp, end);
+        while let Some((tunnel, lsp, news)) = self.news.pop_front() {
+            self.tunnel_news(now, outside, tunnel, lsp, news);
         }
     }
 

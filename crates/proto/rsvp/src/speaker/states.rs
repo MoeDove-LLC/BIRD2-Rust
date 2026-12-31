@@ -276,7 +276,7 @@ impl Speaker {
             }
         }
         if lsp.inputs.iter().any(|i| i.from.is_none()) {
-            self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, None));
+            self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::Change));
         }
         if lsp.inputs.is_empty() {
             self.forget_lsp(l);
@@ -558,7 +558,7 @@ impl Speaker {
         let Some(lsp) = self.lsps.get(l) else { return };
         let Some(input) = lsp.inputs.get(i) else { return };
         let Some(from) = input.from else {
-            return self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, Some(Cause::Error(error))));
+            return self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::End(Cause::Error(error))));
         };
         let message = PathErr {
             ttl: TTL,

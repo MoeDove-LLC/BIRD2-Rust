@@ -55,6 +55,8 @@ impl Speaker {
         let ids: BTreeSet<u16> = self.tunnels.keys().copied().collect();
         assert_eq!(self.by_endpoint.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>(), ids);
         assert!(self.stuck.is_subset(&ids) && self.tunnel_times.len() <= ids.len());
+        let has_two = |t: &Tunnel| t.next().is_some() && t.attempt_at().is_some();
+        assert!(!self.tunnels.values().any(has_two), "an attempt during another one");
         assert!(self.news.is_empty());
     }
     /// Length of the queue for the socket.

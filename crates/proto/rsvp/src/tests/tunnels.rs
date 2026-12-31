@@ -424,6 +424,22 @@ fn options_at_the_switch() {
     assert_eq!((lab.hops(END), lab.speaker.tunnels()[0].is_outdated), (vec![(A, Some(502))], false));
 }
 
+/// Or a label for the LSP with the old options comes before the timer runs.
+#[test]
+fn options_before_a_label() {
+    let mut lab = with_tunnel(|_| {});
+    let old = lab.path(A);
+    let options = TunnelOptions { bandwidth: 5.0, ..TunnelOptions::new("test", ip4(END)) };
+    lab.speaker.set_tunnel(lab.now, &mut lab.world, 1, Some(options));
+    lab.label(A, 1, old, 500);
+    assert_eq!(lab.hops(END), []);
+    lab.sent();
+    lab.pass(Btime::ZERO);
+    let (to, m) = lab.one();
+    let p = get!(Path, &m);
+    assert_eq!((to, Bucket::parse(p.traffic).unwrap().rate), (A, 5.0));
+}
+
 /// Each change of a route costs the same, however many tunnels wait.
 #[test]
 fn many_waiting_tunnels() {
