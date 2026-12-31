@@ -436,8 +436,9 @@ fn received_statuses() {
         let delay = view(&lab, 1).connect_at.map(|t| t - lab.now);
         assert_eq!(delay, Some(secs(if is_end { 1 } else { 15 })), "{status}");
         let last = lab.outside.reports.last().unwrap();
-        let expected = Report::Down { router: id(1), cause: Cause::Received(*status), was_up: true, delay };
-        assert_eq!(*last, expected);
+        let cause = Cause::Received(*status);
+        assert_eq!(*last, Report::Down { router: id(1), cause, was_up: true, delay });
+        assert_eq!(view(&lab, 1).last_end, Some(cause));
         assert!(last.to_string().starts_with("Session with 192.0.2.1 is down: neighbor says: "), "{last}");
     }
     // Codes which are newer than this program
@@ -565,17 +566,20 @@ fn connection_fails() {
 #[test]
 fn keepalives() {
     let mut lab = Lab::new();
+    lab.hello(9);
+    lab.pass(secs(1));
     let conn = lab.up_with(9, Init { keepalive: 30, ..lab.init() });
+    let start = lab.now;
     lab.sent.clear();
     let count = |lab: &mut Lab| lab.take().iter().filter(|b| **b == Body::KeepAlive).count();
     lab.pass_with_hellos(29, &[9]);
-    assert_eq!(count(&mut lab), 2);
+    assert_eq!((count(&mut lab), view(&lab, 9).since), (2, start));
     lab.send(conn, 9, addresses(false, &[]));
     lab.pass_with_hellos(29, &[9]);
     assert_eq!(count(&mut lab), 3);
     lab.pass_with_hellos(1, &[9]);
     assert_eq!(lab.last_status(), Some(Status::KEEPALIVE_EXPIRED));
-    assert_eq!(lab.state(9), None);
+    assert_eq!((lab.state(9), view(&lab, 9).since), (None, lab.now));
     // When something else was sent, the next one is needed 10 seconds later.
     let mut lab = Lab::new();
     lab.up_with(9, Init { keepalive: 30, ..lab.init() });

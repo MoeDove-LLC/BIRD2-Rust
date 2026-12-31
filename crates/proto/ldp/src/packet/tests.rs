@@ -260,8 +260,6 @@ fn errors_of_contents() {
         (HELLO, "0400 0004 ffff 1fff".into()),
         // Parameters in another order
         (MAPPING, format!("{label} {fec}")),
-        // Host bits are cleared
-        (MAPPING, format!("0100 0006 02 0001 09 0aff {label}")),
         // A typed wildcard hides other elements
         (WITHDRAW, "0100 000d 02 0001 20 c0000209 05 02 02 0001".into()),
         // The state bit of a capability does not matter here
@@ -333,6 +331,16 @@ fn errors_of_contents() {
     for (kind, contents, expected) in bad {
         assert_eq!(status(kind, &contents), Some(expected), "{kind:04x} {contents}");
     }
+}
+
+/// Bits behind the length of a network mean nothing.
+#[test]
+fn host_bits() {
+    let contents = "0100 000f 02 0001 09 0aff 02 0002 21 20010db8ff  0200 0004 00000010";
+    let Ok(Message { body: Body::Label(m), .. }) = decode_all(&pdu(kind::MAPPING, contents)).remove(0) else {
+        panic!("not a mapping")
+    };
+    assert_eq!(m.fec, nets(&["10.128.0.0/9", "2001:db8:8000::/33"]));
 }
 
 #[test]

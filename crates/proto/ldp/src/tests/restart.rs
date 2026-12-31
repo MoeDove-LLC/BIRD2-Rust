@@ -154,6 +154,21 @@ fn link_is_removed() {
     assert_eq!(lab.paths(), 0);
 }
 
+/// The last Hellos of the neighbor have come at different times on two links.
+#[test]
+fn links_end_one_by_one() {
+    let (mut lab, conn) = Lab::with_labels(100);
+    lab.speaker.set_interface(lab.now, 7, Some(HelloTimes::LINK));
+    lab.pass(secs(5));
+    let second = Arrival { iface: 7, from: ip("10.0.7.2"), is_multicast: true };
+    lab.hear(1, hello(1), second).unwrap();
+    lab.speaker.closed(lab.now, conn);
+    for adjacencies in [2, 1, 0] {
+        assert_eq!((lab.speaker.adjacencies().count(), lab.paths()), (adjacencies, 3));
+        lab.pass(secs(11));
+    }
+}
+
 /// Its first Hello comes on another link. The old one is used until the end of the recovery, unless the
 /// neighbor was heard there and is not any more.
 #[test]
