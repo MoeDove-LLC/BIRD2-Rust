@@ -136,7 +136,7 @@
 //!
 //! `tests/network.rs` runs networks of daemons.
 //!
-//! `cargo run --release -p bird-proto-sr --example load` measures time and memory.
+//! `cargo run --release -p bird-proto-sr --example sr_load` measures time and memory.
 
 mod adjacencies;
 mod blocks;

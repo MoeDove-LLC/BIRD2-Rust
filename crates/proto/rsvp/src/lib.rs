@@ -115,7 +115,7 @@
 //! | `sockets` | interfaces, their sockets, and settings of the kernel |
 //! | `config`, `show`, `trace` | options, commands, messages in the log |
 //!
-//! `cargo run --release -p bird-proto-rsvp --example load` measures the state machines, `tests/perf/rsvp_lsps.py` the
+//! `cargo run --release -p bird-proto-rsvp --example rsvp_load` measures the state machines, `tests/perf/rsvp_lsps.py` the
 //! daemon.
 
 mod config;

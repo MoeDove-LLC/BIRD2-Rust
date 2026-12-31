@@ -99,7 +99,7 @@
 //!
 //! `tests/network.rs` runs networks of daemons.
 //!
-//! `cargo run --release -p bird-proto-ldp --example load` measures time and memory.
+//! `cargo run --release -p bird-proto-ldp --example ldp_load` measures time and memory.
 
 mod config;
 mod database;

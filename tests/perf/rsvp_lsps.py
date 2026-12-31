@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Many LSPs of RSVP-TE which go through the whole daemon: half of its neighbors are before it and half of them behind
 it. The original has no RSVP. The numbers of the state machine alone come from
-`cargo run --release -p bird-proto-rsvp --example load`.
+`cargo run --release -p bird-proto-rsvp --example rsvp_load`.
 
     rsvp_lsps.py [--new target/release/bird] [--lsps 10000] [--neighbors 20] [--repeat 1]
 """
