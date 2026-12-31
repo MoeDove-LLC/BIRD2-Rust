@@ -234,19 +234,21 @@ fn links_without_addresses() {
 /// belong to the right one, whichever of them was there first.
 #[test]
 fn parallel_links_without_addresses() {
-    let mut n = router(
-        r#"traffic engineering; area 0 { interface "eth1" { type ptp; cost 11; te metric 1; };
-            interface "eth2" { type ptp; cost 22; te metric 2; }; };"#,
-    );
-    let ifaces = [1, 2].map(|i| n.iface_with(i, IfaceState::Ptp, &["192.0.2.1 peer 192.0.2.2/32"]));
-    for i in [1, 0] {
-        n.neighbor(ifaces[i], r(2), "192.0.2.2", 0);
-        n.converge();
+    for addr in ["192.0.2.1 peer 192.0.2.2/32", "192.0.2.1/32"] {
+        let mut n = router(
+            r#"traffic engineering; area 0 { interface "eth1" { type ptp; cost 11; te metric 1; };
+                interface "eth2" { type ptp; cost 22; te metric 2; }; };"#,
+        );
+        let ifaces = [1, 2].map(|i| n.iface_with(i, IfaceState::Ptp, &[addr]));
+        for i in [1, 0] {
+            n.neighbor(ifaces[i], r(2), "192.0.2.2", 0);
+            n.converge();
+        }
+        let what = |l: &LsLink| (l.metric, l.te.as_ref().and_then(|t| t.metric), l.local_id);
+        let list: Vec<_> = node(&mut n).links.iter().map(what).collect();
+        assert_eq!(list, [(11, Some(1), 1), (22, Some(2), 2)]);
+        check(&mut n);
     }
-    let what = |l: &LsLink| (l.metric, l.te.as_ref().and_then(|t| t.metric), l.local_id);
-    let list: Vec<_> = node(&mut n).links.iter().map(what).collect();
-    assert_eq!(list, [(11, Some(1), 1), (22, Some(2), 2)]);
-    check(&mut n);
 }
 
 /// Large changes of the bandwidth are announced at once, small ones after some time.

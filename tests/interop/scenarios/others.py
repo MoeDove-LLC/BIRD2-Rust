@@ -298,6 +298,31 @@ def as_in_lsas(links, others):
     return result
 
 
+def segments_conf(i, bandwidth=125000000):
+    return SEGMENTS.format(i=i, bandwidth=bandwidth)
+
+
+def start_segments(lab, f, conf, *nodes):
+    """Start ospfd, and our daemon with the protocol `segments` on other nodes, or say why it is not possible."""
+    program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
+    if not os.path.exists(program):
+        return "skipped, it needs cargo build -p bird-testkit --example segments"
+    lab.binaries["segments"] = program
+    # Zebra gets options of interfaces only from this daemon, whose socket has a fixed place.
+    os.makedirs("/run/frr", exist_ok=True)
+    f.start("mgmtd")
+    f.start_zebra()
+    f.start_protocol("ospfd", conf)
+    f.ask("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
+    for n in nodes:
+        n.start("segments", segments_conf(int(n.name[1:])))
+
+
+def check_no_mistakes(*nodes):
+    mistakes = [x for n in nodes for x in n.log().splitlines() if "Mistake" in x or "Bad" in x]
+    check(not mistakes, "\n".join(mistakes))
+
+
 @requires(FRR + "ospfd")
 def test_frr_ospf_segments(lab, a):
     """Links for traffic engineering and segments: ospfd between two of our routers has the same as they."""
@@ -307,21 +332,10 @@ def test_frr_ospf_segments(lab, a):
     lab.link(n1, n2, ("10.1.0.1/24", "10.1.0.2/24"), names=("p1", "p1"))
     lab.link(n1, n2, ("10.2.0.1/24", "10.2.0.2/24"), names=("b1", "b1"))
     lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
-    program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
-    if not os.path.exists(program):
-        return "skipped, it needs cargo build -p bird-testkit --example segments"
-    lab.binaries["segments"] = program
-    f = Frr(lab, n2)
-    # Zebra gets options of interfaces only from this daemon, whose socket has a fixed place.
-    os.makedirs("/run/frr", exist_ok=True)
-    f.start("mgmtd")
-    f.start_zebra()
-    f.start_protocol("ospfd", OSPFD)
-    f.ask("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
+    f, conf = Frr(lab, n2), segments_conf
+    if reason := start_segments(lab, f, OSPFD, n1, n3):
+        return reason
     ospfd = lambda command: f.ask("ospfd", command)
-    conf = lambda i, bandwidth=125000000: SEGMENTS.format(i=i, bandwidth=bandwidth)
-    n1.start("segments", conf(1))
-    n3.start("segments", conf(3))
 
     def is_same(count):
         theirs, ours = frr_topology(ospfd), our_topology(n1)
@@ -350,8 +364,34 @@ def test_frr_ospf_segments(lab, a):
     # Nothing is left of what we do not want any more.
     n3.reconfigure(re.sub(r"protocol segments.*", "", conf(3).replace("traffic engineering; router information;", ""), flags=re.S))
     lab.wait(lambda: " 000a " not in n1.show("show ospf lsadb router 192.0.2.3"), 20, "flushed LSAs")
-    mistakes = [x for x in (n1.log() + n3.log()).splitlines() if "Mistake" in x or "Bad" in x]
-    check(not mistakes, "\n".join(mistakes))
+    check_no_mistakes(n1, n3)
+
+
+@requires(FRR + "ospfd")
+def test_frr_ospf_unnumbered(lab, a):
+    """Two links without addresses of their own. In LSAs about links, ospfd calls them by the address of the
+    router, but by numbers of interfaces in the router-LSA."""
+    n1, n2 = (lab.node(f"n{i}") for i in (1, 2))
+    for name in ("p1", "p3"):
+        lab.link(n1, n2, ("192.0.2.1/32", "192.0.2.2/32"), names=(name, name))
+    f = Frr(lab, n2)
+    if reason := start_segments(lab, f, re.sub(r"interface b1\n( .*\n)+", "", OSPFD), n1):
+        return reason
+    numbers = [int(n2.run("cat", f"/sys/class/net/{x}/ifindex")) for x in ("p1", "p3")]
+
+    def has_all():
+        # Links of ospfd with what is said about each of them
+        text = n1.show("show te topology").split("\trouter 192.0.2.2\n")[-1]
+        links = [x.splitlines() for x in text.split("\t\trouter 192.0.2.1 ")[1:]]
+        heads = [x[0] for x in links]
+        sids = [sum("adjacency 192.0.2.1 label" in x for x in lines) for lines in links]
+        is_first = [any("te metric 30" in x for x in lines) for lines in links]
+        # Only the first one has options for traffic engineering.
+        expected = [f"metric 10 local 192.0.2.2 remote 192.0.2.1 interface {numbers[0]}", f"metric 10 interface {numbers[1]}"]
+        return (heads, sids, is_first) == (expected, [2, 2], [True, False])
+
+    lab.wait(has_all, 40, "both links with their segments")
+    check_no_mistakes(n1)
 
 
 # --- RPKI -----------------------------------------------------------------

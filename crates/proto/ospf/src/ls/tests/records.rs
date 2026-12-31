@@ -184,8 +184,13 @@ fn parallel_links() {
 #[test]
 fn addresses_of_links_without_them() {
     let mut n = chain();
-    let links =
-        [ptp(r(4), "0.0.0.9", 1), ptp(r(4), "0.0.0.8", 2), ptp(r(4), "10.4.0.3", 3), ptp(r(2), "0.0.0.7", 4)];
+    let links = [
+        ptp(r(4), "0.0.0.9", 1),
+        ptp(r(4), "0.0.0.8", 2),
+        ptp(r(4), "10.4.0.3", 3),
+        ptp(r(2), "0.0.0.7", 4),
+        ptp(r(4), "10.5.0.3", 5),
+    ];
     n.rt_lsa(0, r(3), 0, &links);
     n.converge();
     opaque(&mut n, LsaType::RI_AREA, 0, r(3), 0, info_body(&info()));
@@ -208,6 +213,7 @@ fn addresses_of_links_without_them() {
         (2, 3, 15003, ip("0.0.0.8"), 8),
         (3, 4, 15004, ip("10.4.0.3"), 0),
         (4, 0, 0, none, 7),
+        (5, 0, 0, ip("10.5.0.3"), 0),
     ];
     assert_eq!(node(&mut n, 3).links.iter().map(what).collect::<Vec<_>>(), expected);
     check(&mut n);
@@ -288,6 +294,8 @@ fn limits_of_labels() {
         b.extend([0, 6, 0, 2, 1, d, 0, 0]);
         b
     };
+    // One of a link which is not there does not repeat anything.
+    opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 3, limit(r(9), 7));
     opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 5, limit(r(1), 5));
     opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 6, limit(r(3), 6));
     let limits = |n: &mut TestNet| node(n, 2).links.iter().map(|l| l.max_depth).collect::<Vec<_>>();
