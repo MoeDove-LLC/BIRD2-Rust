@@ -34,15 +34,43 @@ impl OspfProto {
     pub(super) fn calc_externals(&mut self, core: &Core, externals: &[LsaId]) {
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for ext routes");
         let mut paths = ForwardingPaths::default();
+        let mut defaults = vec![];
         for id in externals {
-            if let Some((net, route)) = self.external_route(*id, &mut paths) {
-                let Some(e) = self.lsdb.get_quietly(*id) else { continue };
-                e.is_reachable = true;
-                e.route_slot = self.rt.get_or_insert_at(e.route_slot, &net);
-                let slot = e.route_slot;
-                self.install_external(slot, route);
+            let Some((net, route)) = self.external_route(*id, &mut paths) else { continue };
+            if route.is_nssa() && net.pxlen() == 0 && self.is_abr() {
+                defaults.push((*id, net, route));
+                continue;
             }
+            self.use_external(*id, &net, route);
         }
+        let usable: Vec<_> =
+            defaults.iter().filter(|x| self.is_usable_default(&x.2, &defaults)).cloned().collect();
+        for (id, net, route) in usable {
+            self.use_external(id, &net, route);
+        }
+    }
+    fn use_external(&mut self, id: LsaId, net: &NetAddr, route: OspfRoute) {
+        let Some(e) = self.lsdb.get_quietly(id) else { return };
+        e.is_reachable = true;
+        e.route_slot = self.rt.get_or_insert_at(e.route_slot, net);
+        let slot = e.route_slot;
+        self.install_external(slot, route);
+    }
+    /// May this border router use a default route from an NSSA? RFC 3101 2.5 (3): only when it has
+    /// the P-bit. That is not enough: when routers in the area prefer the default route of a
+    /// border router, they would return our packets.
+    fn is_usable_default(&self, r: &OspfRoute, all: &[(LsaId, NetAddr, OspfRoute)]) -> bool {
+        let is_propagated = |r: &OspfRoute| r.ext.is_some_and(|e| e.is_propagated);
+        let is_worse = |other: &OspfRoute| self.compare_external(r, other).is_lt();
+        let cost = self.areas[r.oa].cf.default_cost;
+        let (kind, metric1, metric2) = match cost & LSA_EXT3_EBIT != 0 {
+            true => (RouteKind::Ext2, 0, cost & LSA_METRIC_MASK),
+            false => (RouteKind::Ext1, cost, 0),
+        };
+        let ext = r.ext.map(|e| ExtInfo { is_propagated: false, is_preferred: true, ..e });
+        let own = OspfRoute { kind, metric1, metric2, rid: self.router_id, ext, ..r.clone() };
+        let mut others = all.iter().map(|x| &x.2).filter(|x| x.oa == r.oa && !is_propagated(x));
+        is_propagated(r) && !(self.areas[r.oa].cf.default_nssa && is_worse(&own)) && !others.any(is_worse)
     }
     /// Route according to an external or NSSA-LSA, `None` when it is not usable.
     fn external_route(&self, id: LsaId, paths: &mut ForwardingPaths) -> Option<(NetAddr, OspfRoute)> {
@@ -65,16 +93,21 @@ impl OspfProto {
         let oa = if is_nssa { self.find_area(en.domain) } else { main() }?;
         let area = &self.areas[oa];
         let asbr = area.rt.routers.get(&en.lsa.rt).filter(|r| r.is_boundary_router())?;
-        // A border router uses a default route only when it is propagated and summary
-        // LSAs are imported (RFC 3101 2.5 (3)).
+        // A border router uses a default route only when summary LSAs are imported (RFC 3101 2.5
+        // (3)), see also `is_usable_default`.
         let is_default = is_nssa && lsa.net.pxlen() == 0;
-        if is_default && self.is_abr() && !(lsa.propagate && area.cf.summary) {
+        if is_default && self.is_abr() && !area.cf.summary {
             return None;
         }
         let path = if lsa.has_fwaddr() {
             let path = self.forwarding_path(lsa.fwaddr, paths)?;
-            let is_local = path.kind == RouteKind::Intra && path.oa == oa;
-            if is_nssa && !is_local {
+            let is_usable = match is_nssa {
+                true => path.kind == RouteKind::Intra && path.oa == oa,
+                // Routers of a stub area or an NSSA do not know the external LSA, so they would
+                // return packets.
+                false => self.areas.get(path.oa).is_some_and(|a| a.is_ext()),
+            };
+            if !is_usable {
                 return None;
             }
             path
@@ -228,6 +261,20 @@ impl OspfProto {
         let list: Vec<ExtLsa> = candidates.filter_map(|r| self.translated_lsa(r, &others)).collect();
         for ext in &list {
             self.originate_ext_lsa(core, None, LsaMode::RtCalc, ext);
+            if !ext.has_fwaddr() && ext.net.pxlen() > 0 && self.config().discard_routes {
+                self.discard_rest(&ext.net);
+            }
+        }
+    }
+    /// Add a discard route for an announced range of external routes, which replaces that of others
+    /// to the same range as 16.2 (3) of RFC 2328 says for areas. RFC 3101 does not ask for it, but
+    /// packets to unused addresses would return by a default route or from another translator.
+    fn discard_rest(&mut self, range: &NetAddr) {
+        let Some(oa) = self.first_area() else { return };
+        let discard = OspfRoute::discard(RouteKind::Ext2, oa, self.router_id);
+        let route = &mut self.rt.entry(range).route;
+        if route.as_ref().is_none_or(|n| !n.kind.is_internal() && !n.is_nssa()) {
+            *route = Some(discard);
         }
     }
     /// External LSAs of other translators of our NSSAs which have a higher router ID.

@@ -30,8 +30,11 @@ KINDS = ("", "", "stub;", "nssa;")
 class Model:
     """Topology and options of all routers."""
 
-    # This implementation has options for what the original does. There is none for one thing: of
-    # more translators, just one originates equal LSAs (RFC 3101 3.2).
+    # This implementation has options for what the original does, except for three things. Of more
+    # translators, just one originates equal LSAs (RFC 3101 3.2). External LSAs with a forwarding
+    # address in a stub area or an NSSA are neither originated nor used by border routers (2.5).
+    # And a border router without a backbone takes part in the election of translators (3.1),
+    # which may be the reason of a difference in `NSSA translation`.
     is_original = True
 
     def __init__(self, rnd):
@@ -100,7 +103,10 @@ class Model:
         for n in sorted(nets):
             via = "blackhole"
             if rnd.random() < 0.6:
-                link, (area, _, _) = rnd.choice([x for x in self.links.items() if r in x[1][2]])
+                links = [x for x in self.links.items() if r in x[1][2]]
+                if self.is_original and len({area for _, (area, _, _) in links}) > 1:
+                    links = [x for x in links if not self.kinds[x[1][0]]] or links
+                link, (area, _, _) = rnd.choice(links)
                 # When a merged route has the address of the router itself among next hops, the
                 # original removes all of them.
                 gw = rnd.choice((98, 99, 99, rnd.randrange(1, 8))[: 3 if self.has_merging else 4])

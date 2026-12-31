@@ -238,15 +238,18 @@ impl OspfProto {
             self.originate_ext_lsa_for(core, slot, Some(oa), LsaMode::Export, &ext);
             return true;
         }
+        // Routers of a stub area or an NSSA do not know external LSAs, so a border router cannot use
+        // a forwarding address there (RFC 3101 2.5 (3)). An NSSA gets an NSSA-LSA, too, without the
+        // P-bit because it must not be translated (2.4). Our default route of the area has the same
+        // key. With `import external no`, everything is as in the original.
+        let area = shared.and_then(|oa| self.areas.get(oa)).filter(|a| a.is_stub() || a.cf.import_external);
+        let has_default = |a: &OspfArea| ext.net.pxlen() == 0 && a.cf.default_nssa;
+        let nssa = shared.filter(|_| area.is_some_and(|a| a.is_nssa() && !has_default(a)));
+        if nssa.is_none() && area.is_some_and(|a| !a.is_ext()) {
+            ext.fwaddr = IpAddr::NONE;
+        }
         self.originate_ext_lsa_for(core, slot, None, LsaMode::Export, &ext);
-        // Border routers of an NSSA cannot use an external LSA with a forwarding address there, so
-        // there is an NSSA-LSA, too, without the P-bit because it must not be translated (RFC 3101
-        // 2.4). Our default route of the area has the same key.
         if self.area_list.iter().any(|oa| self.areas[*oa].is_nssa()) {
-            let is_default = ext.net.pxlen() == 0;
-            let is_wanted =
-                |a: &OspfArea| a.is_nssa() && a.cf.import_external && !(is_default && a.cf.default_nssa);
-            let nssa = shared.filter(|oa| self.areas.get(*oa).is_some_and(is_wanted));
             let domain = nssa.map(|oa| self.areas[oa].id);
             self.flush_export(core, slot, |e| e.ty == LsaType::NSSA && Some(e.domain) != domain);
             if nssa.is_some() {

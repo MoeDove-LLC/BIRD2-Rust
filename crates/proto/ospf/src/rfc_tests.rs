@@ -460,13 +460,87 @@ fn external_routes_of_border_routers() {
         assert_eq!(n.own(area, ty), expected);
     }
     // An exported default route does not replace that of the border router.
-    for (area1, expected) in
-        [("nssa;", vec![default]), ("nssa; default nssa no;", vec!["0.0.0.0/0 10000 E2 via 10.1.2.9"])]
+    let through = "0.0.0.0/0 10000 E2 via 10.1.2.9";
+    for (area1, inside, outside) in
+        [("nssa;", default, "0.0.0.0/0 10000 E2"), ("nssa; default nssa no;", through, through)]
     {
         set_routes(&mut n, 2, &areas(area1), "route 0.0.0.0/0 via 10.1.2.9;");
         n.converge();
-        assert_eq!(n.own(1, LsaType::NSSA), expected);
-        assert_eq!(n.own(0, LsaType::EXT), ["0.0.0.0/0 10000 E2 via 10.1.2.9"]);
+        assert_eq!(n.own(1, LsaType::NSSA), [inside]);
+        assert_eq!(n.own(0, LsaType::EXT), [outside]);
+    }
+}
+
+/// Routers of a stub area do not know external LSAs. A border router would send packets to a
+/// forwarding address there through routers which return them, so it is not used.
+#[test]
+fn forwarding_addresses_in_stub_areas() {
+    for (area1, via) in [
+        ("stub;", ""),
+        ("stub; summary;", ""),
+        ("nssa;", " via 10.1.2.9"),
+        ("nssa; import external no;", " via 10.1.2.9"),
+        ("", " via 10.1.2.9"),
+    ] {
+        let areas = format!(
+            r#"area 0 {{ interface "eth1" {{ type ptp; }}; }}; area 1 {{ {area1} interface "eth2" {{ type ptp; }}; }};"#
+        );
+        let mut n = exporting(2, &areas, "route 172.16.0.0/16 via 10.1.2.9;");
+        (1..=2).for_each(|i| _ = n.iface(i, Ptp));
+        n.converge();
+        assert_eq!(n.own(0, LsaType::EXT), [format!("172.16.0.0/16 10000 E2{via}")], "{area1}");
+    }
+    // RFC 3101 2.5 (3): the same for an LSA of somebody else
+    for (area1, expected) in [("stub;", "none"), ("nssa;", "none"), ("", "Ext2 11/5 via 10.1.2.2%eth2")] {
+        let mut n = border_router("", "", area1);
+        n.rt_lsa(0, r(2), OPT_RT_E | OPT_RT_B, &[ptp(r(1), "10.1.1.2", 10)]);
+        n.rt_lsa(1, r(3), 0, &[ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1)]);
+        n.ext(r(2), ExtLsa { fwaddr: ip("10.30.0.9"), ..ext2("172.16.0.0/16", 5) });
+        n.converge();
+        assert_eq!(n.route("172.16.0.0/16"), expected, "{area1}");
+    }
+}
+
+/// RFC 3101 2.5 (3): a border router may use a default route of a router in the NSSA when it has the
+/// P-bit. It does so only when others in the NSSA prefer it to those of border routers, too,
+/// otherwise they would return packets.
+#[test]
+fn default_routes_from_inside_of_nssa() {
+    let inside =
+        |metric, propagate| ExtLsa { fwaddr: ip("10.30.0.3"), propagate, ..ext2("0.0.0.0/0", metric) };
+    let through = "via 10.1.2.2%eth2";
+    for (area1, metric, other, expected) in [
+        // Ours is of type 1.
+        ("nssa;", 5, None, "none".to_owned()),
+        ("nssa; default nssa no;", 5, None, format!("Ext2 11/5 {through}")),
+        ("nssa; default cost2 6;", 5, None, format!("Ext2 11/5 {through}")),
+        ("nssa; default cost2 5;", 5, None, "none".into()),
+        // Another border router
+        ("nssa; default cost2 9;", 5, Some(4), "none".into()),
+        ("nssa; default cost2 9;", 5, Some(6), format!("Ext2 11/5 {through}")),
+        ("nssa; summary no;", 5, None, "none".into()),
+    ] {
+        let mut n = border_router("", "", area1);
+        n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10)]);
+        let links = [ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1), ptp(r(4), "10.9.0.3", 1)];
+        n.rt_lsa(1, r(3), OPT_RT_E, &links);
+        n.rt_lsa(1, r(4), OPT_RT_E | OPT_RT_B, &[ptp(r(3), "10.9.0.4", 1)]);
+        n.nssa(1, r(3), inside(metric, true));
+        if let Some(metric) = other {
+            n.nssa(1, r(4), ext2("0.0.0.0/0", metric));
+        }
+        n.converge();
+        assert_eq!(n.route("0.0.0.0/0"), expected, "{area1} {other:?}");
+        let translated: &[&str] = if expected == "none" { &[] } else { &["0.0.0.0/0 5 E2 via 10.30.0.3"] };
+        assert_eq!(n.own(0, LsaType::EXT), translated, "{area1} {other:?}");
+        // Without the P-bit, it is never used by a border router, but by an internal one.
+        n.nssa(1, r(3), inside(metric, false));
+        n.converge();
+        assert_eq!(n.route("0.0.0.0/0"), "none", "{area1}");
+        lose_link(&mut n, 0);
+        let is_best = other.is_none_or(|other| other > metric);
+        let best = if is_best { format!("Ext2 11/5 {through}") } else { format!("Ext2 11/4 {through}") };
+        assert_eq!(n.route("0.0.0.0/0"), best, "{area1}");
     }
 }
 
@@ -519,6 +593,36 @@ fn translation_of_a_network_equal_to_a_range() {
     n.withdraw(id);
     n.converge();
     assert_eq!(n.own(0, LsaType::EXT), [translated]);
+}
+
+/// Unused addresses of an announced range are unreachable here, otherwise packets to them would
+/// return by a default route or from another router which announces the same range.
+#[test]
+fn discard_routes_of_external_ranges() {
+    let discard = "Ext2 16777215/16777215 unreachable";
+    let inside = ("172.16.3.0/24", 4);
+    for (options, networks, expected) in [
+        ("external { 172.16.0.0/16; };", vec![inside], discard),
+        // The range is not announced, or not used.
+        ("external { 172.16.0.0/16 hidden; };", vec![inside], "Ext2 17/9 via 10.1.1.2%eth1"),
+        ("external { 172.16.0.0/16; };", vec![], "Ext2 17/9 via 10.1.1.2%eth1"),
+        ("external { 172.16.0.0/16; };", vec![("172.16.0.0/16", 5)], "Ext2 11/5 via 10.1.2.2%eth2"),
+        // The same network is there, too.
+        ("external { 172.16.0.0/16; };", vec![("172.16.0.0/16", 5), inside], "Ext2 11/5 via 10.1.2.2%eth2"),
+    ] {
+        let mut n = translator(options, &networks);
+        // An equal range of another translator
+        n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), ptp(r(0), "10.8.0.2", 7)]);
+        n.rt_lsa(0, r(0), OPT_RT_B | OPT_RT_E, &[ptp(r(2), "10.8.0.5", 1)]);
+        n.ext(r(0), ext2("172.16.0.0/16", 9));
+        n.converge();
+        assert_eq!(n.route("172.16.0.0/16"), expected, "{options} {networks:?}");
+    }
+    let mut n = translator("external { 172.16.0.0/16; };", &[inside]);
+    n.reconfigure(&border_config("discard routes no;", "", "nssa; external { 172.16.0.0/16; };"));
+    n.converge();
+    assert_eq!(n.route("172.16.0.0/16"), "none");
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 5 E2"]);
 }
 
 /// A range waits for the end of an exported route to the same network.

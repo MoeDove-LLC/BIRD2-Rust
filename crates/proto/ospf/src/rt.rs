@@ -16,7 +16,7 @@ mod sync;
 
 use crate::config::AreaConfig;
 use crate::iface::IfaceId;
-use crate::lsa::{LsaBody, LsaType};
+use crate::lsa::{LsaBody, LsaType, LSINFINITY};
 use crate::lsdb::{LsaId, LsaMode};
 use crate::proto::{AreaId, CalcRt, OspfProto};
 use crate::topology::{Export, Subnet};
@@ -93,6 +93,22 @@ struct ExtInfo {
 }
 
 impl OspfRoute {
+    /// Packets for a range which this router announces must not follow a less specific route. Nobody
+    /// else hears about such a route, because it is unreachable.
+    fn discard(kind: RouteKind, oa: AreaId, rid: u32) -> OspfRoute {
+        OspfRoute {
+            kind,
+            options: 0,
+            metric1: LSINFINITY,
+            metric2: LSINFINITY,
+            tag: 0,
+            rid,
+            oa,
+            voa: None,
+            via: Via::Discard,
+            ext: None,
+        }
+    }
     pub fn is_nssa(&self) -> bool {
         self.ext.is_some_and(|e| e.is_nssa)
     }
