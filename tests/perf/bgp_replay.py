@@ -170,18 +170,18 @@ class Neighbor(threading.Thread):
     def state(self):
         return decode(self.received, self.family.afi)
 
-    def drain(self, session, complete):
+    def drain(self, session, complete, deadline):
         """Consume this phase only. A message can span several TCP reads."""
-        deadline = time.monotonic() + 30
         chunks, cursor, tail = self.received, 0, b""
         while True:
+            done = cursor == len(chunks) and not tail and complete()
+            check(time.monotonic() < deadline, f"incomplete delivery to receiver {self.i}")
             check(self.sessions == session and chunks is self.received, f"receiver {self.i} restarted")
             check(self.is_alive() and self.sk is not None and self.sk.fileno() >= 0, f"receiver {self.i} disconnected")
             if cursor == len(chunks):
-                if not tail and complete() and cursor == len(chunks):
+                if done:
                     del chunks[:cursor]
                     return
-                check(time.monotonic() < deadline, f"incomplete delivery to receiver {self.i}")
                 time.sleep(0.01)
                 continue
             data = tail + chunks[cursor]
@@ -313,18 +313,26 @@ def run(args, impl, load, results):
                 if updates:
                     peer, target = updates
                     check(import_updates(dut, peer) >= target, f"missing input changes from {peer}")
+                delivery = min(deadline, time.monotonic() + 30)
+                received = []
                 for r in receivers:
-                    routes, _ = states[r]
+                    routes, counts = states[r]
+                    before = counts["announced"] + counts["withdrawn"]
                     pending = set(replaced) if prefer_last else set()
-                    stream = r.drain(sessions[r], lambda: not pending and routes.keys() == active.keys())
+                    stream = r.drain(sessions[r], lambda: not pending and routes.keys() == active.keys(), delivery)
                     apply_updates(stream, family.afi, states[r], allowed=load.networks, pending=pending)
-                    if args.check:
-                        results[impl].append((what, r.i, fingerprint(routes, active)))
-                return max((r.last for r in receivers if r.last >= m.t), default=idle)
+                    check(time.monotonic() < delivery, f"incomplete delivery to receiver {r.i}")
+                    if counts["announced"] + counts["withdrawn"] > before and r.last >= m.t:
+                        received.append(r.last)
+                if args.check:
+                    for r in receivers:
+                        results[impl].append((what, r.i, fingerprint(states[r][0], active)))
+                return max(received, default=None)
 
             m.restart()
+            deadline = lab.phase_deadline
             action()
-            idle = finish([dut], quiet=0.2)
+            finish([dut], deadline, quiet=0.2)
             m.report(what, verify=verify)
             if args.later:
                 m.note_later_memory(what)
@@ -361,7 +369,6 @@ def run(args, impl, load, results):
         m.restart()
         time.sleep(5)
         m.report("5 s later")
-        m.counters.close()
     finally:
         for n in neighbors:
             n.stop()

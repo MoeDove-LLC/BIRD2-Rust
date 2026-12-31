@@ -140,16 +140,16 @@ filter whole {{
 """
 
 
-def run(args, impl, config, tests, has_pipe=True):
+def run(args, impl, config, tests, *, workload, has_pipe=True):
     lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
     try:
         n = lab.node("dut")
         start = time.monotonic()
         n.start(impl, config)
-        print(f"filters, {impl}: {args.routes} routes", flush=True)
+        print(f"{workload}, {impl}: {args.routes} routes", flush=True)
         m = Meter(lab, n)
-        # Everything since the start of the daemon
-        m.t, m.cpu, m.events = start, 0, dict.fromkeys(m.events, 0)
+        # Hardware counters were attached after startup. Omit them for this phase.
+        m.t, m.cpu, m.events = start, 0, []
         lab.wait(lambda: n.show("show status").count("Daemon is up"), 100, "the configuration")
         m.report("configuration (time only)")
         n.cli("enable s")
@@ -174,8 +174,6 @@ def run(args, impl, config, tests, has_pipe=True):
             n.cli("disable p")
             lab.wait(lambda: count(n, table="t2") == 0, 100, "removal of routes")
         m.report("filter of a pipe")
-        check(n.proc.poll() is None, "the daemon has died")
-        m.counters.close()
     finally:
         lab.close()
 
@@ -197,7 +195,7 @@ def main():
             "}\n",
         ]
     )
-    compare(args, lambda impl: run(args, impl, config, TESTS))
+    compare(args, lambda impl: run(args, impl, config, TESTS, workload="filters"))
 
 
 if __name__ == "__main__":

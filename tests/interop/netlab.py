@@ -42,7 +42,7 @@ def same_binary(new, ref):
     return bool(a and b and filecmp.cmp(a, b, shallow=False))
 
 
-def enter_namespace(*, timeout=None):
+def enter_namespace(*, timeout=3600):
     """Re-execute the script as root of new namespaces unless already there."""
     if os.environ.get("NETLAB_INSIDE"):
         subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
@@ -157,6 +157,7 @@ class Node:
         """Reap the daemon after a shutdown command or a deliberate signal."""
         status = self.proc.wait(timeout)
         check(status == expected, f"{self.name} exited with {status}, expected {expected}")
+        self.lab.procs.remove(self.proc)
         self.proc = None
 
     def reconfigure(self, config, cmd="configure"):
@@ -179,18 +180,24 @@ class Node:
     def commands(self, cmds, read):
         """Consume each reply before sending the next command."""
         with ControlSocket(socket.AF_UNIX) as s:
-            s.settimeout(20)
+            def arm(seconds):
+                now = time.monotonic()
+                s.deadline = min(now + seconds, self.lab.phase_deadline)
+                check(now < s.deadline, "control command timed out")
+                s.settimeout(min(20, s.deadline - now))
+
+            arm(20)
             s.connect(self.path("ctl"))
             with s.makefile("r", newline="\n") as f:
-                s.deadline = time.monotonic() + 20
                 greeting = self._reply(f)
+                check(time.monotonic() < s.deadline, "control greeting timed out")
                 check(len(greeting) == 1 and greeting[0][0] == 1, f"unexpected control greeting: {greeting!r}")
                 replies = []
                 for c in cmds:
-                    s.settimeout(20)
-                    s.deadline = time.monotonic() + (20 if c.startswith("show route count") else 300)
+                    arm(20 if c.startswith("show route count") else 300)
                     s.sendall((c + "\n").encode())
                     replies.append(read(c, f))
+                    check(time.monotonic() < s.deadline, f"{c}: control reply timed out")
                 return replies
 
     @staticmethod
@@ -268,6 +275,7 @@ class Node:
 
 class Lab:
     node_type = Node
+    phase_deadline = float("inf")
 
     def __init__(self, binaries, ref_libs=None):
         self.binaries, self.ref_libs = binaries, ref_libs
@@ -319,19 +327,20 @@ class Lab:
 
     def wait(self, cond, timeout, what):
         """Wait until a condition holds; exceptions count as not yet."""
-        end = time.monotonic() + timeout
+        end = min(time.monotonic() + timeout, self.phase_deadline)
         err = None
-        while True:
+        while time.monotonic() < end:
             try:
                 r = cond()
                 err = None
-                if r:
-                    return r
             except (Failure, OSError) as e:
-                err = e
-            if time.monotonic() > end:
-                raise Failure(f"timeout waiting for {what}" + (f" ({err})" if err else ""))
+                r, err = None, e
+            if time.monotonic() >= end:
+                break
+            if r:
+                return r
             time.sleep(0.1)
+        raise Failure(f"timeout waiting for {what}" + (f" ({err})" if err else ""))
 
     def wait_up(self, node, proto, info="", timeout=30):
         def up():
@@ -349,10 +358,6 @@ class Lab:
         self.procs.remove(proc)
 
     def close(self, keep=None):
-        for n in self.nodes.values():
-            crashed = n.proc and n.proc.poll() not in (None, 0)
-            if crashed:
-                n.crash = n.proc.returncode
         for p in self.procs:
             if p.poll() is None:
                 p.terminate()

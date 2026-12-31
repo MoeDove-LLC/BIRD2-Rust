@@ -3,7 +3,11 @@
 import argparse
 import os
 import re
+import shlex
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interop"))
@@ -100,11 +104,41 @@ def drain(node, *commands, tables=None):
 class Lab(netlab.Lab):
     node_type = MeasuredNode
 
+    def __init__(self, binaries, ref_libs=None):
+        super().__init__(binaries, ref_libs)
+        self.perf_fds = []
+        self.profiler = None
+
+    def profile(self, pid, phase):
+        """Only one profiler may be attached through repeated starts of a phase."""
+        number, *command = shlex.split(os.environ.get("PERF_RECORD", "0"))
+        if phase != int(number) or self.profiler:
+            return False
+        self.profiler = subprocess.Popen([*command, "-p", str(pid)], stderr=subprocess.DEVNULL)
+        time.sleep(float(os.environ.get("PERF_WAIT", 0.5)))
+        return True
+
+    def stop_profiler(self):
+        if self.profiler:
+            p, self.profiler = self.profiler, None
+            netlab.check(p.poll() is None, f"profiler exited early with {p.returncode}")
+            p.send_signal(signal.SIGINT)
+            status = p.wait()
+            netlab.check(status in (0, -signal.SIGINT), f"profiler exited with {status}")
+
     def close(self, keep=None):
-        exited = [n.name for n in self.nodes.values() if n.proc and n.proc.poll() is not None]
-        super().close(keep)
+        self.phase_deadline = float("inf")
+        while self.perf_fds:
+            os.close(self.perf_fds.pop())
+        # Include cache and monitoring processes. Expected stops are reaped by Node.expect_exit.
+        exited = [(p.pid, p.returncode) for p in self.procs if p.poll() is not None]
+        try:
+            # Client measurements have no report for the daemon.
+            self.stop_profiler()
+        finally:
+            super().close(keep)
         if exited:
-            raise RuntimeError(f"daemons stopped before the end of the run: {exited}")
+            raise RuntimeError(f"processes stopped before the end of the run (pid, status): {exited}")
 
 
 def counts(reply, tables, *, filtered=False):

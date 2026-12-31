@@ -6,12 +6,15 @@ the reader with a compiled original, set BIRD_BUILD to its directory
 (`tools/original.py build`), or build the base version there.
 """
 
+import io
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
@@ -471,32 +474,111 @@ class Verification(unittest.TestCase):
 
 
 class LoadTests(unittest.TestCase):
-    def test_worse_results(self):
-        output = """\
-evpn, ref: 200000 routes
-  configuration only                     0.0 s   cpu    0.00 s      37 MB
-  routes of s1                           6.0 s   cpu    1.80 s     115 MB
-evpn, new: 200000 routes
-  configuration only                     0.1 s   cpu    0.01 s      40 MB
-  routes of s1                           5.7 s   cpu    2.51 s     325 MB
-"""
-        found = list(original.worse_results(output))
-        self.assertEqual(found, ["evpn, routes of s1: 2.51 s of CPU, the original 1.8", "evpn, routes of s1: 325 MB, the original 115"])
+    def write(self, script, names, measure, repeat=1):
+        """Use the actual writer with fixed readings. No load or daemon is started."""
+        with mock.patch.object(sys, "path", [os.path.join(original.ROOT, "tests/perf"), *sys.path]):
+            from phases import run_series
 
-    def test_worse_results_of_several_loads(self):
-        """Lines of `tests/perf/meter.py`; phases of different loads have the same names."""
-        phase = "  protocol disabled                      0.1 s   cpu    {} s      {} MB         1 Minstructions\n    result after 0.02 s\n"
-        load = lambda name, ref, new: f"{name}, ref:\n{phase.format(*ref)}{name}, new:\n{phase.format(*new)}"
-        output = load("ospf_area", (0.5, 20), (2.5, 20)) + load("distance_vector", (0.5, 20), (0.4, 18))
-        self.assertEqual(list(original.worse_results(output)), ["ospf_area, protocol disabled: 2.5 s of CPU, the original 0.5"])
+        args = SimpleNamespace(ref="old", new="new", repeat=repeat, routes=19, ipv6=False)
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "raw")
+        with mock.patch.object(sys, "argv", [script + ".py"]), mock.patch("sys.stdout"), \
+                mock.patch.dict(os.environ, BIRD_PERF_RESULTS=path, PERF_RECORD="0"):
+            run_series(args, names, measure)
+        return path
 
-    def test_worse_results_of_phases(self):
-        """Lines of `tests/perf/phases.py`"""
-        phase = "  static routes exported                       time {:9.2f} cpu {:9.2f} Minstr    246.14 Mcycles    304.86 MB {:9.2f} peak    209.68\n"
-        load = lambda name, ref, new: f"{name}, ref:\n{phase.format(*ref)}{name}, new:\n{phase.format(*new)}\n{name}: new / ref     instr\n"
-        output = load("rip_random", (900, 500, 20), (1200, 710, 18)) + load("ospf_ids", (100, 50, 20), (120, 60, 31))
-        found = ["rip_random, static routes exported: 0.71 s of CPU, the original 0.5", "ospf_ids, static routes exported: 31 MB, the original 20"]
-        self.assertEqual(list(original.worse_results(output)), found)
+    def records(self, script="bgp_table", name="table", repeat=1, sample=None):
+        sample = sample or {"s": 4.96, "s of CPU": 1.996, "MB": 20, "MB at most": 25, "delivery s": 1}
+        node = "client" if name == "client" else "dut"
+        with open(self.write(script, [name], lambda *_: [(node, "sent", sample)], repeat)) as source:
+            return [json.loads(line) for line in source]
+
+    def compare(self, records, script="bgp_table"):
+        return original.worse_results(script, map(json.dumps, records))
+
+    def test_unrounded_results_by_round_and_window(self):
+        plan, ref, new, ref2, new2 = self.records(repeat=2)
+        new["rows"][0][2].update({"s": 5.54, "s of CPU": 2.204, "MB at most": 200})
+        ref2["rows"][0][2]["s"] = 6.049
+        new2["rows"][0][2].update({"s": 6.651, "delivery s": 3, "MB": 26})
+        expected = [
+            "bgp_table, table, round 1, dut, sent, s: 5.54, the original 4.96",
+            "bgp_table, table, round 1, dut, sent, s of CPU: 2.204, the original 1.996",
+            "bgp_table, table, round 1, dut, sent, peak MB: 200, the original 25",
+            "bgp_table, table, round 2, dut, sent, MB: 26, the original 20",
+            "bgp_table, table, round 2, dut, sent, delivery s: 3, the original 1",
+        ]
+        for runs in ([ref, new, ref2, new2], [new2, ref2, new, ref]):
+            self.assertEqual(self.compare([plan, *runs]), expected)
+
+    def test_strict_boundaries_and_units(self):
+        sample = {"time": 5000, "cpu": 2000, "MB": 10, "peak": 20, "delivery ms": 4000}
+        records = self.records("igp_shapes", "ospf_ids", sample=sample)
+        values = records[-1]["rows"][0][2]
+        values.update({"time": 5500, "cpu": 2200, "MB": 15, "peak": 25, "delivery ms": 4500})
+        self.assertEqual(self.compare(records, "igp_shapes"), [])
+        values.update({"time": 5500.1, "cpu": 2200.1, "peak": 25.1, "delivery ms": 4500.1})
+        self.assertEqual(self.compare(records, "igp_shapes"), [
+            f"igp_shapes, ospf_ids, round 1, dut, sent, {unit}: {after}, the original {before}"
+            for unit, after, before in [("s", 5.5001, 5), ("s of CPU", 2.2001, 2),
+                                        ("peak MB", 25.1, 20), ("delivery s", 4.5001, 4)]
+        ])
+
+    def test_client_memory_is_sampled(self):
+        records = self.records("show_routes", "client", sample=dict(time=10, cpu=0))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(self.compare(records, "show_routes"), [])
+            self.assertEqual(stderr.getvalue().splitlines(), [
+                f"show_routes, round 1, {impl}, sent: {field} unavailable"
+                for impl in ("ref", "new") for field in ("peak MB", "last sample MB")
+            ])
+            records[-1]["rows"][0][2]["peak"] = 50
+            with self.assertRaisesRegex(ValueError, "unmatched measurements"):
+                self.compare(records, "show_routes")
+            records[1]["rows"][0][2]["peak"] = 20
+            peak = "show_routes, client, round 1, client, sent, peak MB: 50, the original 20"
+            self.assertEqual(self.compare(records, "show_routes"), [peak])
+        for row, current in zip(records[1:], (0, 8)):
+            row["rows"][0][2]["MB"] = current
+        self.assertEqual(self.compare(records, "show_routes"), [
+            peak, "show_routes, client, round 1, client, sent, last sample MB: 8, the original 0",
+        ])
+
+    def test_same_phase_in_two_loads(self):
+        def measure(name, impl):
+            peak = 200 if (name, impl) == ("bmp", "new") else 25
+            return [("dut", "sent", {"s": 1, "s of CPU": 1, "MB": 20, "MB at most": peak})]
+
+        with open(self.write("monitoring", ["mrt", "bmp"], measure)) as source:
+            found = original.worse_results("monitoring", source)
+        self.assertEqual(found, ["monitoring, bmp, round 1, dut, sent, peak MB: 200, the original 25"])
+
+    def test_incomplete_or_mismatched_results(self):
+        plan, ref, new = self.records()
+        rows = new["rows"]
+        for broken in (
+            [], [plan], [plan, ref], [plan, ref, new, new], [dict(plan, loads=["table", "other"]), ref, new],
+            [plan, ref, dict(new, script="bgp_replay.py")], [plan, ref, dict(new, round=2)],
+            [plan, ref, dict(new, options=dict(new["options"], ipv6=True))],
+            [plan, ref, dict(new, options=dict(new["options"], routes=1))],
+            [plan, ref, dict(new, rows=rows * 2)], [plan, ref, dict(new, rows=[])],
+            [plan, ref, dict(new, rows=[*rows, ["other", *rows[0][1:]]])],
+            [plan, ref, dict(new, rows=[["dut", "changed", rows[0][2]]])],
+            [dict(plan, profiling=True), ref, new],
+        ):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                self.compare(broken)
+        for value in (-1, False, None, float("nan"), float("inf")):
+            rows[0][2]["s"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.compare([plan, ref, new])
+        with self.assertRaises(ValueError):
+            original.worse_results("bgp_table", ["ref: 1 network", "  sent 5.0 s   cpu 0.20 s   30 MB"])
+
+    def test_all_scripts_are_classified(self):
+        scripts = original.load_scripts()
+        with mock.patch.object(original.glob, "glob", return_value=list(scripts.values())[1:]):
+            with self.assertRaisesRegex(SystemExit, "missing or unclassified"):
+                original.load_scripts()
 
 
 CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")

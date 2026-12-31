@@ -1,12 +1,40 @@
-"""Control replies used as evidence by the load tests."""
+"""Observations used as evidence by the load tests."""
 
 import io
+import struct
+import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from benchmark import MeasuredNode, counts
+from benchmark import Lab, MeasuredNode, counts
 from bgp_table import check_channels, import_updates
 from netlab import Failure, Node
+from phases import read_counters
+
+
+class Observations(unittest.TestCase):
+    def test_receiver_died_before_cleanup(self):
+        with patch("tempfile.mkdtemp"):
+            lab = Lab({})
+        with subprocess.Popen(["false"]) as receiver:
+            lab.procs.append(receiver)
+            receiver.wait(timeout=5)
+            with self.assertRaises(RuntimeError):
+                lab.close()
+
+    def test_profiler_exited_before_client_measurement_ended(self):
+        with patch("tempfile.mkdtemp"), patch.dict("os.environ", PERF_RECORD="1 false", PERF_WAIT="0"):
+            lab = Lab({})
+            lab.profile(1, 1)
+            lab.profiler.wait(timeout=5)
+            with self.assertRaisesRegex(Failure, "profiler exited early"):
+                lab.close()
+
+    def test_unscheduled_counter_invalidates_both_metrics(self):
+        sample = lambda ticks: struct.pack("=QQQ", 0, 5, ticks)
+        with patch("os.read", side_effect=map(sample, (5, 5, 5, 0))):
+            self.assertEqual(read_counters([[1], [2]]), [0, 0])
+            self.assertEqual(read_counters([[1], [2]]), [])
 
 
 class RouteCount(unittest.TestCase):

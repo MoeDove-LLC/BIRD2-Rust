@@ -16,6 +16,7 @@ import time
 
 from meter import Meter, check, enter_namespace
 from benchmark import Lab, positive
+from phases import memory_of, process_cpu
 from scenarios import _ldp_speaker as ldp
 from scenarios import others
 from scenarios._raw import inside
@@ -133,17 +134,13 @@ class LdpdMeter(Meter):
             self.pids = [main, *map(int, f.read().split())]
         super().__init__(lab, node)
         # They would be those of one process.
-        self.counters.close()
-        self.counters.fds = {}
+        self.counters.clear()
 
     def cpu_time(self):
-        return sum(time.clock_gettime((~pid << 3) | 2) for pid in self.pids)
+        return sum(process_cpu(pid) for pid in self.pids)
 
     def memory(self, peak=False):
-        total = 0
-        for self.pid in self.pids:
-            total += super().memory(peak)
-        return total
+        return sum(memory_of(pid, peak) for pid in self.pids)
 
 
 class Ldpd:

@@ -116,7 +116,6 @@ def run(args, impl, test):
         lab.link(n, p, ("192.0.2.1/24", "192.0.2.2/24"))
         print(f"{test.__name__}, {impl}: {args.routes} routes", flush=True)
         test(lab, impl, n, p, args.routes)
-        check(n.proc.poll() is None, "the daemon has died")
     finally:
         lab.close()
 
@@ -129,9 +128,8 @@ def main():
     tests = (rpki, mrt, bmp)
     args = parse_loads(p, (t.__name__ for t in tests))
     enter_namespace()
-    for test in tests:
-        if not args.names or test.__name__ in args.names:
-            compare(args, lambda impl: run(args, impl, test))
+    selected = {t.__name__: t for t in tests if not args.names or t.__name__ in args.names}
+    compare(args, lambda impl, name: run(args, impl, selected[name]), selected)
 
 
 if __name__ == "__main__":

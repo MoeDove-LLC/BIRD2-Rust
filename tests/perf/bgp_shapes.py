@@ -98,15 +98,12 @@ class Bench:
             self.neighbors[i].send(data)
         if action:
             action()
-        finish([self.dut], quiet=0.2)
+        finish([self.dut], self.lab.phase_deadline, quiet=0.2)
         m.report(f"{self.name}: {what}")
 
     def expect(self, routes, what="", *, table="master4"):
         found = count(self.dut, what, table=table)
         check(found == routes, f"{self.name}: {found} routes instead of {routes}")
-
-    def close(self):
-        check(self.dut.proc.poll() is None, "the tested daemon has died")
 
     def one_to_one(self, channel="import all; export none;", **options):
         """A sender and a receiver of everything"""
@@ -462,7 +459,6 @@ def run(args, impl, name):
     print(f"{impl}: {name}, size {args.size:g}", flush=True)
     try:
         SHAPES[name](b)
-        b.close()
     finally:
         for n in b.neighbors:
             if isinstance(n, Neighbor):
@@ -477,8 +473,7 @@ def main():
     args = parse_loads(p, SHAPES)
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
-    for name in args.names or SHAPES:
-        compare(args, lambda impl: run(args, impl, name))
+    compare(args, lambda impl, name: run(args, impl, name), args.names or SHAPES)
 
 
 if __name__ == "__main__":

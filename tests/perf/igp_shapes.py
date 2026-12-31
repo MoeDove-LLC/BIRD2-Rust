@@ -66,37 +66,25 @@ def count(node, proto):
     return route_count(node, f"protocol {proto}")
 
 
-def settle(m, quiet):
+def settle(m, quiet, deadline=None):
     """Wait until there is only little regular work, as checks of a large database every
     second."""
-    m.last_activity, samples = time.monotonic(), []
-    end = m.last_activity + 300
-    while True:
-        samples.append((time.monotonic(), m.cpu_time()))
-        (before, cpu), (now, new) = samples[max(0, len(samples) - 2)], samples[-1]
-        if new - cpu > 0.2 * (now - before):
-            m.last_activity = now
-        old = next((x for x in reversed(samples) if x[0] <= now - quiet), None)
-        if old and new - old[1] < 0.02 * quiet:
-            break
-        check(now < end, "the daemon is still busy")
-        time.sleep(0.02)
+    end = m.node.lab.phase_deadline = m.t + 300 if deadline is None else deadline
+    m.last_activity = meter.wait_quiet(m, (time.monotonic(), m.cpu_time()), quiet, 0.02, end)
     m.end = m.cpu_time(), m.read()
+    check(time.monotonic() < end, "the daemon is still busy")
 
 
 def phase(m, what, action, condition=None, quiet=1.2, timeout=120, seen_by=()):
-    """The phase ends with the last change `seen_by` speakers, or with the last activity of
-    the daemon."""
+    """Measure the daemon's activity and when speakers saw their last change."""
     m.restart()
+    end = m.node.lab.phase_deadline = m.t + timeout
     action()
-    end = time.monotonic() + timeout
     while condition and not condition():
         check(time.monotonic() < end, f"{what}: timeout")
         time.sleep(0.1)
-    settle(m, quiet)
-    if seen_by:
-        m.last_activity = max(s.last_change for s in seen_by)
-    m.report(what)
+    settle(m, quiet, end)
+    m.report(what, delivered=max((s.last_change for s in seen_by), default=None))
 
 
 # OSPF

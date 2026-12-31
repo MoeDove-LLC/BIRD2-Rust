@@ -15,6 +15,9 @@ until the case is reviewed. Steps of `verify` are "tests", "recorded",
 "interop", "random", "repaired" and "load". "random" is a randomized comparison of
 OSPF. "repaired" requires each daemon to satisfy its own expected results on
 the same inputs. It fails if a previously recorded difference disappears.
+
+"load" checks each round separately. For a standalone paired load test,
+set BIRD_PERF_RESULTS to a new file to keep the plan and unrounded samples.
 """
 
 import argparse
@@ -30,8 +33,8 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections import defaultdict
 from contextlib import contextmanager
+from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -228,22 +231,116 @@ def record(args):
     run("git", "--no-pager", "diff", "--stat", "-p", "--", *paths, cwd=ROOT, check=True)
 
 
-def worse_results(output):
-    """Rows of a load test where ours needs more than the original. Small
-    differences are noise."""
-    rows, impl = defaultdict(dict), None
-    for line in output.splitlines():
-        if m := re.match(r"(?:(\w+), )?(ref|new):( |$)", line):
-            name, impl = m[1] or "bgp", m[2]
-        elif impl and (m := re.match(r"  (.*?) +([\d.]+) s +cpu +([\d.]+) s +(\d+) MB", line)):
-            rows[name, m[1]][impl] = [float(x) for x in m.groups()[1:]]
-        elif impl and (m := re.match(r"  (.*?) +time +([\d.]+) +cpu +([\d.]+) .*?MB +([\d.]+)", line)):
-            # Lines of `tests/perf/phases.py` with milliseconds
-            rows[name, m[1]][impl] = [float(m[2]) / 1000, float(m[3]) / 1000, float(m[4])]
-    for (name, what), r in rows.items():
-        for unit, noise, ref, new in zip(("s", "s of CPU", "MB"), (0.5, 0.2, 5), r.get("ref", []), r.get("new", [])):
-            if new > ref * 1.1 and new - ref > noise:
-                yield f"{name}, {what}: {new:g} {unit}, the original {ref:g}"
+# Both sets use the same paired runner. The meters report times in different units.
+SECONDS = {
+    "bfd_sessions", "bgp_replay", "bgp_sessions", "bgp_shapes", "bgp_table", "distance_vector",
+    "filter_shapes", "filters", "monitoring", "ospf_area", "radv_ifaces",
+}
+MILLISECONDS = {
+    "config_load", "idle", "igp_shapes", "kernel_table", "monitoring_load", "roa_table",
+    "show_routes", "unusual", "vpn_table",
+}
+# Separate experiments without comparable ref/new phase measurements.
+DIAGNOSTICS = {"indirect", "ldp_labels", "rsvp_lsps", "sr_area"}
+NOISE = {
+    "s": Decimal("0.5"), "delivery s": Decimal("0.5"), "s of CPU": Decimal("0.2"),
+    "MB": 5, "last sample MB": 5, "peak MB": 5,
+}
+
+
+def load_scripts():
+    scripts = {}
+    for path in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
+        with open(path) as source:
+            if source.readline().startswith("#!"):
+                scripts[os.path.basename(path)[:-3]] = path
+    if mismatch := scripts.keys() ^ (SECONDS | MILLISECONDS | DIAGNOSTICS):
+        sys.exit(f"missing or unclassified load scripts: {sorted(mismatch)}")
+    return scripts
+
+
+def measurements(script, run, rows):
+    """Normalize the two meters' units without rounding or substituting missing data."""
+    name, number, impl = run
+    ms = script in MILLISECONDS
+    client = (script, name) == ("show_routes", "client")
+    fields = {"s": "time", "s of CPU": "cpu", "peak MB": "peak"} if ms else {
+        "s": "s", "s of CPU": "s of CPU", "peak MB": "MB at most",
+    }
+    fields["last sample MB" if client else "MB"] = "MB"
+    fields["delivery s"] = "delivery ms" if ms else "delivery s"
+    cells = {}
+    if not isinstance(rows, list) or not rows or any(not isinstance(row, list) or len(row) != 3 for row in rows):
+        raise ValueError(f"{name}: missing or invalid measurement rows")
+    for node, phase, values in rows:
+        if not all(isinstance(k, str) and k for k in (node, phase)) or not isinstance(values, dict):
+            raise ValueError(f"{name}: invalid measurement")
+        if (node == "client") != client:
+            raise ValueError(f"invalid endpoint: {node}, {phase}")
+        for unit, field in fields.items():
+            key = node, phase, unit
+            if key in cells:
+                raise ValueError(f"duplicate measurement: {key}")
+            if field not in values and unit == "delivery s":
+                continue
+            if client and field in ("peak", "MB") and field not in values:
+                print(f"{script}, round {number}, {impl}, {phase}: {unit} unavailable", file=sys.stderr)
+                continue
+            value = values.get(field)
+            if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or value < 0:
+                raise ValueError(f"missing or invalid measurement: {key}")
+            cells[key] = Decimal(value) / 1000 if ms and field in ("time", "cpu", "delivery ms") else value
+    return cells
+
+
+def worse_results(script, output):
+    """Check one script's complete plan before applying thresholds to each pair."""
+    def unique(items):
+        result = dict(items)
+        if len(items) != len(result):
+            raise ValueError("duplicate field in load results")
+        return result
+
+    def decode(line):
+        data = json.loads(line, parse_float=Decimal, object_pairs_hook=unique)
+        if not isinstance(data, dict) or not isinstance(data.get("options"), dict):
+            raise ValueError("missing load arguments")
+        return data
+
+    records = map(decode, output)
+    plan = next(records, {})
+    names, options = plan.get("loads"), plan.get("options", {})
+    repeat = options.get("repeat")
+    if (
+        script not in SECONDS | MILLISECONDS or plan.get("script") != script + ".py"
+        or not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names)
+        or len(set(names)) != len(names) or type(repeat) is not int or repeat < 1
+        or not options.get("ref") or not options.get("new") or options.get("only") or plan.get("profiling") is not False
+    ):
+        raise ValueError("missing or invalid load plan")
+    series, worse = {}, []
+    for record in records:
+        key = record.get("load"), record.get("round"), record.get("impl")
+        if record.get("script") != plan["script"] or record.get("options") != options:
+            raise ValueError(f"different script or arguments for {key}")
+        if key[0] not in names or key[2] not in ("ref", "new") or type(key[1]) is not int or key in series:
+            raise ValueError(f"duplicate or invalid round: {key}")
+        series[key] = measurements(script, key, record.get("rows", []))
+    expected = {(n, i, p) for n in names for i in range(1, repeat + 1) for p in ("ref", "new")}
+    if missing := expected ^ series.keys():
+        raise ValueError(f"missing or unexpected runs: {missing}")
+    for name in names:
+        label = script if name == script else f"{script}, {name}"
+        for number in range(1, repeat + 1):
+            ref, new = (series[name, number, impl] for impl in ("ref", "new"))
+            if ref.keys() != new.keys() or ref.keys() != series[name, 1, "ref"].keys():
+                raise ValueError(f"{name}, round {number}: unmatched measurements")
+            for key, before in ref.items():
+                node, phase, unit = key
+                after = new[key]
+                if 10 * after > 11 * before and after - before > NOISE[unit]:
+                    worse.append(f"{label}, round {number}, {node}, {phase}, {unit}: {after:g}, the original {before:g}")
+    return worse
 
 
 def verify(args):
@@ -286,22 +383,31 @@ def verify(args):
         return interop("--check-repaired")
 
     def load():
-        output, failed = "", False
-        scripts = []
-        for script in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
-            with open(script) as source:
-                if source.readline().startswith("#!"):
-                    scripts.append(script)
-        if not scripts:
-            sys.exit("no load tests")
-        for script in scripts:
-            r = run(*python, script, *both, stdout=subprocess.PIPE, text=True)
-            print(r.stdout, end="")
-            output += r.stdout
-            failed |= r.returncode != 0
-        worse = list(worse_results(output))
-        print("\n".join(["", "Worse than the original:", *worse] if worse else ["", "Nowhere worse than the original."]))
-        return failed or worse
+        if os.environ.get("PERF_RECORD", "0") != "0":
+            sys.exit("run profiled loads separately from verification")
+        failed, worse = False, []
+        with tempfile.TemporaryDirectory() as directory:
+            for script, path in load_scripts().items():
+                if script in DIAGNOSTICS:
+                    print(f"{script}: separate diagnostic, no paired measurements")
+                    failed |= run(*python, path, *both).returncode != 0
+                    continue
+                results = os.path.join(directory, script + ".jsonl")
+                env = dict(os.environ, BIRD_PERF_RESULTS=results)
+                if run(*python, path, *both, env=env).returncode:
+                    failed = True
+                    continue
+                try:
+                    with open(results) as output:
+                        worse.extend(worse_results(script, output))
+                except (OSError, ValueError) as e:
+                    print(f"Cannot compare {script}: {e}", file=sys.stderr)
+                    failed = True
+        if worse:
+            print("\n".join(["", "Worse than the original:", *worse]))
+        elif not failed:
+            print("\nNo regression above the thresholds in paired measurements.")
+        return failed or bool(worse)
 
     steps = {f.__name__: f for f in (tests, recorded, interop, random, repaired, load)}
     if unknown := set(args.step) - set(steps):

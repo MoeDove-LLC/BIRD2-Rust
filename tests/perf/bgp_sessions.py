@@ -86,12 +86,12 @@ def run(args, impl, nets):
                 return now.keys() == peers and all(now[p] >= before[p] + added for p in peers)
 
             def verify():
-                end = time.monotonic()
                 expected = {f"c{i}": (1, exported) for i in range(args.sessions)}
                 check_channels(server.cli("show protocols all"), expected)
-                return end
+                return arrived
 
             lab.wait(delivered, 600, what)
+            arrived = time.monotonic()
             lab.wait(m.is_idle, 600, what)
             m.report(what, verify=verify)
 
@@ -100,7 +100,6 @@ def run(args, impl, nets):
         step("routes sent to all", total, len(nets), "enable own")
         step("routes sent again", total, total, "reload out all")
         step("routes withdrawn", others, len(nets), "disable own", "Import withdraws")
-        m.counters.close()
     finally:
         lab.close()
 

@@ -15,24 +15,21 @@ to discard the old table before the session reopens. For non-winning paths and
 reloads the input counter must also advance. Where the kernel allows it, executed
 instructions and cycles are counted too. They depend less on other load than times do.
 
-With `--repeat`, programs take turns and the lowest values are compared at the end.
-The peak of memory in a phase is shown when it is higher than the memory at its end.
+With `--repeat`, programs take turns and are compared in each round.
+Memory at the end of the phase and its peak are shown separately.
 PERF_RECORD="NUMBER perf record ..." runs a profiler with `-p PID` during the phase with
 that number.
 """
 
-import ctypes
-import os
 import random
 import re
-import shlex
-import signal
-import struct
-import subprocess
+import sys
 import time
+from pathlib import Path
 
-from benchmark import Lab, common_arguments, count, enter_namespace, implementations, positive
+from benchmark import Lab, common_arguments, count, enter_namespace, positive
 from netlab import check  # noqa: E402
+from phases import Process, counter_delta, process_cpu, run_series, show
 
 
 def networks(count, ipv6=False):
@@ -188,95 +185,46 @@ protocol bgp b {{ local {address(0, 2, ipv6)} as 65200; neighbor {address(0, 1, 
 """
 
 
-class Counters:
-    """Instructions and cycles of a process in user mode (`perf_event_open`)."""
-
-    HARDWARE = {"instructions": 1, "cycles": 0}
-    # inherit, exclude_kernel, exclude_hv
-    FLAGS = 1 << 1 | 1 << 5 | 1 << 6
-    SYSCALL = {"x86_64": 298, "aarch64": 241}
-
-    def __init__(self, pid):
-        self.fds = {name: [] for name in self.HARDWARE}
-        number = self.SYSCALL.get(os.uname().machine)
-        libc = ctypes.CDLL(None, use_errno=True)
-        for task in map(int, os.listdir(f"/proc/{pid}/task")):
-            for name, config in self.HARDWARE.items():
-                attr = struct.pack("IIQQQQQ", 0, 64, config, 0, 0, 0, self.FLAGS).ljust(64, b"\0")
-                fd = libc.syscall(number, attr, task, -1, -1, 0) if number else -1
-                if fd >= 0:
-                    self.fds[name].append(fd)
-
-    def read(self):
-        """Millions of events since the beginning, nothing when they cannot be counted."""
-        return {
-            name: sum(struct.unpack("Q", os.read(fd, 8))[0] for fd in fds) / 1e6
-            for name, fds in self.fds.items()
-            if fds
-        }
-
-    def close(self):
-        for fd in sum(self.fds.values(), []):
-            os.close(fd)
-
-
-class Meter:
-    # Values of all runs: by phase, quantity and program
+class Meter(Process):
+    # One program in one round. Keep the values measured together in the same row.
     results = {}
 
     def __init__(self, lab, node):
         self.lab, self.impl = lab, node.impl
-        # `ip netns exec` replaces itself by the program.
-        self.pid = node.proc.pid
-        self.counters = Counters(self.pid)
-        self.phase, self.profiler = 1, None
+        super().__init__(node)
+        self.phase = 1
         self.restart()
 
-    def cpu_time(self):
-        ns = 0
-        for task in os.listdir(f"/proc/{self.pid}/task"):
-            with open(f"/proc/{self.pid}/task/{task}/schedstat") as f:
-                ns += int(f.read().split()[0])
-        return ns / 1e9
-
-    def memory(self, peak=False):
-        """Megabytes, including those which are in swap now"""
-        with open(f"/proc/{self.pid}/status") as f:
-            sizes = {line.split(":")[0]: int(line.split()[1]) / 1024 for line in f if line.startswith("Vm")}
-        now = sizes["VmRSS"] + sizes["VmSwap"]
-        return max(now, sizes["VmHWM"]) if peak else now
-
-    def report(self, what, until=None, *, verify=None):
-        """Sample before validation. Publish only after it confirms delivery."""
-        end = until or time.monotonic()
-        cpu, events = self.cpu_time() - self.cpu, self.counters.read()
+    def report(self, what, until=None, *, verify=None, delivered=None, **more):
+        """Sample before validation. Delivery and the end of work are separate times."""
+        end = time.monotonic() if until is None else until
+        cpu, events = self.cpu_time() - self.cpu, self.read()
         now, peak = self.memory(), self.memory(peak=True)
-        if self.profiler:
-            self.profiler.send_signal(signal.SIGINT)
-            self.profiler.wait()
-            self.profiler = None
+        check(time.monotonic() < self.lab.phase_deadline, f"timeout measuring {what}")
+        self.lab.stop_profiler()
         if verify:
-            end = verify()
-        t = end - self.t
-        text = f"  {what:34} {t:7.1f} s   cpu {cpu:7.2f} s   {now:5.0f} MB"
-        values = {"s": t, "s of CPU": cpu, "MB": now, "MB at most": peak}
-        for name in events:
-            values["M" + name] = events[name] - self.events[name]
-            text += f"   {values['M' + name]:7.0f} M{name}"
-        if peak > now * 1.02 + 1:
-            text += f"   peak {peak:.0f} MB"
-        print(text, flush=True)
-        for unit, value in values.items():
-            self.results.setdefault(what, {}).setdefault(unit, {}).setdefault(self.impl, []).append(value)
+            delivered = verify()
+            check(time.monotonic() < self.lab.phase_deadline, f"timeout verifying {what}")
+        values = {"s": end - self.t, "s of CPU": cpu, "MB": now, "MB at most": peak}
+        for unit, amount in zip(("Minstructions", "Mcycles"), counter_delta(self.events, events)):
+            values[unit] = amount / 1e6
+        if delivered is not None and delivered >= self.t:
+            values["delivery s"] = delivered - self.t
+        values.update((name.replace("_", " "), value) for name, value in more.items())
+        show(what, values)
+        self.results.setdefault(self.impl, []).append((self.node.name, what, values))
         self.phase += 1
         self.restart()
+        return values
 
     def note_later_memory(self, what, seconds=1.5):
         """Memory some time after the end of a phase, when unused one has been returned"""
         time.sleep(seconds)
         now = self.memory()
         print(f"    {now:.0f} MB after {seconds} s", flush=True)
-        self.results[what].setdefault("MB later", {}).setdefault(self.impl, []).append(now)
+        node, phase, values = self.results[self.impl][-1]
+        check((node, phase) == (self.node.name, what), "wrong phase for delayed memory measurement")
+        values["MB later"] = now
         self.restart()
 
     def is_idle(self):
@@ -286,58 +234,55 @@ class Meter:
 
     def restart(self):
         """The phase begins now."""
-        number, *profiler = shlex.split(os.environ.get("PERF_RECORD", "0"))
-        if self.phase == int(number) and not self.profiler:
-            self.profiler = subprocess.Popen([*profiler, "-p", str(self.pid)], stderr=subprocess.DEVNULL)
-            time.sleep(0.5)
+        self.lab.profile(self.pid, self.phase)
         with open(f"/proc/{self.pid}/clear_refs", "w") as f:
             # Forget the peak of memory.
             f.write("5")
-        self.events = self.counters.read()
+        self.events = self.read()
         self.t, self.cpu = time.monotonic(), self.cpu_time()
+        self.lab.phase_deadline = self.t + 600
 
 
-def compare(args, run):
-    """Run a load with all programs in turns. When it is repeated, compare the lowest
-    values."""
-    impls = implementations(args)
-    Meter.results = {}
-    for _ in range(args.repeat):
-        for impl in impls:
+def compare(args, run, names=None):
+    def measure(name, impl):
+        Meter.results = {impl: []}
+        if names is None:
             run(impl)
-    if args.repeat == 1 or len(impls) == 1:
-        return
-    units = ["Minstructions", "Mcycles", "s of CPU", "s", "MB", "MB at most"]
-    if any("MB later" in values for values in Meter.results.values()):
-        units.append("MB later")
-    print(f"{'lowest values, the original and new':36}" + "".join(f"{u:>24}" for u in units))
-    for phase, values in Meter.results.items():
-        text = ""
-        for unit in units:
-            ref, new = (min(values.get(unit, {}).get(impl, [0])) for impl in impls)
-            digits = 2 if unit == "s of CPU" else 1 if unit == "s" else 0
-            text += f"{ref:10.{digits}f}{new:8.{digits}f}{new / ref if ref else 0:6.2f}"
-        print(f"= {phase:34}{text}")
+        else:
+            run(impl, name)
+        if len(Meter.results) != 1:
+            raise ValueError(f"{name}: measured the wrong program for {impl}")
+        return Meter.results[impl]
+
+    run_series(args, [Path(sys.argv[0]).stem] if names is None else names, measure)
 
 
-def finish(nodes, quiet=0.4):
-    """Wait until daemons have nothing to do. Returns when they did something for the last
-    time."""
+def finish(nodes, deadline, quiet=0.4, *, ready=None, wanted="idle daemons"):
+    """Wait for quiet and delivery under one deadline. Return the last activity."""
     def cpu_time(node):
         check(node.proc.poll() is None, f"{node.name} exited during measurement")
-        with open(f"/proc/{node.proc.pid}/schedstat") as f:
-            return int(f.read().split()[0])
+        return process_cpu(node.proc.pid)
 
-    now = time.monotonic()
-    seen = {n: (cpu_time(n), now) for n in nodes}
-    while now - max(t for _, t in seen.values()) < quiet:
-        time.sleep(0.01)
+    def clock():
         now = time.monotonic()
-        for n in nodes:
-            cpu = cpu_time(n)
-            if cpu - seen[n][0] > 2_000_000:
-                seen[n] = (cpu, now)
-    return max(t for _, t in seen.values())
+        check(now < deadline, f"timeout waiting for {wanted}")
+        return now
+
+    while True:
+        now = clock()
+        seen = {n: (cpu_time(n), now) for n in nodes}
+        while now - max(t for _, t in seen.values()) < quiet:
+            time.sleep(0.01)
+            now = clock()
+            for n in nodes:
+                cpu = cpu_time(n)
+                if cpu - seen[n][0] > 0.002:
+                    seen[n] = (cpu, now)
+        done = ready is None or ready()
+        clock()  # A successful query may itself have taken us past the deadline.
+        if done:
+            return max(t for _, t in seen.values())
+        time.sleep(0.1)
 
 
 def run(args, impl, nets):
@@ -372,19 +317,14 @@ def run(args, impl, nets):
 
         def report(what, is_done, wanted):
             """Wait for the end of all work, which should give the wanted result."""
-            end = time.monotonic() + 600
-            until = finish([dut, receiver, *senders])
-            while not is_done():
-                check(time.monotonic() < end, f"timeout waiting for {wanted}")
-                time.sleep(0.1)
-                until = finish([dut, receiver, *senders])
+            until = finish([dut, receiver, *senders], lab.phase_deadline, ready=is_done, wanted=wanted)
             m.report(what, until)
 
         last = lambda i: f"where bgp_community ~ [(65100, {i})]"
         for i, s in enumerate(senders, 1):
+            m.restart()
             s.cli("enable b")
             lab.wait_up(dut, f"s{i}", "Established")
-            m.restart()
             # The latest sender has the highest preference.
             report(f"table {i} received and sent", lambda: received(last(i)) == len(nets), f"routes of sender {i}")
 
@@ -434,8 +374,6 @@ def run(args, impl, nets):
         report("all sessions lost", lambda: received() == 0, "removal of all routes")
         time.sleep(5)
         m.report("5 s later")
-        check(dut.proc.poll() is None, "the tested daemon has died")
-        m.counters.close()
     finally:
         lab.close()
 

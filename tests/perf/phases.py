@@ -9,11 +9,9 @@ number. PERF_WAIT is the time in seconds which it needs to start.
 """
 
 import ctypes
+import json
 import os
-import shlex
-import signal
 import socket
-import statistics
 import struct
 import subprocess
 import sys
@@ -40,45 +38,88 @@ def counter(pid, event, on_exec):
     return fd if fd >= 0 else None
 
 
-def read_counter(fd):
-    value, enabled, running = struct.unpack("=QQQ", os.read(fd, 24))
-    return value * enabled / running if running else 0
+def counters(lab, pid, on_exec):
+    """Include every existing thread or omit the hardware metrics altogether."""
+    tasks = os.listdir(f"/proc/{pid}/task")
+    fds = [[counter(int(t), e, on_exec) for t in tasks] for e in (INSTRUCTIONS, CYCLES)]
+    lab.perf_fds.extend(fd for group in fds for fd in group if fd is not None)
+    return [] if any(None in group for group in fds) else fds
 
 
-def memory_of(pid, field):
-    """Megabytes of a process, including those which are in swap now."""
+def counter_snapshot(groups):
+    return [[struct.unpack("=QQQ", os.read(fd, 24)) for fd in group] for group in groups]
+
+
+def counter_delta(before, after):
+    """Scale each thread by its running fraction in this window only."""
+    if before is None:  # Armed for exec, so no events or running time at the start.
+        before = [[(0, 0, 0)] * len(group) for group in after]
+    if not before or not after:
+        return []
+    totals = []
+    for start, stop in zip(before, after, strict=True):
+        if not start or not stop:
+            return []
+        total = 0
+        for old, new in zip(start, stop, strict=True):
+            value, enabled, running = (b - a for a, b in zip(old, new))
+            if value < 0 or not 0 < running <= enabled:
+                return []  # Even a single unscheduled thread invalidates the sample.
+            total += value * enabled / running
+        totals.append(total)
+    return totals
+
+
+def read_counters(groups):
+    """Totals for a program measured from exec to exit."""
+    return counter_delta(None, counter_snapshot(groups))
+
+
+def process_cpu(pid):
+    # Linux CPUCLOCK_SCHED also includes work done by threads that have exited.
+    return time.clock_gettime((~pid << 3) | 2)
+
+
+def memory_sample(pid):
+    """Current RSS plus swap and the observed peak in MB."""
     with open(f"/proc/{pid}/status") as f:
         sizes = {line.split(":")[0]: int(line.split()[1]) / 1024 for line in f if line.startswith("Vm")}
     now = sizes["VmRSS"] + sizes["VmSwap"]
-    return max(now, sizes[field]) if field == "VmHWM" else now
+    return now, max(now, sizes["VmHWM"])
 
 
-class Meter:
+def memory_of(pid, peak=False):
+    current, high = memory_sample(pid)
+    return high if peak else current
+
+
+class Process:
+    """Shared process observations. Each load decides when a phase is over."""
+
+    def __init__(self, node, on_exec=False):
+        self.node = node
+        self.pid = node.proc.pid
+        self.counters = counters(node.lab, self.pid, on_exec)
+
+    def read(self):
+        return counter_snapshot(self.counters)
+
+    def cpu_time(self):
+        return process_cpu(self.pid)
+
+    def memory(self, peak=False):
+        return memory_of(self.pid, peak)
+
+
+class Meter(Process):
     """Counts what the daemon of a node needs from one report to another."""
 
     is_profiled = False
 
     def __init__(self, node, on_exec=False):
-        self.node = node
-        self.pid = node.proc.pid
-        tasks = os.listdir(f"/proc/{self.pid}/task")
-        self.counters = [[counter(int(t), e, on_exec) for t in tasks] for e in (INSTRUCTIONS, CYCLES)]
-        if None in sum(self.counters, []):
-            self.counters = None
+        super().__init__(node, on_exec)
         self.results = []
-        self.profiler = None
-        self.restart()
-
-    def cpu_time(self):
-        """Seconds of CPU time in user space and the kernel."""
-        total = 0
-        for t in os.listdir(f"/proc/{self.pid}/task"):
-            try:
-                with open(f"/proc/{self.pid}/task/{t}/schedstat") as f:
-                    total += int(f.read().split()[0])
-            except FileNotFoundError:
-                pass
-        return total / 1e9
+        self.restart(on_exec=on_exec)
 
     def is_blocked(self):
         """Does the main thread wait inside the kernel, for a lock for example? Changes of
@@ -87,32 +128,22 @@ class Meter:
         with open(f"/proc/{self.pid}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[0] == "D"
 
-    def memory(self, field="VmRSS"):
-        return memory_of(self.pid, field)
-
-    def profile(self):
-        """Run the profiler from now on if it is wanted for this phase."""
-        number, *command = shlex.split(os.environ.get("PERF_RECORD", "0"))
-        if int(number) == len(self.results) + 1 and not Meter.is_profiled:
-            Meter.is_profiled = True
-            self.profiler = subprocess.Popen([*command, "-p", str(self.pid)], stderr=subprocess.DEVNULL)
-            time.sleep(float(os.environ.get("PERF_WAIT", 0.5)))
-
-    def restart(self):
-        self.profile()
+    def restart(self, *, on_exec=False, deadline=None):
+        if not Meter.is_profiled:
+            Meter.is_profiled = self.node.lab.profile(self.pid, len(self.results) + 1)
         with open(f"/proc/{self.pid}/clear_refs", "w") as f:
             f.write("5")  # The peak of memory starts again.
         self.end = None
-        self.cpu, self.counts = self.cpu_time(), self.read()
+        self.cpu = self.cpu_time()
+        # Counters armed for exec are still disabled while the shell waits.
+        self.counts = None if on_exec else self.read()
         self.t = self.last_activity = time.monotonic()
-
-    def read(self):
-        return [sum(map(read_counter, c)) for c in self.counters] if self.counters else None
+        self.node.lab.phase_deadline = self.t + 900 if deadline is None else deadline
 
     def wait_idle(self, quiet=0.5, timeout=900):
         """Wait until the daemon does nothing. Its last activity is the end of the phase, and
         what is asked afterwards to check the result does not count."""
-        end = time.monotonic() + timeout
+        end = self.node.lab.phase_deadline = min(self.t + timeout, self.node.lab.phase_deadline)
         cpu = self.cpu_time()
         self.last_activity = now = time.monotonic()
         while now - self.last_activity < quiet:
@@ -124,6 +155,7 @@ class Meter:
                 self.last_activity = now
             cpu = new
         self.end = self.cpu_time(), self.read()
+        check(time.monotonic() < end, "the daemon is still busy")
 
     def commands(self, what, *commands, quiet=0.5, tables=None):
         """Run a batch and check each reply before reporting the phase."""
@@ -135,32 +167,34 @@ class Meter:
     def wait_activity(self, timeout=900, restart=True):
         """Wait until the daemon starts to do something, a scan for example. The phase begins
         at that time unless `restart` is false."""
-        end = time.monotonic() + timeout
+        end = self.node.lab.phase_deadline = min(self.t + timeout, self.node.lab.phase_deadline)
         cpu, begin = self.cpu_time(), time.monotonic()
         if restart:
-            self.restart()
+            self.restart(deadline=end)
         while self.cpu_time() - cpu < 0.003:
             check(time.monotonic() < end, "the daemon does nothing")
             time.sleep(0.002)
             if self.cpu_time() - cpu < 0.003 and time.monotonic() - begin > 0.1:
                 cpu, begin = self.cpu_time(), time.monotonic()
                 if restart:
-                    self.restart()
+                    self.restart(deadline=end)
+        check(time.monotonic() < end, "the daemon does nothing")
 
-    def report(self, what):
+    def report(self, what, *, delivered=None):
         """End of a phase: the time until the last activity seen by `wait_idle`, or until
         now. Times are in milliseconds."""
-        if self.profiler:
-            self.profiler.send_signal(signal.SIGINT)
-            self.profiler.wait()
-            self.profiler = None
-        wall = max(self.last_activity, self.t) - self.t or time.monotonic() - self.t
+        wall = (self.last_activity if self.end is not None else time.monotonic()) - self.t
         cpu, counts = self.end or (self.cpu_time(), self.read())
         values = {"time": wall * 1000, "cpu": (cpu - self.cpu) * 1000}
-        if self.counters:
-            instructions, cycles = (new - old for new, old in zip(counts, self.counts))
-            values |= {"Minstr": instructions / 1e6, "Mcycles": cycles / 1e6}
-        values |= {"MB": self.memory(), "peak": self.memory("VmHWM")}
+        if delivered is not None and delivered >= self.t:
+            values["delivery ms"] = (delivered - self.t) * 1000
+        events = counter_delta(self.counts, counts)
+        if events:
+            values |= {"Minstr": events[0] / 1e6, "Mcycles": events[1] / 1e6}
+        values["MB"], values["peak"] = memory_sample(self.pid)
+        if self.end is not None:  # Idle loads can request an arbitrary sleep without polling.
+            check(time.monotonic() < self.node.lab.phase_deadline, f"timeout measuring {what}")
+        self.node.lab.stop_profiler()
         self.results.append((what, values))
         show(what, values)
         self.restart()
@@ -180,13 +214,14 @@ def start_measured(node, impl, config, *opts):
         node.proc = node.popen("sh", "-c", script, "sh", *command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env)
     node.proc.stdout.readline()
     meter = Meter(node, on_exec=True)
-    meter.restart()
     node.proc.stdin.write(b"\n")
     node.proc.stdin.close()
     while not os.path.exists(node.path("ctl")):
         if node.proc.poll() is not None:
             raise Failure(f"{node.name} ({impl}) exited at start:\n" + open(node.path("stderr")).read()[-2000:])
+        check(time.monotonic() < node.lab.phase_deadline, f"timeout starting {node.name}")
         time.sleep(0.005)
+    node.note_started(impl)
     return meter
 
 
@@ -205,15 +240,18 @@ def measure_program(node, impl, what, *command):
         env["LD_LIBRARY_PATH"] = node.lab.ref_libs
     start = "import os, sys; sys.stdin.read(1); os.execv(sys.argv[1], sys.argv[1:])"
     p = subprocess.Popen([sys.executable, "-c", start, *command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env)
-    counters = [counter(p.pid, e, True) for e in (INSTRUCTIONS, CYCLES)]
+    fds = counters(node.lab, p.pid, True)
+    begin = time.monotonic()
     p.stdin.write(b"\n")
     p.stdin.close()
-    begin = time.monotonic()
-    memory, pid = 0, 0
+    started, pid, memory, peak = False, 0, None, 0
     while not pid:
-        # The maximum reported at the end would include that of this program.
+        # Ignore the Python launcher. wait4's high water mark includes it.
         try:
-            memory = memory_of(p.pid, "VmHWM")
+            started = started or os.path.samefile(f"/proc/{p.pid}/exe", command[0])
+            if started:
+                memory, high = memory_sample(p.pid)
+                peak = max(peak, high)
         except (OSError, KeyError):
             pass
         time.sleep(0.001)
@@ -221,9 +259,11 @@ def measure_program(node, impl, what, *command):
     p.returncode = os.waitstatus_to_exitcode(status)
     check(p.returncode == 0, f"{what} has failed")
     values = {"time": (time.monotonic() - begin) * 1000, "cpu": (usage.ru_utime + usage.ru_stime) * 1000}
-    if None not in counters:
-        values |= dict(zip(("Minstr", "Mcycles"), (read_counter(c) / 1e6 for c in counters)))
-    return Finished(what, values | {"MB": memory, "peak": memory})
+    if fds:
+        values |= dict(zip(("Minstr", "Mcycles"), (v / 1e6 for v in read_counters(fds))))
+    if memory is not None:
+        values |= {"MB": memory, "peak": peak}
+    return Finished(what, values)
 
 
 def show(what, values):
@@ -272,34 +312,68 @@ def run_loads(args, loads):
     """Run every load with every implementation. A load is a function (args, node, impl)
     which returns its meters."""
     enter_namespace()
-    impls = implementations(args)
-    for load in loads:
-        if args.loads and load.__name__ not in args.loads:
-            continue
-        results = {}
-        for _ in range(args.repeat):
-            for impl in impls:
-                print(f"{load.__name__}, {impl}:", flush=True)
-                lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-                try:
-                    node = lab.node("dut")
-                    for meter in load(args, node, impl):
-                        for phase, values in meter.results:
-                            results.setdefault(phase, {}).setdefault(impl, []).append(values)
-                    check(node.proc is None or node.proc.poll() is None, "the daemon has died")
-                finally:
-                    lab.close()
-        if len(impls) == 2:
-            compare(load.__name__, results)
+    selected = {f.__name__: f for f in loads if not args.loads or f.__name__ in args.loads}
+
+    def measure(name, impl):
+        print(f"{name}, {impl}:", flush=True)
+        lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
+        try:
+            meters = selected[name](args, lab.node("dut"), impl)
+            if any(m.node.impl != impl for m in meters if not isinstance(m, Finished)):
+                raise ValueError(f"{name}: measured the wrong program for {impl}")
+            return [
+                ("client" if isinstance(m, Finished) else m.node.name, phase, values)
+                for m in meters for phase, values in m.results
+            ]
+        finally:
+            lab.close()
+
+    run_series(args, selected, measure)
 
 
-def compare(name, results):
-    print(f"\n{name + ': new / ref':46}{'instr':>7}{'cycles':>8}{'cpu':>7}{'time':>7}{'MB':>7}{'peak':>7}")
-    for phase, by_impl in results.items():
-        if len(by_impl) == 2:
-            line = f"  {phase:44}"
-            for key, width in (("Minstr", 7), ("Mcycles", 8), ("cpu", 7), ("time", 7), ("MB", 7), ("peak", 7)):
-                ref, new = (statistics.median(v.get(key, 0) for v in by_impl[i]) for i in ("ref", "new"))
-                line += f"{new / ref:{width}.2f}" if ref else " " * (width - 1) + "-"
-            print(line)
+def run_series(args, names, measure):
+    """Keep the plan and each program's unrounded results separate from the display."""
+    path = os.environ.get("BIRD_PERF_RESULTS")
+    script = os.path.basename(sys.argv[0])
+    profiling = os.environ.get("PERF_RECORD", "0") != "0"
+
+    def record(mode, **data):
+        if path:
+            with open(path, mode) as out:
+                print(json.dumps(dict(script=script, options=vars(args), **data), allow_nan=False), file=out)
+
+    names = list(names)
+    if not names or len(names) != len(set(names)):
+        raise ValueError("empty or duplicate load names")
+    record("x", loads=names, profiling=profiling)
+    for name in names:
+        for number in range(1, args.repeat + 1):
+            if args.repeat > 1:
+                print(f"{name}, round {number}:", flush=True)
+            results = {}
+            for impl in implementations(args):
+                rows = measure(name, impl)
+                record("a", load=name, round=number, impl=impl, rows=rows)
+                samples = {(node, phase): values for node, phase, values in rows}
+                if not samples or len(samples) != len(rows):
+                    raise ValueError(f"{name}, round {number}, {impl}: empty or duplicate measurements")
+                results[impl] = samples
+            if profiling:
+                print(f"{name}: profiling requested, no comparison")
+            elif len(results) == 2:
+                compare(name, results["ref"], results["new"])
+
+
+def compare(name, ref, new):
+    if ref.keys() != new.keys():
+        raise ValueError(f"{name}: unmatched phases {ref.keys() ^ new.keys()}")
+    units = dict.fromkeys(k for values in (*ref.values(), *new.values()) for k in values)
+    print(f"\n{name + ': new / ref':46}" + "".join(f" {unit:>8}" for unit in units))
+    for (node, phase), values in ref.items():
+        line = f"  {node + ' ' + phase:44}"
+        for unit in units:
+            before, after = values.get(unit), new[node, phase].get(unit)
+            ratio = f"{after / before:.3g}" if before and after is not None else "-"
+            line += f" {ratio:>{max(8, len(unit))}}"
+        print(line)
     print(flush=True)

@@ -118,7 +118,7 @@ def main():
         "router id 192.0.2.1; protocol device {} ipv4 table t1; ipv4 table t2;"
         + definitions(rnd, some, args.size, length) + routes + "}\n"
     )
-    compare(args, lambda impl: run(args, impl, config, TESTS, has_pipe=False))
+    compare(args, lambda impl: run(args, impl, config, TESTS, workload="filter_shapes", has_pipe=False))
 
 
 if __name__ == "__main__":
