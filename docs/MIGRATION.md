@@ -82,7 +82,8 @@ Find: `networks` and `external` in the configuration. Back: `discard routes no;`
 **11. An NSSA gets more routes:** networks of other areas, exported routes with a next hop inside, and a default route of type 7
 instead of a summary. While another border router still runs BIRD 2, routers inside use only the default route of that one. Where
 `summary` was on, a border router does not use the default route of a router inside any more: **when the way to the Internet is in
-the NSSA, the whole network loses its default route.**\
+the NSSA, the whole network loses its default route.** With another metric it stays, when it is better than that of the border
+router: type 1, cost 1000.\
 Find: `nssa` in the configuration. Back: `summary no; import external no;`, or `default nssa no;` where `summary` was on
 
 **12. OSPF border routers ignore external routes whose next hop is in a stub area or an NSSA of theirs.** That happens when two border
