@@ -28,16 +28,6 @@ impl WatchedHops {
 }
 
 impl Core {
-    /// Remember interfaces of a route which is going to the table. Tells whether it can be used:
-    /// somebody has just found the gateway, but the link may be down.
-    pub(super) fn watch_next_hops(&mut self, t: TableId, r: &Rte) -> bool {
-        let is_usable = |i: &Rc<Iface>| i.is_up() && self.if_has_link(i);
-        let is_ok = r.attrs.nh.iter().filter_map(|nh| nh.iface.as_ref()).all(is_usable);
-        let watched = &mut self.tables[t].watched;
-        watched.ifaces.extend(r.attrs.nh.iter().filter_map(|nh| nh.iface.as_ref()).map(Rc::as_ptr));
-        watched.has_lost |= !is_ok;
-        is_ok
-    }
     /// An interface, its link or its addresses have changed.
     pub(crate) fn rt_iface_changed(&mut self, i: &Rc<Iface>) {
         let concerned = self.tables.iter().filter(|(_, t)| t.watched.concerns(i));
@@ -45,9 +35,10 @@ impl Core {
             self.rt_schedule_nhu(t);
         }
     }
-    /// Examine a watched route in the table again. Tells whether it can be used, and gives new
-    /// attributes when the gateway is connected to another interface now.
-    pub(crate) fn rewatch_next_hops(&mut self, t: TableId, r: &Rte) -> (Option<Rc<Rta>>, bool) {
+    /// Remember interfaces of a watched route, which is in the table or is going there. Tells
+    /// whether it can be used, and gives new attributes when the gateway is connected to another
+    /// interface now. One from an import table may have been received long ago.
+    pub(crate) fn watch_next_hops(&mut self, t: TableId, r: &Rte) -> (Option<Rc<Rta>>, bool) {
         // A copy made by a pipe may stay for a while longer than the protocol.
         let has_proto = self.protos.contains(r.src.proto);
         let mut moved = None;

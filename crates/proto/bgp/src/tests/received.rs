@@ -438,20 +438,47 @@ fn unresolved_next_hop() {
 /// it.
 #[test]
 fn next_hop_on_another_interface() {
+    for option in ["", "import table;"] {
+        next_hop_elsewhere(option);
+    }
+}
+fn next_hop_elsewhere(option: &str) {
     let mut w = Wire::new(
         &[],
-        "protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import all; export none; }; }",
+        &format!("protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 {{ import all; export none; {option} }}; }}"),
     );
+    // Routes from the import table are the same as if they were received now.
+    let reload = |w: &mut Wire| {
+        if !option.is_empty() {
+            let reply = w.lab.command("reload in b1");
+            assert!(reply.contains("reloading"), "{reply}");
+        }
+    };
     w.receive("b1", &update("", &BASE.replace("0a000002", "0a000105"), "180a0102")).unwrap();
     w.receive("b1", &update("", BASE, "180a0103")).unwrap();
     let used = |w: &mut Wire| w.show("primary").iter().filter(|l| l.contains("[b1")).count();
     assert_eq!(used(&mut w), 2);
+    reload(&mut w);
     w.lab.iface_delete("eth1");
     assert_eq!(used(&mut w), 1);
     let text = w.show("10.1.2.0/24").join("\n");
     assert!(text.ends_with("via 10.0.1.5 on eth1\n\tnot used: next hop 10.0.1.5 is not reachable"), "{text}");
+    reload(&mut w);
+    assert_eq!(used(&mut w), 1);
     w.lab.iface("eth1", 2, &["10.0.1.1/24"]);
     assert_eq!(used(&mut w), 2);
+    // This is another interface now, although it has the same name.
+    reload(&mut w);
+    assert_eq!(used(&mut w), 2);
+    // The interface stays, but the address is not connected.
+    w.lab.iface("eth1", 2, &["10.0.7.1/24"]);
+    assert_eq!(used(&mut w), 1);
+    reload(&mut w);
+    assert_eq!(used(&mut w), 1);
+    w.lab.iface("eth2", 3, &["10.0.1.1/24"]);
+    reload(&mut w);
+    assert_eq!(used(&mut w), 2);
+    assert!(w.lab.routes("master4")[0].contains("10.0.1.5%eth2"), "{:?}", w.lab.routes("master4"));
 }
 
 /// RFC 6811 2, RFC 8481 4: our AS is the origin of routes whose path does not leave it.

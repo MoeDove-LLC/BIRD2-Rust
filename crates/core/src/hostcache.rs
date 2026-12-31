@@ -368,7 +368,7 @@ impl Core {
         let mut updates = vec![];
         for (i, old) in before.iter().enumerate() {
             let (attrs, is_lacking) = if old.flags.contains(RteFlags::WATCHED) {
-                let (attrs, is_usable) = self.rewatch_next_hops(t, old);
+                let (attrs, is_usable) = self.watch_next_hops(t, old);
                 (attrs, !is_usable)
             } else {
                 let attrs = self.rte_updated_attrs(t, &n, old);

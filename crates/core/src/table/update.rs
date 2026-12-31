@@ -175,9 +175,14 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }
         }
-        if self.lacks_next_hop(ch, &new.attrs)
-            || new.flags.contains(RteFlags::WATCHED) && !self.watch_next_hops(self.channels[ch].table, &new)
-        {
+        let is_lacking = if new.flags.contains(RteFlags::WATCHED) {
+            let (attrs, is_usable) = self.watch_next_hops(self.channels[ch].table, &new);
+            new.attrs = attrs.unwrap_or(new.attrs);
+            !is_usable
+        } else {
+            self.lacks_next_hop(ch, &new.attrs)
+        };
+        if is_lacking {
             new.flags |= RteFlags::UNRESOLVED;
             if new.is_unresolved() {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
@@ -1042,7 +1047,7 @@ impl Core {
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
                 }
-                r.flags = RteFlags::empty();
+                r.flags &= RteFlags::WATCHED;
                 let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
             }
