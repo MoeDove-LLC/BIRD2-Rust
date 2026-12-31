@@ -291,6 +291,16 @@ pub trait Proto: Any {
     fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
         true
     }
+    /// Paired channel importing these exports in a local table. A complete
+    /// feed can release places under the import limit of this channel.
+    fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
+        None
+    }
+    /// Does this path occupy a place at the destination? Protocols translating
+    /// the route key must look up the translated key without creating it.
+    fn imported_at(&self, core: &Core, dst: ChannelId, n: &NetAddr, r: &Rte) -> bool {
+        core.channel_imported(dst, n, &r.src)
+    }
     /// Announce all routes of a channel again. Called only when
     /// [`Channel::reloadable`] is set, which is up to the protocol.
     ///

@@ -14,6 +14,7 @@ mod lookup;
 mod maintenance;
 mod policy;
 mod refused;
+mod replay;
 mod routes;
 mod targets;
 #[cfg(test)]
@@ -326,6 +327,8 @@ pub(crate) enum PipeTrail {
 /// State of a channel related to routing tables.
 #[derive(Clone, Default, Debug)]
 pub struct ChannelRt {
+    pub(crate) reload_pass: Option<Box<replay::Replay>>,
+    pub(crate) feed_pass: Option<Box<replay::Replay>>,
     /// The last change of the table before the export has started. The channel
     /// does not hear about older changes, its feed contains their result.
     pub(crate) export_start: u64,

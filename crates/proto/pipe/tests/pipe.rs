@@ -533,3 +533,42 @@ fn next_hops_of_filters() {
     l.iface_flags("eth1", 2, UP, &["192.168.7.1/24"]);
     check(&mut l, false);
 }
+
+/// A single authorization change can release one place and fill it with
+/// another prefix. A genuine excess must still stop the limited protocol.
+#[test]
+fn replace_an_authorized_prefix() {
+    let (a, b) = ("198.51.100.0/24", "203.0.113.0/24");
+    let check = "where roa_check(auth, net, 65001) = ROA_VALID";
+    for import in [true, false] {
+        let (inbound, outbound, limited) = if import {
+            (format!("{check}; import limit 1 action disable"), "all".into(), "s")
+        } else {
+            ("all".into(), format!("{check}; export limit 1 action disable"), "p")
+        };
+        let config = |auth: &[&str]| {
+            let roas: String = auth.iter().map(|n| format!("route {n} max 24 as 65001;")).collect();
+            format!(
+                "roa4 table auth {{ min settle time 1 ms; max settle time 2 ms; }}
+                 protocol static vrps {{ roa4 {{ table auth; }}; {roas} }}
+                 protocol static s {{ ipv4 {{ import {inbound}; }};
+                     route {b} blackhole; route {a} blackhole;
+                 }}
+                 ipv4 table sink;
+                 protocol pipe p {{ table master4; peer table sink; import none; export {outbound}; }}"
+            )
+        };
+        let mut l = Lab::new(&[&STATIC, &PIPE]);
+        for prefix in [a, b, a] {
+            l.configure(&config(&[prefix]));
+            Lab::skip_time(Btime::secs(1));
+            l.settle();
+            assert_eq!(l.state(limited), "up");
+            assert_eq!(l.routes("sink"), [format!("{prefix} blackhole [s]")], "{limited}");
+        }
+        l.configure(&config(&[a, b]));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state(limited), "down");
+    }
+}

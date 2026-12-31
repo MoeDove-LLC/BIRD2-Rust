@@ -1036,7 +1036,22 @@ impl Core {
                 // A route confirmed in a refresh cycle has to be refreshed in the
                 // main table too.
                 let was_stale = old.flags.intersects(Rte::REFRESH);
+                let confirmation = was_stale && !old.flags.contains(RteFlags::MODIFY);
                 old.flags -= Rte::REFRESH;
+                // An identical confirmation during a limited replay is not a
+                // new candidate. Confirm liveness now and leave admission to
+                // the walk. Removing LLGR depreference is a real change.
+                let c = &self.channels[ch];
+                if confirmation && (c.rt.reload_pass.is_some()
+                    || self.event_active(c.reload_event) && self.recheck_imports_first(ch, []))
+                {
+                    let main = c.table;
+                    let same = |r: &Rte| r.sender == ch && Rc::ptr_eq(&r.src, src);
+                    if let Some(place) = self.find_route(main, n, same) {
+                        self.stored_route_mut(main, place).flags -= Rte::REFRESH;
+                    }
+                    return ignore(self);
+                }
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
         } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
@@ -1222,10 +1237,17 @@ impl Core {
         const ROUTES_PER_RUN: usize = 64;
         let Some(c) = self.channels.get(ch).filter(|c| c.can_replay()) else { return true };
         let (main, Some(t)) = (c.table, c.in_table) else { return true };
-        let mut cursor = c.reload_active.unwrap_or_else(|| self.rt_begin_walk(main, t));
+        let mut cursor = c.reload_active.unwrap_or_else(|| {
+            self.begin_replay(ch);
+            self.rt_begin_walk(main, t)
+        });
         let mut count = 0;
         while count < ROUTES_PER_RUN {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+                if super::replay::Replay::next_pass(&mut self.channels[ch].rt.reload_pass) {
+                    cursor = self.rt_begin_walk(main, t);
+                    continue;
+                }
                 self.channels[ch].reload_active = None;
                 return true;
             };
@@ -1239,6 +1261,9 @@ impl Core {
                 let Some(net) = self.tables[t].fib.slot(slot).filter(|net| net.addr == n) else { break };
                 let same_path = |r: &&Rte| r.id == id && Rc::ptr_eq(&r.src, &src);
                 let Some(r) = net.routes.iter().find(same_path).cloned() else { continue };
+                if !self.replay_input(ch, &n, id, &src) {
+                    continue;
+                }
                 self.replay_import(ch, &n, r);
                 self.run_deferred();
                 let Some(c) = self.channels.get(ch) else { return true };

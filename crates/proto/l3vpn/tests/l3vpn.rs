@@ -371,33 +371,75 @@ fn next_hops_without_address() {
     );
 }
 
-/// Large tables are walked in the order of insertion, but a limit accepts the first routes in
-/// the order of the original. The order in the other table is another one, as networks have no
-/// route distinguisher there.
+/// A limit accepts the first routes in VPN table order. A nonbinding
+/// downstream limit must not change which prefixes reach the VRF.
 #[test]
 fn order_with_limit() {
-    let mut l = lab();
-    let route = |i: u32| format!("route 7:1 10.{}.{}.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};", i >> 8, i & 255);
-    let routes: String = (0..5000).map(route).collect();
-    configure(
-        &mut l,
-        &format!(
-            "protocol static remote {{ vpn4 {{ table v4; }}; {routes} }}
-            protocol l3vpn l {{ disabled; ipv4 {{ table t4; import limit 3 action block; }}; vpn4 {{ table v4; }};
-                {MPLS} rd 5:6; import target (rt,1,1); export target none; }}"
-        ),
-    );
-    l.command("enable l");
-    let mut first = |table: &str| -> Vec<String> {
-        let text = l.cli(&format!("show route table {table}"));
-        let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
-        let mut nets: Vec<_> = nets.take(3).map(str::to_string).collect();
-        nets.sort();
-        nets
+    let route = |i: u32| {
+        format!("route 7:1 10.{}.{}.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};", i >> 8, i & 255)
     };
-    let accepted = first("t4");
-    assert_eq!(accepted.len(), 3);
-    assert_eq!(accepted, first("v4"));
+    let routes: String = (0..1500).map(route).collect();
+    let export = "export limit 3 action block;";
+    for (source, destination) in [
+        ("", "import limit 3 action block;"),
+        (export, ""),
+        (export, "import limit 10000 action block;"),
+    ] {
+        let mut l = lab();
+        configure(
+            &mut l,
+            &format!(
+                "protocol static remote {{ vpn4 {{ table v4; }}; {routes} }}
+                 protocol l3vpn l {{ disabled; ipv4 {{ table t4; {destination} }}; vpn4 {{ table v4; {source} }};
+                     {MPLS} rd 5:6; import target (rt,1,1); export target none; }}"
+            ),
+        );
+        l.command("enable l");
+        let mut first = |table: &str| -> Vec<String> {
+            let text = l.cli(&format!("show route table {table}"));
+            let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
+            let mut nets: Vec<_> = nets.take(3).map(str::to_string).collect();
+            nets.sort();
+            nets
+        };
+        let expected = first("v4");
+        assert_eq!(first("t4"), expected, "{source} {destination}");
+        assert_eq!(l.routes("t4").len(), 3);
+    }
+}
+
+/// The VPN side keeps exporting both networks. The import policy of the
+/// VRF may release the only place, even in a commit that lowers the limit.
+#[test]
+fn recheck_vrf_imports() {
+    let config = |limit, filter: &str| format!(
+        "protocol static remote {{ vpn4 {{ table v4; }};
+             route 7:1 10.0.1.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};
+             route 7:1 10.0.2.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};
+         }}
+         protocol l3vpn l {{
+             ipv4 {{ table t4; import {filter}; import limit {limit} action disable; }};
+             vpn4 {{ table v4; export limit 2 action block; }};
+             {MPLS} rd 5:6; import target (rt,1,1); export target none;
+         }}"
+    );
+    for tighten in [true, false] {
+        let mut l = lab();
+        configure(&mut l, &config(2, "all"));
+        assert_eq!(networks(&l, "t4"), ["10.0.1.0/24", "10.0.2.0/24"]);
+        if tighten {
+            for n in ["10.0.1.0/24", "10.0.2.0/24", "10.0.1.0/24"] {
+                configure(&mut l, &config(1, &format!("where net = {n}")));
+                Lab::skip_time(Btime::secs(1));
+                l.settle();
+                assert_eq!(networks(&l, "t4"), [n]);
+            }
+        }
+        configure(&mut l, &config(1, "all"));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state("l"), "down");
+    }
 }
 
 /// The same attributes give another result when an interface has changed.

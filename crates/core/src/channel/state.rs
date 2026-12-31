@@ -10,7 +10,7 @@ use crate::evloop::Owner;
 use crate::mpls::MplsChannelSpec;
 use crate::proto::Wants;
 use crate::table::TableOpts;
-use crate::{log_err, log_info};
+use crate::log_err;
 use bird_lib::digits::{pad, push_num};
 use bird_lib::Btime;
 use std::cell::{Cell, RefCell};
@@ -61,7 +61,6 @@ impl Core {
             in_limit: cf.in_limit.into(),
             out_limit: cf.out_limit.into(),
             stats: ChannelStats::default(),
-            refeed_count: 0,
             net_type: cf.net_type,
             ra_mode: cf.ra_mode,
             preference: cf.preference,
@@ -224,6 +223,7 @@ impl Core {
             self.channel_set_export_state(ch, ExportState::Down);
         }
         let c = &mut self.channels[ch];
+        c.rt.feed_pass = None;
         let (feed, out_table) = (c.feed_event, c.out_table);
         self.event_postpone(feed);
         if let Some(t) = out_table {
@@ -353,32 +353,19 @@ impl Core {
         if !self.channel_is_feeding(ch) {
             return;
         }
-        if !done || self.channel_reset_export_limit(ch) {
+        if !done {
             self.event_schedule_work(event);
             return;
         }
         self.channel_set_export_state(ch, ExportState::Ready);
+        self.channel_verify_limits(ch);
+        if let Some(peer) = self.feed_destination(ch) {
+            self.channel_verify_limits(peer);
+        }
         self.channel_log_state_change(ch);
         // Consequences of the feed come before its end.
         self.channel_hook(ch, move |p, core| p.feed_end(core, ch));
         self.defer_for(pid, move |core| core.channel_roa_ready(ch, Export));
-    }
-    /// A repeated feed may end with an acceptable number of routes. The limit is
-    /// reset then and everything is exported once again.
-    fn channel_reset_export_limit(&mut self, ch: ChannelId) -> bool {
-        let c = &mut self.channels[ch];
-        let l = &mut c.out_limit;
-        if !c.refeeding
-            || l.state != LimitState::Blocked
-            || c.refeed_count > l.config.limit
-            || c.stats.exp_routes > l.config.limit
-        {
-            return false;
-        }
-        l.reset();
-        c.refeed_count = 0;
-        log_info!("Protocol {} resets route export limit ({})", self.protos[c.proto].name, l.config.limit);
-        true
     }
     /// Export all routes again (`channel_request_feeding`). A feed which is
     /// running already starts from the beginning.
@@ -396,7 +383,7 @@ impl Core {
             _ => {}
         }
         c.feed_active = None;
-        c.refeed_count = 0;
+        c.rt.feed_pass = None;
         self.channel_schedule_feed(ch, false);
         self.channel_log_state_change(ch);
     }
@@ -438,6 +425,8 @@ impl Core {
         }
         channel_trace!(self, ch, "Reload requested");
         let (pid, is_mpls) = (c.proto, c.mpls.is_some());
+        self.channels[ch].rx_limit.reopen();
+        self.channels[ch].in_limit.reopen();
         if is_mpls {
             self.mpls_reload_begin(pid);
         }
@@ -449,10 +438,6 @@ impl Core {
         if is_mpls {
             self.defer_for(pid, move |core| core.mpls_reload_end(pid));
         }
-        // Routes come after the hook, so they are counted against fresh limits.
-        let c = &mut self.channels[ch];
-        c.rx_limit.reset();
-        c.in_limit.reset();
     }
     /// Import all routes from the import table again
     /// (`channel_schedule_reload`).
@@ -475,6 +460,7 @@ impl Core {
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.reload_active = None;
+        c.rt.reload_pass = None;
         let event = c.reload_event;
         self.event_postpone(event);
     }
@@ -488,6 +474,7 @@ impl Core {
                 self.event_schedule_work(event);
             }
         } else {
+            self.channel_verify_limits(ch);
             self.channel_roa_ready(ch, Import);
         }
     }

@@ -285,6 +285,26 @@ fn export_limit() {
     assert_eq!(l.log(), ["10.0.1.0/24 -"]);
 }
 
+/// On refeed an old occupant is filtered out and an eligible path takes its
+/// place. Both walk orders must produce a single withdrawal and addition.
+#[test]
+fn swap_limited_exports() {
+    for (old, new) in [(0, 1), (1, 0)] {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+        w.core.channels[l.ch].out_limit = limit(1, LimitAction::Block);
+        w.update(a, &net(old), 0, 1);
+        w.update(a, &net(new), 0, 2);
+        w.core.run_deferred();
+        assert_eq!(l.log(), [format!("{} 0 m1 192.0.2.0", net(old))]);
+        w.fake(l.ch, |p| p.only_even = true);
+        w.core.channel_request_feeding(l.ch);
+        w.finish_feed(&l);
+        assert_eq!(l.log(), [format!("{} -", net(old)), format!("{} 0 m2 192.0.2.0", net(new))]);
+    }
+}
+
 #[test]
 fn refresh_cycle() {
     let mut w = World::new();
@@ -603,6 +623,37 @@ fn import_table() {
     w.core.rt_prune_sync(it, true);
     assert!(w.core.tables[it].fib.is_empty());
     assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
+}
+
+#[test]
+fn confirmation_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(1, LimitAction::Block);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    // The candidate comes first. Keep enough other input for a confirmation
+    // to arrive while the old occupant is still waiting for revalidation.
+    for i in 0..1024 {
+        w.update(a, &net(i), 0, 10);
+    }
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    w.update(a, &net(1024), 0, 10);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    let policy = "router id 1; protocol dummy { ipv4 { import where net = 10.0.0.0/24; }; }";
+    let cf = Core::new(vec![&DUMMY]).config_parse_str("test", policy).unwrap();
+    w.core.channels[a].in_filter = cf.protos[0].channels[0].in_filter.clone();
+    assert!(!w.core.rt_reload_channel(a));
+    assert_eq!(w.routes(t, &net(1024)), ["0 m10 192.0.2.0"]);
+    w.update(a, &net(0), 0, 10);
+    assert!((0..=2 * w.core.tables[input].rt_count).any(|_| w.core.rt_reload_channel(a)));
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert_eq!(w.routes(t, &net(0)), ["0 m10 192.0.2.0"]);
+    assert_eq!((w.stats(a).imp_routes, w.core.tables[input].rt_count), (1, 1));
 }
 
 #[test]

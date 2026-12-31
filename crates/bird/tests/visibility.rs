@@ -68,6 +68,36 @@ fn import_sees_nested_pipe() {
     assert_eq!(l.routes("mirror"), [A, B]);
 }
 
+/// Moving old occupants ahead of new candidates is safe only when doing
+/// so cannot change what the next validation query sees.
+#[test]
+fn limited_revalidation_of_roas() {
+    // A read of another, independent table must still allow a quota swap.
+    let config = |limit, filter: &str| {
+        format!(
+            "roa4 table roas; roa4 table mirror; roa4 table authority;
+             protocol pipe p {{ table roas; peer table mirror; import none; export all; }}
+             protocol static s {{ roa4 {{ table roas; rpki reload off; import where {filter};
+                 import limit {limit} action block; }};
+                 route 10.0.0.0/24 max 24 as 65002 {{
+                     if roa_check(authority, 10.0.0.0/8, 65001) != ROA_UNKNOWN then reject;
+                 }};
+                 {ANCHOR}
+             }}"
+        )
+    };
+    let mut l = Lab::new(&[&STATIC, &PIPE]);
+    l.configure(&config(1, "net.asn = 65001"));
+    assert_eq!(l.routes("mirror"), [A]);
+    l.configure(&config(1, "net.asn = 65002"));
+    assert_eq!(l.routes("mirror"), [B]);
+    l.configure(&config(1, "net.asn = 65001"));
+    assert_eq!(l.routes("mirror"), [A]);
+    // B is evaluated before A and must still see A in the mirror.
+    l.configure(&config(2, "net.asn = 65002 && roa_check(mirror, 10.0.0.0/8, 65001) = ROA_VALID"));
+    assert_eq!(l.routes("mirror"), [B]);
+}
+
 #[test]
 fn converging_pipes_preserve_source_order() {
     let mut lab = Lab::new(&[&STATIC, &PIPE]);

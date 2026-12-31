@@ -327,6 +327,9 @@ impl Core {
     }
     fn passes_any_order(&self, ch: ChannelId, is_large: bool, seen: &mut Vec<TableId>) -> bool {
         let from = &self.channels[ch];
+        if from.out_limit.config.restricts() {
+            return false;
+        }
         let Some(p) = self.protos.get(from.proto) else { return false };
         let is_target = |to: &Channel| match p.class.id {
             ProtoClassId::Pipe => true,
@@ -890,9 +893,6 @@ impl Core {
             return;
         }
         let c = &mut self.channels[ch];
-        if to.refeed && new.is_some() {
-            c.refeed_count += 1;
-        }
         // Usually there is neither of them.
         let (has_limit, has_table) = (c.out_limit.config.action != LimitAction::None, c.out_table.is_some());
         if let (Some(new), None, true) = (new, old, has_limit) {
@@ -1098,6 +1098,9 @@ impl Core {
         };
         let t = c.table;
         let position = c.feed_active;
+        if position.is_none() {
+            self.begin_refeed(ch);
+        }
         let mut cursor = position.unwrap_or_else(|| match self.takes_any_order(ch) {
             true => self.tables[t].fib.cursor_of_slots(),
             false => FibCursor::default(),
@@ -1123,6 +1126,11 @@ impl Core {
             }
             let batch = self.tables[t].walk_batch(&mut cursor, depth);
             if batch.is_empty() {
+                if super::replay::Replay::next_pass(&mut self.channels[ch].rt.feed_pass) {
+                    cursor = FibCursor::default();
+                    self.channels[ch].feed_active = Some(cursor);
+                    continue;
+                }
                 self.channels[ch].feed_active = None;
                 return true;
             }
@@ -1192,7 +1200,9 @@ impl Core {
         let has_some = |net: &&super::Net| net.routes.iter().any(|r| is_heard(&r));
         let Some(net) = self.tables[t].fib.slot(slot).filter(has_some) else { return 0 };
         let mode = c.ra_mode.for_net(&net.addr);
-        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes && !hears_unresolved {
+        if c.rt.feed_pass.is_none() && matches!(mode, RaMode::Optimal | RaMode::Any)
+            && !self.traces_routes && !hears_unresolved
+        {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
             let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);
             if routes.clone().all(|r| !c.export_map.test(r.id) && is_unwanted(r)) {
@@ -1209,6 +1219,9 @@ impl Core {
         };
         let best = routes.first();
         let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };
+        if mode != RaMode::Any && !self.replay_export(to.inst, ch, &n, routes.iter()) {
+            return 1;
+        }
         match mode {
             RaMode::Undef | RaMode::Flood => {}
             RaMode::Optimal => self.rt_notify_basic(&mut to, best, best),
@@ -1217,7 +1230,9 @@ impl Core {
                     if !self.is_feeding_from(ch, t, cursor) {
                         break;
                     }
-                    self.rt_notify_basic(&mut to, Some(r), Some(r));
+                    if self.replay_export(to.inst, ch, &n, std::iter::once(r)) {
+                        self.rt_notify_basic(&mut to, Some(r), Some(r));
+                    }
                 }
                 return routes.len();
             }

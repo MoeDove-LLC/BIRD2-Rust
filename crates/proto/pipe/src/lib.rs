@@ -213,6 +213,9 @@ impl Proto for Pipe {
         });
         core.rte_update_later(self.other(ch), n.clone(), copy, src);
     }
+    fn feed_destination(&self, _: &Core, ch: ChannelId) -> Option<ChannelId> {
+        Some(self.other(ch))
+    }
     /// Routes come again after a change of the filter, which is a part of export
     /// here. The other channel must not take that for flaps.
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {

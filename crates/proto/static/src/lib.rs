@@ -179,6 +179,19 @@ impl Static {
         let mut marked = std::mem::take(&mut self.marked);
         if std::mem::take(&mut self.marked_all) {
             marked = (0..self.routes.len()).collect();
+            let routes = &self.cf.spec::<StaticConfig>().routes;
+            let commands = routes.iter().filter_map(|r| r.cmds.as_ref());
+            if let Some(ch) =
+                core.protos[self.id].main_channel.filter(|ch| core.recheck_imports_first(*ch, commands))
+            {
+                // Preserve source order within both groups. Rejections release
+                // their places before additions are checked against the limit.
+                marked.sort_by_cached_key(|i| {
+                    let r = &routes[*i];
+                    !core.rt_find_source(self.id, r.index.into())
+                        .is_some_and(|src| core.channel_imported(ch, &r.net, &src))
+                });
+            }
         }
         for part in marked.chunks(TOGETHER) {
             for i in part {

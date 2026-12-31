@@ -26,9 +26,12 @@ impl LimitDir {
 }
 
 impl Limit {
+    pub(crate) fn restricts(self) -> bool {
+        !matches!(self.action, LimitAction::None | LimitAction::Warn)
+    }
     /// Whether this policy admits one more path, ignoring any earlier lockout.
     pub(crate) fn admits(self, count: u32) -> bool {
-        matches!(self.action, LimitAction::None | LimitAction::Warn) || count < self.limit
+        !self.restricts() || count < self.limit
     }
 }
 
@@ -39,6 +42,12 @@ impl From<Limit> for ChannelLimit {
 }
 
 impl ChannelLimit {
+    /// Retry admission on a full replay. Keep the history of actual refusals.
+    pub(crate) fn reopen(&mut self) {
+        if self.state == LimitState::Blocked {
+            self.state = LimitState::Active;
+        }
+    }
     pub(super) fn reset(&mut self) {
         self.state = LimitState::Initial;
         self.has_refused = false;
@@ -113,9 +122,22 @@ impl Core {
         };
         [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
     }
-    /// `channel_verify_limits`
-    fn channel_verify_limits(&mut self, ch: ChannelId) {
+    /// A lowered limit and a tighter filter may be part of one commit. Check
+    /// retained occupancy only after the corresponding local walk has finished.
+    pub(super) fn channel_verify_limits(&mut self, ch: ChannelId) {
+        let Some(c) = self.channels.get(ch).filter(|c| c.is_active()) else { return };
+        let feeding = |id| self.channels[id].export_state == ExportState::Feeding;
+        let peer_feed = self.feed_destination(ch).is_some_and(feeding);
+        let retained = c.in_table.is_some();
+        let reloading = c.can_replay() && (c.reload_active.is_some() || self.event_active(c.reload_event));
+        let exporting = feeding(ch);
         for (dir, count) in self.channel_limited_routes(ch) {
+            match dir {
+                LimitDir::Rx if !retained && peer_feed => continue,
+                LimitDir::In if reloading || peer_feed => continue,
+                LimitDir::Out if exporting => continue,
+                _ => {}
+            }
             if self.channels[ch].limit_mut(dir).is_exceeded(count) {
                 self.channel_notify_limit(ch, dir, count);
             }
@@ -241,7 +263,6 @@ impl Core {
         c.debug = cf.debug;
         c.in_keep_filtered = cf.in_keep_filtered;
         c.rpki_reload = cf.rpki_reload;
-        self.channel_verify_limits(ch);
         self.damping_configure(ch, cf.damping.as_ref());
 
         let ok = match cf.spec_opt::<MplsChannelSpec>() {
@@ -263,6 +284,10 @@ impl Core {
             if !self.channel_apply_changes(ch, import_changed, up && export_changed, validation) {
                 return false;
             }
+        }
+        if counts.iter().any(|(dir, n)| self.channels[ch].limit_mut(*dir).is_exceeded(*n)) {
+            // Let the protocol schedule the local reload and both pipe directions.
+            self.defer(move |core| core.channel_verify_limits(ch));
         }
         channel_trace!(self, ch, "Reconfigured");
         true

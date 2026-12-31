@@ -100,20 +100,19 @@ impl L3vpn {
     fn config(&self) -> &L3vpnConfig {
         self.cf.spec()
     }
-    fn destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
-        self.channels[opposite(core.channels[ch].net_type)?]
-    }
-
-    /// Network on the other side and the source of the route there.
-    fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
+    /// The opposite network and the RD identifying its source, if importing.
+    fn peer_network(&self, n: &NetAddr) -> Option<(NetAddr, Option<Rd>)> {
         let rd = self.rd;
-        let (n, from) = match *n {
+        Some(match *n {
             NetAddr::Ip4 { prefix, pxlen } => (NetAddr::Vpn4 { rd, prefix, pxlen }, None),
             NetAddr::Ip6 { prefix, pxlen } => (NetAddr::vpn6(rd, prefix, pxlen), None),
             NetAddr::Vpn4 { rd, prefix, pxlen } => (NetAddr::Ip4 { prefix, pxlen }, Some(rd)),
             NetAddr::Vpn6(ref n) => (NetAddr::ip6(n.prefix, n.pxlen), Some(n.rd)),
             _ => return None,
-        };
+        })
+    }
+    fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
+        let (n, from) = self.peer_network(n)?;
         Some(match from {
             Some(rd) => (n, core.rt_get_source(self.id, rd.0), Direction::Import),
             None => (n, core.protos[self.id].main_source.clone()?, Direction::Export),
@@ -298,8 +297,19 @@ impl Proto for L3vpn {
             PreExport::Process
         }
     }
+    fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
+        self.channels[opposite(core.channels[ch].net_type)?]
+    }
+    fn imported_at(&self, core: &Core, dst: ChannelId, n: &NetAddr, _: &Rte) -> bool {
+        let Some((n, from)) = self.peer_network(n) else { return false };
+        let src = match from {
+            Some(rd) => core.rt_find_source(self.id, rd.0),
+            None => core.protos[self.id].main_source.clone(),
+        };
+        src.is_some_and(|src| core.channel_imported(dst, &n, &src))
+    }
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
-        let Some(dst) = self.destination(core, ch) else { return };
+        let Some(dst) = self.feed_destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
         let new = new.map(|r| Rte::new(self.converted(core, &r.attrs, dst, dir), &src));
         core.rte_update_later(dst, n, new, src);
@@ -307,7 +317,7 @@ impl Proto for L3vpn {
     /// Routes imported by a channel are exported by the opposite one. They come
     /// again after changes of the configuration, which are not flaps.
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
-        if let Some(dst) = self.destination(core, ch) {
+        if let Some(dst) = self.feed_destination(core, ch) {
             core.damping_refresh(dst);
         }
     }

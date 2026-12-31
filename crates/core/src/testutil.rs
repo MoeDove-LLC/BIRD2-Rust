@@ -167,7 +167,6 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         in_limit: ChannelLimit::default(),
         out_limit: ChannelLimit::default(),
         stats: Default::default(),
-        refeed_count: 0,
         net_type,
         ra_mode,
         preference: 100,

@@ -239,7 +239,6 @@ pub struct Channel {
     pub in_limit: ChannelLimit,
     pub out_limit: ChannelLimit,
     pub stats: ChannelStats,
-    pub refeed_count: u32,
     pub net_type: NetType,
     pub ra_mode: RaMode,
     pub preference: u16,
