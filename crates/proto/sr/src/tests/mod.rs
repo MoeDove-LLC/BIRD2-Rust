@@ -1,13 +1,15 @@
-//! Tests of the state machine: rules of the RFCs one by one, and random events at one router compared with a
-//! model.
+//! Tests of the state machine: rules of the RFCs one by one, random events at one router compared with a
+//! model, and networks of routers in one process.
 
 mod adjacencies;
 mod blocks;
 mod conflicts;
 mod hostile;
 mod model;
+mod ospf;
 mod random;
 mod rules;
+mod simulation;
 
 use crate::*;
 use bird_core::lib::{Btime, Ip4, IpAddr, NetAddr};
