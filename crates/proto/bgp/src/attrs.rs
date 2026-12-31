@@ -758,7 +758,7 @@ fn normalize_known(
             return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
         }
         // Filters can set AS 0, but it must not be sent, RFC 7607 2.
-        (BA_AS_PATH, Bytes(v)) if aspath::contains(v, 0, 1) => {
+        (BA_AS_PATH, Bytes(v)) if aspath::asns(v).any(|asn| asn == 0) => {
             return Err(format!("Malformed AS_PATH attribute - {ZERO_AS}"));
         }
         (BA_AGGREGATOR, Bytes(v)) if v.starts_with(&[0; 4]) => {

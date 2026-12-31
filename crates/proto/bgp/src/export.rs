@@ -249,10 +249,12 @@ impl BgpProto {
         }
 
         check_labels(c.desc, n, &attrs)?;
-        let labels = attrs.get_data(EA_LABEL_STACK).map_or(0, |d| d.len() / 4);
-        if c.desc.is_labelled() && labels > c.labels.tx {
-            // RFC 8277 3.2.1
-            return Err(format!("Too many MPLS labels for the neighbor ({labels})"));
+        if c.desc.is_labelled() {
+            let labels = attrs.get_data(EA_LABEL_STACK).map_or(0, |d| d.len() / 4);
+            if labels > c.labels.tx {
+                // RFC 8277 3.2.1
+                return Err(format!("Too many MPLS labels for the neighbor ({labels})"));
+            }
         }
         normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
         Ok(attrs)
