@@ -390,7 +390,7 @@ def test_shows(lab, a, b):
         for c in commands:
             for code, t in n.cli(c):
                 t = re.sub(r", expecting .*", "", t)
-                t = re.sub(r"\d+\.\d{3}", "T", t).replace("to-n1", "IFACE").replace("to-n2", "IFACE")
+                t = re.sub(r"(\d\d:\d\d:)?\d+\.\d{3}", "T", t).replace("to-n1", "IFACE").replace("to-n2", "IFACE")
                 t = re.sub(r"192.0.2.[12]|fe80::\S+", "ADDR", t)
                 out.append((c, code, re.sub(r"[\d:]{8}(\.\d+)?", "T", re.sub(r" +", " ", t))))
         return [x for x in out if not re.search("import|export|Preference|Import|Export", x[2])]
