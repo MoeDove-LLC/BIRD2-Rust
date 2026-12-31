@@ -284,9 +284,12 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
             && right_iface
     };
     let candidates = core.protos_iter().filter_map(|p| core.proto_ref::<BgpProto>(p.id)).filter(|p| accepts(p));
-    let rank = |p: &&BgpProto| match &p.conf.remote_range {
-        Some(r) if p.is_dynamic() => (true, u8::MAX - r.pxlen()),
-        _ => (false, 0),
+    // Among equally specific matches, a disabled parent must not hide
+    // its enabled child. Keep an exact match ahead of any wider range
+    // even when disabled, so the neighbor still gets a refusal.
+    let rank = |p: &&BgpProto| {
+        let range = p.conf.remote_range.as_ref().filter(|_| p.is_dynamic());
+        (range.map(|r| u8::MAX - r.pxlen()), core.protos[p.id].disabled)
     };
     candidates.min_by_key(rank).map(|p| p.id)
 }

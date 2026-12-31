@@ -496,11 +496,14 @@ fn active(opts: &str) -> String {
 
 #[test]
 fn connection_to_the_neighbor() {
-    let mut net = Net::new(&active(""));
+    let parent = active("disabled;").replace("bgp b1", "bgp b0");
+    let mut net = Net::new(&format!("{parent} protocol bgp b1 from b0 {{ disabled off; }}"));
     assert!(net.show().contains("Connect delay:"));
     let mut p = net.accept();
     p.handshake(&mut net.lab, &standard_open());
     net.wait_state("up");
+    p.announce();
+    net.wait_route(true);
     let port = net.listener.local_addr().unwrap().port();
     assert!(net.show().contains(&format!("Neighbor port:    {port}")));
     // Another connection is refused.
