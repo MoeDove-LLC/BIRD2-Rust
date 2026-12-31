@@ -10,9 +10,10 @@ All sessions are EBGP. Senders and the receiver are always the original
 implementation; every program given is tested in the middle, one after another.
 Every sender announces the same networks with its own attributes. Measured is
 the time until the receiver has processed the final state, and the CPU time and memory
-of the tested daemon. Nobody is asked before all daemons have finished their work: the
-receiver would do nothing else for a half of a second when it has a million of networks. Where the kernel allows it, executed instructions and cycles
-are counted too; they depend on other load of the computer much less than times.
+of the tested daemon. The reconnect phase includes waiting for the receiver
+to discard the old table before the session reopens. For non-winning paths and
+reloads the input counter must also advance. Where the kernel allows it, executed
+instructions and cycles are counted too. They depend less on other load than times do.
 
 With `--repeat`, programs take turns and the lowest values are compared at the end.
 The peak of memory in a phase is shown when it is higher than the memory at its end.
@@ -23,6 +24,7 @@ that number.
 import ctypes
 import os
 import random
+import re
 import shlex
 import signal
 import struct
@@ -76,8 +78,69 @@ def link(lab, a, b, number, ipv6=False):
     lab.link(a, b, tuple(f"{address(number, side, ipv6)}/{64 if ipv6 else 24}" for side in (1, 2)))
 
 
-# Networks of a sender which are changed at once, and how many times
-CHANGED, CHANGES = 20, 10
+CHANGES = 10
+
+
+def changed_routes(total):
+    """A twentieth of a sender's table, at least one route."""
+    return max(1, total // 20)
+
+
+def channels(reply):
+    """BGP sessions in a single-family load, with counters scoped to each peer."""
+    if not reply or reply[-1] != (0, ""):
+        raise ValueError("incomplete protocol list")
+    peers, rows = {}, None
+    for code, line in reply[:-1]:
+        if not 0 < code < 8000:
+            raise ValueError(f"protocol list error: {line}")
+        if code == 1002:
+            fields = line.split()
+            if len(fields) < 4:
+                raise ValueError(f"bad protocol row: {line}")
+            rows = None
+            if fields[1] == "BGP":
+                name = fields[0]
+                if name in peers:
+                    raise ValueError(f"duplicate session {name}")
+                rows = {}
+                peers[name] = (fields[3] == "up" and fields[-1] == "Established", rows)
+        elif rows is not None:
+            label, _, value = line.lstrip().partition(":")
+            if label in ("Routes", "Import updates", "Import withdraws"):
+                if code != 1006 or label in rows:
+                    raise ValueError(f"bad counters for {name}: {line}")
+                rows[label] = value
+    return peers
+
+
+def check_channels(reply, expected):
+    """Each peer has one channel. A down channel has no statistics row."""
+    actual = {}
+    for name, (up, rows) in channels(reply).items():
+        if not up:
+            if "Routes" in rows:
+                raise ValueError(f"counters for inactive peer {name}")
+            actual[name] = None
+            continue
+        row = re.fullmatch(r" +(\d+) imported, (\d+) exported, (\d+) preferred", rows.get("Routes", ""))
+        if not row:
+            raise ValueError(f"bad counters for {name}: {rows}")
+        actual[name] = (int(row[1]), int(row[2]))
+    if actual != expected:
+        raise ValueError(f"channel counts {actual}, expected {expected}")
+
+
+def import_updates(node, peer):
+    """Count updates processed, including unchanged routes on a refresh."""
+    peers = channels(node.cli(f"show protocols all {peer}"))
+    if peers.keys() != {peer} or not peers[peer][0]:
+        raise ValueError(f"expected established {peer}, got {peers}")
+    row = peers[peer][1].get("Import updates", "")
+    match = re.fullmatch(r" +(\d+) +0 +0 +(\d+) +(\d+)", row)
+    if not match or int(match[1]) != int(match[2]) + int(match[3]):
+        raise ValueError(f"{peer}: invalid or rejected input: {row}")
+    return int(match[1])
 
 
 def sender(i, nets, ipv6=False):
@@ -92,7 +155,7 @@ def sender(i, nets, ipv6=False):
             "}",
             # Other attributes for a part of networks
             f"protocol static changes {{ disabled; {family} {{ preference 250; }};",
-            *static_routes(rnd, sorted(rnd.sample(nets, len(nets) // CHANGED)), " bgp_community.add((65000, 7));"),
+            *static_routes(rnd, sorted(rnd.sample(nets, changed_routes(len(nets)))), " bgp_community.add((65000, 7));"),
             "}",
             f"protocol bgp b {{ local {address(i, 1, ipv6)} as {65000 + i}; neighbor {address(i, 2, ipv6)} as 65100;",
             f"{family} {{ import none; export all; next hop self; }}; }}",
@@ -183,14 +246,18 @@ class Meter:
         now = sizes["VmRSS"] + sizes["VmSwap"]
         return max(now, sizes["VmHWM"]) if peak else now
 
-    def report(self, what, until=None):
-        """End of a phase, which may have ended before."""
-        t, cpu, events = (until or time.monotonic()) - self.t, self.cpu_time() - self.cpu, self.counters.read()
+    def report(self, what, until=None, *, verify=None):
+        """Sample before validation. Publish only after it confirms delivery."""
+        end = until or time.monotonic()
+        cpu, events = self.cpu_time() - self.cpu, self.counters.read()
         now, peak = self.memory(), self.memory(peak=True)
         if self.profiler:
             self.profiler.send_signal(signal.SIGINT)
             self.profiler.wait()
             self.profiler = None
+        if verify:
+            end = verify()
+        t = end - self.t
         text = f"  {what:34} {t:7.1f} s   cpu {cpu:7.2f} s   {now:5.0f} MB"
         values = {"s": t, "s of CPU": cpu, "MB": now, "MB at most": peak}
         for name in events:
@@ -321,26 +388,47 @@ def run(args, impl, nets):
             # The latest sender has the highest preference.
             report(f"table {i} received and sent", lambda: received(last(i)) == len(nets), f"routes of sender {i}")
 
+        batch = changed_routes(len(nets))
         changed = lambda: received("where bgp_community ~ [(65000, 7)]")
         for _ in range(CHANGES // 2):
-            for command, expected in (("enable", len(nets) // CHANGED), ("disable", 0)):
+            for command, expected in (("enable", batch), ("disable", 0)):
                 senders[-1].cli(f"{command} changes")
                 lab.wait(lambda: changed() == expected, 600, "changed routes")
-        m.report(f"{CHANGES} changes of 1/{CHANGED} of the best")
+        check(received(last(args.senders)) == len(nets), "best routes missing after changes")
+        m.report(f"{CHANGES} best-path changes ({batch} each)")
+
+        # These routes cannot win. Wait for the input, not a change at the receiver.
+        updates = import_updates(dut, "s1")
+        m.restart()
+
+        def processed():
+            current = import_updates(dut, "s1")
+            return current if current >= updates + batch else None
+
         for _ in range(CHANGES // 2):
-            for command, expected in (("enable", len(nets) // CHANGED), ("disable", 0)):
+            for command in ("enable", "disable"):
                 senders[0].cli(f"{command} changes")
-                time.sleep(1)
-        lab.wait(m.is_idle, 600, "the end of changes")
-        m.report(f"{CHANGES} changes of 1/{CHANGED} of others")
+                updates = lab.wait(processed, 600, f"{command} other paths")
+        check(received(last(args.senders)) == len(nets) and changed() == 0, "changed non-best paths leaked")
+        m.report(f"{CHANGES} other-path changes ({batch} each)")
+
+        def delivered():
+            return received(last(args.senders - 1)) == len(nets)
 
         senders[-1].cli("disable b")
-        report("best session lost", lambda: received(last(args.senders - 1)) == len(nets), "another best route")
-        dut.cli("restart r")
+        report("best session lost", delivered, "another best route")
+        # The final routes are identical. Hold the session down so the
+        # receiver's old table cannot be mistaken for a fresh export.
+        dut.cli("disable r")
+        lab.wait(lambda: dut.proto_state("r")[0] == "down" and received() == 0, 600, "session down and receiver empty")
+        dut.cli("enable r")
         lab.wait_up(dut, "r", "Established")
-        report("table sent to a restarted neighbor", lambda: received() == len(nets), "the table after a restart")
+        report("session cycled and table resent", delivered, "the table after reconnection")
+        # With an import table the same command replays local inputs.
+        updates = import_updates(dut, "s1") + len(nets)
+        m.restart()
         dut.cli("reload in s1")
-        report("route refresh of a session", lambda: True, "the end of the refresh")
+        report("reload of a session", lambda: import_updates(dut, "s1") >= updates and delivered(), "all reloaded paths")
         for s in senders[:-1]:
             s.cli("disable b")
         report("all sessions lost", lambda: received() == 0, "removal of all routes")

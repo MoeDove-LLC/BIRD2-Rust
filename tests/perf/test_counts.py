@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from benchmark import MeasuredNode, counts
-from bgp_replay import check_channels
+from bgp_table import check_channels, import_updates
 from netlab import Failure, Node
 
 
@@ -27,6 +27,7 @@ class RouteCount(unittest.TestCase):
             "9001 syntax error\n", zero.replace("master4", "master6") + end,
             zero.replace("0 of 0", "0 of 1") + end, zero.replace("1007", "1006") + end,
             zero.replace("0 networks", "1 networks") + end, zero + total,
+            zero.replace("0 of 0", "1 of 1") + end,
         ):
             with self.subTest(reply=reply), self.assertRaises((ValueError, Failure)):
                 read(reply)
@@ -58,8 +59,19 @@ class RouteCount(unittest.TestCase):
         check_channels([up, zero, down, (0, "")], expected)
         for rows in [[up, down], [up, zero], [up, zero, zero, down], [up, zero, down, zero],
                      [up, zero, down, down], [up, zero, down, (8001, "error")]]:
-            with self.subTest(rows=rows), self.assertRaises(Failure):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
                 check_channels([*rows, (0, "")], expected)
+
+    def test_reload_includes_unchanged_inputs(self):
+        node = Mock()
+        peer = (1002, "s1 BGP master4 up 18:00 Established")
+        row = (1006, "    Import updates: 42 0 0 20 22")
+        node.cli.return_value = [peer, row, (0, "")]
+        self.assertEqual(import_updates(node, "s1"), 42)
+        for rows in [[], [row, row], [(1006, "    Import updates: 42 0 0 20 21")]]:
+            node.cli.return_value = [peer, *rows, (0, "")]
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                import_updates(node, "s1")
 
 
 if __name__ == "__main__":

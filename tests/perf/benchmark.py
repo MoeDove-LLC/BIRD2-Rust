@@ -115,7 +115,7 @@ def counts(reply, tables, *, filtered=False):
         if code != 1007 or not row or row[4] in rows:
             raise ValueError(f"unexpected count row: {code} {text}")
         shown, total, nets = map(int, row.groups()[:3])
-        if shown > total or nets > total or (not filtered and shown != total):
+        if shown > total or nets > total or (total and not nets) or (not filtered and shown != total):
             raise ValueError(f"inconsistent count: {text}")
         rows[row[4]] = (shown, total, nets)
     if rows.keys() != set(tables):

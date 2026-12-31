@@ -2,8 +2,9 @@
 
 import unittest
 
-from bgp_replay import decode
+from bgp_replay import apply_updates, decode
 from netlab import Failure
+from tools.bgp_wire import messages
 
 
 def packet(body):
@@ -38,6 +39,22 @@ class Replay(unittest.TestCase):
             return route(f"800e1a 00020110 20010db80000000000000000000000{hop} 00 2020010db8", ipv6=True)
 
         self.assertNotEqual(path("01"), path("02"))
+
+    def test_only_the_expected_prefix_can_be_announced_or_withdrawn(self):
+        family = b"\0\1\1"
+        known, other = bytes.fromhex("18c00002"), bytes.fromhex("18cb0071")
+        attrs = bytes.fromhex("000e 40010100 400200 400304c0000201")
+        initial = packet(b"\0\0" + attrs + known)
+
+        def after(body):
+            state = decode([initial], family)
+            return apply_updates(messages(packet(body)), family, state, allowed={known})[0]
+
+        self.assertEqual(after(b"\0\4" + known + b"\0\0"), {})
+        with self.assertRaises(Failure):
+            after(b"\0\4" + other + b"\0\0")
+        with self.assertRaises(Failure):
+            after(b"\0\4" + known + attrs + other)  # Same route count, wrong prefix.
 
     def test_incomplete_stream_is_not_an_empty_table(self):
         for data in (b"\xff", packet(bytes(4))[:-1], packet(b"\0"), packet(bytes.fromhex("00000003 c00804")),
