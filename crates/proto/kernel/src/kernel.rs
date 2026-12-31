@@ -1141,7 +1141,9 @@ impl Kernel {
         l
     }
     fn check_label_iface(&mut self, core: &mut Core, i: &Iface) {
-        if let Some(l) = self.labels.as_mut().filter(|_| self.table.is_some()) {
+        // When the daemon ends, others end first. Before a restart, routes stay for their neighbors, and so must this.
+        let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
+        if let Some(l) = self.labels.as_mut().filter(|_| self.table.is_some() && !is_end) {
             l.check_iface(core, i);
         }
     }
