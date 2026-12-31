@@ -326,6 +326,59 @@ def test_restart(lab):
     return f"{total} packets"
 
 
+def longest_gap(lost):
+    """The most datagrams in a row which were lost in a flow, from their numbers."""
+    longest = run = 0
+    for before, number in zip([None, *lost], lost):
+        run = run + 1 if before == number - 1 else 1
+        longest = max(longest, run)
+    return longest
+
+
+def test_protocol_restart(lab):
+    """The protocol in the middle of a VPN is started again some times. OSPF, which looks once a second at what it has to
+    announce, does not withdraw anything, so packets get lost for a moment only."""
+    net = SrNetwork(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    for i, n in ((1, r1), (4, r3)):
+        add_site(n, i)
+    net.start({1: config(1, more=VPN.format(i=1, j=3)), 2: config(2), 3: config(3, more=VPN.format(i=3, j=1))})
+    lab.wait(net.has_paths, 30, "paths")
+    wait_for_vpn(lab, r1, r3)
+    stream, began = Stream((r1, r3, "10.1.0.1", "10.4.0.1", "red"), (r3, r1, "10.4.0.1", "10.1.0.1", "red")), time.monotonic()
+    for _ in range(14):
+        r2.cli("restart s")
+        time.sleep(1.07)
+    lab.wait(net.has_paths, 20, "paths after the restarts")
+    time.sleep(1)
+    duration = time.monotonic() - began
+    gaps = [longest_gap(lost) * duration / stream.sent for lost in stream.finish()]
+    check(max(gaps) < 0.6, f"packets were lost for {gaps} s")
+    net.stop()
+    return f"longest gap {max(gaps) * 1000:.0f} ms"
+
+
+def test_renamed_interface(lab):
+    """An interface gets a name which OSPF does not use, as a port which is for somebody else now. It does not accept labels any
+    more, although the daemon has allowed that under the old name. Then it comes back."""
+    net = SrNetwork(lab, 2, [(1, 2)])
+    r1, _ = net.routers.values()
+    net.start({i: config(i) for i in net.routers})
+    lab.wait(net.has_paths, 30, "paths")
+
+    def rename(old, new):
+        r1.run("sh", "-c", f"ip link set {old} down; ip link set {old} name {new}; ip link set {new} up")
+
+    accepts = lambda name: r1.run("cat", f"/proc/sys/net/mpls/conf/{name}/input").strip() == "1"
+    check(accepts("to-r2-0"), "no labels are accepted at first")
+    rename("to-r2-0", "port")
+    lab.wait(lambda: not accepts("port"), 50, "the end of labels from the port")
+    rename("port", "to-r2-0")
+    lab.wait(lambda: net.has_paths() and accepts("to-r2-0"), 20, "paths over the old interface")
+    # All settings are as before then.
+    net.stop()
+
+
 def test_settings(lab):
     """Without `mpls setup`, the protocol waits for the administrator, and says what he has to do."""
     net = SrNetwork(lab, 2, [(1, 2)])

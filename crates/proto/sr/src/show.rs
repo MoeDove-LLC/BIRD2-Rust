@@ -253,7 +253,9 @@ impl Sr {
         let net = NetAddr::host(a);
         match core.protos[self.id].state {
             PState::Up => {}
-            PState::Start => return self.waits_for.as_ref().map(|why| format!("{net}: not started yet, {why}")),
+            PState::Start => {
+                return self.waits_for.as_ref().map(|why| format!("{net}: not started yet, {why}"))
+            }
             _ => return None,
         }
         let class = self.speaker.class(&net);
