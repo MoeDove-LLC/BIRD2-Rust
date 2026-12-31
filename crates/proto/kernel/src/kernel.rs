@@ -19,7 +19,7 @@ use bird_core::prelude::*;
 use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{DumpError, Event, Family, Route, RouteOp};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// Class to be registered in the core.
@@ -85,6 +85,8 @@ struct KernelConfig {
     /// Kernel metric of all routes, zero to use attribute `krt_metric`.
     metric: u32,
     rx_buffer: u32,
+    /// The previous protocol has left its routes in the kernel to the one with this configuration.
+    has_inherited: Cell<bool>,
 }
 impl Default for KernelConfig {
     fn default() -> Self {
@@ -97,6 +99,7 @@ impl Default for KernelConfig {
             table: libc::RT_TABLE_MAIN.into(),
             metric: 32,
             rx_buffer: 0,
+            has_inherited: Cell::new(false),
         }
     }
 }
@@ -230,6 +233,8 @@ struct Kernel {
     /// The first scan with the export map is done. Kernel routes are not touched
     /// before.
     initialized: bool,
+    /// There may be routes of the previous protocol, which nobody looks after before the first scan.
+    has_inherited: bool,
     /// Announce all learned routes at the end of the next scan.
     reload: bool,
     /// Successive scans without a complete result.
@@ -361,6 +366,7 @@ impl Kernel {
             lost_timer: None,
             ready: false,
             initialized: false,
+            has_inherited: false,
             reload: false,
             failures: 0,
             scan_started: Btime(0),
@@ -538,24 +544,49 @@ impl Kernel {
             self.install(core, &n, None, true);
         }
     }
-    /// Should routes be removed from the kernel at shutdown? They may stay when
-    /// the daemon exits, but not when the protocol is removed from the
-    /// configuration, unless its successor takes them over.
-    fn flush_at_shutdown(&self, core: &Core) -> bool {
-        let slot = &core.protos[self.id];
-        if !self.initialized || slot.down_code == DownCode::CmdGrDown {
-            return false;
-        }
-        let same_routes = |new: &Rc<ProtoConfig>| {
-            let (o, n) = (self.config(), new.spec::<KernelConfig>());
-            new.net_type == self.cf.net_type && (o.table, o.metric) == (n.table, n.metric)
-        };
-        !self.config().persist
-            || match slot.down_code {
-                DownCode::CfRemove | DownCode::CfDisable => true,
-                DownCode::CfRestart => !slot.cf_new.as_ref().is_some_and(same_routes),
-                _ => false,
+    /// The same for routes of the previous protocol, which only the kernel knows.
+    fn flush_inherited(&mut self, core: &mut Core) {
+        let Some(table) = self.table else { return };
+        let mut found = vec![];
+        for _ in 0..MAX_FAILURES {
+            found.clear();
+            let result = core.krt_dump_routes(Some(table), |core, routes| {
+                for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
+                    match self.accept(core, r) {
+                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => found.push(r.into_owned()),
+                        _ => {}
+                    }
+                }
+            });
+            if result.is_ok() {
+                break;
             }
+        }
+        found.iter().for_each(|r| self.remove(core, r));
+    }
+    /// Should routes be removed from the kernel at shutdown? When the configuration has changed,
+    /// they are left to a successor. Otherwise, they may stay when the daemon exits, but not when
+    /// the protocol is removed from the configuration.
+    fn flush_at_shutdown(&self, core: &Core) -> bool {
+        match core.protos[self.id].down_code {
+            DownCode::CmdGrDown => false,
+            DownCode::CfRemove | DownCode::CfDisable | DownCode::CfRestart => !self.leave_to_successor(core),
+            _ => !self.config().persist,
+        }
+    }
+    /// The new configuration may have a protocol for the same routes of the kernel, perhaps with
+    /// another name: names of unnamed protocols depend on their order. Its first scan removes what
+    /// it does not export, and others are not interrupted.
+    fn leave_to_successor(&self, core: &Core) -> bool {
+        let routes = |c: &ProtoConfig| {
+            let k = c.spec::<KernelConfig>();
+            (c.net_type, k.table_number(), k.metric)
+        };
+        let is_active = |c: &&Rc<ProtoConfig>| c.class.id == ProtoClassId::Kernel && !c.disabled;
+        let mut all = core.config.iter().flat_map(|c| c.protos.iter().filter(is_active));
+        let Some(next) = all.find(|c| routes(c) == routes(&self.cf)) else { return false };
+        next.spec::<KernelConfig>().has_inherited.set(true);
+        true
     }
 
     // Scanning
@@ -645,7 +676,7 @@ impl Kernel {
         }
         let (is_accepted, same_dest) = (self.sync.borrow().test(new.id), r.same_dest(expected));
         let same = is_accepted && same_dest;
-        // The previous daemon has left the same route. A new installation would interrupt traffic,
+        // The previous daemon or protocol has left the same route. A new installation would interrupt traffic,
         // as IPv6 routes are not replaced at once.
         let is_inherited = same_dest && !self.tried.test(new.id) && r.same_attrs(expected);
         if is_inherited {
@@ -748,6 +779,7 @@ impl Kernel {
             self.check_down(core);
         }
         self.initialized |= self.ready;
+        self.has_inherited &= !self.ready;
     }
 
     fn check_down(&mut self, core: &mut Core) {
@@ -988,6 +1020,7 @@ impl Kernel {
             return false;
         }
         self.table = Some(table);
+        self.has_inherited = self.config().has_inherited.take();
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
@@ -1085,8 +1118,13 @@ impl Proto for Kernel {
             core.timer_free(t);
         }
         self.lost_addrs.clear();
-        if self.flush_at_shutdown(core) {
-            self.flush(core);
+        // Nothing was installed before the first scan.
+        if (self.initialized || self.has_inherited) && self.flush_at_shutdown(core) {
+            if self.initialized {
+                self.flush(core);
+            } else {
+                self.flush_inherited(core);
+            }
         }
         core.krt_unwatch(self.id);
         if let Some(table) = self.table.take() {
@@ -1094,7 +1132,7 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
-        self.is_compared = false;
+        (self.has_inherited, self.is_compared) = (false, false);
         self.disturbed.clear();
         core.krt_flush();
         self.sync.borrow_mut().reset();
@@ -1122,6 +1160,7 @@ impl Proto for Kernel {
             return false;
         }
         self.cf = new.clone();
+        self.has_inherited |= n.has_inherited.take();
         // The preference may be different.
         self.last_aliens = LastAliens::default();
         if o.scan_time != n.scan_time {

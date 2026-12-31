@@ -1411,10 +1411,13 @@ Graceful restart:
 - Several protocols `kernel` may be connected to one table when their kernel tables
   differ; an error in C.
 - `persist` keeps routes also when the protocol is removed or gets another
-  kernel table or metric in C; here just when the daemon exits, the protocol is
-  disabled by a command, or the protocol of the same name has the same table and metric
-  in the new configuration. So after a protocol was renamed, also by a change of the order of
-  protocols without names, its routes are deleted and added again; C does not touch them.
+  kernel table or metric in C; here just when the daemon exits or the protocol is
+  disabled by a command.
+- When a protocol is restarted by a new configuration or gets another name, also by a change
+  of the order of protocols without names, C removes all of its routes and adds them again. With
+  `persist`, it just installs all of them again, which interrupts IPv6 routes without a gateway.
+  Here a protocol of the new configuration with the same kernel table and metric takes them
+  over, and those which stay the same are not touched.
 - A new version of a route is sent to the kernel in C even when it is the same for it, as after
   a change of the metric of OSPF or of an attribute of BGP; IPv6 routes without a gateway are
   deleted and added then. Here nothing is sent, unless the kernel may have lost the

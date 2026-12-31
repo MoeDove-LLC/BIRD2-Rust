@@ -412,4 +412,56 @@ bird_core::sys::netns_tests! {
         s.change("st", "3002::/16", |a| a.igp_metric = 9);
         assert_eq!(errors(&mut s), 1);
     }
+
+    /// Another name of a protocol, or another order of those without names, does not touch routes
+    /// which stay the same.
+    fn successors_of_protocols() {
+        let mut s = Setup::new();
+        let mut m = Monitor::new();
+        let routes = |more: &str| format!(
+            "protocol static {{ ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }}
+             protocol static {{ ipv6; route 3000::/16 blackhole; route 3001::/16 via \"d0\"; }}
+             protocol static more {{ ipv4; {more} }}"
+        );
+        let kernel = |name: &str, v: u32, more: &str| format!("protocol kernel {name} {{ ipv{v} {{ export all; }}; scan time 1000; {more} }}\n");
+        let bird = |v: &str| cmd(&format!("ip {v} route show proto bird table all")).lines().count();
+        let counts = || (bird("-4"), bird("-6"));
+        let (old, new) = ("route 10.8.0.0/16 blackhole;", "route 10.9.0.0/16 blackhole;");
+        for option in ["", "persist;", "metric 0;"] {
+            s.lab.configure(&(kernel("", 4, option) + &kernel("", 6, option) + &routes(old)));
+            s.lab.wait(Btime::millis(200));
+            assert_eq!(counts(), (3, 2));
+            m.changes();
+            let mut change = |s: &mut Setup, text: String, wait| {
+                s.lab.configure(&text);
+                s.lab.wait(Btime::millis(wait));
+                m.changes()
+            };
+            assert_eq!(change(&mut s, kernel("", 6, option) + &kernel("", 4, option) + &routes(old), 200), [""; 0], "{option}");
+            assert_eq!(s.lab.routes("master4").len(), 3);
+            assert!(!s.lab.cli("show route").contains(" ! ("));
+            let text = kernel("a", 6, option) + &kernel("b", 4, option) + &routes(new);
+            assert_eq!(change(&mut s, text, 200), ["-10.8.0.0/16", "+10.9.0.0/16"], "{option}");
+            let text = |names: [&str; 2]| kernel(names[0], 4, option) + &kernel(names[1], 6, option) + &routes(new);
+            assert_eq!(change(&mut s, text(["c", "d"]), 0), [""; 0]);
+            assert_eq!(change(&mut s, text(["e", "f"]), 0), [""; 0]);
+            assert_eq!(counts(), (3, 2));
+            // Another table for one of them, and none for the other
+            let text = kernel("e", 4, &format!("{option} kernel table 77;")) + &routes(new);
+            assert_eq!(change(&mut s, text, 200).len(), 3 + 2 + 3, "{option}");
+            assert_eq!(cmd("ip route show table 77").lines().count(), 3);
+            change(&mut s, routes(new), 100);
+            assert_eq!(counts(), (0, 0));
+        }
+
+        // The successor is removed as well, before it has got all of many routes.
+        let many: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole;", 100 + i / 256, i % 256)).collect();
+        s.lab.configure(&(kernel("a", 4, "") + &routes(&many)));
+        s.lab.wait(Btime::millis(200));
+        assert_eq!(counts(), (5002, 0));
+        s.lab.commit(&(kernel("b", 4, "") + &routes(&many)), Reconfig::Hard);
+        s.lab.commit(&routes(&many), Reconfig::Hard);
+        s.lab.settle();
+        assert_eq!(counts(), (0, 0));
+    }
 }

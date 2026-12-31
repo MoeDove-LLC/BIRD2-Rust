@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 
 from netlab import Failure, check, sh
 from scenarios.basic import normalise
@@ -690,6 +691,47 @@ def test_same_for_the_kernel(lab, a, b):
     check(len(got) == 2 * count, f"{len(got)} routes were changed after a change of {2 * count} next hops")
     n1.ip("-6", "route", "flush", "proto", "bird")
     lab.wait(lambda: len(tables(n1)) == len(first), 5, "installation of routes removed by somebody else")
+
+
+def test_renamed(lab, a, b):
+    """Another name of the protocol, or another order of those without names, in a new configuration."""
+    n = lab.node("n1")
+    devices(n)
+    routes = "protocol static { ipv4; route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 blackhole; ROUTE }"
+    routes += 'protocol static { ipv6; route 2001:db8:100::/48 via "eth0"; route 2001:db8:101::/48 blackhole; }'
+    kernel = lambda name, v, opts: f"protocol kernel {name} {{ ipv{v} {{ export all; }}; {opts} }}\n"
+    changes = monitor(n)
+    for opts in ("persist;", ""):
+        old, new = (BASE + routes.replace("ROUTE", f"route 10.{i}.0.0/16 blackhole;") for i in (3, 4))
+        config = lambda names, base=old: base + kernel(names[0], 4, opts) + kernel(names[1], 6, opts)
+        if not n.proc:
+            n.start(a, config(["", ""]))
+        n.reconfigure(config(["", ""]))
+        lab.wait(lambda: len(tables(n)) == 5, 10, "routes")
+        for step, text, net in (
+            ("the order", old + kernel("", 6, opts) + kernel("", 4, opts), "10.3.0.0/16"),
+            ("names", config(["k4", "k6"]), "10.3.0.0/16"),
+            ("names and a route", config(["r4", "r6"], new), "10.4.0.0/16"),
+        ):
+            changes()
+            size = len(n.log())
+            n.reconfigure(text)
+            lab.wait(lambda: n.log()[size:].count("Reconfigured") == 1, 10, "a new configuration")
+            # Both protocols have scanned their tables.
+            settled(lab, lambda: tables(n), "routes", lambda t: len(t) == 5 and any(net in r for r in t))
+            time.sleep(1.5)
+            got = changes()
+            if a == "ref":
+                # It removes everything first unless the routes are persistent. Then it installs all of them again,
+                # and the kernel does not replace such IPv6 routes at once.
+                lost = any(f"Deleted {r}" in " ".join(got) for r in ("10.1.0.0/16", "blackhole 10.2.0.0/16"))
+                check(lost == (not opts), f"after a change of {step} with '{opts}': {got}")
+            else:
+                check(len(got) == (2 if net == "10.4.0.0/16" else 0), f"needless changes after a change of {step}: {got}")
+        n.reconfigure(old)
+        time.sleep(0.5)
+        # The original forgets persistent routes.
+        check(len(tables(n)) == (5 if a == "ref" and opts else 0), f"routes left without a protocol: {tables(n)}")
 
 
 for f in (test_defects, test_learn_defects, test_overrun, test_same_for_the_kernel):
