@@ -261,6 +261,22 @@ def test_targeted(lab, a, b):
     end(n, sp)
 
 
+def test_crash(lab, a, b):
+    """The daemon dies and is started with `-R`. The neighbor hears nothing of the end, and gets a new session as soon as
+    it connects again."""
+    n, sp = pair(lab, a, routes="route 198.51.100.1/32 via 10.0.0.2;")
+    sp.advertise("198.51.100.1/32", 100)
+    sp.session(OURS)
+    lab.wait(lambda: path(n, "198.51.100.1/32") == "via 10.0.0.2 on to-s mpls 100", 10, "the path")
+    n.stop(signal.SIGKILL)
+    os.unlink(n.path("ctl"))
+    n.start(a, config(THEIRS[0], routes="route 198.51.100.1/32 via 10.0.0.2;"), "-R")
+    lab.wait(lambda: path(n, "198.51.100.1/32") == "via 10.0.0.2 on to-s mpls 100", 15, "the path again")
+    s = sp.session(OURS)
+    sp.wait(lambda: s.labels.get("198.51.100.1/32", 0) >= 16, "our label")
+    end(n, sp)
+
+
 def memory(n):
     """Resident memory of the daemon in MB."""
     with open(f"/proc/{n.pid}/statm") as f:

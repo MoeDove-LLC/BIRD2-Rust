@@ -5,6 +5,7 @@ their packages (`dpkg -x`), such as frr, stayrtr, openssh-server and their libra
 Without it, or when a program is not there, a scenario is skipped.
 """
 
+import contextlib
 import glob
 import json
 import os
@@ -52,45 +53,57 @@ router bgp 65000
 
 
 def frr(lab, node, conf):
-    """Zebra and bgpd."""
-    show = frr_daemons(lab, node, bgpd=conf)
-    return lambda command: show("bgpd", command)
+    """Zebra and bgpd. Returns a function for commands."""
+    daemons = Frr(lab, node, bgpd=conf)
+    return lambda command: daemons.show("bgpd", command)
 
 
-def frr_daemons(lab, node, **confs):
-    """Zebra and other daemons with their configurations. They want to have a user of their own. Returns a
-    function for commands."""
-    for name, lines in (("passwd", "frr:x:0:0::/:/bin/sh\n"), ("group", "frr:x:0:\nfrrvty:x:0:\n")):
-        copy = os.path.join(lab.dir, name)
-        if os.path.exists(copy):
-            continue
-        with open("/etc/" + name) as f:
-            text = f.read()
-        with open(copy, "w") as f:
-            f.write(text + lines)
-        sh("mount", "--bind", copy, "/etc/" + name)
-    # Sockets cannot be kept with files of the node.
-    d = os.path.join(lab.dir, "frr-" + node.name)
-    os.makedirs(d, exist_ok=True)
-    for name, conf in {"zebra": "", **confs}.items():
+class Frr:
+    """Zebra and other daemons with their configurations. They want to have a user of their own."""
+
+    def __init__(self, lab, node, **confs):
+        self.lab, self.node, self.procs = lab, node, {}
+        for name, lines in (("passwd", "frr:x:0:0::/:/bin/sh\n"), ("group", "frr:x:0:\nfrrvty:x:0:\n")):
+            copy = os.path.join(lab.dir, name)
+            if os.path.exists(copy):
+                continue
+            with open("/etc/" + name) as f:
+                text = f.read()
+            with open(copy, "w") as f:
+                f.write(text + lines)
+            sh("mount", "--bind", copy, "/etc/" + name)
+        # Sockets cannot be kept with files of the node.
+        self.dir = os.path.join(lab.dir, "frr-" + node.name)
+        os.mkdir(self.dir)
+        for name, conf in {"zebra": "", **confs}.items():
+            node.write(name + ".conf", conf)
+            self.start(name)
+
+    def start(self, name):
+        d = self.dir
         options = ["-u", "root", "-g", "root", "-z", d + "/zserv", "--vty_socket", d]
         if name == "ldpd":
             options += ["--ctl_socket", d]
-        popen(node, FRR + name, "-f", node.write(name + ".conf", conf), "-i", f"{d}/{name}.pid", *options)
-        lab.wait(lambda: os.path.exists(d + ("/zserv" if name == "zebra" else f"/{name}.vty")), 10, name)
+        self.procs[name] = popen(self.node, FRR + name, "-f", self.node.path(name + ".conf"), "-i", f"{d}/{name}.pid", *options)
+        self.lab.wait(lambda: os.path.exists(d + ("/zserv" if name == "zebra" else f"/{name}.vty")), 10, name)
 
-    def show(daemon, command):
+    def stop(self, name):
+        """End a daemon. Another one cannot start as long as this one is there."""
+        self.procs[name].terminate()
+        self.procs[name].wait(10)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{self.dir}/{name}.vty")
+
+    def show(self, daemon, command):
         """Reply of a daemon, which ends by three zeros and a status."""
         with socket.socket(socket.AF_UNIX) as s:
-            s.connect(f"{d}/{daemon}.vty")
+            s.connect(f"{self.dir}/{daemon}.vty")
             for c in ("enable", command):
                 s.sendall(c.encode() + b"\0")
                 reply = b""
                 while reply[-4:-1] != b"\0\0\0":
                     reply += s.recv(65536)
         return reply[:-4].decode()
-
-    return show
 
 
 # Router X.X.X.X with the address 10.0.N.X on its links
@@ -133,7 +146,7 @@ class LdpChain:
 
     def __init__(self, lab, a, kinds):
         self.lab, self.impl, self.kinds = lab, a, kinds
-        self.nodes, self.shows = [lab.node(f"r{i + 1}") for i in range(len(kinds))], {}
+        self.nodes, self.frr = [lab.node(f"r{i + 1}") for i in range(len(kinds))], {}
         for i, n in enumerate(self.nodes):
             n.ip("addr", "add", f"{self.id(i)}/32", "dev", "lo")
         for i, (x, y) in enumerate(zip(self.nodes, self.nodes[1:])):
@@ -151,7 +164,7 @@ class LdpChain:
         ifaces = [f"to-{other.name}" for other in self.nodes[max(i - 1, 0) : i + 2] if other is not n]
         ospf = OSPFD.format(id=self.id(i), ifaces="".join(map(OSPFD_IFACE.format, ifaces)))
         ldp = LDPD.format(id=self.id(i), ifaces="\n  ".join(f"interface {x}\n  exit" for x in ifaces), options=options, family=family)
-        self.shows[i] = frr_daemons(self.lab, n, ospfd=ospf, ldpd=ldp)
+        self.frr[i] = Frr(self.lab, n, ospfd=ospf, ldpd=ldp)
 
     def labels(self, i):
         """What a router knows: `(network, router ID)` to labels of neighbors, and its own by the network."""
@@ -167,7 +180,7 @@ class LdpChain:
                     if words[1] != "no":
                         own[net] = int(words[1])
         else:
-            reply = self.shows[i]("ldpd", "show mpls ldp ipv4 binding json")
+            reply = self.frr[i].show("ldpd", "show mpls ldp ipv4 binding json")
             check('"bindings"' in reply, "ldpd has no labels yet")
             for b in json.loads(reply)["bindings"]:
                 number = lambda text: {"imp-null": 3, "exp-null": 0, "-": None}.get(text) if not text.isdigit() else int(text)
@@ -272,12 +285,12 @@ def test_frr_ldp(lab, a):
     c.wait("labels")
     # Our end comes with a notification, that of ldpd without one.
     c.nodes[2].stop()
-    lab.wait(lambda: "3.3.3.3" not in c.shows[1]("ldpd", "show mpls ldp neighbor"), 10, "the end of the session")
+    lab.wait(lambda: "3.3.3.3" not in c.frr[1].show("ldpd", "show mpls ldp neighbor"), 10, "the end of the session")
     c.start(2)
     c.wait("labels after a restart of BIRD")
-    sh("ip", "netns", "exec", "r2", "pkill", "-F", os.path.join(lab.dir, "frr-r2", "ldpd.pid"))
+    c.frr[1].stop("ldpd")
     lab.wait(lambda: "Up" not in c.nodes[0].show("show ldp neighbors"), 10, "the end of the session with ldpd")
-    c.shows[1] = frr_daemons(lab, c.nodes[1], ldpd=open(c.nodes[1].path("ldpd.conf")).read())
+    c.frr[1].start("ldpd")
     c.wait("labels after a restart of ldpd")
 
 
