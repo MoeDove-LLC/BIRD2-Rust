@@ -513,6 +513,10 @@ through this one for that time. Choose a block which does not overlap with the o
 long as the kernel does not accept labels as high as those of the new ones, or somebody else still has some of them. The log says so,
 and `show protocols all` has a line `New blocks`.
 
+Do not move a block to other places of the same labels together with an upgrade of the daemon (`birdc graceful restart` and `-R`):
+the new daemon does not know what labels of the old one were for, so packets may get to wrong routers until all neighbors know the
+new block. Change it before or after the upgrade.
+
 ### Traffic to the routers themselves
 
 The same as with LDP: with a table of their own, paths are used by VPNs and other labelled routes. With

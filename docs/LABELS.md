@@ -232,7 +232,8 @@ Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with
 somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
 in the state `start`, and tries again each second. The same holds while the kernel does not accept all labels of it. A block
 which begins at another label is another range for the domain, so a new instance of `sr` does not take labels which had another
-meaning for the last one.
+meaning for the last one. That holds within one daemon: after a restart with `-R`, nobody knows what the labels of the
+last daemon were for, so the block should not move at the same time.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 
