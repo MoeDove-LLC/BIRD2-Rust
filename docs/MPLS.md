@@ -147,6 +147,40 @@ protocol bgp pe1 {
 }
 ```
 
+### More than two routers with customers
+
+With a route reflector, `pe1` and `pe2` have a session with it instead of each other, and nothing else changes for them.
+The reflector does not forward packets of customers, so it needs neither LDP nor a table of paths, only OSPF:
+
+```bird complete
+router id 192.0.2.99;
+
+vpn4 table vpntab;
+mpls domain labels;
+mpls table labels_table;
+
+protocol device { }
+protocol kernel { ipv4 { export all; }; }
+protocol ospf v2 {
+        ipv4 { import all; };
+        area 0 {
+                interface "lo" { stub; };
+                interface "eth*" { type ptp; };
+        };
+}
+template bgp pes {
+        local 192.0.2.99 as 65000;
+        rr client;
+        vpn4 mpls { table vpntab; import all; export all; next hop keep; };     # packets do not come here
+        mpls { table labels_table; };
+}
+protocol bgp pe1 from pes { neighbor 192.0.2.1 as 65000; }
+protocol bgp pe2 from pes { neighbor 192.0.2.2 as 65000; }
+```
+
+Where the network has several ways of the same cost, `ecmp on;` in OSPF and `merge paths on;` in the protocols `kernel`
+which install routes let packets use all of them, and a failure of one is hardly noticed.
+
 ## What the kernel needs
 
 Linux 6.12 and 6.18 are tested. The VRF of the example is made by `ip link add red type vrf table 100`,
@@ -163,6 +197,7 @@ Linux 6.12 and 6.18 are tested. The VRF of the example is made by `ip link add r
 - Every label needs 4 octets. Packets which are too long for a link are dropped silently, so the MTU between
   the routers should be at least 8 octets larger than that of customers.
 - A strict `rp_filter` drops packets whose way back is another one.
+- What the kernel has refused is tried again by the next scan of protocol `kernel`, that is within a minute.
 
 ## Options
 
@@ -214,7 +249,7 @@ protocol ldp {
 | `password required <switch>` | off | Neighbors without a password in the blocks below are ignored |
 | `interface <patterns> { ... }` | | Look for neighbors there. `hello <time>` (5 s) is the time between Hellos, `hold <time>` (15 s) says for how long one counts, `bfd <switch>` (off) uses protocol `bfd` to find failures sooner |
 | `neighbor <router ID> { ... }` | | Options of one neighbor. `password <text>` is TCP-MD5; `authentication` and `keys` are as in BGP. `ttl security <switch>` (on) refuses packets from other networks, when the neighbor supports it (RFC 6720) |
-| `targeted <ip> { ... }` | | A neighbor which need not be on a common link: `hello` (15 s), `hold` (45 s), and a password |
+| `targeted <ip> { ... }` | | A neighbor which need not be on a common link: `hello` (15 s), `hold` (45 s), and a password. The session alone gives no path: packets have to pass routers which know the label |
 | `accept targeted <prefix>[, ...]` | none | Routers which may ask us for such a session |
 
 A second block for the same neighbor changes just the options which it has, so a protocol can add some to those of its
@@ -224,6 +259,15 @@ Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF a
 sessions is avoided where a change of the configuration allows it. A new `transport address`, `keepalive time`,
 `explicit null`, `loop detection` or `hop count limit` ends all sessions, another password or `ttl security`
 just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
+
+### What changes cost while packets flow
+
+| Change | Packets |
+|---|---|
+| Other metrics in OSPF, times of Hellos, `export`, `import`, new interfaces | None is lost: labels of all neighbors are known already |
+| `restart`, or an option which ends all sessions | Paths through this router are gone for one or two seconds, with ldpd of FRR as a neighbor up to 5 s, as it waits for the time of its next Hello. Where there is another way of the same cost, neighbors use it at once |
+| A link comes up, or a router starts | OSPF uses it before the session is up, which takes up to two seconds with the usual times. Until then VPNs have no path |
+| A link or a router fails | As long as OSPF needs. A failure without loss of the carrier is found by `bfd` in OSPF and LDP |
 
 ### Traffic to the routers themselves
 
@@ -262,24 +306,35 @@ ldp1: 14 networks
         via 10.0.1.1 on eth0: implicit null of 192.0.2.1
 ```
 
-`debug { events, packets };` in the protocol logs all messages with their labels.
+`debug { events, packets };` in the protocol logs all messages with their labels. `receiving labels` behind a session
+means that the neighbor has not said yet that these were all. ldpd of FRR never does, so it stands there for a minute.
 
 ## Problems
 
 **There is no neighbor.** `show ldp interfaces` lists the interfaces which are used. They need an IPv4 address and
-a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may drop.
+a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may drop. `Ignored Hellos` at the end of
+the list are those which came, with the reason why there is no neighbor nevertheless: `password required` without a password
+for it, a router ID or a transport address which is ours, or a targeted Hello which no option allows.
 
 **The session does not come up.** `show ldp neighbors` has the reason, which is also in the log, once:
 
 | Reason | What to do |
 |---|---|
 | `no route to ...` | OSPF has to announce the address on the loopback of the neighbor: `interface "lo" { stub; };` there |
-| `Connection refused`, `Connection timed out` | A firewall for TCP port 646, or passwords which are not the same |
+| `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, or TTL security refuses them, see below |
+| `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
-| `KeepAlive timer expired` before the first session | The way of OSPF to the neighbor leads through another router, although both are on one link. TTL security refuses that: `ttl security off` for this neighbor |
+| `its interface is down or not used any more` | Ours |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |
+
+Nobody answers to a connection without the right password. The kernel of the router with the lower address knows why, and
+`nstat -az 'TcpExtTCPMD5*'` shows it: `NotFound` counts segments without a password where we have one, `Unexpected` those with one
+where we have none, `Failure` those with another one. For TCP-AO, it is `TcpExtTCPAO*`.
+
+TTL security refuses packets which have passed two or more other routers. That happens for good when the way of OSPF to a
+neighbor is another one than the common link, because of its cost. `ttl security off` for this neighbor allows it.
 
 When `show protocols` says `Waiting for address`, the transport address is missing on this router.
 
@@ -289,16 +344,31 @@ When `show protocols` says `Waiting for address`, the transport address is missi
 |---|---|
 | `has not announced a label` | The neighbor has a filter, or no route to this address itself |
 | `session with ... is ...` | See above |
-| `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP |
+| `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP, see below |
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
 | `the export filter refuses its routes in master4` | Our own option `export` |
+| `only routes of BGP or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
+| `there is no free one` | See the end of this document |
 
 **A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP. There has to be a path to
 it in the table given by `igp table`. A route of OSPF is not enough.
 
-**Everything looks right, but packets are lost.** Compare `ip -f mpls route` with `show route table labels_table`,
-and look at the settings of the kernel above: `net.mpls.conf.IFACE.input` is forgotten most often. `ping -M do -s
-1472` between customers finds links with a short MTU.
+**Everything looks right, but packets are lost.** Go from router to router on the way of the packets, in one direction and then
+in the other one:
+
+1. On the first one, `show route table vpntab` has two labels after `mpls`, that of LDP and that of the VPN, or just that of
+   the VPN when the last router is the next one. When one is missing although there are routers in between, the option
+   `igp table lsp4;` was forgotten in the channel of BGP, and the route was resolved by that of OSPF.
+2. On each of the others, `show ldp bindings <address of the last router>` has a label for each next hop, and `implicit null` just
+   before the last one. A router in the middle announces its labels without waiting for others (independent control), so the
+   first one does not notice when the path is interrupted: a link without LDP takes the label off too early. Then the next
+   router gets packets with the label of the VPN, which may mean something else there.
+3. `show mpls labels` says `not in the kernel` when the kernel has refused an entry, and the log has the reason:
+   `Label >= configured maximum in platform_labels`, or `Operation not supported` without the module `mpls_router`.
+   When `ip -f mpls route` has less than `show route table labels_table` without any message, the protocol `kernel` with
+   `mpls { table labels_table; export all; };` is missing.
+4. `net.mpls.conf.IFACE.input` is forgotten most often: the kernel drops packets with labels silently.
+   `ping -M do -s 1472` between customers finds links with a short MTU.
 
 **`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
 them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.

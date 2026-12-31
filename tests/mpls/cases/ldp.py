@@ -154,7 +154,8 @@ def test_documented_vpn(lab):
     configs = [part.split("```")[0] for part in text.split("```bird complete\n")[1:]]
     # What is for `explicit null` only is left out.
     settings = re.findall(r"sysctl -w (\S+)=(\d+)(?!.*explicit null)", text)
-    check(len(configs) == len(settings) == 3, f"{len(configs)} configurations and the settings {settings}")
+    check((len(configs), len(settings)) == (4, 3), f"{len(configs)} configurations and the settings {settings}")
+    reflector = configs.pop()
     pe1, p, pe2 = nodes = [lab.node(n) for n in ("pe1", "p", "pe2")]
     addresses = dict(zip(nodes, ("192.0.2.1", "192.0.2.9", "192.0.2.2")))
     lab.link(pe1, p, ("10.0.1.1/24", "10.0.1.9/24"), names=("eth0", "eth0"))
@@ -176,12 +177,30 @@ def test_documented_vpn(lab):
     c1, c2 = customers
     lab.wait(lambda: "encap mpls" in pe1.ip("route", "show", "table", "100", "10.2.0.0/24"), 45, "the route of the VPN")
     lab.wait(lambda: "encap mpls" in pe2.ip("route", "show", "table", "100", "10.1.0.0/24"), 45, "the route back")
-    came = len(send(c1, c2, "10.1.0.2", "10.2.0.2", COUNT)), len(send(c2, c1, "10.2.0.2", "10.1.0.2", COUNT))
+    exchange = lambda count, patience: (
+        len(send(c1, c2, "10.1.0.2", "10.2.0.2", count, patience)), len(send(c2, c1, "10.2.0.2", "10.1.0.2", count, patience)))
+    came = exchange(COUNT, 2)
     check(came == (COUNT, COUNT), f"{came} packets of {COUNT} came")
-    for n in nodes:
+
+    # With the route reflector instead of the session between them
+    rr = lab.node("rr")
+    lab.link(p, rr, ("10.0.3.9/24", "10.0.3.99/24"), names=("eth2", "eth0"))
+    rr.ip("addr", "add", "192.0.2.99/32", "dev", "lo")
+    rr.start("new", reflector)
+    for n, config, other in ((pe1, configs[0], pe2), (pe2, configs[2], pe1)):
+        session = f"neighbor {addresses[other]} as"
+        check(session in config, f"{n.name} has no session with {other.name}")
+        n.reconfigure(config.replace(session, "neighbor 192.0.2.99 as"))
+    for protocol in ("pe1", "pe2"):
+        lab.wait_up(rr, protocol, timeout=45)
+    lab.wait(lambda: exchange(5, 0.3) == (5, 5), 20, "packets with the route reflector")
+    counts = Capture((rr, "eth0"))
+    came = exchange(COUNT, 2)
+    check(came == (COUNT, COUNT) and not counts.read(), f"{came} packets of {COUNT} came with the route reflector")
+    for n in [*nodes, rr]:
         n.stop()
         check(label_routes(n) == {} and not refused(n), f"{n.name}: {label_routes(n)} {refused(n)}")
-    return f"{2 * COUNT} packets between customers"
+    return f"{4 * COUNT} packets between customers"
 
 
 def test_equal_paths(lab):
