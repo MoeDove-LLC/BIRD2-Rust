@@ -182,6 +182,8 @@ pub struct Config {
     pub protos: Vec<Rc<ProtoConfig>>,
     rds: std::collections::HashMap<Rc<str>, rd::Reservation>,
     pub tables: Vec<Rc<TableConfig>>,
+    /// Tables reachable from an enabled SAFI 129 import, including through pipes and merges.
+    pub(crate) vpn_multicast: std::collections::HashSet<String>,
     pub def_tables: Vec<Option<Rc<TableConfig>>>,
     pub mpls_domains: Vec<Rc<crate::mpls::MplsDomainConfig>>,
     pub logs: Vec<LogConfig>,
@@ -232,6 +234,7 @@ impl Config {
             protos: vec![],
             rds: Default::default(),
             tables: vec![],
+            vpn_multicast: Default::default(),
             def_tables: vec![None; bird_lib::net::NET_MAX],
             mpls_domains: vec![],
             logs: vec![],

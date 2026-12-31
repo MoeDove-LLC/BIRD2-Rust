@@ -91,6 +91,80 @@ fn families_sharing_a_table() {
 }
 
 #[test]
+fn vpn_multicast_is_not_a_unicast_path() {
+    use bird_core::conf::{CommitResult, Reconfig};
+    use bird_proto_l3vpn::L3VPN;
+
+    let config = format!(
+        "{TABLES} vpn4 table umh;
+         protocol l3vpn site {{ ipv4; vpn4 {{ table v4; }}; mpls {{ table mt; domain md; }};
+                               rd 1:2; route target (rt,1,1); }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             vpn4 mpls {{ table v4; import all; export none; }};
+             vpn4 multicast {{ table umh; import all; import table; export none; preference 200; }}; }}"
+    );
+    let mut w = Wire::new(&[&L3VPN], &config);
+    let attrs = "40010100 40020602010000fdea c01010 0002000100000001 010b0a0000020001";
+    let announce = |family, nlri| {
+        let mp = reach(family, "0000000000000000 0a000002", nlri);
+        update("", &format!("{mp} {attrs}"), "")
+    };
+    let both = |w: &mut Wire| {
+        w.receive("b1", &announce("000180", "68 000641 0000000100000001 0a01")).unwrap();
+        w.receive("b1", &announce("000181", "50 0000000100000001 0a01")).unwrap();
+    };
+    let unicast = ["10.1.0.0/16 unicast 10.0.0.2%eth0 mpls 100 [site]"];
+    both(&mut w);
+    assert_eq!(w.lab.routes("master4"), unicast);
+    w.receive("b1", &update("", "800f11 000180 68 800000 0000000100000001 0a01", "")).unwrap();
+    assert!(w.lab.routes("master4").is_empty());
+    assert_eq!(w.lab.routes("umh").len(), 1);
+    let shared = config.replace("table umh; import", "table v4; import");
+    let error = w.lab.config_error(&shared);
+    assert!(error.contains("SAFI 129"), "{error}");
+
+    // Transit is fine. Switching the same table to VRF use must first
+    // reapply the import filter, or the multicast path remains preferred.
+    let transit = shared.replace("vpn4 { table v4;", "vpn4 { table v4; export none;");
+    let mut w = Wire::new(&[&L3VPN], &transit);
+    both(&mut w);
+    assert_eq!(w.lab.routes("v4").len(), 2);
+    let vrf = shared.replace("import all; import table;", "import none; import table;");
+    assert_eq!(w.lab.commit(&vrf, Reconfig::Soft), CommitResult::Rejected);
+    assert!(w.lab.routes("master4").is_empty());
+    w.lab.configure(&vrf);
+    assert_eq!(w.lab.routes("master4"), unicast);
+}
+
+#[test]
+fn multicast_vpn_paths_follow_import_policy() {
+    let mut l = bird_testkit::Lab::new(&[
+        &crate::BGP,
+        &bird_proto_pipe::PIPE,
+        &bird_proto_l3vpn::L3VPN,
+        &bird_proto_aggregator::AGGREGATOR,
+    ]);
+    let config = "vpn6 table video; vpn6 table transit; vpn6 table clients;
+        mpls domain md; mpls table mt;
+        template bgp upstream { local as 65001; neighbor range 10.0.0.0/24 as 65002;
+          vpn6 multicast { table video; import all; export none; }; }
+        protocol bgp group1 from upstream { disabled; }
+        protocol pipe { table transit; peer table clients; }
+        protocol pipe { table transit; peer table video; import none; }
+        protocol l3vpn site { ipv6; vpn6 { table clients; }; mpls;
+          rd 1:2; route target (rt,1,1); }";
+    l.configure(config);
+    let merge = "protocol aggregator { table video; peer table transit; export all;
+                 aggregate on net, gw, bgp_ext_community; merge by { accept; }; }";
+    let merged = config.replace("protocol pipe { table transit; peer table video; import none; }", merge);
+    for cf in [config.replace("import none;", "import all;"), merged] {
+        let error = l.config_error(&cf);
+        assert!(error.contains("SAFI 129") && error.contains("clients"), "{error}");
+        l.configure(&cf.replace("route target", "import target none; export target"));
+    }
+}
+
+#[test]
 fn malformed_messages() {
     let mut w = ipv4();
     let good = update("", BASE, "180a0102");

@@ -43,6 +43,7 @@ pub struct Parser<'a> {
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
     pub(super) labelled: Vec<super::igp::Labelled>,
+    pub(super) vpn_imports: Vec<(Rc<str>, Rc<TableConfig>)>,
     pub(super) earlier_mrtdumps: Vec<String>,
     /// What has to be checked when everything is known, with the place for its messages.
     end_checks: Vec<(Pos, EndCheck)>,
@@ -86,6 +87,7 @@ impl<'a> Parser<'a> {
             scope,
             replaced_spec: None,
             labelled: vec![],
+            vpn_imports: vec![],
             earlier_mrtdumps: vec![],
             end_checks: vec![],
             lex,
@@ -119,10 +121,12 @@ impl<'a> Parser<'a> {
         self.end_checks.push((self.last, Box::new(check)));
     }
     pub(super) fn run_end_checks(&mut self) -> CfResult {
+        let last = self.last;
         for (place, check) in std::mem::take(&mut self.end_checks) {
             self.last = place;
             check(self)?;
         }
+        self.last = last;
         Ok(())
     }
 

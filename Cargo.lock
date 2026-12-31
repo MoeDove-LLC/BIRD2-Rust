@@ -219,6 +219,7 @@ dependencies = [
  "bird-proto-aggregator",
  "bird-proto-indirect",
  "bird-proto-l3vpn",
+ "bird-proto-pipe",
  "bird-proto-static",
  "bird-testkit",
  "bitflags",

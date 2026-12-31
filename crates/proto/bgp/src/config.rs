@@ -798,7 +798,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     for i in 0..cf.channels.len() {
         if channel_conf(&cf.channels[i]).is_some() {
             finish_channel(p, &c, cf, i)?;
-            check_paths(p, cf, i);
+            check_channel_tables(p, cf, i);
         }
     }
     if cf.channel(NetType::Neighbor).is_some() && c.remote_range.is_none() {
@@ -1055,9 +1055,15 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
     Ok(())
 }
 
-/// Routes with labels are of use only with a path to the next hop.
-fn check_paths(p: &mut Parser<'_>, cf: &ProtoConfig, index: usize) {
-    let Some(c) = channel_conf(&cf.channels[index]) else { return };
+fn check_channel_tables(p: &mut Parser<'_>, cf: &ProtoConfig, index: usize) {
+    let ch = &cf.channels[index];
+    let Some(c) = channel_conf(ch) else { return };
+    if matches!(c.desc.afi, Afi::VPN4_MC | Afi::VPN6_MC) && !matches!(ch.in_filter, FilterRef::Reject) {
+        if let Some(t) = &ch.table {
+            p.imports_vpn_multicast(t);
+        }
+    }
+    // Routes with labels are of use only with a path to the next hop.
     if c.desc.is_labelled() && c.gw_mode.is_recursive() {
         p.channel_needs_paths(format!("{}.{}", cf.name, c.desc.name), &c.igp_tables);
     }

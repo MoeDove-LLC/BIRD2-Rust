@@ -502,6 +502,19 @@ impl Core {
         Some(Rc::new(cf))
     }
     pub(crate) fn check_soft_reconfiguration(&self, new: &Config) -> Result<(), String> {
+        // A soft change can leave old SAFI 129 paths in place, hiding unicast
+        // routes even if the VRF is added by a later commit. Undo is soft too.
+        if let Some(old) = self.config.as_ref().filter(|old| old.vpn_multicast != new.vpn_multicast) {
+            for t in new.tables.iter().filter(|t| t.addr_type.is_vpn()) {
+                if old.vpn_multicast.contains(&t.name) == new.vpn_multicast.contains(&t.name) {
+                    continue;
+                }
+                let before = old.root_scope.find(&t.name).and_then(|s| s.table());
+                if before.is_some_and(|o| o.addr_type == t.addr_type) {
+                    return Err(format!("{}: SAFI 129 role changed, use configure without soft", t.name));
+                }
+            }
+        }
         for &pid in &self.proto_order {
             let p = &self.protos[pid];
             if p.disabled || p.state == PState::Down {

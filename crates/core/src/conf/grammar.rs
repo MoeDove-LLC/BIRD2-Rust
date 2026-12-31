@@ -75,6 +75,7 @@ pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
         return p.err("No protocol is specified in the config file");
     }
     p.check_labelled();
+    p.check_vpn_tables()?;
     p.run_end_checks()
 }
 

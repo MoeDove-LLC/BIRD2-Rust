@@ -274,6 +274,10 @@ impl Proto for L3vpn {
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
         let is_imported = || {
+            // Old paths may still be draining after the VPN tables were split.
+            if matches!(r.src.bgp_family(), Some((_, 129))) {
+                return false;
+            }
             let communities = r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY);
             self.import_target.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
                 // Packets can be sent with labels only.

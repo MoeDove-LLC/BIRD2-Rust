@@ -6,6 +6,7 @@ use super::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
 use crate::hostcache::{Via, Vias};
 use crate::log_warn;
+use crate::proto::ProtoClassId;
 use crate::table::TableConfig;
 use bird_lib::NetType;
 use std::cell::OnceCell;
@@ -127,6 +128,63 @@ pub(super) struct Labelled {
 }
 
 impl Parser<'_> {
+    /// SAFI 129 advertises upstream multicast hops (RFC 6514 section 10).
+    pub fn imports_vpn_multicast(&mut self, table: &Rc<TableConfig>) {
+        self.cf.vpn_multicast.insert(table.name.clone());
+    }
+
+    /// Register a VPN table whose winners may be imported into a VRF.
+    pub fn vpn_to_vrf(&mut self, proto: &ProtoConfig, table: &Rc<TableConfig>) {
+        self.vpn_imports.push((proto.name.clone(), table.clone()));
+    }
+
+    /// A VPN table elects one winner per RD and prefix before L3VPN applies
+    /// its import policy. A multicast winner could hide the unicast route.
+    pub(super) fn check_vpn_tables(&mut self) -> CfResult {
+        use std::collections::HashMap;
+
+        if self.cf.vpn_multicast.is_empty() {
+            return Ok(());
+        }
+        // A pipe preserves the source. A merge can discard it and keep the
+        // multicast gateway. Follow only directions enabled by policy.
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        for p in &self.cf.protos {
+            if !matches!(p.class.id, ProtoClassId::Pipe | ProtoClassId::Aggregator) {
+                continue;
+            }
+            let [a, b] = &p.channels[..] else { continue };
+            for (from, to) in [(a, b), (b, a)] {
+                if !from.net_type.is_vpn()
+                    || matches!(from.out_filter, FilterRef::Reject)
+                    || matches!(to.in_filter, FilterRef::Reject)
+                {
+                    continue;
+                }
+                if let (Some(src), Some(dst)) = (&from.table, &to.table) {
+                    edges.entry(&src.name).or_default().push(&dst.name);
+                }
+            }
+        }
+        let mut todo: Vec<_> = self.cf.vpn_multicast.iter().cloned().collect();
+        while let Some(table) = todo.pop() {
+            for &dst in edges.get(table.as_str()).into_iter().flatten() {
+                if self.cf.vpn_multicast.insert(dst.to_owned()) {
+                    todo.push(dst.to_owned());
+                }
+            }
+        }
+        for (name, table) in &self.vpn_imports {
+            if self.cf.vpn_multicast.contains(&table.name) {
+                return self.err(format!(
+                    "{name}: Use a separate table for VPN multicast (SAFI 129), {} feeds a unicast VRF",
+                    table.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Routes of the channel are of use only with a path to their next hop, unless that is the next
     /// router: with just their own label they would get to a router which does not know it, RFC 4364 5.
     pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables) {
