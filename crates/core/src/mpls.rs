@@ -21,6 +21,7 @@ mod fec;
 mod lease;
 mod path;
 mod setup;
+mod shortage;
 mod show;
 
 pub use domain::{DomainId, MplsDomain, MplsRange, RangeId};
@@ -28,6 +29,7 @@ pub use fec::FecMap;
 pub use lease::{LabelTaken, RangeTaken};
 pub use path::SHOW_MPLS_PATH;
 pub use setup::{MplsHook, MplsKernel, MplsNotice, MplsSetup};
+pub use shortage::LabelShortage;
 pub use show::{SHOW_MPLS_LABELS, SHOW_MPLS_RANGES};
 
 use crate::attrs::Rta;

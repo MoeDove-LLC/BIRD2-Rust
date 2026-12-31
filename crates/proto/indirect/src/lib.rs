@@ -8,7 +8,7 @@
 
 mod show;
 
-use bird_core::mpls::RangeId;
+use bird_core::mpls::{LabelShortage, RangeId};
 use bird_core::prelude::*;
 
 /// Class to be registered in the core.
@@ -78,10 +78,6 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 /// Time between two looks at labels, and between two attempts to begin which need nobody's help.
 const PERIOD: Btime = Btime::secs(10);
 const RETRY: Btime = Btime::secs(1);
-/// Warn when so many per cent of the range of labels are used, and again after it was less than the
-/// second one.
-const FEW_LEFT: u64 = 90;
-const ENOUGH_LEFT: u64 = 80;
 
 /// Why labels are not used now
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -113,8 +109,7 @@ struct Indirect {
     missing_since: Option<Btime>,
     /// The last problem which was logged
     logged: Option<Obstacle>,
-    /// It was reported that there are few free labels.
-    is_short: bool,
+    shortage: LabelShortage,
 }
 
 impl Indirect {
@@ -133,7 +128,7 @@ impl Indirect {
             has_kernel: false,
             missing_since: None,
             logged: None,
-            is_short: false,
+            shortage: LabelShortage::default(),
         }
     }
 
@@ -222,21 +217,10 @@ impl Indirect {
     fn on_timer(&mut self, core: &mut Core) {
         if self.check(core) {
             core.egress_tend(self.id);
-            self.check_labels(core);
+            if let Some(range) = self.range {
+                self.shortage.check(core, self.mpls, range);
+            }
         }
-    }
-    /// Tell the administrator in time that there will be no labels for new routers.
-    fn check_labels(&mut self, core: &Core) {
-        let usage = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r));
-        let Some((used, size)) = usage else { return };
-        let is_above = |percent: u64| u64::from(used) * 100 >= u64::from(size) * percent;
-        if is_above(FEW_LEFT) && !self.is_short {
-            let name = &core.protos[self.id].name;
-            log_warn!(
-                "{name}: {used} of {size} labels are used, define a longer 'label range' in the MPLS domain"
-            );
-        }
-        self.is_short = is_above(if self.is_short { ENOUGH_LEFT } else { FEW_LEFT });
     }
 }
 
@@ -260,7 +244,7 @@ impl Proto for Indirect {
     fn cleanup(&mut self, core: &mut Core) {
         core.egress_cleanup();
         (self.obstacle, self.logged) = (Some(Obstacle::Wait("Not started")), None);
-        (self.range, self.is_short) = (None, false);
+        (self.range, self.shortage) = (None, LabelShortage::default());
         (self.has_kernel, self.missing_since) = (false, None);
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {

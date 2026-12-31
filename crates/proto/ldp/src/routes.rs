@@ -6,10 +6,6 @@ use crate::proto::Ldp;
 use bird_core::prelude::*;
 use std::collections::BTreeSet;
 
-/// Warn when so many per cent of the range of labels are used, and again after it was less than the second one.
-const FEW_LEFT: u64 = 90;
-const ENOUGH_LEFT: u64 = 80;
-
 /// IPv4 addresses of this router outside of VRFs.
 #[derive(Default)]
 pub(crate) struct OwnAddresses {
@@ -146,16 +142,9 @@ impl Ldp {
         if !std::mem::take(&mut self.labels_changed) {
             return;
         }
-        let usage = self.range.and_then(|r| core.mpls_range_usage(self.mpls, r));
-        let Some((used, size)) = usage else { return };
-        let is_above = |percent: u64| u64::from(used) * 100 >= u64::from(size) * percent;
-        if is_above(FEW_LEFT) && !self.is_short {
-            log_warn!(
-                "{}: {used} of {size} labels are used, define a longer 'label range' in the MPLS domain",
-                self.name(core)
-            );
+        if let Some(range) = self.range {
+            self.shortage.check(core, self.mpls, range);
         }
-        self.is_short = is_above(if self.is_short { ENOUGH_LEFT } else { FEW_LEFT });
     }
     /// Are there labels in our range which nobody has, whether the kernel accepts them or not?
     pub(crate) fn has_free_labels(&self, core: &Core) -> bool {

@@ -4,16 +4,13 @@ use super::PathChannels;
 use crate::attrs::{nexthops_of, Nexthop, Nexthops, Rta, Rtd, Rts};
 use crate::channel::ChannelId;
 use crate::iface::IfFlags;
-use crate::mpls::RangeId;
+use crate::mpls::{LabelShortage, RangeId};
 use crate::proto::PState;
 use crate::table::Rte;
-use crate::{log_warn, Core};
+use crate::Core;
 use bird_lib::{Btime, IpAddr, NetAddr, Scope};
 
-/// Warn when so many per cent of the range of labels are used, and again after it was less than the second one.
-const FEW_LEFT: u64 = 90;
-const ENOUGH_LEFT: u64 = 80;
-/// Pause between looks at them. Labels which rest have to be counted one by one.
+/// Pause between looks at the number of used labels. Those which rest have to be counted one by one.
 const PAUSE: Btime = Btime::secs(1);
 
 /// Where packets of a path go.
@@ -40,8 +37,7 @@ pub struct PathTables {
     /// time.
     is_counted: bool,
     counted_at: Btime,
-    /// It was reported that there are few free labels.
-    is_short: bool,
+    shortage: LabelShortage,
 }
 
 impl PathTables {
@@ -55,7 +51,7 @@ impl PathTables {
             has_changed: false,
             is_counted: true,
             counted_at: Btime::ZERO,
-            is_short: false,
+            shortage: LabelShortage::default(),
         }
     }
     /// The protocol is up from now on.
@@ -69,7 +65,7 @@ impl PathTables {
             range: core.mpls_range(self.mpls, None),
             is_counted: false,
             counted_at: Btime::ZERO,
-            is_short: false,
+            shortage: LabelShortage::default(),
             ..*self
         };
     }
@@ -99,15 +95,9 @@ impl PathTables {
             return;
         }
         (self.is_counted, self.counted_at) = (true, core.now());
-        let Some((used, size)) = self.label_usage(core) else { return };
-        let is_above = |percent: u64| u64::from(used) * 100 >= u64::from(size) * percent;
-        if is_above(FEW_LEFT) && !self.is_short {
-            log_warn!(
-                "{}: {used} of {size} labels are used, define a longer 'label range' in the MPLS domain",
-                core.protos[core.channels[self.mpls].proto].name
-            );
+        if let Some(range) = self.range {
+            self.shortage.check(core, self.mpls, range);
         }
-        self.is_short = is_above(if self.is_short { ENOUGH_LEFT } else { FEW_LEFT });
     }
 
     /// Attributes of a path or an entry with these next hops, `None` when their interfaces are gone.

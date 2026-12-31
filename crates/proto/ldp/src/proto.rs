@@ -13,7 +13,7 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
-use bird_core::mpls::RangeId;
+use bird_core::mpls::{LabelShortage, RangeId};
 use bird_core::paths::{path_preexport, PathChannels};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -117,8 +117,7 @@ pub(crate) struct Ldp {
     /// Tables have changed since protocol `kernel` was told the last time.
     pub tables_changed: bool,
     pub labels_changed: bool,
-    /// It was reported that there are few free labels.
-    pub is_short: bool,
+    pub shortage: LabelShortage,
     /// Limits for messages which neighbors cause.
     pub log_sessions: RateLimit,
     pub log_errors: RateLimit,
@@ -203,7 +202,7 @@ impl Ldp {
             bfd_changed: false,
             tables_changed: false,
             labels_changed: false,
-            is_short: false,
+            shortage: LabelShortage::default(),
             // All neighbors may come up at once.
             log_sessions: RateLimit::new(5, 200),
             log_errors: RateLimit::log_default(),
@@ -596,7 +595,7 @@ impl Proto for Ldp {
         self.ignored.clear();
         self.writers.clear();
         self.sockets_retry = None;
-        self.is_short = false;
+        self.shortage = LabelShortage::default();
     }
 
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
