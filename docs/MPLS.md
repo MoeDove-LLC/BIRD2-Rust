@@ -910,7 +910,8 @@ When it is another router, `show mpls path 192.0.2.2 table lsp4` there has the r
 
 **`show protocols`, and all commands of RSVP, say** `Kernel has no MPLS`: protocol `kernel` has logged the command which is
 missing, and looks again after a minute, or after `reload` with its name. `Waiting for address`: the router ID, or `router
-address`, is not an address of this router. Put it on `lo`.
+address`, is not an address of this router. Put it on `lo`. `Packets with our labels are dropped, as no protocol kernel has the channel
+'mpls'` in the log: nobody tells the kernel about labels, see [above](#problems).
 
 **A tunnel is up, but there is no VPN route.** `show mpls path 192.0.2.2 table lsp4` tells whether the next hop of BGP has a path. The
 tunnel needs this address in its option `to`, not one of a link. `but the import filter keeps its path out of table lsp4` means the

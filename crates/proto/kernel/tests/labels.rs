@@ -362,18 +362,17 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.core.mpls_kernel().unwrap().limit, MAX_LABEL_LIMIT);
     }
 
-    /// Linux has just one table for labels. Who waits for a protocol with another one hears that there is no answer.
+    /// Linux has just one table for labels. When the protocol takes another one, nobody goes by the last answer any more.
     fn other_table() {
         let mut l = lab("");
         let answers = watch(&mut l, "static1");
         l.configure(&config("kernel table 100;"));
         l.wait(Btime::millis(20));
         assert!(l.cli("show route table labels").contains('!'));
-        assert_eq!((l.proto("k").state, l.core.mpls_kernel_restarts()), (PState::Up, false));
-        // The end of the first one, and the beginning of the second one
-        assert_eq!(answers.borrow()[..], [None, None]);
+        assert_eq!((l.proto("k").state, l.core.mpls_kernel()), (PState::Up, None));
+        assert_eq!((answers.borrow().last(), answers.borrow().iter().flatten().count()), (Some(&None), 1));
         l.command("disable k");
-        assert!(!l.core.mpls_kernel_restarts());
+        assert_eq!(l.core.mpls_kernel(), None);
     }
 
     /// A protocol which will announce labels hears before the first one whether the kernel accepts it.

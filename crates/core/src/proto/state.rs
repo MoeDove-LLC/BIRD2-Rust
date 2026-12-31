@@ -192,6 +192,7 @@ impl Core {
             self.protos[pid].active = false;
             self.proto_log_state_change(pid);
             self.proto_rethink_goal(pid);
+            self.mpls_forget_server();
         } else if p.reconfiguring {
             self.proto_rethink_goal(pid);
         }

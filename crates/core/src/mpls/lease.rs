@@ -309,6 +309,12 @@ impl Core {
         let domain = self.mpls_active_channel(ch).map(|m| &self.mpls_domains[m.domain]);
         domain.is_some_and(|d| d.leases.holder(label) == Some(ch))
     }
+    /// The number behind the highest label which the channel leases. Zero without any.
+    pub fn mpls_labels_end(&self, ch: ChannelId) -> u32 {
+        let domain = self.mpls_active_channel(ch).map(|m| &self.mpls_domains[m.domain]);
+        let labels = domain.into_iter().flat_map(|d| d.leases.held()).filter(|l| l.1 == ch);
+        labels.map(|l| l.0 + 1).max().unwrap_or(0)
+    }
     /// A label from a range got by [`Core::mpls_range`]: one which was not used before, or
     /// the one which has been free for the longest time. When the range of the channel is full
     /// and gets other bounds later, the import of the channel is reloaded.

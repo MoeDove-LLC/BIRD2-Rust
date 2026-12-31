@@ -1121,7 +1121,7 @@ impl Kernel {
     /// nobody may take those which the previous daemon has left.
     fn init_labels(&mut self, core: &mut Core) {
         // An instance which is at work goes on until this one can replace it.
-        if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) && core.mpls_kernel().is_none() {
+        if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) && !core.mpls_is_served() {
             let l = self.serve_labels(core);
             if core.mpls_recovers() && core.krt_open() {
                 l.find_old(core);

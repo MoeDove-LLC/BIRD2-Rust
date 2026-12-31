@@ -243,9 +243,10 @@ impl Rsvp {
 
     /// Why the protocol cannot begin.
     pub fn obstacle(&self, core: &Core) -> Option<String> {
-        if !core.mpls_can_forward() {
-            // Protocol `kernel` has logged the command which changes that.
-            return Some("Kernel has no MPLS".into());
+        // Protocol `kernel` has logged the command which changes that.
+        let of_kernel = core.mpls_obstacle(0);
+        if of_kernel.is_some() {
+            return of_kernel;
         }
         (!core.has_stable_address(self.router)).then(|| format!("Waiting for address {}", self.router))
     }
@@ -269,12 +270,7 @@ impl Rsvp {
             }
             return false;
         }
-        if core.mpls_kernel().is_none() {
-            log_warn!(
-                "{}: Packets of LSPs are dropped, as no protocol kernel has the channel 'mpls'",
-                self.name(core)
-            );
-        }
+        self.tables.warn_without_kernel(core);
         if let Some(why) = self.lacks_kernel_routes(core) {
             log_warn!("{}: {why}, so LSPs of others cannot get through this router", self.name(core));
         }
@@ -306,10 +302,7 @@ impl Rsvp {
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => drop(self.try_begin(core)),
-            PState::Up if !core.mpls_can_forward() => {
-                log_warn!("{}: Kernel does not accept labels any more", self.name(core));
-                core.proto_schedule_down(self.id, true, DownCode::None);
-            }
+            PState::Up => _ = self.tables.kernel_changed(core, self.tables.labels_end(core)),
             _ => {}
         }
     }

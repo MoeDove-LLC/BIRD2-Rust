@@ -2,10 +2,21 @@
 
 use bird_core::mpls::{MplsKernel, MplsNotice};
 use bird_core::prelude::*;
+use bird_testkit::kernel::FORWARDER;
 use bird_testkit::{Lab, DUMMY};
 use std::cell::RefCell;
 
-static CLASS: ProtoClass = DUMMY;
+/// It hears about everything else until it is disabled.
+static CLASS: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Listener { id }), ..DUMMY };
+struct Listener {
+    id: ProtoId,
+}
+impl Proto for Listener {
+    proto_common!();
+    fn reconfigure(&mut self, _: &mut Core, _: &Rc<ProtoConfig>) -> bool {
+        true
+    }
+}
 
 /// Protocol `k`, which plays the kernel, and two which use labels, with messages of all hooks
 struct Setup {
@@ -15,7 +26,7 @@ struct Setup {
 
 impl Setup {
     fn new() -> Setup {
-        let mut l = Lab::new(&[&CLASS]);
+        let mut l = Lab::new(&[&CLASS, &FORWARDER]);
         l.iface("eth0", 1, &["10.9.0.1/24"]);
         l.iface("eth1", 2, &["10.9.1.1/24"]);
         l.configure("protocol dummy k { } protocol dummy a { } protocol dummy b { }");
@@ -88,6 +99,61 @@ fn state_of_the_kernel() {
     assert_eq!(s.l.core.mpls_kernel(), Some(state(1000)));
     s.l.run(|core| core.mpls_serve_no_more(k));
     s.expect(&["a: None"]);
+}
+
+/// While protocol `kernel` restarts, or another one takes its place, its last answer counts. Otherwise who waits would
+/// begin for a moment. When nobody comes, all hear that, once.
+#[test]
+fn restarts_of_the_protocol() {
+    let mut s = Setup::new();
+    let text = |name: &str| {
+        let kernel =
+            format!("protocol forwarder {name} {{ mpls {{ table mtab; export all; }}; limit 1000; }}");
+        format!("mpls domain d; mpls table mtab; protocol dummy a {{ }} {kernel}")
+    };
+    s.l.configure(&text("f"));
+    s.watch("a");
+    type End = fn(&mut Lab);
+    let ends: [(&str, End); 4] = [
+        ("disabled", |l| _ = l.cli("disable f")),
+        ("restarts", |l| _ = l.cli("restart f")),
+        ("disabled while it restarts", |l| _ = l.cli("restart f") + &l.cli("disable f")),
+        ("removed while it restarts", |l| {
+            l.cli("restart f");
+            l.configure("protocol dummy a { }");
+        }),
+    ];
+    for (what, end) in ends {
+        s.l.configure(&text("f"));
+        s.l.cli("enable f");
+        s.l.settle();
+        assert!(s.l.core.mpls_is_served(), "{what}");
+        s.log.take();
+        end(&mut s.l);
+        let comes_back = what == "restarts";
+        assert_eq!(
+            s.l.core.mpls_obstacle(1001).is_some(),
+            comes_back || s.l.core.mpls_kernel().is_some(),
+            "{what}"
+        );
+        s.l.settle();
+        assert_eq!(
+            (s.l.core.mpls_is_served(), s.l.core.mpls_kernel().is_some()),
+            (comes_back, comes_back),
+            "{what}"
+        );
+        let heard = s.log.take();
+        assert_eq!(heard, if comes_back { &[][..] } else { &["a: None"] }, "{what}");
+    }
+    // Another name
+    s.l.configure(&text("f"));
+    s.l.settle();
+    s.log.take();
+    for name in ["f2", "f"] {
+        s.l.configure(&text(name));
+        s.l.settle();
+        assert_eq!((s.l.core.mpls_is_served(), s.log.take()), (true, vec![]), "{name}");
+    }
 }
 
 /// A protocol which has ended by itself hears nothing more, also when something changes at the same time.

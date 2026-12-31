@@ -49,8 +49,6 @@ pub(crate) struct Ldp {
     pub cf: Rc<ProtoConfig>,
     pub channels: PathChannels,
     pub tables: PathTables,
-    /// The number behind our highest label since the last start
-    labels_end: u32,
     /// Our end of connections since the last start, or the address which we wait for. The one in the
     /// configuration may be the router ID, which changes with that of the daemon.
     pub transport: Ip4,
@@ -145,7 +143,6 @@ impl Ldp {
             cf: cf.clone(),
             channels: tables.channels,
             tables,
-            labels_end: 0,
             transport: Ip4::default(),
             obstacle: None,
             speaker: idle_speaker(),
@@ -216,11 +213,7 @@ impl Ldp {
     fn take_actions(&mut self, core: &mut Core) -> bool {
         let now = core.now();
         for i in 1.. {
-            let mut new_label = || {
-                let label = self.tables.new_label(core)?;
-                self.labels_end = self.labels_end.max(label + 1);
-                Some(label)
-            };
+            let mut new_label = || self.tables.new_label(core);
             let Some(action) = self.speaker.next_action(now, &mut new_label) else { break };
             self.act(core, action);
             if i % ACTIONS_TOGETHER == 0 && core.is_turn_over() {
@@ -286,9 +279,7 @@ impl Ldp {
     }
 
     fn find_obstacle(&self, core: &Core) -> Option<Obstacle> {
-        // While protocol `kernel` restarts, who waits for it goes on waiting.
-        let has_no_answer = self.obstacle == Some(Obstacle::Kernel) && core.mpls_kernel_restarts();
-        if !core.mpls_can_forward() || has_no_answer {
+        if core.mpls_obstacle(0).is_some() {
             return Some(Obstacle::Kernel);
         }
         (!core.has_stable_address(self.transport)).then_some(Obstacle::Address(self.transport))
@@ -315,7 +306,7 @@ impl Ldp {
             self.update_label_ifaces(core, &links);
             return false;
         }
-        self.warn_without_kernel(core);
+        self.tables.warn_without_kernel(core);
         self.tables.begin(core);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
         self.update_addresses(core);
@@ -341,30 +332,11 @@ impl Ldp {
             ),
         }
     }
-    fn warn_without_kernel(&self, core: &Core) {
-        if core.mpls_kernel().is_none() && !core.mpls_kernel_restarts() {
-            log_warn!(
-                "{}: Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'",
-                self.name(core)
-            );
-        }
-    }
-    /// Does it accept all labels which neighbors may have from us?
-    fn kernel_takes_labels(&self, core: &Core) -> bool {
-        core.mpls_can_forward() && core.mpls_kernel().is_none_or(|k| self.labels_end <= k.limit)
-    }
     /// Another module, another limit of labels, or another protocol `kernel`
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => drop(self.try_begin(core)),
-            PState::Up if !self.kernel_takes_labels(core) => {
-                // There may be more changes until the end.
-                if self.obstacle.replace(Obstacle::Kernel).is_none() {
-                    log_warn!("{}: Kernel does not accept our labels", self.name(core));
-                    core.proto_schedule_down(self.id, true, DownCode::None);
-                }
-            }
-            PState::Up => self.warn_without_kernel(core),
+            PState::Up => _ = self.tables.kernel_changed(core, self.tables.labels_end(core)),
             _ => {}
         }
     }
@@ -544,7 +516,6 @@ impl Proto for Ldp {
         self.speaker = idle_speaker();
         self.transport = Ip4::default();
         self.obstacle = None;
-        self.labels_end = 0;
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();

@@ -316,10 +316,12 @@ impl Sr {
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => _ = self.try_begin(core),
-            PState::Up if core.mpls_obstacle(self.ranges.end_of_blocks()).is_some() => {
-                core.proto_schedule_down(self.id, true, DownCode::None);
+            PState::Up => {
+                let goes_on = self.tables.kernel_changed(core, self.ranges.end_of_blocks());
+                if goes_on && self.waits_for.is_some() {
+                    self.update_blocks(core);
+                }
             }
-            PState::Up if self.waits_for.is_some() => self.update_blocks(core),
             _ => {}
         }
     }

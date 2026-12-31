@@ -5,9 +5,9 @@ use crate::attrs::*;
 use crate::channel::ChannelId;
 use crate::conf::ProtoConfig;
 use crate::mpls::{LabelShortage, RangeId};
-use crate::proto::{PState, ProtoId};
+use crate::proto::{DownCode, PState, ProtoId};
 use crate::table::Rte;
-use crate::Core;
+use crate::{log_warn, Core};
 use bird_lib::{Btime, NetAddr, NetType, Scope};
 
 /// Pause between looks at the number of used labels. Those which rest have to be counted one by one.
@@ -96,6 +96,35 @@ impl PathTables {
         (self.is_counted, self.counted_at) = (true, core.now());
         if let Some(range) = self.range {
             self.shortage.check(core, self.mpls, range);
+        }
+    }
+
+    /// To be called when protocol `kernel` has something new to say while this one is up. When the kernel does not
+    /// accept all labels below `end` any more, which neighbors have from us, the protocol goes down, which tells them,
+    /// and begins again when it can. Returns whether it goes on.
+    pub fn kernel_changed(&self, core: &mut Core, end: u32) -> bool {
+        let pid = core.channels[self.mpls].proto;
+        if core.mpls_obstacle(end).is_none() {
+            self.warn_without_kernel(core);
+            return true;
+        }
+        // There may be more changes until the end.
+        if !core.protos[pid].restart_scheduled() {
+            log_warn!("{}: Kernel does not accept our labels", core.protos[pid].name);
+            core.proto_schedule_down(pid, true, DownCode::None);
+        }
+        false
+    }
+    /// The number behind the highest label of ours, for [`PathTables::kernel_changed`].
+    pub fn labels_end(&self, core: &Core) -> u32 {
+        core.mpls_labels_end(self.mpls)
+    }
+    pub fn warn_without_kernel(&self, core: &Core) {
+        if core.mpls_kernel().is_none() {
+            log_warn!(
+                "{}: Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'",
+                core.protos[core.channels[self.mpls].proto].name
+            );
         }
     }
 

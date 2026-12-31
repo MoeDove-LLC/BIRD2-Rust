@@ -311,16 +311,17 @@ beginning, and nobody raises it. A router which cannot forward must not announce
 labels. `sr` waits for all labels of its blocks, as others compute them without asking us. Without such a protocol
 `kernel` there is only a warning, so tests need no MPLS.
 
-- When the limit becomes zero later, `ldp` goes down, which tells its neighbors at once, and waits. The same happens when some
-  of its labels are not accepted any more, and it takes others then.
+- All three ask `mpls_obstacle` with the end of their labels, before they begin and whenever the kernel has changed
+  (`PathTables::kernel_changed`). When the limit becomes zero later, they go down, which tells their neighbors at once, and wait.
+  The same happens when some of their labels are not accepted any more. `ldp` and `rsvp` take others then.
 - With a low limit, `ldp` uses the labels below it. Other networks have no label then, and the log has the command.
 - With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `MplsNotice::Range`). So it is
   known before the first label whether that was refused, and neighbors hear of none then.
 - `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
 - An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
   taken out of the configuration is not.
-- When protocol `kernel` restarts or gets another name, there is none for a moment (`mpls_kernel_restarts`). `ldp` does not
-  begin, end or warn because of that.
+- When protocol `kernel` restarts or gets another name, there is none for a moment. Its last answer counts until the next one
+  comes (`mpls_kernel`), so nobody begins, ends or warns because of that. When no other one will come, all hear that.
 - When the daemon ends, `ldp` ends before protocol `kernel`, and its wishes with it. Protocol `kernel` ignores that: before a
   graceful restart, interfaces have to accept labels as long as the routes stay.
 
@@ -710,6 +711,8 @@ impl Core {
     pub fn mpls_range_reserve(&mut self, ch: ChannelId, name: &str) -> Result<RangeId, RangeTaken>;
     pub fn mpls_range_return(&mut self, ch: ChannelId, range: RangeId) -> bool;
     pub fn mpls_has_label(&self, ch: ChannelId, label: u32) -> bool;
+    /// Behind the highest label of the channel.
+    pub fn mpls_labels_end(&self, ch: ChannelId) -> u32;
     /// Labels which nobody can get now, with those which rest, and the size of the range.
     pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)>;
     /// Labels of the previous daemon are still in the kernel and neighbors use them.
@@ -811,6 +814,8 @@ pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // f
 pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }
 // new (makes the channels), begin, reconfigure, new_label, free_label, label_usage, has_free_labels, check_labels
 impl PathTables {
+    /// While the protocol is up. It goes down when the kernel does not accept all labels below `end` any more, usually `labels_end`.
+    pub fn kernel_changed(&self, core: &mut Core, end: u32) -> bool;
     pub fn forward(&self, core: &Core, hops: impl IntoIterator<Item = PathHop>) -> Option<Rta>;
     pub fn local(&self, core: &Core) -> Option<Rta>;                        // packets whose path ends here
     pub fn entry(&self, core: &Core, entry: PathEntry) -> Option<Rta>;      // one of both
@@ -864,12 +869,10 @@ impl Core {
 /// it is zero. `loopback` says that labels are accepted from `lo`, `is_ready` that label routes are installed at once.
 pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool, pub loopback: bool, pub is_ready: bool }
 impl Core {
-    /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
+    /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts. The last answer while it restarts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
-    /// Why labels below `end` must not be announced yet, for the status of a protocol. None when nobody tells the kernel.
+    /// Why labels below `end` must not be announced now, for the status of a protocol. None when nobody tells the kernel.
     pub fn mpls_obstacle(&self, end: u32) -> Option<String>;
-    /// There is no answer, but just for a moment.
-    pub fn mpls_kernel_restarts(&self) -> bool;
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end

@@ -1158,6 +1158,47 @@ fn limits_of_the_kernel() {
     assert!(c.cli(2, "show sr sids 192.0.2.2").contains("index 22 from 192.0.2.2"));
 }
 
+/// A restart of protocol `kernel`, or another name for it, is no news: who waits goes on waiting, and who is up says
+/// nothing.
+#[test]
+fn restarts_of_the_kernel() {
+    let mut c = Chain::new(3);
+    let text = |c: &Chain, limit: u32, name: &str| {
+        let more =
+            format!("protocol forwarder {name} {{ mpls {{ table mtab; export all; }}; limit {limit}; }}");
+        Options { more, ..c.usual(1) }
+    };
+    for (limit, is_up) in [(19000, true), (18999, false), (0, false)] {
+        c.configure(1, text(&c, limit, "f"));
+        c.net.run(secs(20));
+        for change in ["restart", "f2", "f", "interface"] {
+            c.log(1);
+            if change.starts_with('f') {
+                c.configure(1, text(&c, limit, change));
+            } else {
+                c.net.lab_mut(1).command("restart f");
+            }
+            if change == "interface" {
+                // Something else changes in this moment.
+                c.net.lab_mut(1).cli("restart f");
+                let flags = c.net.lab(1).core.if_find_by_name("l0").unwrap().flags.get();
+                c.net.lab_mut(1).iface_flags("l0", 2, flags, &["10.0.0.2/24", "10.7.0.1/24"]);
+            }
+            for _ in 0..50 {
+                c.net.run(Btime::millis(100));
+                assert_eq!(c.net.lab(1).state("s") == "up", is_up, "limit {limit}, {change}");
+                assert_eq!(has_path(&c.net, 0, 2), is_up, "limit {limit}, {change}");
+            }
+            let log: Vec<_> = c.log(1).into_iter().filter(|l| l.starts_with("s: ")).collect();
+            assert!(log.is_empty(), "limit {limit}, {change}: {log:?}");
+        }
+    }
+    // Nobody can answer any more.
+    let o = Options { more: String::new(), ..c.usual(1) };
+    c.configure(1, o);
+    c.wait_for_paths();
+}
+
 /// Log what the IGP is asked to announce, from now on.
 fn log_wishes(c: &mut Chain, i: usize) {
     let igp = c.net.lab(i).proto("o").id;

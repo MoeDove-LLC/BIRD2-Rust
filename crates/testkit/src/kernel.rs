@@ -45,7 +45,7 @@ pub static FORWARDER: ProtoClass = ProtoClass {
     init: |core, id, cf| {
         core.proto_add_channel(id, cf.channel(NetType::Mpls).expect("no channel for labels"));
         // It is known before any protocol starts.
-        if !cf.disabled && core.mpls_kernel().is_none() {
+        if !cf.disabled && !core.mpls_is_served() {
             serve(core, id, cf);
         }
         Box::new(Forwarder { id, cf: cf.clone() })

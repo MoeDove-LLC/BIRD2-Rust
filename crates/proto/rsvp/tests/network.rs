@@ -3,13 +3,11 @@
 //!
 //! `SEED`, `COUNT` and `ROUNDS` are for longer runs of `random_networks`, `TRACE=1` prints events, messages and logs.
 
-use bird_core::krt::Accepted;
 use bird_core::log::Level;
-use bird_core::mpls::MplsKernel;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::Request;
+use bird_testkit::kernel::FORWARDER;
 use bird_testkit::net::{FaultKind, LinkId, Net, NodeId};
-use bird_testkit::{Lab, DUMMY};
+use bird_testkit::Lab;
 
 const RSVP: &ProtoClass = &bird_proto_rsvp::RSVP;
 const OSPF: &ProtoClass = &bird_proto_ospf::OSPF;
@@ -33,55 +31,9 @@ fn rsvp(options: &str) -> String {
     )
 }
 
-/// Stands for protocol `kernel`, which accepts labels below a limit. The log says when requests about a label have
-/// been sent.
-static KERNEL: ProtoClass = ProtoClass {
-    name: "Forwarder",
-    template: "forwarder",
-    start_keywords: &["forwarder"],
-    parse_start: |_, cf, _| {
-        cf.spec = Box::new(0u32);
-        Ok(())
-    },
-    parse_item: |p, cf| {
-        if !p.eat_kw("limit")? {
-            return Ok(false);
-        }
-        *cf.spec_mut::<u32>() = p.expr()?;
-        Ok(true)
-    },
-    init: |core, id, cf| {
-        core.proto_add_channel(id, cf.mpls_channel().unwrap());
-        core.mpls_serve(id, with_limit(cf), Rc::new(|_, _| ()));
-        Box::new(Forwarder { id })
-    },
-    ..DUMMY
-};
-fn with_limit(cf: &ProtoConfig) -> MplsKernel {
-    MplsKernel { present: true, limit: *cf.spec(), ..MplsKernel::default() }
-}
+/// A protocol `kernel` which accepts labels below a limit
 fn forwarder(limit: u32) -> String {
     format!("protocol forwarder k {{ mpls {{ table mtab; export all; }}; limit {limit}; }}")
-}
-struct Forwarder {
-    id: ProtoId,
-}
-impl Proto for Forwarder {
-    proto_common!();
-    fn shutdown(&mut self, core: &mut Core) -> PState {
-        core.mpls_serve_no_more(self.id);
-        PState::Down
-    }
-    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
-        core.mpls_kernel_changed(self.id, with_limit(new));
-        let id = self.id;
-        core.proto_configure_channels(self, id, new)
-    }
-    fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
-        let text = format!("{} label {}", if new.is_some() { "installed" } else { "removed" }, n);
-        let sent = Accepted::Hook(Rc::new(move |_| log_info!("{text}")));
-        core.krt_request_later(Request::new(0, 0, &[]), Some(sent), true);
-    }
 }
 
 /// Routers in a line. The first one has the given tunnels.
@@ -92,7 +44,7 @@ struct Chain {
 impl Chain {
     fn new(count: usize, tunnels: &str) -> Chain {
         let mut net = Net::new(1);
-        let nodes: Vec<_> = (0..count).map(|_| net.node(&[RSVP, OSPF, STATIC, &KERNEL])).collect();
+        let nodes: Vec<_> = (0..count).map(|_| net.node(&[RSVP, OSPF, STATIC, &FORWARDER])).collect();
         for w in nodes.windows(2) {
             net.link(w);
         }
@@ -226,7 +178,7 @@ struct Ring {
 impl Ring {
     fn new(tunnels: &str) -> Ring {
         let mut net = Net::new(2);
-        let nodes: Vec<_> = (0..4).map(|_| net.node(&[RSVP, OSPF, STATIC, PIPE, &KERNEL])).collect();
+        let nodes: Vec<_> = (0..4).map(|_| net.node(&[RSVP, OSPF, STATIC, PIPE, &FORWARDER])).collect();
         let [_, bc, cd, _] = [[0, 1], [1, 2], [2, 3], [0, 3]].map(|m| net.link(&m));
         nodes.iter().for_each(|n| net.configure(*n, &rsvp(if *n == 0 { tunnels } else { "" })));
         Ring { net, nodes, bc, cd }
@@ -589,9 +541,81 @@ fn kernel_without_labels() {
     }
     let log = c.log(1);
     assert!(
-        has(&log, "Kernel does not accept labels any more") && !has(&log, "has the channel 'mpls'"),
+        has(&log, "Kernel does not accept our labels") && !has(&log, "has the channel 'mpls'"),
         "{log:?}"
     );
+}
+
+/// A restart of protocol `kernel`, or another name for it, is no news: who waits goes on waiting, and who is up says
+/// nothing.
+#[test]
+fn restarts_of_the_kernel() {
+    let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
+    let text = |limit: u32, name: &str| {
+        format!("{} {}", rsvp(""), forwarder(limit).replace("forwarder k ", &format!("forwarder {name} ")))
+    };
+    let of_rsvp = |log: Vec<String>| log.into_iter().filter(|l| l.starts_with("r: ")).collect::<Vec<_>>();
+    for limit in [5000, 0] {
+        c.net.configure(1, &text(limit, "k"));
+        c.net.run(secs(20));
+        let state = if limit > 0 { "up" } else { "start" };
+        for change in ["restart", "k2", "k", "interface"] {
+            let old = c.routes(1, "mtab");
+            c.log(1);
+            if change.starts_with('k') {
+                c.net.configure(1, &text(limit, change));
+            } else {
+                c.net.lab_mut(1).command("restart k");
+            }
+            if change == "interface" {
+                // Something else changes in this moment.
+                let lab = c.net.lab_mut(1);
+                lab.cli("restart k");
+                let flags = lab.core.if_find_by_name("l0").unwrap().flags.get();
+                lab.iface_flags("l0", 2, flags, &["10.0.0.2/24", "10.7.0.1/24"]);
+            }
+            c.net.run(secs(5));
+            let found = (c.net.lab(1).state("r"), of_rsvp(c.log(1)));
+            assert_eq!(found, (state, vec![]), "limit {limit}, {change}");
+            assert_eq!(
+                (c.routes(1, "mtab"), has_path(&c.net, 0, 2)),
+                (old, limit > 0),
+                "limit {limit}, {change}"
+            );
+        }
+    }
+    // Nobody can answer any more.
+    c.net.configure(1, &rsvp(""));
+    c.wait_for_path(2);
+    assert!(has(&c.log(1), "no protocol kernel has the channel 'mpls'"));
+}
+
+/// The kernel accepts just some labels of our range. Neighbors get none which it would drop, and others when it does not
+/// accept those any more which they have.
+#[test]
+fn kernel_with_few_labels() {
+    let tunnel = |i: usize| format!("tunnel \"t{i}\" {{ to 192.0.2.3; }}; ");
+    let mut c = Chain::new(3, &(0..3).map(tunnel).collect::<String>());
+    let set = |c: &mut Chain, limit: u32| {
+        c.log(1);
+        c.net.configure(1, &format!("{} {}", rsvp(""), forwarder(limit)));
+        // The first router tries again after longer and longer pauses.
+        c.net.run(secs(120));
+        let up = status(&c.net, 0).split(" of").next().unwrap().to_string();
+        let labels: Vec<u32> = c.routes(1, "mtab").iter().map(|r| r[..4].parse().unwrap()).collect();
+        assert!(labels.iter().all(|l| *l < limit), "{labels:?}, limit {limit}");
+        (up, labels, c.log(1))
+    };
+    assert_eq!(set(&mut c, 1002).0, "2");
+    let (up, labels, log) = set(&mut c, 5000);
+    assert_eq!(up, "3");
+    assert!(!has(&log, "r: "), "{log:?}");
+    let highest = *labels.iter().max().unwrap();
+    // Labels which are in use are fine.
+    assert!(!has(&set(&mut c, highest + 1).2, "r: "));
+    let (up, labels, log) = set(&mut c, highest);
+    assert_eq!((up.as_str(), labels.len()), ("3", 3));
+    assert!(has(&log, "r: Kernel does not accept our labels"), "{log:?}");
 }
 
 /// A neighbor uses a label as soon as it knows it. So the entry is in the kernel before.
