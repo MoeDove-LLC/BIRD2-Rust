@@ -435,6 +435,27 @@ def test_bfd(lab, a, b):
     return f"noticed after {took:.1f} s"
 
 
+def test_vrf(lab, a, b):
+    """Customers in a VRF have nothing to do with LDP, whatever the names of their interfaces are."""
+    n, sp = pair(lab, a)
+    x = lab.node("x")
+    n.ip("link", "add", "red", "type", "vrf", "table", "100")
+    n.ip("link", "set", "red", "up")
+    lab.link(n, x, ("10.0.7.1/24", "10.0.7.2/24"))
+    n.ip("link", "set", "to-x", "master", "red")
+    s = sp.session(OURS)
+    time.sleep(1)
+    check("to-x" not in n.show("show ldp interfaces"), "LDP uses an interface of a VRF")
+    sp.wait(lambda: s.addresses == {"10.0.0.1", OURS}, f"only our own addresses, not {s.addresses}")
+    n.ip("link", "set", "to-x", "nomaster")
+    sp.wait(lambda: "10.0.7.1" in s.addresses, "the address outside of the VRF")
+    check("to-x" in n.show("show ldp interfaces"), "the interface is still left out")
+    n.ip("link", "set", "to-x", "master", "red")
+    sp.wait(lambda: "10.0.7.1" not in s.addresses, "its end")
+    lab.wait(lambda: "to-x" not in n.show("show ldp interfaces"), 5, "the end of the interface")
+    end(n, sp)
+
+
 def test_two_instances(lab, a, b):
     """Two instances with neighbors of their own have one address and one port, also for targeted Hellos."""
     n, x, y = lab.node("n"), lab.node("x"), lab.node("y")

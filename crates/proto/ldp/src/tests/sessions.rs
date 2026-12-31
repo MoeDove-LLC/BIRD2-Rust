@@ -150,7 +150,6 @@ fn accepted_hellos() {
     }
     // Without the parameter, the source of the packet counts.
     assert_eq!(view(&lab, 1).transport, gateway(1));
-
 }
 
 /// Everybody on a link can invent routers. Others elsewhere have their places nevertheless.

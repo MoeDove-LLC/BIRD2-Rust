@@ -276,6 +276,7 @@ a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may d
 | `no route to ...` | OSPF has to announce the address on the loopback of the neighbor: `interface "lo" { stub; };` there |
 | `Connection refused`, `Connection timed out` | A firewall for TCP port 646, or passwords which are not the same |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
+| `KeepAlive timer expired` before the first session | The way of OSPF to the neighbor leads through another router, although both are on one link. TTL security refuses that: `ttl security off` for this neighbor |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |

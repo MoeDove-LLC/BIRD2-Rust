@@ -510,13 +510,12 @@ impl Proto for Ldp {
     }
 
     fn get_status(&self, core: &Core) -> String {
-        if core.protos[self.id].state == PState::Start {
-            return format!("Waiting for address {}", self.transport);
-        }
         let up = self.peers.values().filter(|p| p.up_since.is_some()).count();
-        match self.peers.len() {
-            0 => "No neighbors".into(),
-            all => format!("{up} of {all} sessions"),
+        match (core.protos[self.id].state, self.peers.len()) {
+            (PState::Start, _) => format!("Waiting for address {}", self.transport),
+            (PState::Up, 0) => "No neighbors".into(),
+            (PState::Up, all) => format!("{up} of {all} sessions"),
+            _ => String::new(),
         }
     }
     fn show_proto_info(&self, core: &Core, cli: &CliRef) {

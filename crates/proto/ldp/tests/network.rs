@@ -4,6 +4,7 @@
 //! `SEED`, `COUNT` and `ROUNDS` are for longer runs of `random_networks`, `TRACE=1` prints events and logs.
 
 use bird_core::krt::Accepted;
+use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::Request;
 use bird_testkit::net::{Net, NodeId, Quality};
@@ -161,6 +162,101 @@ fn random_networks() {
                 assert_eq!(hops("lsp4"), hops("mtab"), "router {n}\n{}", net.events());
             }
         }
+    }
+}
+
+/// The same with other configurations and commands at random. Whatever was there before, nothing is left of it when
+/// all have the usual configuration again.
+#[test]
+fn random_configurations() {
+    let number =
+        |name: &str, default| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let seed = number("SEED", 0);
+    for seed in seed..seed + number("COUNT", 4) {
+        let mut chance = Random(seed + 1);
+        let mut net = Net::new(seed);
+        let nodes: Vec<_> = (0..4).map(|_| net.node(&[LDP, OSPF, STATIC, PIPE, &FORWARDER])).collect();
+        for members in [&[0, 1][..], &[1, 2], &[2, 3], &[3, 0], &[0, 1, 2]] {
+            net.link(members);
+        }
+        nodes.iter().for_each(|n| net.configure(*n, &usual()));
+        for _ in 0..number("ROUNDS", 40) {
+            let n = nodes[chance.below(nodes.len())];
+            match chance.below(8) {
+                0 => net.random_event(),
+                1 => {
+                    let command = chance.choose(&["disable l", "enable l", "restart l", "reload in l"]);
+                    net.lab_mut(n).command(command);
+                }
+                _ => {
+                    let text = chance.config(&net);
+                    net.configure(n, &text);
+                }
+            }
+            net.run(Btime::millis(chance.choose(&[0, 200, 1500, 6000])));
+        }
+        net.repair();
+        for n in &nodes {
+            net.configure(*n, &usual());
+            net.lab_mut(*n).command("enable l");
+        }
+        net.run_until("paths to all", secs(180), |net| all_have_paths(net, &nodes));
+        net.run(secs(30));
+        assert_eq!(net.check_paths("lsp4"), 4 * 3, "seed {seed}\n{}", net.events());
+        for n in &nodes {
+            assert_eq!(labels_in_use(&mut net, *n), 3, "seed {seed}, router {n}\n{}", net.events());
+            assert_eq!(net.lab(*n).routes("lsp4").len(), 3, "seed {seed}, router {n}");
+            assert_eq!(net.lab(*n).routes("mtab").len(), 3, "seed {seed}, router {n}");
+            let bugs = net.lab_mut(*n).log_level(Level::Bug);
+            assert!(bugs.is_empty(), "seed {seed}, router {n}: {bugs:?}");
+        }
+    }
+}
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ z >> 31) % n as u64) as usize
+    }
+    fn choose<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+    fn config(&mut self, net: &Net) -> String {
+        let table = self.choose(&["lsp4", "lsp4", "master4"]);
+        let filter = self.choose(&["", "", "import none;", "export none;", "export all;", "preference 90;"]);
+        let ifaces = self.choose(&["l*", "l*", "l0", "l4", "none"]);
+        let times = self.choose(&["hello 1; hold 3;", "hello 1; hold 9;", "hold 65535;"]);
+        let other = net.addr(self.below(4));
+        let targeted = format!("accept targeted 192.0.2.0/24; targeted {other} {{ hello 1; hold 3; }};");
+        let neighbor = format!("neighbor {other} {{ ttl security off; }};");
+        let options = [
+            "",
+            "explicit null;",
+            "keepalive time 3;",
+            "loop detection;",
+            "hop count limit 2;",
+            "graceful restart off;",
+            "transport address 192.0.2.99;",
+            &targeted,
+            &neighbor,
+        ];
+        let options = self.choose(&options).to_string() + self.choose(&options);
+        let range = self.choose(&["", "", "label range dynamic { start 2000; length 2; };"]);
+        let pipe = "protocol pipe p { table lsp4; peer table master4; export all; import none; }";
+        let more = self.choose(&["", "protocol forwarder { mpls { table mtab; export all; }; }", pipe]);
+        let ldp = format!(
+            "protocol ldp l {{ ipv4 {{ table {table}; {filter} }}; mpls {{ table mtab; }};
+             interface \"{ifaces}\" {{ {times} }}; {options} }}"
+        );
+        let ldp = if self.below(10) == 0 { "" } else { &ldp };
+        format!(
+            "{} {ldp} {more}",
+            COMMON.replace("mpls domain labels", &format!("mpls domain labels {{ {range} }}"))
+        )
     }
 }
 
@@ -465,13 +561,18 @@ fn entries_come_before_labels() {
         net.lab_mut(b).log();
         let statics: String = (1..=100).map(|i| format!("route 198.51.100.{i}/32 via \"l1\"; ")).collect();
         let statics = format!("protocol static s {{ ipv4; {statics} }}");
-        net.configure(c, &format!("{} {statics}", usual().replacen("import all;", "import all; export all;", 1)));
+        net.configure(
+            c,
+            &format!("{} {statics}", usual().replacen("import all;", "import all; export all;", 1)),
+        );
         let count = |net: &Net| net.lab(a).routes("lsp4").len();
         net.run_until("paths to all", secs(60), |net| count(net) == 102);
         let log = net.lab_mut(b).log();
         let mut announced = 0;
         for (i, line) in log.iter().enumerate() {
-            let Some((_, text)) = line.split_once("Sending to 192.0.2.1: Label Mapping 198.51.100.") else { continue };
+            let Some((_, text)) = line.split_once("Sending to 192.0.2.1: Label Mapping 198.51.100.") else {
+                continue;
+            };
             let label = text.split_whitespace().last().unwrap();
             let entry = format!("installed label {label}");
             assert!(log[..i].contains(&entry), "{table}: {line} comes before its entry");
@@ -529,6 +630,8 @@ fn end_and_beginning() {
     let log = c.log(0);
     assert!(log.iter().any(|m| m.contains("is down: neighbor says: Shutdown")), "{log:?}");
     assert!(!has_path(&c.net, 0, 2));
+    let text = c.cli(1, "show protocols all l");
+    assert!(text.contains("Transport address:  192.0.2.2") && !text.contains("eighbors"), "{text}");
     c.net.lab_mut(n).command("enable l");
     c.wait_for_paths();
     let after = labels(&mut c);
