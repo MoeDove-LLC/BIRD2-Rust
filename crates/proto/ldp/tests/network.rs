@@ -36,6 +36,12 @@ fn usual() -> String {
     ldp("table lsp4; import all;", KEEPALIVE)
 }
 
+/// A configuration where a link has more than two routers
+fn with_lan(text: &str, lan: &str) -> String {
+    let broadcast = format!("interface \"{lan}\" {{ type broadcast; hello 2; dead 8; wait 4; }};");
+    text.replace("interface \"l*\" { type", &format!("{broadcast} interface \"l*\" {{ type"))
+}
+
 fn has_path(net: &Net, from: NodeId, to: NodeId) -> bool {
     net.lab(from).table("lsp4").find_valid(&NetAddr::host(net.addr(to))).is_some()
 }
@@ -181,9 +187,7 @@ fn random_networks() {
         // Next hops on this one are found by their addresses, as three routers send Hellos there.
         let lan = net.link(&[count - 1, 1, 0]);
         let lan = net.iface(lan);
-        let broadcast = format!("interface \"{lan}\" {{ type broadcast; hello 2; dead 8; wait 4; }};");
-        let text =
-            usual().replace("interface \"l*\" { type", &format!("{broadcast} interface \"l*\" {{ type"));
+        let text = with_lan(&usual(), &lan);
         nodes.iter().for_each(|n| net.configure(*n, &text));
         for _ in 0..number("ROUNDS", 2) {
             for _ in 0..6 {
@@ -219,7 +223,8 @@ fn random_configurations() {
         for members in [&[0, 1][..], &[1, 2], &[2, 3], &[3, 0], &[0, 1, 2]] {
             net.link(members);
         }
-        nodes.iter().for_each(|n| net.configure(*n, &usual()));
+        let usual = with_lan(&usual(), "l4");
+        nodes.iter().for_each(|n| net.configure(*n, &usual));
         for _ in 0..number("ROUNDS", 40) {
             let n = nodes[chance.below(nodes.len())];
             match chance.below(8) {
@@ -229,7 +234,7 @@ fn random_configurations() {
                     net.lab_mut(n).command(command);
                 }
                 _ => {
-                    let text = chance.config(&net);
+                    let text = with_lan(&chance.config(&net), "l4");
                     net.configure(n, &text);
                 }
             }
@@ -237,7 +242,7 @@ fn random_configurations() {
         }
         net.repair();
         for n in &nodes {
-            net.configure(*n, &usual());
+            net.configure(*n, &usual);
             net.lab_mut(*n).command("enable l");
         }
         wait_for_all(&mut net, &nodes);
