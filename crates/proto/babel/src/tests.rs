@@ -993,6 +993,22 @@ fn restarted_neighbors() {
     }
 }
 
+/// Neighbors use a link until 3.5 of promised intervals between IHUs have passed. When hellos become
+/// rare, the next IHU with the third of them would come too late.
+#[test]
+fn longer_hello_interval() {
+    let mut r = Router::new("hello interval 1 s;", CHANNELS);
+    r.receive(N2, &[hello(1), ihu(96)]);
+    r.sent();
+    for (seconds, is_told) in [(1, false), (60, true), (2, false)] {
+        let options = format!("interface \"eth0\" {{ hello interval {seconds} s; }}");
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} {options}; }}"));
+        r.lab.wait(Btime::millis(120));
+        let is_ihu = |m: &(_, Message)| matches!(m.1, Message::Ihu { .. });
+        assert_eq!(r.sent().iter().any(is_ihu), is_told, "{seconds} s");
+    }
+}
+
 /// Answers to a flood of packets do not fill the memory while the kernel takes no packets.
 #[test]
 fn flood_of_requests() {

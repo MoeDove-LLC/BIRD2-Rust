@@ -222,6 +222,10 @@ impl Babel {
         }
         for n in self.ifaces[id].neighbors.clone() {
             self.update_cost(core, n);
+            // The time to the next IHU was promised according to the old interval (section 3.4.2).
+            if let Some(n) = self.neighbors.get_mut(n).filter(|_| new.hello_interval > old.hello_interval) {
+                n.ihu_countdown = 0;
+            }
             if self.neighbors.get(n).is_some_and(BabelNeighbor::wants_ihu) {
                 self.ifaces[id].next_hello = now;
             }

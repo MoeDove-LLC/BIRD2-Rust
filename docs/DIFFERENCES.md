@@ -605,6 +605,8 @@ Others:
     loss of scheduled ones, and a neighbor which sends only them is forgotten after a minute.
   - When a link comes back, its known neighbors get an IHU with the first hello. In C it
     may be the third one, and until then they do not use the link.
+  - When a longer `hello interval` is configured, there is an IHU with the first hello. In C the
+    next one may come after neighbors have given up the link.
   - A neighbor whose numbers of hellos have changed by more than 16 was started again
     (RFC 8966, A.1). It gets an IHU at once, as does one which asks for all routes; in C it
     may wait for three hellos. Its old routes are retracted and it is asked for new ones,
