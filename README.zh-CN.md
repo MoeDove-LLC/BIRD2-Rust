@@ -47,7 +47,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 |---|---|
 | `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
 | `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
-| `BIRD_VERSION` | 原版的版本号 |
+| `BIRD_VERSION` | 原版的版本号；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
 
 如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
 `cargo build --release -p bird --no-default-features`。

@@ -103,7 +103,7 @@ impl Client {
         let s = UnixStream::connect(path).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut c = Client(BufReader::new(s));
-        assert_eq!(c.line(), format!("0001 BIRD {} ready.\n", bird_core::VERSION));
+        assert_eq!(c.line(), format!("0001 BIRD Rust {} ready.\n", bird_core::VERSION));
         c
     }
     fn line(&mut self) -> String {

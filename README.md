@@ -55,7 +55,7 @@ set by environment variables of the build:
 |---|---|
 | `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
 | `BIRD_CONTROL_SOCKET` | see `bird --help` |
-| `BIRD_VERSION` | the version of the original |
+| `BIRD_VERSION` | the version of the original; `$(tools/version.sh)` tells the exact one, as in packages |
 
 `cargo build --release -p bird --no-default-features` builds the daemon with the
 allocator of the C library, then no C compiler is needed.
