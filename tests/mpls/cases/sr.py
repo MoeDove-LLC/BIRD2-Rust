@@ -7,7 +7,8 @@ import time
 from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
 
-from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site, chapters, documented_vpn, end_of_documented
+from cases.kernel import enter, fake
+from cases.ldp import COUNT, LOOPBACK, VPN, Network, accepting, add_site, chapters, commands, documented_vpn, end_of_documented
 from cases.rsvp import tunnel
 
 COMMON = """
@@ -396,6 +397,45 @@ def test_settings(lab):
     for name in ("platform_labels", "conf/to-r2-0/input", "conf/lo/input"):
         setting(name, 0)
     net.stop()
+
+
+def test_read_only_settings(lab):
+    """With `mpls setup`, but settings which the daemon may not change, as in a container: nobody hears of a block before the
+    administrator has entered the command, neither at the beginning nor when it moves."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    net.start({i: config(i) for i in (1, 3)})
+    fake(lab, r2, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    net.start({2: config(2)})
+    lab.wait(lambda: r1.ip("route", "show", LOOPBACK.format(3)), 30, "the route of OSPF")
+    time.sleep(3)
+    check(r2.proto_state("s") == ("start", "Kernel has no MPLS"), f"{r2.proto_state('s')}")
+    announced = lambda: [line.split()[1:3] for line in r1.show("show sr nodes").splitlines() if line.startswith("192.0.2.2 ")]
+    check(announced() == [["---", "---"]] and r1.routes("table lsp4") == {}, f"r1 has heard of {announced()}")
+
+    def obey(limit):
+        # Interfaces are named when there are neighbors.
+        want = (limit, net.links_of(2) | {"lo"})
+        lab.wait(lambda: [enter(r2, c) for c in commands(r2)] and accepting(r2) == want, 10, f"settings {want}: {commands(r2)}")
+
+    pairs = (r1, r3, LOOPBACK.format(1), LOOPBACK.format(3)), (r3, r1, LOOPBACK.format(3), LOOPBACK.format(1))
+    table = config(1).replace("ipv4 { table lsp4; preference 165; }", "ipv4 { table master4; preference 165; }")
+    r1.reconfigure(table)
+    r3.reconfigure(table.replace("192.0.2.1", "192.0.2.3").replace("index 1 ", "index 3 ").replace(f"start {first_label(1)}", f"start {first_label(3)}"))
+    has_paths = lambda block: all(f"encap mpls  {block + int(p[3][-1])} " in p[0].ip("route", "show", p[3]) for p in pairs)
+    obey(first_label(2) + 1000)
+    lab.wait(lambda: has_paths(first_label(2)), 30, "paths")
+    r2.reconfigure(config(2, block=40000))
+    stays = "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then, run: sysctl -w net.mpls.platform_labels=41000"
+    lab.wait(lambda: stays in r2.log(), 5, stays)
+    time.sleep(3)
+    check(r2.proto_state("s")[0] == "up" and has_paths(first_label(2)) and announced()[0][0] == "18000-18999", f"{r2.proto_state('s')} {announced()}")
+    check([len(send(*p, COUNT)) for p in pairs] == [COUNT, COUNT], "packets were lost")
+    obey(41000)
+    lab.wait(lambda: has_paths(40000), 20, "paths by the new block")
+    time.sleep(0.5)
+    check([len(send(*p, COUNT)) for p in pairs] == [COUNT, COUNT], "packets were lost with the new block")
+    net.stop(others=(r2,))
 
 
 def test_frr(lab):

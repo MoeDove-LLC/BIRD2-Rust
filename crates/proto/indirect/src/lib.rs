@@ -173,8 +173,13 @@ impl Indirect {
             return true;
         }
         let mut obstacle = self.find_obstacle(core);
-        if obstacle.is_none() && self.obstacle.is_some() && !self.open(core) {
-            obstacle = Some(Obstacle::Wait("Waiting for the end of another protocol"));
+        if obstacle.is_none() && self.obstacle.is_some() {
+            self.take_range(core);
+            // With read-only settings, it turns out only now that the kernel will accept no labels.
+            obstacle = self.find_obstacle(core);
+            if obstacle.is_none() && !self.open(core) {
+                obstacle = Some(Obstacle::Wait("Waiting for the end of another protocol"));
+            }
         }
         if obstacle.is_some() && was_open {
             core.egress_suspend(self.id);
@@ -203,14 +208,17 @@ impl Indirect {
         self.has_kernel &= core.now() - since < RETRY;
         self.has_kernel && core.egress_loopback().is_some()
     }
-    /// `false` when another instance is not finished yet.
-    fn open(&mut self, core: &mut Core) -> bool {
+    /// The protocol is up from now on, whether labels can be used or not.
+    fn take_range(&mut self, core: &mut Core) {
         if core.protos[self.id].state != PState::Up {
             // It only imports.
             core.channel_disable_export(self.mpls);
             core.proto_notify_state(self.id, PState::Up);
             self.range = core.mpls_range(self.mpls, None);
         }
+    }
+    /// `false` when another instance is not finished yet.
+    fn open(&mut self, core: &mut Core) -> bool {
         let mtu = self.cf.spec::<IndirectConfig>().mtu;
         self.range.is_some_and(|range| core.egress_open(self.id, self.mpls, range, mtu))
     }

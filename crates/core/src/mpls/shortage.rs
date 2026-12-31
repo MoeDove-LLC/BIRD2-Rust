@@ -1,6 +1,6 @@
 //! What the administrator hears about ranges without enough labels.
 
-use super::RangeId;
+use super::{RangeId, MPLS_MAX_LABEL};
 use crate::channel::ChannelId;
 use crate::{log_warn, Core};
 
@@ -35,15 +35,13 @@ impl Core {
     /// from which a comma separates it.
     pub fn mpls_why_no_label(&self, ch: ChannelId, range: RangeId, consequence: &str) -> String {
         match self.mpls_exceeded_limit(ch, range) {
-            Some(limit) => format!(
-                "Kernel accepts only labels below {limit}{consequence}. Protocol kernel has logged the command"
-            ),
+            Some(why) => format!("{why}{consequence}. Protocol kernel has logged the command"),
             None => format!("No free labels{consequence}"),
         }
     }
-    /// The limit of the kernel, when that is why there is no label: the range has free ones above it.
-    pub(crate) fn mpls_exceeded_limit(&self, ch: ChannelId, range: RangeId) -> Option<u32> {
+    /// What the kernel accepts, when that is why there is no label: the range has free ones above the limit.
+    pub(crate) fn mpls_exceeded_limit(&self, ch: ChannelId, range: RangeId) -> Option<String> {
         let (used, size) = self.mpls_range_usage(ch, range)?;
-        self.mpls_kernel().filter(|_| used < size).map(|k| k.limit)
+        self.mpls_obstacle(MPLS_MAX_LABEL).filter(|_| used < size)
     }
 }

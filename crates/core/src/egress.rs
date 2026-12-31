@@ -365,7 +365,7 @@ impl Core {
         // Protocol `kernel` makes the label route, so none is above its limit.
         let Some(label) = self.mpls_label_new(ch, range) else {
             let reason = match self.mpls_exceeded_limit(ch, range) {
-                Some(limit) => format!("Kernel accepts only labels below {limit}, so there is none for"),
+                Some(why) => format!("{why}, so there is none for"),
                 None => "No label is free for".into(),
             };
             self.egress_have_none(&reason, router.addr);

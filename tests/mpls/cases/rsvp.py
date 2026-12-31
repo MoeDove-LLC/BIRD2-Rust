@@ -4,7 +4,8 @@ import os
 import signal
 import time
 
-from cases.ldp import LOOPBACK, VPN, Network, add_site, chapters, documented_vpn, end_of_documented
+from cases.kernel import enter, fake, setting
+from cases.ldp import LOOPBACK, VPN, Network, accepting, add_site, chapters, commands, documented_vpn, end_of_documented
 from netlab import check
 from traffic import Capture, Stream, fill_in_checksums, label_routes, link, refused, router, send
 
@@ -110,6 +111,76 @@ def test_vpn(lab):
     lab.wait(lambda: exchange(5, 0.3) == [5, 5], 20, "packets of the VPN")
     net.stop()
     return f"{2 * COUNT} packets of a VPN over three links"
+
+
+def test_settings_by_hand(lab):
+    """Without `mpls setup`, the log has all which the administrator has to enter. The last routers want explicit null above
+    the label of the VPN, so `lo` has to accept labels, too. Then the kernel in the middle accepts fewer labels."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    vpns = customers(net, 1, 3)
+    configs = {i: config(i, "explicit null; " + tunnel("t", 4 - i), more=vpns[i]) for i in (1, 3)}
+    net.start({i: text.replace("mpls setup;", "") for i, text in {**configs, 2: config(2)}.items()})
+    for n in net.routers.values():
+        lab.wait(lambda: n.proto_state("r") == ("start", "Kernel has no MPLS"), 5, f"{n.name} waits for its kernel")
+
+    def obey():
+        """Enter each command of the log."""
+        for i, n in net.routers.items():
+            want = (10000, net.links_of(i) | (set() if i == 2 else {"lo"}))
+            lab.wait(lambda: [enter(n, c) for c in set(commands(n))] and accepting(n) == want, 10, f"settings {want} of {n.name}: {commands(n)}")
+
+    has_routes = lambda: is_routed(net, 1, 3) and is_routed(net, 3, 1)
+    counts = Capture((r1, net.names[0, 1]), (r3, net.names[1, 3]))
+
+    def exchange(what):
+        lab.wait(has_routes, 60, f"routes of the VPN {what}")
+        time.sleep(0.5)
+        counts.read()
+        came = [len(send(x, y, f"10.{i}.0.1", f"10.{4 - i}.0.1", COUNT, vrf="red")) for x, y, i in ((r1, r3, 1), (r3, r1, 3))]
+        want = {("r3", net.names[1, 3], (0, service_label(r3))): COUNT, ("r1", net.names[0, 1], (0, service_label(r1))): COUNT}
+        found = counts.read()
+        check((came, found) == ([COUNT, COUNT], want), f"{what}: {came} packets came, on links {found} instead of {want}")
+
+    obey()
+    exchange("at first")
+    highest = max(label_routes(r2))
+    setting(r2, "platform_labels", highest)
+    lab.wait(lambda: "r: Kernel does not accept our labels" in r2.log(), 10, "the end of the present labels")
+    problem = f"r: Kernel accepts only labels below {highest}. Protocol kernel has logged the command"
+    lab.wait(lambda: problem in r2.log(), 40, problem)
+    given = labels(net, 1, 3) + labels(net, 3, 1)
+    check(all(x < highest for x in given), f"labels of r2 are {given}, limit {highest}")
+    obey()
+    exchange("after another limit")
+    for n in net.routers.values():
+        n.stop()
+        check(label_routes(n) == {} and accepting(n)[0] == 10000 and not refused(n), f"{n.name}: {label_routes(n)} {accepting(n)} {refused(n)}")
+    return f"{4 * COUNT} packets of a VPN below explicit null"
+
+
+def test_read_only_settings(lab):
+    """With `mpls setup`, but settings which the daemon may not change, as in a container: nobody gets a label from the router in the
+    middle until the administrator has entered the commands."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    vpns = customers(net, 1, 3)
+    net.start({i: config(i, "debug { packets }; " + tunnel("t", 4 - i), more=vpns[i]) for i in (1, 3)})
+    fake(lab, r2, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    net.start({2: config(2)})
+    lab.wait(lambda: "r: Kernel does not accept our labels" in r2.log(), 5, "the end of protocol rsvp")
+    lab.wait(lambda: r1.ip("route", "show", LOOPBACK.format(3)), 30, "the route of OSPF")
+    time.sleep(3)
+    check(r2.proto_state("r") == ("start", "Kernel has no MPLS"), f"{r2.proto_state('r')}")
+    heard = lambda: any(f"Received from 10.0.{k}.2: Resv for" in n.log() for k, n in ((0, r1), (1, r3)))
+    check(not heard() and not is_routed(net, 1, 3), "a neighbor has got a label")
+    want = (10000, net.links_of(2) | {"lo"})
+    lab.wait(lambda: [enter(r2, c) for c in set(commands(r2))] and accepting(r2) == want, 10, f"settings {want}: {commands(r2)}")
+    lab.wait(lambda: is_routed(net, 1, 3) and is_routed(net, 3, 1) and heard(), 60, "routes of the VPN")
+    time.sleep(0.5)
+    check(len(send(r1, r3, "10.1.0.1", "10.3.0.1", COUNT, vrf="red")) == COUNT, "packets were lost")
+    check(r2.log().count("Kernel does not accept our labels") == 1, r2.log())
+    net.stop(others=(r2,))
 
 
 def test_make_before_break(lab):

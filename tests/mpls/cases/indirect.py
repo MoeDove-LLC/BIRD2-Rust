@@ -10,7 +10,8 @@ import threading
 import time
 from collections import Counter
 
-from cases.ldp import Network, add_site
+from cases.kernel import enter, fake
+from cases.ldp import Network, add_site, commands
 from cases.ldp import config as ldp_config
 from cases.rsvp import config as rsvp_config
 from cases.rsvp import customers, is_routed, tunnel
@@ -342,6 +343,28 @@ def test_missing_label_route(lab):
     check(len(messages) == 4 and "is not in the kernel, its routes have usual next hops" in messages[0], messages)
     a.stop()
     return "labels of one router were not used while their route was missing"
+
+
+def test_read_only_settings(lab):
+    """With `mpls setup`, but settings which the daemon may not change, as in a container, routes have usual next hops until the
+    administrator has entered the commands."""
+    d = Diamond(lab)
+    a = d.a
+    # It turns out when protocol `indirect` asks for labels that there will be none.
+    a.run("sh", "-c", "echo 1 > /proc/sys/net/mpls/conf/lo/input")
+    fake(lab, a, "mount --bind /proc/sys /proc/sys", "mount -o remount,ro,bind /proc/sys")
+    a.start("new", config(2))
+    d.wait_for(lambda r: "nhid" not in r and " dev to-p " in r, "usual next hops")
+    time.sleep(2)
+    messages = [line.split("> ")[1] for line in a.log().splitlines() if "<WARN> i: " in line]
+    check(messages == ["i: Routes have usual next hops: Kernel has no MPLS"], messages)
+    check(a.proto_state("i")[1] == "Kernel has no MPLS" and not label_routes(a), f"{a.proto_state('i')} {label_routes(a)}")
+    for c in commands(a):
+        enter(a, c)
+    d.wait_for_objects("labels")
+    messages = [line.split("> ")[1] for line in a.log().splitlines() if "<WARN> i: " in line]
+    check(len(messages) == 1, messages)
+    a.stop()
 
 
 def test_equal_routes(lab):
