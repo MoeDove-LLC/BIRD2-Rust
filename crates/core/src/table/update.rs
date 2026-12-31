@@ -325,9 +325,9 @@ impl Core {
                 }
                 return None;
             }
-            if new.as_ref().is_some_and(|new| rte_same(old, new)) {
+            if let Some(new) = new.as_ref().filter(|new| rte_same(old, new)) {
                 if let (Ok(slot), Some(i)) = (slot, old_place) {
-                    self.rte_refresh(ch, n, (slot, i));
+                    self.rte_refresh(ch, n, (slot, i), new);
                 }
                 return None;
             }
@@ -602,10 +602,14 @@ impl Core {
         }
     }
 
-    /// The same route was received again.
-    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize)) {
+    /// An identical route may also be a replay of a still unconfirmed input.
+    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize), new: &Rte) {
         let r = self.stored_route_mut(self.channels[ch].table, pos);
-        r.flags -= Rte::REFRESH;
+        if new.flags.contains(RteFlags::STALE) {
+            r.flags |= RteFlags::STALE;
+        } else {
+            r.flags -= Rte::REFRESH;
+        }
         if !r.is_filtered() {
             let r = r.clone();
             self.channels[ch].stats.imp_updates_ignored += 1;
@@ -1035,7 +1039,7 @@ impl Core {
     /// position is in `Channel::reload_active`.
     pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
         const ROUTES_PER_RUN: usize = 64;
-        let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return true };
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_replay()) else { return true };
         let (main, Some(t)) = (c.table, c.in_table) else { return true };
         let mut cursor = c.reload_active.unwrap_or_else(|| self.rt_begin_walk(main, t));
         let mut count = 0;
@@ -1055,12 +1059,13 @@ impl Core {
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
                 }
-                r.flags &= RteFlags::WATCHED;
+                // Policy replay cannot confirm a path on the peer's behalf.
+                r.flags &= RteFlags::WATCHED | RteFlags::STALE;
                 let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
             }
             self.run_deferred();
-            match self.channels.get(ch).filter(|c| c.state == ChState::Up && c.in_table == Some(t)) {
+            match self.channels.get(ch).filter(|c| c.can_replay() && c.table == main && c.in_table == Some(t)) {
                 None => return true,
                 // It has to begin again.
                 Some(c) if c.reload_active != Some(cursor) => return false,
@@ -1080,7 +1085,7 @@ impl Core {
         id: u32,
     ) -> Option<(NetAddr, Rte)> {
         let c = self.channels.get(ch)?;
-        if c.state != ChState::Up || c.in_table != Some(t) || c.reload_active != Some(cursor) {
+        if !c.can_replay() || c.in_table != Some(t) || c.reload_active != Some(cursor) {
             return None;
         }
         let net = self.tables[t].fib.slot(slot)?;

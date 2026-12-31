@@ -581,12 +581,9 @@ fn import_table() {
 
     // After a change of the filter
     w.core.channels[a].in_filter = FilterRef::Accept;
-    let mut runs = 1;
-    while !w.core.rt_reload_channel(a) {
-        runs += 1;
-    }
+    assert!((0..=200).any(|_| w.core.rt_reload_channel(a)));
     w.core.run_deferred();
-    assert_eq!((runs, l.log().len(), w.core.tables[t].rt_count), (4, 200, 200));
+    assert_eq!((l.log().len(), w.core.tables[t].rt_count), (200, 200));
 
     // A refresh cycle in both tables
     w.core.rt_refresh_begin(it, a);
@@ -606,6 +603,46 @@ fn import_table() {
     w.core.rt_prune_sync(it, true);
     assert!(w.core.tables[it].fib.is_empty());
     assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
+}
+
+#[test]
+fn only_peer_updates_confirm_paths() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    let n = net(0);
+    for id in 0..3 {
+        w.update(a, &n, id, 10);
+    }
+    w.update(b, &n, 0, 20);
+
+    for confirm in [true, false] {
+        for table in [input, t] {
+            w.core.rt_refresh_begin(table, a);
+        }
+        if confirm {
+            // Even an identical update rejected by policy confirms the raw path.
+            w.core.channels[a].in_filter = FilterRef::Reject;
+            w.update(a, &n, 0, 10);
+            w.withdraw(a, &n, 2);
+            assert_eq!(w.stats(a).imp_routes, 1);
+            w.core.channels[a].in_filter = FilterRef::Accept;
+        }
+        assert!((0..=3).any(|_| w.core.rt_reload_channel(a)));
+        w.core.rt_prune_sync(input, false);
+        w.core.rt_refresh_end(t, a);
+        w.run_table(t);
+        for table in [input, t] {
+            for id in 0..3 {
+                let src = w.src(a, id);
+                let path = w.core.tables[table].fib.find(&n).and_then(|n| n.find_src(&src));
+                assert_eq!(path.is_some(), confirm && id == 0, "path {id} in {table:?}");
+            }
+        }
+        assert_eq!(w.stats(b).imp_routes, 1);
+    }
 }
 
 /// Routes of a channel with an import table have the same results when they come

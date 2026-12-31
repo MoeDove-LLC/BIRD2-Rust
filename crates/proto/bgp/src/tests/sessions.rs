@@ -649,6 +649,55 @@ fn graceful_restart() {
     net.wait_route(false);
 }
 
+/// Revalidate both accepted and rejected inputs while disconnected and before
+/// End-of-RIB. Only the path actually received again may survive that marker.
+#[test]
+fn restart_with_an_import_table() {
+    let policy = "import table; import filter {
+        if roa_check(r, net, 65002) = ROA_INVALID then reject;
+        bgp_local_pref = 170; accept;
+    };";
+    let mut net = Net::new(&format!(
+        "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+         protocol static roas {{ roa4 {{ table r; }}; route 10.3.0.0/16 max 16 as 65099; }}
+         {}", passive("", policy)
+    ));
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let input = net.lab.channel("b1").in_table.unwrap();
+    assert_eq!(net.lab.core.tables[input].rt_count, 2);
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    assert!(net.lab.command("reload in b1").contains("reloading"));
+
+    let revalidate = |net: &mut Net| {
+        for (command, count) in [("disable", 2), ("enable", 1), ("disable", 2)] {
+            net.lab.command(&format!("{command} roas"));
+            net.lab.run_until("policy replay", |core| {
+                core.tables.iter().any(|(_, t)| t.name == "master4" && t.rt_count == count)
+            });
+        }
+        assert_eq!(net.lab.cli("show route all").matches("BGP.local_pref: 170").count(), 2);
+    };
+    revalidate(&mut net);
+    net.lab.command("enable roas");
+    net.lab.run_until("one accepted path", |core| {
+        core.tables.iter().any(|(_, t)| t.name == "master4" && t.rt_count == 1)
+    });
+    let mut p = net.establish(&open_with(GR));
+    p.expect(&mut net.lab, UPDATE);
+    p.announce();
+    revalidate(&mut net);
+    p.end_of_rib();
+    net.lab.run_until("only reconfirmed input", |core| core.tables[input].rt_count == 1);
+    net.lab.settle();
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    assert!(net.lab.cli("show route").contains("10.2.0.0/16"));
+}
+
 #[test]
 fn new_connection_means_a_restart() {
     let (mut net, _p) = restartable("", GR);

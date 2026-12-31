@@ -208,12 +208,22 @@ impl Core {
             cli_msg!(cli, -8, "{}: already disabled", p.name);
             return;
         }
-        if p.state != PState::Up {
+        let paused = p.state == PState::Start && dir == ReloadDir::In;
+        let state = if paused { ChState::Start } else { ChState::Up };
+        let running = |ch: &ChannelId| self.channels[*ch].state == state && !self.channels[*ch].disabled;
+        let channels: Vec<_> = p.channels.iter().copied().filter(running).collect();
+        if p.state != PState::Up && (!paused || channels.is_empty()) {
             cli_msg!(cli, -8, "{}: is not UP", p.name);
             return;
         }
-        let is_up = |c: &ChannelId| self.channels[*c].state == ChState::Up;
-        let channels: Vec<_> = p.channels.iter().copied().filter(is_up).collect();
+        let incomplete = |ch: &ChannelId| {
+            let c = &self.channels[*ch];
+            c.in_table.is_none() || c.in_table_is_late || c.in_table_lacks
+        };
+        if paused && channels.iter().any(incomplete) {
+            cli_msg!(cli, -8006, "{}: reload failed (no complete import table)", p.name);
+            return;
+        }
         if dir != ReloadDir::Out && channels.iter().any(|c| !self.channels[*c].reloadable) {
             cli_msg!(cli, -8006, "{}: reload failed", p.name);
             return;

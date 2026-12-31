@@ -229,13 +229,13 @@ impl Core {
         }
         self.channels[ch].cf = cf.clone();
 
-        // A channel which is not open has no routes.
-        if self.channels[ch].state == ChState::Up {
+        let up = self.channels[ch].state == ChState::Up;
+        if up || self.channels[ch].paused_with_input() {
             if import_changed || export_changed || roa_changed {
                 self.channel_roa_unsubscribe(ch);
                 self.channel_roa_subscribe(ch);
             }
-            if !self.channel_apply_changes(ch, import_changed, export_changed) {
+            if !self.channel_apply_changes(ch, import_changed, up && export_changed) {
                 return false;
             }
         }

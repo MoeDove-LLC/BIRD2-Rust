@@ -62,7 +62,6 @@ impl BgpProto {
         let is_notification_kept = self.conn.is_some_and(|side| self.has_notification_restart(side));
         let remote = self.conn.map(|side| &self.conns[side].remote_caps);
         for c in self.channels.iter_mut().filter(|c| c.active) {
-            let t = core.channels[c.id].table;
             let is_kept = c.gr_ready && !std::mem::take(&mut c.is_overdue);
             // Those which are stale since a previous restart are removed by RFC 4724 4.2, but
             // not when RFC 8538 (4.1) or RFC 9494 (4.2) is used.
@@ -73,12 +72,12 @@ impl BgpProto {
             if !is_kept || c.gr_active == GrActive::Regular && !is_old_kept {
                 // Nothing else than a flush of routes which are not fresh.
                 if !is_kept {
-                    core.rt_refresh_begin(t, c.id);
+                    begin_input(core, c.id);
                 }
-                core.rt_refresh_end(t, c.id);
+                end_input(core, c.id);
             }
             if is_kept {
-                core.rt_refresh_begin(t, c.id);
+                begin_input(core, c.id);
                 // The restart time is for the listed families only, RFC 9494 4.2.
                 if c.gr_active != GrActive::LongLived && remote.is_some_and(|r| r.family(c.afi).gr_able) {
                     c.gr_active = GrActive::Regular;
@@ -121,7 +120,7 @@ impl BgpProto {
         let c = &self.channels[i];
         core.timer_stop(c.stale_timer);
         core.timer_stop(c.refresh_timer);
-        core.rt_refresh_end(core.channels[c.id].table, c.id);
+        end_input(core, c.id);
     }
 
     /// The neighbor has not come back in time (`bgp_graceful_restart_timeout`). In a dynamic
@@ -234,13 +233,8 @@ impl BgpProto {
         c.load_state = FeedState::Refreshing;
         // It would confirm routes which the neighbor may not announce again.
         core.channel_abort_reload(c.id);
-        let ch = &core.channels[c.id];
-        let (table, in_table) = (ch.table, ch.in_table);
         core.damping_refresh(c.id);
-        core.rt_refresh_begin(table, c.id);
-        if let Some(t) = in_table {
-            core.rt_refresh_begin(t, c.id);
-        }
+        begin_input(core, c.id);
         self.limit_stale(core, i);
     }
     /// `bgp_refresh_end`
@@ -256,12 +250,7 @@ impl BgpProto {
         let c = &mut self.channels[i];
         c.load_state = FeedState::None;
         core.timer_stop(c.refresh_timer);
-        let ch = &core.channels[c.id];
-        let (table, in_table) = (ch.table, ch.in_table);
-        core.rt_refresh_end(table, c.id);
-        if let Some(t) = in_table {
-            core.rt_prune_sync(t, false);
-        }
+        end_input(core, c.id);
         if std::mem::take(&mut c.postponed_reload) {
             trace!(core, self.id, D_EVENTS, "Reload resumed (route refresh completed)");
             core.channel_schedule_reload(c.id);
@@ -322,6 +311,25 @@ impl BgpProto {
             _ => return,
         };
         self.schedule_channel(core, i, ChanPending::UPDATE);
+    }
+}
+
+/// Mark and expire retained paths in both the policy input and its result.
+fn begin_input(core: &mut Core, id: ChannelId) {
+    let ch = &core.channels[id];
+    let (table, input) = (ch.table, ch.in_table);
+    core.rt_refresh_begin(table, id);
+    if let Some(t) = input {
+        core.rt_refresh_begin(t, id);
+    }
+}
+
+fn end_input(core: &mut Core, id: ChannelId) {
+    let ch = &core.channels[id];
+    let (table, input) = (ch.table, ch.in_table);
+    core.rt_refresh_end(table, id);
+    if let Some(t) = input {
+        core.rt_prune_sync(t, false);
     }
 }
 

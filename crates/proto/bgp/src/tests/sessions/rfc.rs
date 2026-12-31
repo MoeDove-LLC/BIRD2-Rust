@@ -56,6 +56,34 @@ fn forwarding_flag_after_a_session() {
     assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
 }
 
+/// Before the first connection the channel is still down, but it holds a
+/// recovery lock. Restarting the same instance must preserve its participation.
+#[test]
+fn recovery_before_the_first_connection() {
+    let down = "protocol bgp b2 {
+        local as 65001; neighbor 192.0.2.2 as 65002;
+        direct; passive; graceful restart; ipv4 { import all; export none; };
+    }";
+    let mut net = Net { lab: Lab::new(&[&BGP]), port: free_port(), listener: listen() };
+    net.lab.core.params.graceful_recovery = true;
+    let config = format!("graceful restart wait 100; {} {down}", passive("graceful restart;", ""));
+    net.configure(&config);
+    let waits = |net: &mut Net, n| net.lab.cli("show status").contains(&format!("Waiting for {n} channels"));
+    assert!(waits(&mut net, 2));
+    net.lab.command("restart b1");
+    assert!(waits(&mut net, 2));
+    net.configure(&config.replace("direct;", "disabled; direct;"));
+    assert!(waits(&mut net, 1));
+    let mut peer = net.connect();
+    let open = peer.handshake(&mut net.lab, &open_with(GR));
+    assert_ne!(capability(&open, 64).unwrap()[0] & 0x80, 0);
+    net.wait_state("up");
+    assert!(waits(&mut net, 1));
+    peer.end_of_rib();
+    assert_eq!(peer.expect(&mut net.lab, UPDATE), [0; 4]);
+    assert!(!net.lab.cli("show status").contains("recovery in progress"));
+}
+
 /// RFC 4724 4.1: after a restart, routes are announced when those of all neighbors are known,
 /// and the end of them after that. Until then, neighbors keep what they have.
 #[test]

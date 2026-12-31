@@ -167,7 +167,9 @@ impl Core {
             trace!(self, pid, D_STATES, "Starting");
             // A spawned protocol takes part in the recovery of the one which has spawned it.
             let parent = self.protos[pid].cf.parent.as_ref().and_then(|p| self.protos.get(p.proto.get()));
-            let is_recovering = self.pstate.recovery.is_starting() || parent.is_some_and(|p| p.gr_recovery);
+            let is_recovering = self.pstate.recovery.is_starting()
+                || parent.is_some_and(|p| p.gr_recovery)
+                || p.gr_recovery;
             self.protos[pid].gr_recovery = is_recovering;
             if let Some(state) = self.with_inst(pid, |p, core| p.start(core)) {
                 self.proto_notify_state(pid, state);
@@ -298,14 +300,14 @@ impl Core {
         for ch in self.protos[pid].channels.clone() {
             if !self.channels[ch].disabled {
                 self.channel_set_state(ch, ChState::Up);
+            } else if self.channels[ch].state == ChState::Start {
+                // The returning peer no longer advertises this family.
+                self.channel_discard_input(ch);
             }
         }
     }
     fn proto_active_channels(&self, pid: ProtoId) -> Vec<ChannelId> {
-        let active = |ch: &ChannelId| {
-            let c = &self.channels[*ch];
-            !c.disabled && c.is_active()
-        };
+        let active = |ch: &ChannelId| self.channels[*ch].is_active();
         self.protos[pid].channels.iter().copied().filter(active).collect()
     }
     fn proto_pause_channels(&mut self, pid: ProtoId) {
@@ -316,21 +318,29 @@ impl Core {
     fn proto_do_stop(&mut self, pid: ProtoId) {
         let p = &mut self.protos[pid];
         p.down_sched = None;
-        p.gr_recovery = false;
         p.do_stop = true;
         p.main_source = None;
         let event = p.event;
-        // Nobody should wait for its recovery any more.
-        let is_disabled = p.disabled && p.down_code != DownCode::CmdRestart;
-        let is_shutdown = self.config.as_ref().is_some_and(|c| c.shutdown);
-        let is_leaving = !is_shutdown && (is_disabled || p.reconfiguring && p.cf_new.is_none());
+        // A CLI restart only sets disabled until shutdown has started.
+        // During replacement it is the successor's configuration that matters.
+        let leaving = if p.reconfiguring {
+            p.cf_new.as_ref().is_none_or(|cf| cf.disabled)
+        } else {
+            p.disabled && p.down_code != DownCode::CmdRestart
+        };
         self.event_schedule(event);
-        for ch in self.protos[pid].channels.clone().into_iter().filter(|_| is_leaving) {
-            self.channel_graceful_restart_unlock(ch);
+        if leaving && !self.config.as_ref().is_some_and(|c| c.shutdown) {
+            for ch in self.protos[pid].channels.clone() {
+                self.channel_graceful_restart_unlock(ch);
+            }
         }
         for ch in self.proto_active_channels(pid) {
             self.channel_set_state(ch, ChState::Flushing);
         }
+        // Unopened channels do not go through Flushing. Keep their owner
+        // participating across a restart, until the original deadline.
+        let p = &mut self.protos[pid];
+        p.gr_recovery = p.channels.iter().any(|ch| self.channels[*ch].gr_lock);
     }
     fn proto_do_down(&mut self, pid: ProtoId) {
         let p = &mut self.protos[pid];
