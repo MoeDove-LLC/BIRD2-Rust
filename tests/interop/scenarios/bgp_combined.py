@@ -297,6 +297,9 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
     n2.start(b, conf.format(n=2))
     up(lab, n1, proto="auto_01")
     lab.wait(lambda: n1.routes("protocol auto_01"), 10, "routes")
+    # When the neighbor connects before its first advertisement comes, the protocol is spawned by the
+    # connection, and it stays for good unless the neighbor has been found and is lost.
+    lab.wait(lambda: "fe80::" in n1.show("show route table peers"), 15, "the neighbor in the table")
     n2.cli("graceful restart")
     n2.proc.wait(10)
     n2.proc = None

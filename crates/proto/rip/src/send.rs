@@ -60,7 +60,7 @@ impl Session {
         self.to.only.is_none()
     }
     /// Were all neighbors lost for which a packet is repeated? A new one needs the whole table instead.
-    fn is_abandoned(&self) -> bool {
+    pub fn is_abandoned(&self) -> bool {
         let is_waiting = |d: &Demand| d.retry.is_some() && !d.is_acked && d.waiting.is_empty();
         !self.is_unheard() && self.demand.as_ref().is_some_and(is_waiting)
     }

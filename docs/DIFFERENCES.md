@@ -161,6 +161,9 @@ Reconfiguration:
   only what the protocol has withdrawn.
 - A next hop resolvable through a recursive route is refused by C even when that
   route is only kept as a filtered one; here just valid routes matter.
+- When the recursive route in the way of a next hop was not the best one of its network, C does
+  not notice that it is gone. The next hop and all routes which need it stay unreachable, perhaps
+  for good; here they are usable at once.
 - Recursive routes with labels or with next hops on a directly connected network
   are announced by C after every update of next hops in the table, even when
   nothing has changed; here only when they have changed.
@@ -508,6 +511,8 @@ Others:
   best of its group, and mishandles a best route which is not from BGP. When the best
   route is replaced by one with another neighboring AS, and there is no other route of the
   former one, C may take the new one without a comparison, even if it is worse than others.
+  It reads attributes of all routes of the group for each new one, so a neighbor with
+  8000 paths of a network (`add paths`) takes 6 to 8 s; here 0.2 to 0.5 s.
 - Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
   RFC 8277 2.4.
 - `bgp_med` and `bgp_next_hop` set for own routes, as in `route 10.0.0.0/8 blackhole {
@@ -596,6 +601,8 @@ Others:
     loss of scheduled ones, and a neighbor which sends only them is forgotten after a minute.
   - When a link comes back, its known neighbors get an IHU with the first hello. In C it
     may be the third one, and until then they do not use the link.
+  - When a longer `hello interval` is configured, there is an IHU with the first hello. In C the
+    next one may come after neighbors have given up the link.
   - A neighbor whose numbers of hellos have changed by more than 16 was started again
     (RFC 8966, A.1). It gets an IHU at once, as does one which asks for all routes; in C it
     may wait for three hellos. Its old routes are retracted and it is asked for new ones,
@@ -613,7 +620,9 @@ Others:
   - Advertised distances are remembered as long as neighbors may use our routes, which is
     more than 300 s, the only value of C, when `update interval` is more than 75 s.
 - A request for a newer route is not forwarded to a neighbor which has retracted the
-  route. In C it is, even when another one has it.
+  route. In C it is, even when another one has it. It goes to a neighbor with a route from the
+  wanted router ID, if there is one. C takes the one with the lowest metric, whose route may come
+  from another router, so the answer is of no use and the asking router keeps a worse route.
 - Router IDs taken from IPv4 prefixes (flag R of an update) are ignored by C.
 - Host bits of a received prefix are cleared; C logs "Ignoring bogus prefix" for each
   such update.
@@ -892,6 +901,9 @@ Configuration, interfaces and neighbors:
 - An interface whose socket cannot be opened is a stub until the next `configure` in C.
   Here it is tried again, and `show ospf interface` tells the reason.
 - A change of `retransmit` affects also existing neighbors, not just new ones.
+- When the MTU of an interface changes while databases are exchanged, C repeats its last
+  Database Description packet with the old MTU, which the neighbor refuses for ever (`MTU mismatch`);
+  here with the present one.
 - Virtual links are identified also by their instance ID. C removes all but one of
   those to the same router during `configure`, and ignores a change of the ID.
 - When an address of a neighbor on a point-to-point link changes, the BFD session and
@@ -919,6 +931,10 @@ Flooding:
   acknowledgements are sent as soon as they fill a packet, and receive queues of sockets
   are larger.
 - Flushed LSAs are removed as soon as all neighbors have acknowledged them.
+- The end of an LSA (`MaxAge`) is accepted also within a second after the LSA itself, for which
+  RFC 2328 13 (5a) and C refuse it (MinLSArrival). Where routers form a circle, an old instance of a
+  flushed LSA may otherwise go round for minutes, with its end always behind it, and routes
+  come and go with it.
 - A neighbor which describes an LSA in its database description has it, so the LSA is
   not sent to it again; C waits for an explicit acknowledgement.
 - An LSA which is longer than the largest possible packet is reported once in a while
@@ -972,6 +988,10 @@ Graceful restart:
   change often, those with information about routers, and unknown types.
 - Requests for a calculation of routes which appear during the calculation are lost
   in C; here they start another one.
+- When a link fails and returns within MinLSInterval (5 seconds), the router-LSA does not change
+  at all, but a calculation in between has removed routes over the link. C does not calculate
+  them again before the next change of the topology; here they come back with the link. The same
+  holds for the interface of a route when a network moves to another one in that time.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
   C, although an older instance may still be in use; here to the instance.
   The same applies to prefixes in OSPFv3.
@@ -988,6 +1008,8 @@ Graceful restart:
 - More paths of the same cost (`ecmp`): C may use a next hop without a gateway when
   weights differ, and it leaves out paths over parallel networks and those of equal
   summary LSAs in a transit area; here all of them are used.
+- When an exported route to the same network as a range of `external` is withdrawn, C announces
+  the range only after the next change of the topology; here at once.
 - A range configured in two areas hides more specific routes in C, although it is
   active just in one of them; here all areas are considered.
 - Metrics of aggregates and of translated routes may exceed 24 bits in C; here
@@ -1137,6 +1159,8 @@ Graceful restart:
   here after the first valid one. At most 4096 are remembered for one interface. Those on
   demand circuits are forgotten after `timeout time` when they have neither sent a route nor
   acknowledged ours; C remembers them forever.
+- When a shorter `timeout time` is configured and a neighbor is lost because of it, its routes
+  are removed with it; in C they stay for up to another `timeout time`.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080
   and is ignored by receivers; here `::` is sent, which means the sender.
 - An IPv6 next hop of an IPv4 route is not advertised; C sends the last 32 bits of it as an
