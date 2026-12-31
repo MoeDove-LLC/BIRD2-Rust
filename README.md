@@ -1,4 +1,4 @@
-# BIRD in Rust
+# BIRD Rust 5.0
 
 A rewrite of the [BIRD](https://bird.network.cz/) Internet routing daemon, version
 2.20.1, in Rust. It replaces the programs `bird`, `birdc` and `birdcl`: it reads the
@@ -6,16 +6,17 @@ same configuration files, answers the same commands and speaks the same protocol
 
 中文说明见 [README.zh-CN.md](README.zh-CN.md)。
 
-**This is the branch `bird5`.** Unlike `main`, it does not always behave as BIRD 2: it follows the RFC where BIRD
-does not, and it has protocols for label switched paths which BIRD does not have. Read
-[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. The branch is under development, and there is no
-release of it: the [packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of `main`.
+**This is the branch `bird5`, on which BIRD Rust 5.0 is developed.** Unlike BIRD Rust 2.20, the branch `main`, it does
+not always behave as BIRD 2: it follows the RFC where BIRD does not, and it has protocols for label switched paths
+which BIRD does not have. The number 5 is ours: this is not a version of the original by CZ.NIC. Read
+[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. There is no release of 5.0 yet: the
+[packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of 2.20.
 
-## The branch bird5
+## What is in 5.0
 
 | | State |
 |---|---|
-| Behaviour as the RFCs say, 124 changes from `main` | ready, each with its RFC and tests in [docs/RFC.md](docs/RFC.md); many have an option for the old behaviour |
+| Behaviour as the RFCs say, 124 changes from 2.20 | ready, each with its RFC and tests in [docs/RFC.md](docs/RFC.md); many have an option for the old behaviour |
 | LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md) |
 | Labels in the kernel: weights, MTU, settings, restarts without lost packets | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
@@ -24,11 +25,13 @@ release of it: the [packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases
 | RSVP-TE, SR-MPLS | the logic is there and tested; the daemon does not offer the protocols yet |
 | Policies, fast reroute, SR for IPv6 | planned, see [docs/LABELS.md](docs/LABELS.md) |
 
-`main` keeps the behaviour of BIRD 2.20. Its repairs of security, crashes and speed are merged into `bird5`
-again and again, never the other way round. Which branch to use:
+Which version to use:
 
-- `main`, to replace BIRD 2 without any change in the network.
-- `bird5`, to follow the RFCs, or for LDP.
+- **BIRD Rust 2.20** (`main`), to replace BIRD 2 without any change in the network.
+- **BIRD Rust 5.0** (`bird5`), to follow the RFCs, or for LDP.
+
+Repairs of security, crashes and speed are made in `main` and merged into `bird5` again and again, never the other way
+round. Other documents call the versions by their branches.
 
 ## What is different from BIRD 2
 
@@ -47,7 +50,7 @@ device, kernel, pipe, aggregator, L3VPN, EVPN, bridge, perf and LDP.
 
 ## In place of bird2 on Debian and Ubuntu
 
-The packages of the releases are made from `main`. A package of `bird5` is built by `tools/package.sh` from a clone with
+The packages of the releases are BIRD Rust 2.20. A package of 5.0 is built by `tools/package.sh` from a clone with
 its tags, and is installed in the same way.
 
 Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
@@ -152,7 +155,7 @@ the result line, but counted as passed in the summary.
 
 ## Performance
 
-The large table was measured with `main`, to which these scripts belong. The section after it compares `bird5`.
+The large table was measured with BIRD Rust 2.20 (`main`). The section after it compares 5.0 (`bird5`).
 
 Both programs got the same load in turns on the same computer (16 threads, Linux 6.18 in WSL 2),
 most of them three times; the table has the medians. The original was built by
@@ -215,9 +218,9 @@ of the original. The others are:
   own memory, without pages of files which the system can drop at any time, is 0.8 MB
   instead of 1.3 MB.
 
-### bird5, main, BIRD 2 and BIRD 3
+### BIRD Rust 5.0 and 2.20, BIRD 2 and BIRD 3
 
-Two loads of BGP, measured on 2026-12-31 before LDP was merged. BIRD 3.4.1 ran with its default threads and with
+Two loads of BGP, measured on 2026-12-31 before LDP was merged. In the chart, `bird5` is BIRD Rust 5.0 and `main` is 2.20. BIRD 3.4.1 ran with its default threads and with
 `threads 8;`.
 
 ![Seven figures relative to the better result of BIRD 3.4.1. For the large table, bird5 needs 38% of the CPU time, 54% of the time and 40% of the memory. For the route server it needs 39%, 77%, 3.4 times the peak of memory, and 64% of the memory afterwards](docs/images/bird3.png)

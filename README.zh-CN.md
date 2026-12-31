@@ -1,20 +1,20 @@
-# BIRD 的 Rust 版本
+# BIRD Rust 5.0
 
 用 Rust 重写的 [BIRD](https://bird.network.cz/) 路由守护进程，对应原版 2.20.1。它替换
 `bird`、`birdc`、`birdcl` 三个程序：读同样的配置文件，回答同样的命令，使用同样的协议。
 
 English: [README.md](README.md)
 
-**这里是 `bird5` 分支。** 和 `main` 不同，它的行为不完全等同于 BIRD 2：BIRD 不符合 RFC 的地方，按 RFC
-来；还增加了 BIRD 没有的标签转发协议。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。
-这个分支还在开发，没有发布过版本，[Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases)
-里的安装包都来自 `main`。
+**这里是 `bird5` 分支，也就是开发中的 BIRD Rust 5.0。** 和 `main` 分支的 BIRD Rust 2.20 不同，它的行为不完全
+等同于 BIRD 2：BIRD 不符合 RFC 的地方，按 RFC 来；还增加了 BIRD 没有的标签转发协议。5.0 是本项目自己的版本号，
+不是 CZ.NIC 原版的 BIRD 5。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。5.0 还没有发布，
+[Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包都是 2.20。
 
-## bird5 分支
+## 5.0 有什么
 
 | | 状态 |
 |---|---|
-| 按 RFC 修正行为，与 `main` 相差 124 处 | 可用。每处都写明了 RFC 依据和对应的测试，很多可以用选项退回旧行为，见 [docs/RFC.md](docs/RFC.md) |
+| 按 RFC 修正行为，与 2.20 相差 124 处 | 可用。每处都写明了 RFC 依据和对应的测试，很多可以用选项退回旧行为，见 [docs/RFC.md](docs/RFC.md) |
 | LDP（IPv4），以及承载在上面的 VPN | 可用。和 FRR 互通过，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md) |
 | 内核里的标签路由：权重、MTU、内核设置、重启不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | 依次在多张表里解析下一跳（`igp table lsp4, master4`） | 可用 |
@@ -23,10 +23,12 @@ English: [README.md](README.md)
 | RSVP-TE、SR-MPLS | 核心逻辑已写好并测试过，守护进程里还不能配置 |
 | SR 策略、快速重路由、IPv6 的 SR | 计划中，见 [docs/LABELS.md](docs/LABELS.md) |
 
-`main` 保持 BIRD 2.20 的行为。它的安全、崩溃和性能修复会不断合并进 `bird5`，反过来则不会。怎么选：
+怎么选：
 
-- 想直接替换 BIRD 2、网络行为完全不变，用 `main`。
-- 想按 RFC 工作，或者需要 LDP，用 `bird5`。
+- **BIRD Rust 2.20**（`main` 分支）：直接替换 BIRD 2，网络行为完全不变。
+- **BIRD Rust 5.0**（`bird5` 分支）：按 RFC 工作，或者需要 LDP。
+
+安全、崩溃和性能方面的修复先进 `main`，再不断合并进 `bird5`，反过来则不会。其他文档里用分支名来称呼这两个版本。
 
 ## 与原版的不同
 
@@ -43,7 +45,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 ## 替换 Debian、Ubuntu 上的 bird2
 
-Release 里的安装包来自 `main`。要用 `bird5`，请克隆仓库（连同标签），用 `tools/package.sh` 自己打包，安装方法相同。
+Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签），用 `tools/package.sh` 自己打包，安装方法相同。
 
 下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
 
@@ -139,7 +141,7 @@ Release 里的安装包来自 `main`。要用 `bird5`，请克隆仓库（连同
 
 ## 性能
 
-下面这张大表测的是 `main`，后面一节是 `bird5` 的对比。
+下面这张大表测的是 2.20（`main`），后面一节是 5.0（`bird5`）的对比。
 
 两个程序在同一台机器上（16 线程，WSL 2 里的 Linux 6.18）轮流接受同样的负载，大多测三遍，表中是中位数。原版由
 `tools/original.py` 按默认选项编译。数值越低越好，比值小于 1 表示用得比原版少。负载脚本在
@@ -195,9 +197,9 @@ Release 里的安装包来自 `main`。要用 `bird5`，请克隆仓库（连同
 - 空闲守护进程的常驻内存高约 3%，因为程序文件更大。除去系统随时可以回收的文件页，它自己占用
   的内存是 0.8 MB，原版 1.3 MB。
 
-### bird5、main、BIRD 2 和 BIRD 3
+### BIRD Rust 5.0、2.20 与 BIRD 2、BIRD 3
 
-两种 BGP 负载，2026-12-31 在合并 LDP 之前测量。BIRD 3.4.1 分别用默认线程和 `threads 8;` 运行。
+两种 BGP 负载，2026-12-31 在合并 LDP 之前测量。图里的 `bird5` 是 BIRD Rust 5.0，`main` 是 2.20。BIRD 3.4.1 分别用默认线程和 `threads 8;` 运行。
 
 ![七项指标，以 BIRD 3.4.1 的较好成绩为 100%。大表负载下 bird5 的 CPU 时间是 38%，完成时间 54%，内存 40%；路由服务器负载下分别是 39%、77%，内存峰值是 3.4 倍，发完后的内存是 64%](docs/images/bird3.zh-CN.png)
 
