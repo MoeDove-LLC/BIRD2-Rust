@@ -405,6 +405,9 @@ impl Speaker {
     }
     fn trunk_ended(&mut self, now: Btime, outside: &mut dyn Outside, id: u16, lsp: u16, cause: Cause) {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
+        if matches!(cause, Cause::NeighborLost) {
+            self.stuck.insert(id);
+        }
         let endpoint = t.options.endpoint;
         if t.next.as_ref().is_some_and(|x| x.id == lsp) {
             return self.attempt_failed(now, outside, id, cause);

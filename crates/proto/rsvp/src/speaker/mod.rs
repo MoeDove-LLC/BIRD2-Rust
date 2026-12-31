@@ -64,7 +64,8 @@ pub struct Speaker {
     tunnels: BTreeMap<u16, Tunnel>,
     /// Tunnels by their egress routers.
     by_endpoint: BTreeSet<(Ip4, u16)>,
-    /// Tunnels whose last attempt has failed in this router. Another route or link may help.
+    /// Tunnels whose last attempt has failed in this router, or whose next router was lost. Another route or
+    /// link may help, or the return of that router.
     stuck: BTreeSet<u16>,
     /// When something is to be done for a tunnel.
     tunnel_times: BTreeSet<(Btime, u16)>,

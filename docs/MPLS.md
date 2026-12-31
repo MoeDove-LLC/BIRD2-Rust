@@ -524,7 +524,8 @@ ends no LSP which it does not concern. A tunnel with other options gets a new LS
 their addresses.
 
 **Failures.** When a path fails, the next one of the list is tried at once, and the first one again after 1 s, then after longer
-times up to a minute. A better path gets the traffic back without a loss. Tunnels with `path igp` or loose hops
+times up to a minute. When the reason was the next router or the link to it, a tunnel without a path does not wait any longer than
+until they are back. A better path gets the traffic back without a loss. Tunnels with `path igp` or loose hops
 follow changes of OSPF with a new LSP beside the old one. When all paths have failed, the VPN routes over the tunnel are
 unreachable; `protocol ldp` in the same table of paths can stand in for it.
 

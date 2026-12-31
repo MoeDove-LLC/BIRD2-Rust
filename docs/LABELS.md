@@ -508,7 +508,8 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
   time, so the ingress says `No answer`.
 - A hop of an explicit route may be any address of the next router, which only the IGP could tell. A strict hop which is on
   no link of ours goes to the next router on the way there, and that one refuses it when it is not meant.
-- When the first path of a tunnel fails, the next one is tried at once and the first one after a second.
+- When the first path of a tunnel fails, the next one is tried at once and the first one after a second. A tunnel whose next
+  router was lost is tried as soon as that router, or the link to it, is back.
 - A number in Hellos belongs to common states. With the first one, the number of the neighbor is found out anew: two
   routers which have lost each other and ask at the same moment would otherwise lose each other again and again (found by
   random networks, once in 1000).

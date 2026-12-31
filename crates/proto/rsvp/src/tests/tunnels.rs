@@ -319,6 +319,39 @@ fn failures() {
     assert_eq!((lab.hops(END).len(), lab.log().len()), (1, 0));
 }
 
+/// The next router or the link to it was lost, and is back before the time of the next attempt, which grows
+/// with each failure: nobody waits for that.
+#[test]
+fn next_router_comes_back() {
+    type Change = fn(&mut Lab, bool);
+    let bfd: Change = |lab, is_there| {
+        lab.speaker.set_neighbor_usable(lab.now, &mut lab.world, A, is_there);
+    };
+    let link: Change = |lab, is_there| {
+        lab.speaker.set_interface(lab.now, &mut lab.world, 1, is_there.then(|| Lab::iface(1)));
+    };
+    for (change, has_label) in [(bfd, true), (bfd, false), (link, true), (link, false)] {
+        let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.1.2")]);
+        // They fail too soon to count as stable, so the pause gets longer.
+        for _ in 0..5 {
+            let lsp = lab.path(A);
+            if has_label {
+                lab.label(A, 1, lsp, 500);
+                assert_eq!(lab.hops(END), [(A, Some(500))]);
+            }
+            change(&mut lab, false);
+            lab.settle();
+            lab.pass(Btime::ZERO);
+            let view = &lab.speaker.tunnels()[0];
+            assert!(view.active.is_none() && view.next.is_none() && view.attempt_at.unwrap() > lab.now);
+            lab.log();
+            change(&mut lab, true);
+            lab.settle();
+            lab.pass(Btime::ZERO);
+        }
+    }
+}
+
 /// The new LSP takes over at once when the old one fails while it waits.
 #[test]
 fn failure_before_the_switch() {
