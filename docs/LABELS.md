@@ -513,15 +513,40 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
 - State is kept by session, sender **and previous hop** from the beginning, as merge points of fast
   reroute need it (RFC 4090 7).
 - One timer for each neighbor with an ordered queue, not one for each LSP.
-- One unbound raw socket for each VRF. Path messages carry the address of the ingress as their source and
-  the router alert option, and go to a next hop which we choose, so we write the IP header ourselves.
+- One raw socket for each interface, which receives and sends. Path messages carry the address of the ingress as their
+  source and the router alert option, and go to a next hop which we choose, so we write the IP header ourselves. With one
+  socket for all of them, neighbors which do not answer the kernel fill it and stop the messages for others (measured), and
+  messages of customers for routers behind us would not be forwarded.
 - The route is in the kernel before Resv is sent. Then a change over to a new path loses nothing.
 - A router on the path follows a changed IGP route after 2 s, but keeps the old way until the new one has a label, and
   returns to it when that fails. When the next router fails, it does not search for another way: the ingress does.
 - Bandwidth is accounting only, nothing polices traffic. The document for users says so at the option.
 - Messages are accepted only on configured interfaces, and there is a limit of LSPs.
-- At the start it checks `net.ipv4.ip_forward=1` and that `rp_filter` is not strict, as Path messages
-  disappear silently otherwise.
+- At the start and with each new interface it checks `net.ipv4.ip_forward=1` and that `rp_filter` is not strict, as Path
+  messages disappear silently otherwise. The kernel also needs a route to the egress. This cannot be seen in
+  time, so the ingress says `No answer`.
+- A hop of an explicit route may be any address of the next router, which only the IGP could tell. A strict hop which is on
+  no link of ours goes to the next router on the way there, and that one refuses it when it is not meant.
+- When the first path of a tunnel fails, the next one is tried at once and the first one after a second. A tunnel whose next
+  router was lost is tried as soon as that router, or the link to it, is back.
+- A tunnel without a path is also tried 2 s after a change of the route to its end, wherever its last failure was: other
+  routers see the same change. Among equal ways, each attempt takes the one behind that which has failed, as a router without
+  RSVP may stand on one of them. A path without an answer gets 20 s, but 5 s when nothing carries the traffic and there is a next
+  path. Only failures after short lives make the pause between attempts longer, not those before the first life, when the IGP
+  was not ready.
+- The first message to a neighbor is a Hello. A router which has begun a new life would lose the LSPs which it has told before
+  its new number.
+- A number in Hellos belongs to common states. With the first one, the number of the neighbor is found out anew: two
+  routers which have lost each other and ask at the same moment would otherwise lose each other again and again (found by
+  random networks, once in 1000).
+- A neighbor is silent only when this router has asked it in time. Otherwise a daemon which stood still for a while, with
+  its messages waiting, would end LSPs which work.
+- A neighbor which is lost gets no LSPs until it answers again. What Hellos or BFD have said counts only as long as they are in
+  use: another router may be in its place, which has neither.
+- A router which starts again gives the same labels to other LSPs. A neighbor which has never got a Hello of it does not
+  know that and uses the old ones until they expire, so packets may come to a wrong router meanwhile. This needs lost messages
+  just before. Random first labels would help, but labels which are easy to read are worth more.
+- One instance has all interfaces, as LSPs go from any of them to any other one. A second one is refused.
 
 ## 5. Fast reroute
 
@@ -679,9 +704,23 @@ impl Core {
     pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
     /// The best route of the network among those exported to the channel.
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte>;
+    /// The same for the longest network which contains this one and has such a route.
+    pub fn rt_way_exported(&self, ch: ChannelId, to: &NetAddr) -> Option<(&NetAddr, &Rte)>;
     /// The active path of a policy; dependent routes are updated.
     pub fn policy_path_set(&mut self, pid: ProtoId, color: u32, endpoint: IpAddr, path: Option<Rc<Rta>>);
 }
+
+// crates/core/src/paths/tables.rs: tables and labels while the protocol is up. Used by rsvp, meant for ldp and sr, too
+pub struct PathTables { .. }                    // new, begin, reconfigure, new_label, free_label, label_usage, check_labels
+impl PathTables {
+    pub fn forward(&self, core: &Core, hops: impl IntoIterator<Item = PathHop>) -> Option<Rta>;
+    pub fn local(&self, core: &Core) -> Option<Rta>;                        // packets whose path ends here
+    pub fn put_path(&mut self, core: &mut Core, net: NetAddr, attrs: Option<Rta>);
+    pub fn put_entry(&mut self, core: &mut Core, label: u32, attrs: Option<Rta>);
+    /// Everything is in the kernel. Before neighbors hear about labels
+    pub fn finish(&mut self, core: &mut Core);
+}
+// crates/core/src/paths/own.rs: `OwnAddresses::find`, `has_stable_address`, `path_links` (interfaces for such protocols)
 
 // crates/core/src/egress.rs: labels of `gateway indirect`
 impl Core {
@@ -740,11 +779,12 @@ impl Core {
     pub fn adj_is_usable(&self, i: &Rc<Iface>, gw: IpAddr) -> bool;
 }
 
-// crates/core/src/sock.rs, with SkFlags::{ROUTER_ALERT = 0x2000, HDRINCL = 0x4000} in bird-sys
-impl Core {
-    /// Send a packet with its own IP header to a neighbor.
-    pub fn sk_send_packet(&mut self, id: SockId, packet: &[u8], next_hop: IpAddr, i: &Rc<Iface>) -> SkSend;
-}
+// SkFlags::{ROUTER_ALERT = 0x2000, HDRINCL = 0x4000} in bird-sys. With the latter, `sk_send_to` takes a packet with its own IP
+// header and the next hop as the address. The socket has an interface.
+
+// crates/sys/src/sysctl.rs
+/// Why sockets do not get packets with router alert for others from this interface: reason and command.
+pub fn router_alert_obstacles(iface: &str) -> Vec<(&'static str, String)>;
 ```
 
 ```rust
@@ -979,20 +1019,26 @@ protocol rsvp {
         ipv4 { table lsp4; };
         mpls { table labels; };
         interface "eth*" {
-                bandwidth 10 gbit;  reservable 80;              # per cent
-                refresh 30 s;  hello 9 s;  bfd;
-                authentication cryptographic;  password "secret" { id 1; };
+                bandwidth 10 gbit;  reservable 80;              # per cent; R2
+                refresh 30 s;  hello 9 s;  bfd;                 # the defaults, but bfd
+                authentication cryptographic;  password "secret" { id 1; };     # R3
         };
         tunnel "pe9" {
                 to 192.0.2.9;  bandwidth 500 mbit;  priority 5 3;       # setup, hold
                 path { 10.0.1.2; loose 192.0.2.7; };                    # tried in this order
-                path dynamic { metric te; include any group 1; exclude group 3; };
-                reoptimize 3600 s;  switch delay 5 s;  protection node;
+                path igp;                                               # the only one by default
+                path dynamic { metric te; include any group 1; exclude group 3; };      # R2
+                switch delay 5 s;  record route;  record label;
+                reoptimize 3600 s;  protection node;                    # R2, R4
         };
-        bypass "eth1" { to 192.0.2.3; path dynamic; };
-        limit 10000;                                            # LSPs
+        bypass "eth1" { to 192.0.2.3; path dynamic; };          # R4
+        router address 192.0.2.1;                               # the router ID
+        explicit null off;
+        limit 10000;                                            # LSPs of others
 }
 ```
+
+Options of later pieces are refused with a text which says so.
 
 ### SRv6 and indirect
 
@@ -1249,9 +1295,8 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R1. Signalling.** 5500 lines. Needs N1, N2; the codec and states need nothing.
 - Files: crate `rsvp`; `sys/src/sock.rs`, `core/src/sock.rs`.
-- Written: messages, states of LSPs, Hellos and tunnels as state machines without sockets and tables, with their tests.
-  The head of `rsvp/src/lib.rs` describes how to connect them, and what happens to LSPs while routes change. To do:
-  sockets, channels, configuration, commands, the kernel, tests with others.
+- Done. Tried with freeRtr of 2026-12-31 as ingress, transit and egress. Packets were sent through it as
+  transit only (`tests/mpls/cases/rsvp.py`).
 - Content: Path, Resv, tears and errors, refresh and timeout, explicit routes and routes by the IGP, labels, record route, answers to
   Hello, limits.
 - For users: tunnels with given hops, transit for others.
@@ -1262,7 +1307,7 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 **R2. Traffic engineering.** 3000 lines. Needs R1, T1, T2.
 - Files: `rsvp`; `ospf/src/ls/te.rs` for bandwidth.
 - Content: computed paths, reservations, priorities, make-before-break, new attempts, reoptimization. The MTU of a path
-  (RFC 3209 2.6) needs an ADSPEC in our own Path messages (RFC 2210 2.3.2); routers and egress handle one already.
+  (RFC 3209 2.6) is known already, as our own Path messages have an ADSPEC (RFC 2210 2.3.2), which freeRtr needs, too.
 - Fulfils: RFC 3209 2.5, 4.6.4, 4.7.3, 4.7.4; RFC 3630 2.5 and 3; RFC 5710 2; RFC 5711 2; RFC 3473 4.4.
 - Tests: a larger tunnel on a full link; preemption; a change of the path under traffic without loss.
 
@@ -1346,8 +1391,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - Router alert: the socket gets Path messages for other destinations only with `ip_forward=1`, a route to the destination
   and without strict `rp_filter` (measured). TTL 1 is delivered.
 - Sending with an own header (`IP_HDRINCL`): the address given to `sendto` is the next hop and may differ from the destination in
-  the header; the interface comes from `IP_PKTINFO`; a packet above the MTU fails, so we divide it (measured). `SockSpec::iface` sets
-  `SO_DONTROUTE`, so the socket must not have one.
+  the header; a packet above the MTU fails, so we divide it (measured). The interface is that of the socket.
 - A message through a bypass tunnel: a packet socket on `lo`, protocol 0x8847, with our local label of the bypass (measured).
 - `IP_MINTTL` works for TCP only. For Hellos of LDP the code compares the TTL.
 - SRv6: PSP only for End; USP and USD are refused; End without a routing header drops the packet. End.DT4 and DT46 need
@@ -1362,7 +1406,8 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - Protocol `kernel` ignores all changes of routes once the daemon is told to end, and removes what it finds in the tables in
   its own hook `shutdown`. So a protocol must not withdraw its routes in `shutdown` then (`Config::shutdown`).
 - `protos_commit` ends `ldp` before others at that time, as its sessions go over routes of OSPF which protocol `kernel` removes.
-  Neighbors would not hear about the end otherwise, and use our labels until their hold time is over. `rsvp` needs the same.
+  Neighbors would not hear about the end otherwise, and use our labels until their hold time is over. This is the rule for all
+  protocols with `makes_paths`, so `rsvp` ends then, too.
 - Channels which only import call `channel_disable_export`. Otherwise each change of the table of paths asks `preexport`.
 
 ### FRR 10.5, from its sources
@@ -1385,6 +1430,17 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - bgpd 10.3 announces VPN over SRv6 also when the kernel has no SRv6 (`CONFIG_IPV6_SEG6_LWTUNNEL`), so
   `others.frr_srv6_vpn` runs in the usual namespaces. It sends an IPv6 next hop for IPv4 only with `capability extended-nexthop`.
   A session which begins before bgpd knows its interfaces from zebra withdraws all routes with link-local next hops, so start our side later.
+
+### freeRtr of 2026-12-31, from its sources and a trial
+
+- It finds an LSP by the address of the sender and the LSP ID, without the tunnel ID. So our tunnels count LSP IDs together.
+- Its parser needs an explicit route, SESSION_ATTRIBUTE and ADSPEC in Path, SENDER_TSPEC and ADSPEC in PathTear and PathErr, and
+  FLOWSPEC in ResvTear. A tunnel to it needs `path { loose <egress>; }`.
+- Its own Path begins with an empty recorded route, which RFC 3209 4.4.1 calls illegal and we accept. It drops messages whose
+  recorded route has labels, so `record label` is off by default.
+- An address is an end of tunnels only when its interface has `mpls rsvp4`, also a loopback.
+- It does not answer Hellos, and repeats messages after about 60 s.
+- `shutdown` of a tunnel interface sends no PathTear, `no tunnel mode p2pte` does.
 
 ### Texts which contradict each other
 

@@ -3,6 +3,7 @@
 use crate::follow::NextHop;
 use crate::packet::{Error, ErrorSpec, Prefix, Sender, Session, Step, Style};
 use bird_lib::{Btime, Ip4};
+use smallvec::SmallVec;
 use std::fmt;
 
 /// Label for LSPs which end here.
@@ -136,18 +137,20 @@ pub enum Stage {
     Reserve(Style),
 }
 
+/// Next hops in the order in which they are preferred. The first one with RSVP which works is taken.
+pub type NextHops = SmallVec<[NextHop; 1]>;
+
 /// What the speaker asks while it processes an event. The speaker must not be called from here.
 pub trait Outside {
     /// A free label, which is ours until [`Action::FreeLabel`].
     fn new_label(&mut self) -> Option<u32>;
-    /// The next hop on the way to a router with an address in this network: that address, when it is on a
-    /// link of ours, or the gateway of a route of the IGP. Never through a tunnel of our own, and never an
-    /// address of ours. When it changes, [`crate::Speaker::routes_changed`] is called.
-    fn way(&mut self, to: Prefix) -> Option<NextHop>;
-    /// A router on a link of ours with an address in this network, which may be another one than that on the
-    /// link. When it is not known who has the address, the gateway of its route is right: that router
-    /// refuses the path if it is not meant.
-    fn neighbor(&mut self, to: Prefix) -> Option<NextHop>;
+    /// Equal next hops on the way to a router with an address in this network: that address, when it is on a
+    /// link of ours, or the gateways of a route of the IGP. Never through a tunnel of our own, and never an
+    /// address of ours. When they change, [`crate::Speaker::routes_changed`] is called.
+    fn ways(&mut self, to: Prefix) -> NextHops;
+    /// Routers on links of ours which are known to have an address in this network, maybe another one than that on
+    /// the link.
+    fn neighbors(&mut self, to: Prefix) -> NextHops;
     /// May the LSP have this bandwidth? It replaces what the same LSP had on this interface before, which
     /// stays after an error.
     fn admit(&mut self, demand: &Demand) -> Result<(), Error> {
@@ -182,19 +185,20 @@ pub struct TunnelHop {
     pub hop: Hop,
     /// Share of the traffic, less one, as next hops have it. It follows from the bandwidths of the tunnels.
     pub weight: u8,
-    /// The largest packet which the reservation allows. Labels have to be subtracted from it (RFC 3209 2.6).
-    /// It is the MTU of our interface, or what the egress knows of the path: our Path has no ADSPEC, so routers
-    /// cannot tell a smaller one.
+    /// The largest packet which the reservation allows: the smallest MTU of the path, as our Path has an ADSPEC.
+    /// Labels have to be subtracted from it (RFC 3209 2.6), which Linux does.
     pub mtu: u32,
 }
 
 /// What has to be done outside, in this order.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
-    /// There are messages: call `transmit` until it returns nothing, or as long as the socket
+    /// There are messages: call `transmit` for this interface until it returns nothing, or as long as its socket
     /// takes them, and continue when there is space again. Before this, all entries have to be in the
     /// kernel, since neighbors begin to send packets with labels.
-    Write,
+    Write {
+        iface: u32,
+    },
     /// We have common states with a neighbor, or not any more. When BFD is wanted there, this is the other
     /// end of its session.
     Neighbor {

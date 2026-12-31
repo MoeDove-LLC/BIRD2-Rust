@@ -91,6 +91,10 @@ fn from_the_beginning_to_the_end() {
     assert_eq!((a.setup, a.hold, a.flags, a.name), (5, 3, 6, &b"test"[..]));
     let b = Bucket::parse(p.traffic).unwrap();
     assert_eq!((b.rate, b.burst, b.peak, b.max_packet), (5000.0, 5000.0, f32::INFINITY, 1500));
+    // One router up to now, and the MTU of our link: the egress learns that of the path (RFC 2210 2.3.2).
+    assert_eq!(p.adspec, advertise(&first_advertisement(), 1500).as_deref());
+    let flow = Flow::answer(p.traffic, advertise(p.adspec.unwrap(), 1400).as_deref()).unwrap();
+    assert_eq!(flow.bucket.max_packet, 1400);
     let lsp = p.sender.lsp;
 
     lab.label(A, 1, lsp, 500);
@@ -117,7 +121,7 @@ fn from_the_beginning_to_the_end() {
 #[test]
 fn attempts() {
     let mut lab = with_tunnel(|o| {
-        let nowhere = vec![Step::strict(ip4("10.0.1.77"))];
+        let nowhere = vec![Step::strict(NOWHERE)];
         o.paths = vec![via("10.0.1.2"), nowhere, via("10.0.2.2"), vec![]];
     });
     let first = lab.path(A);
@@ -134,11 +138,11 @@ fn attempts() {
             "Path 2 of tunnel 1 cannot be used: Bad strict node in the explicit route (from 192.0.2.1)"
         ]
     );
-    // No answer
-    lab.pass(secs(19));
+    // No answer. There is another path, so the traffic does not wait for long.
+    lab.pass(Btime::millis(4900));
     assert!(lab.reports().is_empty());
     lab.log();
-    lab.pass(secs(1));
+    lab.pass(Btime::millis(100));
     let log = lab.log();
     assert_eq!(log.len(), 2);
     assert_eq!(log[0], format!("b: PathTear {second}"));
@@ -166,6 +170,41 @@ fn attempts() {
         assert!((usual / 2.0..=usual * 1.5).contains(pause), "{pauses:?}");
     }
     assert!(lab.reports().iter().any(|r| r.contains("next attempt in ")));
+}
+
+/// The last path gets more time, and one which is tried beside another one in use, too. Until then, Path is sent again
+/// soon: the next router may be starting.
+#[test]
+fn silence() {
+    let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.1.2"), via("10.0.2.2")]);
+    let wait = |lab: &mut Lab, hop: &str| {
+        lab.log();
+        let start = lab.now;
+        let mut last = lab.now;
+        while !lab.reports().iter().any(|r| r.ends_with("No answer") || r.contains("No answer, next")) {
+            lab.pass(Btime::millis(100));
+            if lab.log().iter().any(|l| l.starts_with(&format!("{hop}: Path "))) {
+                last = lab.now;
+            }
+            assert!(lab.now - last <= Btime::millis(6100));
+        }
+        (lab.now - start).to_ms()
+    };
+    let near = |time: i64, usual: i64| (usual - 200..=usual + 200).contains(&time);
+    let time = wait(&mut lab, "a");
+    assert!(near(time, 5000), "{time}");
+    let time = wait(&mut lab, "b");
+    assert!(near(time, 20_000), "{time}");
+    lab.pass(secs(2));
+    let lsp = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+    lab.error(A, lsp, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let lsp = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+    lab.label(B, 1, lsp, 600);
+    lab.pass(lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now);
+    lab.reports();
+    let time = wait(&mut lab, "a");
+    assert!(near(time, 20_000), "{time}");
 }
 
 /// The better path gets the traffic when it is possible again, without a gap.
@@ -197,6 +236,27 @@ fn return_to_the_first_path() {
     assert_eq!((view.active.as_ref().unwrap().0, view.attempt_at), (0, None));
     // One attempt for a better path which fails does not touch the present one.
     assert_eq!(lab.speaker.lsps().len(), 1);
+}
+
+/// The first path fails: the next one is tried at once, however short the first one was in use. Two paths which fail
+/// again and again do not go round without a pause.
+#[test]
+fn next_path_after_a_failure() {
+    let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.1.2"), via("10.0.2.2")]);
+    let first = lab.path(A);
+    lab.label(A, 1, first, 500);
+    lab.pass(Btime::millis(10));
+    lab.log();
+    lab.error(A, first, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let second = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+    assert!(lab.log().contains(&format!("b: Path {second}")));
+    lab.label(B, 1, second, 600);
+    assert_eq!(lab.hops(END), [(B, Some(600))]);
+    lab.error(B, second, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let view = &lab.speaker.tunnels()[0];
+    assert!(view.active.is_none() && view.next.is_none() && view.attempt_at.unwrap() > lab.now);
 }
 
 /// Other options need another LSP. It shares the reservation with the old one, which goes on until then.
@@ -294,6 +354,39 @@ fn failures() {
     assert_eq!((lab.hops(END).len(), lab.log().len()), (1, 0));
 }
 
+/// The next router or the link to it was lost, and is back before the time of the next attempt, which grows
+/// with each failure: nobody waits for that.
+#[test]
+fn next_router_comes_back() {
+    type Change = fn(&mut Lab, bool);
+    let bfd: Change = |lab, is_there| {
+        lab.speaker.set_neighbor_usable(lab.now, &mut lab.world, A, is_there);
+    };
+    let link: Change = |lab, is_there| {
+        lab.speaker.set_interface(lab.now, &mut lab.world, 1, is_there.then(|| Lab::iface(1)));
+    };
+    for (change, has_label) in [(bfd, true), (bfd, false), (link, true), (link, false)] {
+        let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.1.2")]);
+        // They fail too soon to count as stable, so the pause gets longer.
+        for _ in 0..5 {
+            let lsp = lab.path(A);
+            if has_label {
+                lab.label(A, 1, lsp, 500);
+                assert_eq!(lab.hops(END), [(A, Some(500))]);
+            }
+            change(&mut lab, false);
+            lab.settle();
+            lab.pass(Btime::ZERO);
+            let view = &lab.speaker.tunnels()[0];
+            assert!(view.active.is_none() && view.next.is_none() && view.attempt_at.unwrap() > lab.now);
+            lab.log();
+            change(&mut lab, true);
+            lab.settle();
+            lab.pass(Btime::ZERO);
+        }
+    }
+}
+
 /// The new LSP takes over at once when the old one fails while it waits.
 #[test]
 fn failure_before_the_switch() {
@@ -384,7 +477,7 @@ fn routes_during_an_attempt() {
 /// The IGP changes the way of an LSP which is being set up: it begins again there, and that is not a failure.
 #[test]
 fn routes_during_the_setup() {
-    let nowhere = vec![Step::strict(ip4("10.0.1.77"))];
+    let nowhere = vec![Step::strict(NOWHERE)];
     let mut lab = with_tunnel(|o| o.paths = vec![nowhere.clone(), vec![], nowhere.clone()]);
     let first = lab.path(A);
     lab.reports();
@@ -479,6 +572,87 @@ fn many_changes_of_routes() {
         lab.pass(Btime::millis(500));
         assert!(lab.speaker.tunnels()[0].attempt_at.unwrap() > lab.now + secs(25));
     }
+}
+
+/// A router far away had no route to the end. When ours changes, that of the other one probably has changed as well,
+/// so the tunnel does not wait for its time.
+#[test]
+fn route_of_another_router() {
+    let mut lab = with_tunnel(|_| {});
+    for _ in 0..6 {
+        let lsp = lab.path(A);
+        lab.error(A, lsp, Error::NO_ROUTE);
+        lab.log();
+        lab.pass(lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now);
+    }
+    let lsp = lab.path(A);
+    lab.error(A, lsp, Error::NO_ROUTE);
+    lab.log();
+    let at = lab.speaker.tunnels()[0].attempt_at.unwrap();
+    assert!(at > lab.now + secs(25));
+    let change = |lab: &mut Lab, net| lab.speaker.routes_changed(lab.now, net);
+    change(&mut lab, host("192.0.2.8"));
+    assert_eq!(lab.speaker.tunnels()[0].attempt_at, Some(at));
+    change(&mut lab, Prefix::new(ip4("192.0.2.0"), 24));
+    lab.pass(secs(2));
+    let lsp = lab.path(A);
+    // A tunnel which is up has no reason to hurry.
+    lab.label(A, 1, lsp, 500);
+    change(&mut lab, host(END));
+    assert_eq!(lab.speaker.tunnels()[0].attempt_at, None);
+}
+
+/// The pause before the next attempt grows with every short life of a tunnel. What has failed before the first one,
+/// for example while the IGP was not ready, does not count.
+#[test]
+fn short_lives() {
+    let mut lab = with_tunnel(|_| {});
+    let next = |lab: &mut Lab| {
+        let pause = lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now;
+        lab.log();
+        lab.pass(pause);
+        pause.to_ms()
+    };
+    for _ in 0..6 {
+        let lsp = lab.path(A);
+        lab.error(A, lsp, Error::NO_ROUTE);
+        next(&mut lab);
+    }
+    for pause in [1000, 2000, 4000] {
+        let lsp = lab.path(A);
+        lab.label(A, 1, lsp, 500);
+        lab.log();
+        lab.pass(Btime::millis(500));
+        lab.error(A, lsp, Error::PREEMPTED);
+        let real = next(&mut lab);
+        assert!((pause / 2..=pause * 3 / 2).contains(&real), "{real} instead of {pause}");
+    }
+}
+
+/// One of two equal ways does not work, for example as the router there does not speak RSVP. The next attempt goes over
+/// the other one.
+#[test]
+fn equal_ways_take_turns() {
+    let mut lab = Lab::new();
+    lab.world.equal = vec![B];
+    lab.set_tunnel(1, Some(|_: &mut TunnelOptions| {}), None);
+    for hop in [A, B, A, B] {
+        let lsp = lab.path(hop);
+        lab.error(hop, lsp, Error::NO_ROUTE);
+        lab.log();
+        lab.pass(lab.speaker.tunnels()[0].attempt_at.unwrap() - lab.now);
+    }
+    let lsp = lab.path(A);
+    lab.label(A, 1, lsp, 500);
+    lab.pass(secs(11));
+    lab.log();
+    // Also when one has worked for a while
+    lab.error(A, lsp, Error::PREEMPTED);
+    lab.log();
+    lab.pass(Btime::ZERO);
+    let lsp = lab.path(B);
+    lab.label(B, 1, lsp, 600);
+    assert_eq!(lab.hops(END), [(B, Some(600))]);
 }
 
 /// Several tunnels to one router are one route with weights.

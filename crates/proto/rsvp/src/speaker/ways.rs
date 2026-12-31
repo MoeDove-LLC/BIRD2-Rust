@@ -4,6 +4,27 @@ use super::path::check_demand;
 use super::*;
 use crate::packet;
 
+/// Which one of several equal ways is taken.
+#[derive(Clone, Copy)]
+pub(super) enum Choice {
+    Any,
+    /// This one as long as it is among them.
+    Present(NextHop),
+    /// The one behind this, which was tried last and has failed.
+    After(NextHop),
+}
+impl Choice {
+    pub fn of(self, hops: &[NextHop]) -> Option<NextHop> {
+        let place = |hop: NextHop| hops.iter().position(|h| *h == hop);
+        let i = match self {
+            Choice::Any => None,
+            Choice::Present(hop) => place(hop),
+            Choice::After(hop) => place(hop).map(|i| (i + 1) % hops.len()),
+        };
+        hops.get(i.unwrap_or(0)).copied()
+    }
+}
+
 impl Speaker {
     // Routes
 
@@ -25,6 +46,11 @@ impl Speaker {
         let at = now + self.options.reroute_delay;
         lsps.into_iter().for_each(|l| self.repair_at(at, l));
         self.wake_tunnels(at);
+        // Routers further away see such a change as well. One of them may be the reason why a tunnel is down.
+        let tunnels = self.by_endpoint.range((net.address, 0)..=(last, u16::MAX));
+        for id in tunnels.map(|(_, id)| *id).collect::<Vec<_>>() {
+            self.hasten(at, id);
+        }
     }
     /// Look for the way of an LSP again. Calls have growing times, as the delay is always the same.
     pub(super) fn repair_at(&mut self, at: Btime, l: u32) {
@@ -53,7 +79,11 @@ impl Speaker {
             Some(NextHop { iface, address: f.hop.address })
         });
         let c = &input.content;
-        let d = self.follow(outside, lsp.session.endpoint, c.route.as_deref(), previous);
+        let choice = match input.next {
+            Next::Hop(hop) => Choice::Present(hop),
+            Next::Egress => Choice::Any,
+        };
+        let d = self.follow(outside, lsp.session.endpoint, c.route.as_deref(), previous, choice);
         let d = d.and_then(|d| match d.next {
             _ if lsp.clashes(&d, Some(i)) => Err(Error::LOOP.into()),
             Next::Hop(hop) if d.next != input.next => {
@@ -128,6 +158,7 @@ impl Speaker {
             self.neighbor_lost(now, outside, n);
             self.forget_neighbor(n);
         }
+        self.drop_messages(iface);
     }
     /// What BFD says about a neighbor which was told by [`Action::Neighbor`]. One which has failed
     /// gets no new LSPs until it is usable again, whatever its Hellos say.
@@ -154,7 +185,7 @@ impl Speaker {
         }
         self.settle(now, outside);
     }
-    fn neighbor_back(&mut self, now: Btime, n: u32) {
+    pub(super) fn neighbor_back(&mut self, now: Btime, n: u32) {
         if self.neighbors.get(n).is_some_and(|x| !x.has_states()) {
             self.neighbor_idle(now, n);
         }
@@ -224,8 +255,11 @@ impl Speaker {
         let is_on = self.ifaces.get(&iface).is_some_and(|i| i.hello.is_some());
         for n in self.neighbors.numbers() {
             let neighbor = self.neighbors.get_mut(n).filter(|x| x.address.iface == iface);
-            if let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down()) {
-                x.hello.track(now, is_on);
+            let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down()) else { continue };
+            x.hello.track(now, is_on);
+            // Without questions, nobody would hear that it is back.
+            if !is_on && std::mem::take(&mut x.is_silent) {
+                self.neighbor_back(now, n);
             }
         }
     }
@@ -266,7 +300,7 @@ impl Speaker {
     /// The answer comes from the address which was asked (RFC 3209 5.4).
     fn send_hello(&mut self, at: &Arrival, h: packet::Hello) {
         let source = if self.is_ours(at.to) { Some(at.to) } else { None };
-        let datagram = self.direct(at.sender(), source, h.ttl, h.encode());
+        let datagram = self.direct(at.sender(), source, h.ttl, &h.encode());
         self.send(datagram);
     }
     /// Ask a neighbor when it is time for that, and see whether it was silent for too long.
@@ -277,17 +311,22 @@ impl Speaker {
         if !neighbor.has_states() && neighbor.idle_until <= now {
             return self.forget_neighbor(n);
         }
-        if neighbor.hello.is_late(now) {
+        let interval = self.ifaces.get(&address.iface).and_then(|i| i.hello);
+        if interval.is_some_and(|t| neighbor.hello.is_late(now, t)) {
             neighbor.hello.renew(number);
             neighbor.is_silent = true;
             self.report(Report::NeighborLost { address });
             self.neighbor_lost(now, outside, n);
             self.neighbor_idle(now, n);
         }
-        let Some(interval) = self.ifaces.get(&address.iface).and_then(|i| i.hello) else { return };
-        let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval));
-        if let Some(h) = request {
-            let datagram = self.direct(address, None, h.ttl, h.encode());
+        self.ask(now, n);
+    }
+    pub(super) fn ask(&mut self, now: Btime, n: u32) {
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
+        let address = neighbor.address;
+        let interval = self.ifaces.get(&address.iface).and_then(|i| i.hello);
+        if let Some(h) = interval.and_then(|t| neighbor.hello.request(now, t)) {
+            let datagram = self.direct(address, None, h.ttl, &h.encode());
             self.send(datagram);
         }
     }

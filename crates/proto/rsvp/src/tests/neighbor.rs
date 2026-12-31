@@ -98,7 +98,7 @@ fn octets() {
     }
 }
 
-/// We send the same Path as the ingress.
+/// We send the same Path as the ingress, with an advertisement, which the neighbor does not have.
 #[test]
 fn as_the_ingress() {
     type Change = fn(&mut TunnelOptions);
@@ -109,6 +109,9 @@ fn as_the_ingress() {
     ];
     for (name, change) in changes {
         let (_, path) = Router::ingress(change);
+        let ours = get!(Path, &path);
+        assert!(ours.adspec.is_some(), "{name}");
+        let path = Path { adspec: None, ..ours }.encode();
         let (_, expected, _) = cases().find(|(n, ..)| *n == name).unwrap();
         let lsp = get!(Path, &path).sender.lsp;
         assert_eq!(get!(Path, &expected).sender.lsp, lsp, "make neighbor.txt with the argument {lsp}");

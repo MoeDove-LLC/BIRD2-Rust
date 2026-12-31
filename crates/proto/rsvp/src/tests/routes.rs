@@ -8,7 +8,7 @@
 //! The first address of a link belongs to the router on the left side.
 
 use super::ip4;
-use crate::follow::{BadRoute, Decision, Next, NextHop, Position};
+use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
 use crate::packet::{Error, Prefix, Step};
 
 const OURS: [&str; 4] = ["10.0.1.1", "10.0.2.1", "10.0.9.2", "192.0.2.1"];
@@ -23,12 +23,12 @@ fn to_b() -> NextHop {
     NextHop { iface: 2, address: ip4("10.0.2.2") }
 }
 /// What the IGP knows: c is as near through both, so the choice is a.
-fn way(to: Prefix, neighbor: bool) -> Option<NextHop> {
+fn way(to: Prefix, ask: Ask) -> Option<NextHop> {
     let has = |all: &[&str]| all.iter().any(|a| to.contains(ip4(a)));
     match (has(&A), has(&B), has(&C)) {
         (true, ..) => Some(to_a()),
         (_, true, _) => Some(to_b()),
-        (_, _, true) if !neighbor => Some(to_a()),
+        (_, _, true) if ask == Ask::Way => Some(to_a()),
         _ => None,
     }
 }
@@ -119,9 +119,9 @@ fn at_a_router_on_the_way() {
         // 5: the way leads through the present node.
         ("10.0.0.0/8, 192.0.2.4", Ok(go(to_a(), "10.0.0.0/8, 192.0.2.4"))),
         ("10.0.0.0/8, loose 192.0.2.4", Ok(go(to_a(), "10.0.0.0/8, loose 192.0.2.4"))),
-        // 5a: nobody may stand between.
-        ("10.0.9.2, 192.0.2.4", Err(E::BAD_STRICT_NODE)),
-        ("10.0.9.2, 10.0.3.2", Err(E::BAD_STRICT_NODE)),
+        // 5a: nobody may stand between. The next router looks whether it is meant.
+        ("10.0.9.2, 192.0.2.4", Ok(go(to_a(), "192.0.2.4"))),
+        ("10.0.9.2, 10.0.3.2, 192.0.2.4", Ok(go(to_a(), "10.0.3.2, 192.0.2.4"))),
         ("10.0.9.2, 198.51.100.1", Err(E::BAD_STRICT_NODE)),
         ("10.0.9.2, ip6", Err(E::BAD_STRICT_NODE)),
         ("10.0.9.2, as", Err(E::BAD_STRICT_NODE)),
@@ -160,7 +160,9 @@ fn at_the_ingress() {
         ("192.0.2.3, 192.0.2.4", Ok(go(to_b(), "192.0.2.3, 192.0.2.4"))),
         ("10.0.2.1, 10.0.2.2", Ok(go(to_b(), "10.0.2.2"))),
         ("loose 192.0.2.4", Ok(go(to_a(), "10.0.1.2, loose 192.0.2.4"))),
-        ("192.0.2.4", Err(E::BAD_STRICT_NODE)),
+        ("192.0.2.4, 198.51.100.1", Ok(go(to_a(), "192.0.2.4, 198.51.100.1"))),
+        ("10.0.1.0/30, 192.0.2.4", Ok(go(to_a(), "10.0.1.0/30, 192.0.2.4"))),
+        ("198.51.100.1", Err(E::BAD_STRICT_NODE)),
         ("loose 198.51.100.1", Err(E::BAD_LOOSE_NODE)),
     ] {
         check("192.0.2.4", Some(steps), true, expected);
@@ -172,7 +174,7 @@ fn at_the_ingress() {
 fn details() {
     let error = |steps| follow("192.0.2.4", Some(steps), false).unwrap_err();
     assert_eq!(error("10.0.9.2, new, 10.0.1.2"), (Error::BAD_ROUTE, Some(route("new, 10.0.1.2"))));
-    assert_eq!(error("10.0.9.2, 192.0.2.4"), (Error::BAD_STRICT_NODE, None));
+    assert_eq!(error("10.0.9.2, 198.51.100.1"), (Error::BAD_STRICT_NODE, None));
     let asked = |steps| follow("192.0.2.4", Some(steps), false).unwrap().asked;
     assert_eq!(asked("10.0.9.2, 10.0.1.2, 10.0.3.2"), Some(Prefix::host(ip4("10.0.1.2"))));
     assert_eq!(asked("10.0.9.2, loose 10.0.4.0/30"), Some(Prefix::new(ip4("10.0.4.0"), 30)));

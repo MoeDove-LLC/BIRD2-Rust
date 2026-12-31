@@ -8,6 +8,11 @@ use bird_lib::Btime;
 /// sent some before it has heard our new number.
 const MAX_WRONG: u8 = 3;
 
+/// A neighbor which has answered before may be silent for so long (RFC 3209 5.3).
+fn patience(interval: Btime) -> Btime {
+    interval * 7 / 2
+}
+
 pub struct Hello {
     /// Our present number, and the one before.
     ours: u32,
@@ -23,7 +28,14 @@ pub struct Hello {
 
 impl Hello {
     pub fn new(ours: u32) -> Hello {
-        Hello { ours, before: ours, theirs: 0, wrong: 0, ask_at: Btime::INFINITY, deadline: Btime::INFINITY }
+        let never = Btime::INFINITY;
+        Hello { ours, before: ours, theirs: 0, wrong: 0, ask_at: never, deadline: never }
+    }
+    /// There is the first common state. What the neighbor has done before does not matter for it, so its number
+    /// is found out anew. Otherwise two routers which have lost each other and ask at the same moment would
+    /// take the first question for another life, change their numbers, and lose their common states again and again.
+    pub fn begin(&mut self) {
+        (self.theirs, self.wrong) = (0, 0);
     }
     /// Process a message. `number` is a new one for us, in case we need it. `true` when the neighbor has
     /// to be treated as lost.
@@ -49,7 +61,7 @@ impl Hello {
         if let Some(t) = interval.filter(|_| self.ask_at < Btime::INFINITY) {
             // A request of the neighbor says as much as an answer, so we need not ask.
             self.ask_at = if h.is_request { now + t } else { self.ask_at };
-            self.deadline = now + t * 7 / 2;
+            self.deadline = now + patience(t);
         }
         is_new || is_wrong
     }
@@ -58,8 +70,16 @@ impl Hello {
         (self.before, self.ours, self.theirs, self.wrong) = (self.ours, number, 0, 0);
         self.deadline = Btime::INFINITY;
     }
-    /// It was silent for too long.
-    pub fn is_late(&self, now: Btime) -> bool {
+    /// The neighbor knows our present life.
+    pub fn is_answered(&self) -> bool {
+        self.theirs != 0
+    }
+    /// It was silent for too long. When we did not ask in time ourselves, as this router was busy or stood still,
+    /// its silence says nothing, and it gets the whole time again.
+    pub fn is_late(&mut self, now: Btime, interval: Btime) -> bool {
+        if now > self.ask_at + interval && self.deadline < Btime::INFINITY {
+            self.deadline = now + patience(interval);
+        }
         now >= self.deadline
     }
 
@@ -84,5 +104,43 @@ impl Hello {
     }
     pub fn next_time(&self) -> Btime {
         self.ask_at.min(self.deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both sides have lost each other and ask at the same moment when they have a common state again.
+    #[test]
+    fn questions_which_cross() {
+        let interval = Some(Btime::secs(1));
+        let mut number = 100;
+        let mut losses = vec![];
+        let mut sides = [Hello::new(1), Hello::new(2)];
+        // Each side knows an old number of the other one.
+        for (i, old) in [(0, 98), (1, 99)] {
+            let h = packet::Hello { ttl: 1, is_request: true, source: old, destination: 0 };
+            sides[i].hear(Btime::secs(1), &h, None, 0);
+        }
+        for round in 0..10 {
+            let now = Btime::secs(10 * (round + 1));
+            sides.iter_mut().for_each(|s| {
+                s.begin();
+                s.track(now, true);
+            });
+            let requests = sides.each_mut().map(|s| s.request(now, Btime::secs(1)).unwrap());
+            let mut hear = |side: &mut Hello, h: &packet::Hello| {
+                number += 1;
+                side.hear(now, h, interval, number)
+            };
+            let is_lost = [hear(&mut sides[0], &requests[1]), hear(&mut sides[1], &requests[0])];
+            let answers = [sides[0].answer(&requests[1]), sides[1].answer(&requests[0])];
+            hear(&mut sides[0], &answers[1]);
+            hear(&mut sides[1], &answers[0]);
+            sides.iter_mut().for_each(|s| s.track(now, false));
+            losses.push(is_lost.contains(&true));
+        }
+        assert_eq!(losses, [false; 10]);
     }
 }

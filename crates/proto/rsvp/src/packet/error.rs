@@ -38,6 +38,10 @@ impl Error {
     pub const fn is_fatal(self) -> bool {
         !matches!(self.code, 0 | NOTIFY | REROUTE) && !self.is_informational()
     }
+    /// The router knows no way to the next step, or to the end.
+    pub fn is_no_way(self) -> bool {
+        matches!(self, Error::NO_ROUTE | Error::BAD_STRICT_NODE | Error::BAD_LOOSE_NODE)
+    }
     /// The bit "u" in values of these codes: the message was not refused (RFC 2205 appendix B).
     const fn is_informational(self) -> bool {
         matches!(self.code, ADMISSION | SERVICE_PREEMPTED) && self.value & 0x2000 != 0

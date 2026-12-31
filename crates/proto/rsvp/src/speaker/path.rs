@@ -111,7 +111,7 @@ impl Speaker {
         let previous = NextHop { iface: at.iface, address: p.hop.address };
         let d = match present {
             Some(d) => d,
-            None => self.follow(outside, p.session.endpoint, p.route, Some(previous))?,
+            None => self.follow(outside, p.session.endpoint, p.route, Some(previous), Choice::Any)?,
         };
         let lsp = self.find(&p.session, &p.sender).and_then(|l| self.lsps.get(l));
         if lsp.is_some_and(|lsp| lsp.clashes(&d, own)) {
@@ -148,20 +148,19 @@ impl Speaker {
         endpoint: Ip4,
         route: Option<&'a [u8]>,
         previous: Option<NextHop>,
+        choice: Choice,
     ) -> Result<Decision, BadRoute<'a>> {
         let is_usable = |hop: &NextHop| {
-            let neighbor = self.neighbors.find(hop).and_then(|n| self.neighbors.get(n));
-            self.ifaces.contains_key(&hop.iface)
-                && Some(*hop) != previous
-                && neighbor.is_none_or(|n| !n.is_down())
+            self.ifaces.contains_key(&hop.iface) && Some(*hop) != previous && !self.is_down(hop)
         };
-        let is_ours = |p: &Prefix| {
-            let first = self.addresses.partition_point(|a| *a < p.address);
-            self.addresses.get(first).is_some_and(|a| p.contains(*a))
-        };
-        let mut way = |to: Prefix, neighbor: bool| {
-            let hop = if neighbor { outside.neighbor(to) } else { outside.way(to) };
-            hop.filter(is_usable)
+        let is_ours = |p: &Prefix| self.is_in(p);
+        let mut way = |to: Prefix, ask: Ask| {
+            let mut hops = match ask {
+                Ask::Neighbor => outside.neighbors(to),
+                Ask::Way => outside.ways(to),
+            };
+            hops.retain(|h| is_usable(h));
+            choice.of(&hops)
         };
         Position { endpoint, is_ingress: previous.is_none(), is_ours: &is_ours, way: &mut way }.follow(route)
     }
@@ -181,7 +180,7 @@ impl Speaker {
             traffic,
         };
         let message = message.encode();
-        self.send_answer(NextHop { iface: at.iface, address: p.hop.address }, message);
+        self.send_answer(NextHop { iface: at.iface, address: p.hop.address }, &message);
     }
 
     /// Routers behind us hear it, unless another previous hop still wants the LSP (RFC 2205 3.1.5).

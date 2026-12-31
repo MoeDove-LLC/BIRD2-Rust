@@ -108,6 +108,12 @@ bitflags::bitflags! {
         const PKTINFO = 0x800;
         /// Accept UDP datagrams without a checksum over IPv6.
         const UDP6_NO_CSUM_RX = 0x1000;
+        /// A raw IPv4 socket also gets packets for others which this router would forward when they have
+        /// the option router alert (RFC 2113). They are not forwarded then.
+        const ROUTER_ALERT = 0x2000;
+        /// Packets given to a raw IPv4 socket have an IP header already. They are sent to the given address as
+        /// the next hop, which need not be their destination.
+        const HDRINCL = 0x4000;
     }
 }
 
@@ -470,6 +476,12 @@ pub fn setup(fd: BorrowedFd<'_>, spec: &mut SockSpec, warnings: &mut Vec<SkError
     }
     if spec.flags.contains(SkFlags::TTL_RX) {
         set_int(fd, level, rx_ttl.0, 1, rx_ttl.1)?;
+    }
+    if spec.flags.contains(SkFlags::ROUTER_ALERT) {
+        set_int(fd, libc::SOL_IP, libc::IP_ROUTER_ALERT, 1, "IP_ROUTER_ALERT")?;
+    }
+    if spec.flags.contains(SkFlags::HDRINCL) {
+        set_int(fd, libc::SOL_IP, libc::IP_HDRINCL, 1, "IP_HDRINCL")?;
     }
     if spec.kind.is_datagram() {
         // `IP_PMTUDISC_DONT` and its IPv6 counterpart have the same value.

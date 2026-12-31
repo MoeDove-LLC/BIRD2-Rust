@@ -103,7 +103,7 @@ impl Net {
         hops.into_iter().map(hop).collect()
     }
     /// The member of a link with an address
-    fn neighbor(&self, l: LinkId, a: IpAddr) -> Result<NodeId, FaultKind> {
+    pub(super) fn neighbor(&self, l: LinkId, a: IpAddr) -> Result<NodeId, FaultKind> {
         let link = &self.links[l];
         if link.is_cut || link.quality.loss == 100 {
             return Err(FaultKind::LinkDown);

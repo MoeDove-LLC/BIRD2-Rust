@@ -27,6 +27,8 @@ pub fn secs(n: i64) -> Btime {
 
 /// Labels, routes, bandwidth, both tables and the log of a router.
 pub struct World {
+    /// More ways which are as good as the usual one, whatever the destination is.
+    pub equal: Vec<NextHop>,
     /// Free labels, the one which was free for the longest time first, and when it may be used.
     free: VecDeque<(u32, Btime)>,
     pub used: BTreeSet<u32>,
@@ -45,12 +47,16 @@ pub struct World {
     pub changes: usize,
     /// So many packets fit into the socket now.
     pub space: usize,
-    is_writing: bool,
+    /// Interfaces whose sockets have no space.
+    pub full: Vec<u32>,
+    /// Interfaces with messages
+    writing: VecDeque<u32>,
 }
 
 impl World {
     pub fn new(labels: std::ops::Range<u32>) -> World {
         World {
+            equal: vec![],
             free: labels.map(|l| (l, Btime::ZERO)).collect(),
             used: BTreeSet::new(),
             now: Btime::ZERO,
@@ -63,7 +69,8 @@ impl World {
             reports: vec![],
             changes: 0,
             space: usize::MAX,
-            is_writing: false,
+            full: vec![],
+            writing: VecDeque::new(),
         }
     }
     fn find_way(&self, to: Prefix) -> Option<(NextHop, bool)> {
@@ -94,14 +101,15 @@ impl World {
         self.now = now;
         let mut sent = vec![];
         self.do_actions(speaker);
-        while self.is_writing && self.space > 0 {
-            match speaker.transmit(now) {
+        let next = |w: &World| w.writing.iter().find(|i| w.space > 0 && !w.full.contains(i)).copied();
+        while let Some(iface) = next(self) {
+            match speaker.transmit(now, iface) {
                 Some(d) => {
                     self.space -= 1;
                     self.check_labels(&d);
                     sent.push(d);
                 }
-                None => self.is_writing = false,
+                None => self.writing.retain(|i| *i != iface),
             }
             self.do_actions(speaker);
         }
@@ -112,7 +120,10 @@ impl World {
         let now = self.now;
         while let Some(action) = speaker.next_action() {
             match action {
-                Action::Write => assert!(!std::mem::replace(&mut self.is_writing, true), "we are writing"),
+                Action::Write { iface } => {
+                    assert!(!self.writing.contains(&iface), "we are writing");
+                    self.writing.push_back(iface);
+                }
                 Action::Neighbor { address, is_present } => {
                     let is_new = match is_present {
                         true => self.neighbors.insert(address),
@@ -153,8 +164,8 @@ impl World {
     }
     /// A neighbor may use a label as soon as it knows it.
     fn check_labels(&self, d: &Datagram) {
-        let Packet::Message(m) = &d.packet else { return };
-        let Ok(Message::Resv(r)) = decode(m) else { return };
+        let octets = octets_of(d);
+        let Ok(Message::Resv(r)) = decode(&octets) else { return };
         for label in r.filters.iter().filter_map(|f| f.label).filter(|l| *l >= FIRST_LABEL) {
             assert!(self.entries.contains_key(&label), "label {label} is not in the table yet");
         }
@@ -167,11 +178,11 @@ impl Outside for World {
         self.used.insert(label);
         Some(label)
     }
-    fn way(&mut self, to: Prefix) -> Option<NextHop> {
-        self.find_way(to).map(|(hop, _)| hop)
+    fn ways(&mut self, to: Prefix) -> NextHops {
+        self.find_way(to).into_iter().map(|(hop, _)| hop).chain(self.equal.iter().copied()).collect()
     }
-    fn neighbor(&mut self, to: Prefix) -> Option<NextHop> {
-        self.find_way(to).filter(|(_, is_member)| *is_member).map(|(hop, _)| hop)
+    fn neighbors(&mut self, to: Prefix) -> NextHops {
+        self.find_way(to).into_iter().filter(|(_, is_member)| *is_member).map(|(hop, _)| hop).collect()
     }
     fn admit(&mut self, d: &Demand) -> Result<(), Error> {
         let limit = self.capacity.get(&d.iface).copied().unwrap_or(f32::INFINITY);
@@ -210,6 +221,8 @@ pub struct Lab {
     pub sent: Vec<Datagram>,
 }
 pub const WE: &str = "192.0.2.1";
+/// The way there has an interface without RSVP.
+pub const NOWHERE: Ip4 = Ip4::new(198, 51, 100, 77);
 pub const X: NextHop = NextHop { iface: 9, address: Ip4::new(10, 0, 9, 1) };
 pub const A: NextHop = NextHop { iface: 1, address: Ip4::new(10, 0, 1, 2) };
 pub const B: NextHop = NextHop { iface: 2, address: Ip4::new(10, 0, 2, 2) };
@@ -248,6 +261,8 @@ impl Lab {
         for hop in [X, A, B] {
             lab.world.ways.insert(Prefix::host(hop.address), (hop, true));
         }
+        let without_rsvp = NextHop { iface: 8, address: Ip4::new(10, 0, 8, 2) };
+        lab.world.ways.insert(Prefix::host(NOWHERE), (without_rsvp, false));
         lab.settle();
         lab
     }
@@ -318,42 +333,50 @@ impl Lab {
         assert_eq!(self.speaker.lsps(), []);
         assert!(self.world.entries.is_empty() && self.world.used.is_empty());
         assert!(self.world.reserved.is_empty() && self.world.paths.is_empty());
+        self.speaker.check_ifaces();
     }
 }
 
+/// What the IP header of the first packet says
+pub struct Header {
+    pub source: Ip4,
+    pub destination: Ip4,
+    pub ttl: u8,
+    pub has_alert: bool,
+}
+pub fn header_of(d: &Datagram) -> Header {
+    let p = &d.packets[0];
+    let address = |at: usize| Ip4::from_bytes(p[at..at + 4].try_into().unwrap());
+    assert_eq!(p[9], IP_PROTOCOL);
+    let has_alert = p[0] == 0x46 && p[20..24] == [0x94, 4, 0, 0];
+    assert!(has_alert || p[0] == 0x45);
+    Header { source: address(12), destination: address(16), ttl: p[8], has_alert }
+}
 /// The octets of a message, which may have several packets.
 pub fn octets_of(d: &Datagram) -> Vec<u8> {
-    match &d.packet {
-        Packet::Message(m) => m.clone(),
-        Packet::Whole(packets) => packets.iter().flat_map(|p| p[24..].iter().copied()).collect(),
-    }
+    d.packets.iter().flat_map(|p| p[usize::from(p[0] & 15) * 4..].iter().copied()).collect()
 }
 /// The same, when the headers fit to it.
 pub fn message_of(d: &Datagram) -> Vec<u8> {
     let message = octets_of(d);
-    if let Packet::Whole(packets) = &d.packet {
-        let header = &packets[0][..24];
-        assert_eq!((header[9], header[8], &header[20..]), (IP_PROTOCOL, d.ttl, &[0x94, 4, 0, 0][..]));
-        assert_eq!(header[12..16], d.source.octets());
-    }
-    assert_eq!(message[4], d.ttl, "Send_TTL");
+    let Header { source, destination, ttl, has_alert } = header_of(d);
+    assert_eq!(message[4], ttl, "Send_TTL");
+    // Routers look at a message for somebody else because of the option only.
+    assert!(has_alert || destination == d.to.address);
+    let destination = has_alert.then_some(destination);
     let m = decode(&message).unwrap();
-    let destination = match &d.packet {
-        Packet::Whole(p) => Some(Ip4::from_bytes(p[0][16..20].try_into().unwrap())),
-        Packet::Message(_) => None,
-    };
     // RFC 2205 3.1.3 to 3.1.9: who gets the packet, and whose address it has
     match &m {
         Message::Path(p) => {
-            assert_eq!((destination, d.source), (Some(p.session.endpoint), p.sender.address));
+            assert_eq!((destination, source), (Some(p.session.endpoint), p.sender.address));
         }
         Message::PathTear(p) => {
-            assert_eq!((destination, d.source), (Some(p.session.endpoint), p.sender.address));
+            assert_eq!((destination, source), (Some(p.session.endpoint), p.sender.address));
         }
         Message::ResvConf(c) => assert_eq!(destination, Some(c.confirm)),
-        Message::Resv(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
-        Message::ResvTear(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
-        Message::ResvErr(r) => assert_eq!((destination, d.source), (None, r.hop.address)),
+        Message::Resv(r) => assert_eq!((destination, source), (None, r.hop.address)),
+        Message::ResvTear(r) => assert_eq!((destination, source), (None, r.hop.address)),
+        Message::ResvErr(r) => assert_eq!((destination, source), (None, r.hop.address)),
         Message::PathErr(_) | Message::Hello(_) => assert_eq!(destination, None),
     }
     message

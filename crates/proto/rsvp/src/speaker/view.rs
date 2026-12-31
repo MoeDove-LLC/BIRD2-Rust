@@ -8,8 +8,12 @@ pub struct NeighborView {
     pub address: NextHop,
     /// It has failed: BFD says so, or it was not heard since then.
     pub is_down: bool,
+    /// Nothing has come from it yet. It may not speak RSVP, or a firewall is between.
+    pub is_unknown: bool,
     /// Number of common states: LSPs from it and to it.
     pub states: usize,
+    /// It has answered a Hello since the last failure.
+    pub answers_hellos: bool,
 }
 
 /// An LSP for output.
@@ -48,8 +52,17 @@ pub struct TunnelView {
     /// Path and LSP which are being set up.
     pub next: Option<(usize, LspView)>,
     pub attempt_at: Option<Btime>,
-    /// The last failure, when it happened.
-    pub last_failure: Option<(Btime, Cause)>,
+    pub last_failure: Option<Failure>,
+    /// Without an active path: since when.
+    pub down_since: Btime,
+}
+
+/// Why a path of a tunnel has ended, or was not possible.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Failure {
+    pub at: Btime,
+    pub path: usize,
+    pub cause: Cause,
 }
 
 /// A name which somebody else has chosen. It must not end a line or change a terminal.
@@ -66,11 +79,26 @@ impl Speaker {
         let view = |n: &crate::neighbor::Neighbor| NeighborView {
             address: n.address,
             is_down: n.is_down(),
+            is_unknown: !n.speaks(),
             states: n.number_of_states(),
+            answers_hellos: n.hello.is_answered(),
         };
         let mut all: Vec<_> = self.neighbors.iter().map(view).collect();
         all.sort_by_key(|n| n.address);
         all
+    }
+    pub fn number_of_lsps(&self) -> usize {
+        self.sessions.values().map(|all| all.len()).sum()
+    }
+    /// All LSPs in the order of sessions and senders.
+    pub fn names_of_lsps(&self) -> Vec<(Session, Sender)> {
+        let mut all: Vec<_> = self.lsps.iter().map(|(_, l)| (l.session, l.sender)).collect();
+        all.sort_unstable();
+        all
+    }
+    /// How many tunnels are up, and how many there are.
+    pub fn tunnels_up(&self) -> (usize, usize) {
+        (self.tunnels.values().filter(|t| t.active().is_some()).count(), self.tunnels.len())
     }
     /// All LSPs in the order of sessions and senders.
     pub fn lsps(&self) -> Vec<LspView> {
@@ -121,6 +149,7 @@ impl Speaker {
                 next: t.next().and_then(|(x, path)| Some((path, lsp(x)?))),
                 attempt_at: t.attempt_at(),
                 last_failure: t.last_failure(),
+                down_since: t.down_since(),
             }
         };
         self.tunnels.iter().map(view).collect()

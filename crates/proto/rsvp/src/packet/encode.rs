@@ -1,5 +1,6 @@
 //! Writing of messages, with objects in the order of RFC 3209 3.1 and 3.2.
 
+use super::traffic::ended_traffic;
 use super::*;
 use bird_lib::bytes::{put_u16, PutBytes};
 use bird_lib::checksum::ipsum;
@@ -161,6 +162,7 @@ impl PathTear<'_> {
             .hop(&self.hop)
             .objects(&self.passed)
             .sender(object::SENDER_TEMPLATE, &self.sender)
+            .raw(&ended_traffic())
             .finish(self.ttl)
     }
 }

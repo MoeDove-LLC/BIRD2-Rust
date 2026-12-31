@@ -1,0 +1,192 @@
+Protocol rsvp of the branch bird5
+
+== all options of RSVP
+ipv4 table lsp4;
+ipv4 table igp4;
+mpls domain labels { label range far { start 20000; length 5000; }; }
+mpls table mtab;
+protocol ospf v2 ospf1 { ipv4 { table igp4; }; }
+protocol rsvp {
+  igp ospf1;
+  ipv4 { table lsp4; igp table igp4; import all; export where source ~ [ RTS_OSPF, RTS_OSPF_IA ]; preference 175; };
+  mpls { table mtab; label range far; };
+  router address 192.0.2.1;
+  explicit null;
+  graceful restart off;
+  limit 20000;
+  interface "eth*", "-eth9" { refresh 30 s; hello 9 s; bfd; };
+  interface "wg0" { hello off; bfd off; };
+  interface "gre1";
+  tunnel "pe9" {
+    to 192.0.2.9;
+    priority 5 3;
+    path { 10.0.1.2; loose 192.0.2.7; };
+    path { strict 10.0.3.0/24; loose 10.8.0.0/16; };
+    path igp;
+    switch delay 500 ms;
+    record route; record label on;
+  };
+  tunnel "pe7" { to 192.0.2.7; priority 6; record route off; };
+}
+<< t.conf:5:48 No configured areas in OSPF
+== RSVP from a template
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+template rsvp core { ipv4 { table lsp4; }; mpls { table mtab; }; tunnel "a" { to 192.0.2.9; path igp; }; }
+protocol rsvp from core { interface "eth0"; tunnel "a" { path { 10.0.1.2; }; }; tunnel "b" { to 192.0.2.8; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== names of RSVP are not reserved
+ipv4 table strict; mpls domain labels; mpls table priority;
+define refresh = 20;
+protocol rsvp tunnel { ipv4 { table strict; }; mpls { table priority; }; interface "eth0" { refresh refresh; }; }
+<< t.conf:1:12: Symbol 'strict' overrides existing keyword
+<< t.conf:1:51: Symbol 'priority' overrides existing keyword
+<< t.conf:2:20: Symbol 'refresh' overrides existing keyword
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:12: Symbol 'strict' overrides existing keyword
+>> t.conf:1:51: Symbol 'priority' overrides existing keyword
+>> t.conf:2:20: Symbol 'refresh' overrides existing keyword
+>> t.conf:3:15: Symbol 'tunnel' overrides existing keyword
+>> t.conf:3:93 syntax error, unexpected symbol refresh
+== RSVP without a table for paths
+mpls domain labels; mpls table mtab;
+protocol rsvp { ipv4 { import all; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:36 Table for paths not specified: define `ipv4 table <name>;` and use `table <name>;` in the channel
+== RSVP without a channel for paths
+mpls domain labels; mpls table mtab;
+protocol rsvp { mpls { table mtab; }; interface "eth0"; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:57 Protocol rsvp needs the channel 'ipv4 { table <name>; }' for its paths
+== RSVP without a channel for labels
+ipv4 table lsp4;
+protocol rsvp { ipv4 { table lsp4; }; interface "eth0"; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:57 Protocol rsvp needs the channel 'mpls { table <name>; }' for its labels
+== RSVP for IPv6
+ipv6 table lsp6; mpls domain labels; mpls table mtab;
+protocol rsvp { ipv6 { table lsp6; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:22 Unsupported channel type
+== RSVP in a VRF
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol rsvp { vrf "red"; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:72 Protocol rsvp works outside of VRFs only, remove the option 'vrf'
+== RSVP twice
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+template rsvp t { ipv4 { table lsp4; }; mpls { table mtab; }; }
+protocol rsvp one from t { interface "eth0"; }
+protocol rsvp two from t { interface "eth1"; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:4:46 There is protocol one already, put all interfaces and tunnels into it
+== RSVP with an unknown IGP
+protocol rsvp { igp ospf1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:21 syntax error, unknown symbol ospf1
+== RSVP with a table as IGP
+protocol rsvp { igp master4; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:21 master4 is not a protocol, 'igp' is the name of one which is defined above
+== RSVP with a template as IGP
+template ospf v2 core { }
+protocol rsvp { igp core; }
+<< t.conf:1:25 No configured areas in OSPF
+>> t.conf:2:21 core is not a protocol, 'igp' is the name of one which is defined above
+== RSVP with a wrong router address
+protocol rsvp { router address 2001:db8::1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:32 Router address must be an IPv4 address of one router
+== RSVP with frequent messages
+protocol rsvp { interface "eth0" { refresh 10 ms; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:47 Refresh time must be in range 100 ms - 65535 s
+== RSVP with rare Hellos
+protocol rsvp { interface "eth0" { hello 70000; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:42 Time between Hellos must be in range 100 ms - 65535 s
+== RSVP on an address instead of an interface
+protocol rsvp { interface 192.0.2.1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:36 Interface name/mask expected, not IP prefix
+== a tunnel without an end
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol rsvp { ipv4 { table lsp4; }; mpls { table mtab; }; tunnel "pe9" { path igp; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:89 Tunnel pe9 needs the address of the last router: 'to <ip>;'
+== a tunnel to a network
+protocol rsvp { tunnel "pe9" { to 224.0.0.5; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:35 The end of a tunnel must be an IPv4 address of one router
+== a tunnel without a name
+protocol rsvp { tunnel "" { to 192.0.2.9; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:25 The name of a tunnel must have 1 to 255 octets
+== a tunnel with a name without quotes
+protocol rsvp { tunnel pe9 { to 192.0.2.9; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:17 The name of a tunnel is a text in quotes: tunnel "pe1" { to <ip>; }
+== a tunnel with a wrong order of priorities
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; priority 3 5; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:57 A tunnel must hold its bandwidth at least as firmly as it takes that of others: use 'priority 3 3' or a lower second number
+== a tunnel with a priority which does not exist
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; priority 8; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:55 Priorities are in range 0-7, 0 is the highest one
+== a path without hops
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; path { }; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:53 A path needs hops, use 'path igp' for the way of the IGP
+== a path over IPv6
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; path { 2001:db8::1; }; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:53 Hops are IPv4 addresses or networks
+== recorded labels without the route
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; record route off; record label; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:78 Labels are recorded together with the route, remove 'record route off'
+== a computed path
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; path dynamic { metric te; }; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:51 Computed paths are not supported yet, use 'path { <hops>; }' or 'path igp'
+== a tunnel with bandwidth
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; bandwidth 500 mbit; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:44 Reservation of bandwidth is not supported yet, remove this option
+== an interface with bandwidth
+protocol rsvp { interface "eth0" { bandwidth 10 gbit; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Reservation of bandwidth is not supported yet, remove this option
+== an interface with reservable bandwidth
+protocol rsvp { interface "eth0" { reservable 80; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Reservation of bandwidth is not supported yet, remove this option
+== a tunnel which is optimized again
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; reoptimize 3600 s; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:46 Tunnels are not optimized again yet, but follow changed routes by themselves
+== a protected tunnel
+protocol rsvp { tunnel "pe9" { to 192.0.2.9; protection node; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:46 Protection by bypass tunnels is not supported yet, give the tunnel several paths instead
+== a bypass tunnel
+protocol rsvp { bypass "eth1" { to 192.0.2.3; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:17 Bypass tunnels are not supported yet, give a tunnel several paths instead
+== RSVP with authentication
+protocol rsvp { interface "eth0" { authentication cryptographic; password "secret" { id 1; }; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Authentication of RSVP is not supported yet, protect the links by a firewall for IP protocol 46
+== RSVP with a password
+protocol rsvp { interface "eth0" { password "secret"; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Authentication of RSVP is not supported yet, protect the links by a firewall for IP protocol 46
+== RSVP with authentication outside of an interface
+protocol rsvp { authentication cryptographic; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:15 Authentication of RSVP is not supported yet, protect the links by a firewall for IP protocol 46
+== RSVP with graceful restart
+protocol rsvp { graceful restart; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:26 Protocol rsvp cannot keep LSPs over a restart yet, remove 'graceful restart'

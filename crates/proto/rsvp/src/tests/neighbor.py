@@ -17,7 +17,7 @@ from scenarios import _rsvp_speaker as r  # noqa: E402
 
 INGRESS, EGRESS, LINK = "192.0.2.1", "192.0.2.9", ("10.0.1.1", "10.0.1.2")
 # LSP ID of the first tunnel of our speaker with the seed of the test
-LSP = int(sys.argv[1]) if len(sys.argv) > 1 else 60520
+LSP = int(sys.argv[1]) if len(sys.argv) > 1 else 23746
 
 
 class Neighbor(r.Speaker):

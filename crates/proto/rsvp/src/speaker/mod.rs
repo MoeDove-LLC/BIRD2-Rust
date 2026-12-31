@@ -13,10 +13,10 @@ mod tunnels;
 mod view;
 mod ways;
 
-pub use transmit::{Datagram, Packet};
-pub use view::{LspView, NeighborView, TunnelView};
+pub use transmit::Datagram;
+pub use view::{Failure, LspView, NeighborView, TunnelView};
 
-use crate::follow::{BadRoute, Decision, Next, NextHop, Position};
+use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
 use crate::hello::Hello;
 use crate::neighbor::{Neighbors, Side, Timing};
 use crate::options::*;
@@ -27,8 +27,9 @@ use crate::state::*;
 use bird_lib::{Btime, Ip4};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use transmit::Out;
+use transmit::Outbox;
 use tunnels::{News, Tunnel};
+use ways::Choice;
 
 /// Where a message came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,19 +65,23 @@ pub struct Speaker {
     tunnels: BTreeMap<u16, Tunnel>,
     /// Tunnels by their egress routers.
     by_endpoint: BTreeSet<(Ip4, u16)>,
-    /// Tunnels whose last attempt has failed in this router. Another route or link may help.
+    /// Tunnels whose last attempt has failed in this router, or whose next router was lost. Another route or
+    /// link may help, or the return of that router.
     stuck: BTreeSet<u16>,
     /// When something is to be done for a tunnel.
     tunnel_times: BTreeSet<(Btime, u16)>,
     /// What has happened to LSPs of ours, by tunnel and LSP ID.
     news: VecDeque<(u16, u16, News)>,
+    /// The last LSP ID.
+    last_lsp: u16,
     /// Egress routers whose path has changed.
     changed_paths: BTreeSet<Ip4>,
 
-    /// Messages which wait for the socket.
-    outbox: VecDeque<Out>,
+    /// Messages which wait for the socket of each interface.
+    outboxes: BTreeMap<u32, Outbox>,
+    /// Interfaces for which [`Action::Write`] is due.
+    unwritten: VecDeque<u32>,
     last_ticket: u32,
-    is_writing: bool,
     actions: VecDeque<Action>,
     random: Random,
     /// Our number in Hellos on each interface, for neighbors which were never lost.
@@ -91,6 +96,7 @@ impl Speaker {
     /// `seed` should be another one for each start: LSPs and Hellos of an earlier life must not be taken for
     /// those of this one.
     pub fn new(options: Options, seed: u64) -> Speaker {
+        let mut random = Random::new(seed);
         Speaker {
             options,
             ifaces: BTreeMap::new(),
@@ -106,13 +112,14 @@ impl Speaker {
             stuck: BTreeSet::new(),
             tunnel_times: BTreeSet::new(),
             news: VecDeque::new(),
+            last_lsp: random.next() as u16,
             changed_paths: BTreeSet::new(),
-            outbox: VecDeque::new(),
+            outboxes: BTreeMap::new(),
+            unwritten: VecDeque::new(),
             last_ticket: 0,
-            is_writing: false,
             actions: VecDeque::new(),
             instances: BTreeMap::new(),
-            random: Random::new(seed),
+            random,
             packet_id: 0,
         }
     }
@@ -139,6 +146,7 @@ impl Speaker {
         if before.is_some() && before != options.map(|o| o.address) {
             // Neighbors know us by the old address.
             self.ifaces.remove(&iface);
+            self.instances.remove(&iface);
             self.interface_lost(now, outside, iface);
         }
         if let Some(o) = options {
@@ -177,16 +185,28 @@ impl Speaker {
     fn is_ours(&self, a: Ip4) -> bool {
         self.addresses.binary_search(&a).is_ok()
     }
+    /// Is one of our addresses in this network?
+    fn is_in(&self, p: &Prefix) -> bool {
+        let first = self.addresses.partition_point(|a| *a < p.address);
+        self.addresses.get(first).is_some_and(|a| p.contains(*a))
+    }
+    /// Has this router failed? Nobody knows it of one without common states.
+    pub fn is_down(&self, a: &NextHop) -> bool {
+        self.neighbors.find(a).and_then(|n| self.neighbors.get(n)).is_some_and(|n| n.is_down())
+    }
 
     /// Process a message, the contents of an IP packet. Others than those from interfaces with RSVP are
     /// ignored.
     pub fn receive(&mut self, now: Btime, outside: &mut dyn Outside, at: &Arrival, data: &[u8]) {
         let Some(iface) = self.ifaces.get(&at.iface).map(|i| i.address) else { return };
+        if let Some(n) = self.neighbors.find(&at.sender()).and_then(|n| self.neighbors.get_mut(n)) {
+            n.is_heard = true;
+        }
         match decode(data) {
             Err(Fault::Malformed(why)) => self.report(Report::Malformed { from: at.sender(), why }),
             Err(Fault::Refused(r)) => {
                 let to = NextHop { iface: at.iface, address: r.from.address };
-                self.send_answer(to, r.answer(iface, TTL));
+                self.send_answer(to, &r.answer(iface, TTL));
             }
             Ok(m) => match m {
                 Message::Path(p) => self.receive_path(now, outside, at, &p),
@@ -243,11 +263,7 @@ impl Speaker {
         if let Some(to) = self.changed_paths.pop_first() {
             return Some(Action::Path { to, hops: self.tunnel_hops(to) });
         }
-        let has_messages = !self.outbox.is_empty() && !self.is_writing;
-        has_messages.then(|| {
-            self.is_writing = true;
-            Action::Write
-        })
+        self.unwritten.pop_front().map(|iface| Action::Write { iface })
     }
 
     /// End as a router which is shut down: all neighbors forget our common LSPs. The messages for that wait

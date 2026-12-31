@@ -1,6 +1,8 @@
 """Routers which forward labelled packets, and counting of packets on their links."""
 
+import array
 import errno
+import fcntl
 import select
 import socket
 import struct
@@ -36,6 +38,13 @@ def link(lab, a, b, *addresses):
         # Multicast and neighbor discovery are lost before.
         lab.wait(lambda n=n, i=i: "state UP" in n.ip("link", "show", "dev", i), 10, f"{i} of {n.name}")
     return names
+
+
+def fill_in_checksums(node, iface):
+    """The kernel does it for packets which are sent there, and does not leave it to the driver."""
+    value = array.array("I", [0x17, 0])  # ETHTOOL_STXCSUM
+    with inside(node), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        fcntl.ioctl(s, 0x8946, struct.pack("16sP16x", iface.encode(), value.buffer_info()[0]))  # SIOCETHTOOL
 
 
 def labels_of(packet):
@@ -88,8 +97,9 @@ class Capture:
         return dict(counts)
 
 
-def send(a, b, source, target, count, patience=2, vrf=None):
-    """Send numbered datagrams from one node to another, perhaps in a VRF. Returns numbers of those which came."""
+def send(a, b, source, target, count, patience=2, vrf=None, size=4):
+    """Send numbered datagrams of some octets from one node to another, perhaps in a VRF. Returns numbers of those which
+    came."""
     family = socket.AF_INET6 if ":" in target else socket.AF_INET
     with inside(b):
         receiver = socket.socket(family, socket.SOCK_DGRAM)
@@ -103,13 +113,13 @@ def send(a, b, source, target, count, patience=2, vrf=None):
     with sender, receiver:
         sender.bind((source, 0))
         for i in range(count):
-            sender.sendto(struct.pack("!I", i), (target, PORT))
+            sender.sendto(struct.pack("!I", i).ljust(size, b"."), (target, PORT))
             # Queues of interfaces are not a part of the test.
             if i % 20 == 19:
                 time.sleep(0.002)
         end = time.monotonic() + patience
         while len(came) < count and select.select([receiver], [], [], max(0, end - time.monotonic()))[0]:
-            came.append(struct.unpack("!I", receiver.recv(100))[0])
+            came.append(struct.unpack_from("!I", receiver.recv(100))[0])
     check(len(set(came)) == len(came), "packets came more than once")
     return came
 
@@ -199,13 +209,16 @@ class Stream(threading.Thread):
                 if flow == i:
                     self.came[i].add(number)
 
-    def stop(self):
-        """All datagrams must have come. Returns their number."""
+    def stop(self, allowed=0):
+        """All datagrams must have come, but for so many of each flow. Returns their number."""
         self.is_running = False
         self.join()
         time.sleep(0.2)
         self.receive()
+        for sender, receiver, _ in self.pairs:
+            sender.close()
+            receiver.close()
         lost = [sorted(set(range(self.sent)) - came) for came in self.came]
-        text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if x)
+        text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if len(x) > allowed)
         check(not text, f"lost of {self.sent}: {text} {dict(self.errors)}")
         return self.sent * len(self.pairs)

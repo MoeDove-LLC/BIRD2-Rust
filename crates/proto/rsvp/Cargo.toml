@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bird-core.workspace = true
 bird-lib.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+bird-proto-ospf = { path = "../ospf" }
+bird-proto-pipe = { path = "../pipe" }
+bird-proto-static = { path = "../static" }
 bird-sys = { workspace = true, features = ["mimalloc"] }
+bird-testkit.workspace = true
 
 [lints]
 workspace = true

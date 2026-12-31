@@ -18,7 +18,8 @@ pub(crate) use encode::{explicit_route, FILTER_LEN, RESV_LEN};
 pub use error::Error;
 pub use ip::ip_packets;
 pub use route::{Prefix, Record, Records, Step, Steps};
-pub use traffic::{advertise, Bucket, Flow, Service};
+pub(crate) use traffic::ended_flow;
+pub use traffic::{advertise, first_advertisement, Bucket, Flow, Service};
 
 use bird_lib::Ip4;
 

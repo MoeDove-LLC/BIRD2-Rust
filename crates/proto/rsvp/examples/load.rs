@@ -43,12 +43,12 @@ impl Outside for Links {
         self.next_label += 1;
         Some(self.next_label)
     }
-    fn way(&mut self, to: Prefix) -> Option<NextHop> {
+    fn ways(&mut self, to: Prefix) -> NextHops {
         let k = (to.address.0 >> 16) & 0xff;
-        Some(neighbor(k)).filter(|n| n.address == to.address)
+        Some(neighbor(k)).into_iter().filter(|n| n.address == to.address).collect()
     }
-    fn neighbor(&mut self, to: Prefix) -> Option<NextHop> {
-        self.way(to)
+    fn neighbors(&mut self, to: Prefix) -> NextHops {
+        self.ways(to)
     }
 }
 
@@ -68,13 +68,10 @@ impl Load {
         while let Some(a) = self.speaker.next_action() {
             match a {
                 Action::Entry { .. } => self.changes += 1,
-                Action::Write => {
-                    while let Some(d) = self.speaker.transmit(self.now) {
+                Action::Write { iface } => {
+                    while let Some(d) = self.speaker.transmit(self.now, iface) {
                         self.messages += 1;
-                        self.sent += match d.packet {
-                            Packet::Message(m) => m.len(),
-                            Packet::Whole(p) => p.iter().map(Vec::len).sum(),
-                        };
+                        self.sent += d.packets.iter().map(Vec::len).sum::<usize>();
                     }
                 }
                 _ => {}

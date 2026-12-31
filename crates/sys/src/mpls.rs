@@ -30,13 +30,7 @@ fn path(setting: &str) -> String {
 }
 /// What the administrator enters to change a setting
 pub fn command(setting: &str, value: u32) -> String {
-    // Separators are dots there, so a dot in the name of an interface is written as a slash.
-    let swapped = setting.chars().map(|c| match c {
-        '/' => '.',
-        '.' => '/',
-        c => c,
-    });
-    format!("sysctl -w net.mpls.{}={value}", swapped.collect::<String>())
+    crate::sysctl::command(&format!("net/mpls/{setting}"), value)
 }
 
 /// Version of the module, which only mpls-router-enhanced has. It knows weights and the MTU of

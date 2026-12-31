@@ -115,9 +115,33 @@ fn full_socket() {
     lab.settle();
     sent.extend(lab.sent());
     let texts: Vec<_> = sent.iter().map(|(_, m)| short(&decode(m).unwrap())).collect();
-    assert_eq!(texts, ["Path 1", "ResvTear 1", "Resv 1=101", "Path 2"]);
+    // Those for a, then those for x
+    assert_eq!(texts, ["Path 1", "Path 2", "ResvTear 1", "Resv 1=101"]);
     assert_eq!(get!(Path, &sent[0].1).traffic, traffic(10.0));
-    assert_eq!(get!(Path, &sent[3].1).traffic, traffic(7.0));
+    assert_eq!(get!(Path, &sent[1].1).traffic, traffic(7.0));
+}
+
+/// Each interface has a socket of its own. One which is full does not hold up others.
+#[test]
+fn one_full_socket() {
+    let mut lab = Lab::new();
+    lab.world.full = vec![A.iface];
+    lab.receive(X, &TestPath::new(1).from(X));
+    let end = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(X, &TestPath { session: end, ..TestPath::new(2) }.from(X));
+    assert_eq!(lab.log(), ["x: Resv 2=3"]);
+    lab.world.full.clear();
+    lab.settle();
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    // What waits for an interface goes away with it.
+    lab.world.full = vec![A.iface];
+    lab.receive(X, &TestPath::new(3).from(X));
+    assert_eq!(lab.speaker.waiting(), 1);
+    lab.speaker.set_interface(lab.now, &mut lab.world, A.iface, None);
+    lab.world.full.clear();
+    lab.settle();
+    assert_eq!((lab.speaker.waiting(), lab.log().iter().any(|m| m.starts_with("a: "))), (0, false));
+    lab.speaker.check_ifaces();
 }
 
 /// Whatever neighbors do while it is full, the memory for messages has a limit.
@@ -281,6 +305,19 @@ fn styles_at_the_egress() {
     }
 }
 
+/// The ingress has not recorded itself, as freeRtr does it.
+#[test]
+fn empty_recorded_route() {
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath { record: Some(vec![]), ..TestPath::new(1) }.from(X));
+    let (_, m) = lab.one();
+    assert_eq!(get!(Path, &m).record, Some(&*record(&["10.0.1.1"])));
+    let session = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(X, &TestPath { session, record: Some(vec![]), ..TestPath::new(2) }.from(X));
+    let (_, m) = lab.one();
+    assert_eq!(get!(Resv, &m).filters[0].record, Some(&*record(&["10.0.9.2"])));
+}
+
 /// Other protocols than IPv4 are possible, and the advertised services are brought up to date (RFC 2210 3.3).
 #[test]
 fn advertised_services() {
@@ -373,10 +410,11 @@ fn times_of_refreshes() {
         times.push(lab.now);
     }
     let pauses: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).0 as f64 / 1e6).collect();
-    for (pause, usual) in pauses.iter().zip([1.0, 2.0, 4.0, 8.0, 16.0]) {
+    // Nobody answers, so the first ones come sooner.
+    for (pause, usual) in pauses.iter().zip([0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]) {
         assert!((usual * 0.5..=usual * 1.5 + 0.05).contains(pause), "{pause} instead of {usual}");
     }
-    let later = &pauses[5..];
+    let later = &pauses[7..];
     assert!(later.iter().all(|p| (15.0..=45.05).contains(p)));
     // All of this range is used, evenly.
     for part in 0..3 {
@@ -388,6 +426,22 @@ fn times_of_refreshes() {
     lab.receive(X, &TestPath { refresh: 10_000_000, rate: 5.0, ..TestPath::new(1) }.from(X));
     lab.log();
     assert!(lab.speaker.next_time() < lab.now + secs(2));
+
+    // An answer does not cost more messages than without this.
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath { refresh: 10_000_000, ..TestPath::new(1) }.from(X));
+    lab.receive(A, &TestResv { refresh: 10_000_000, ..TestResv::new(&[(1, 500)]) }.from(A));
+    lab.log();
+    let mut times = vec![lab.now];
+    while times.len() < 6 {
+        lab.pass(Btime::millis(50));
+        let paths = lab.log().iter().filter(|m| m.starts_with("a: Path")).count();
+        times.extend(std::iter::repeat_n(lab.now, paths));
+    }
+    let pauses = times.windows(2).map(|t| (t[1] - t[0]).0 as f64 / 1e6);
+    for (pause, usual) in pauses.zip([0.25, 2.0, 4.0, 8.0, 16.0]) {
+        assert!((usual * 0.5..=usual * 1.5 + 0.1).contains(&pause), "{pause} instead of {usual}");
+    }
 
     // Without early ones
     let mut lab = Lab::with(crate::Options { first_refresh: Btime::ZERO, ..Lab::options() }, |_| {});
@@ -898,15 +952,15 @@ fn refused_paths() {
         e.error.error
     };
     let with = |steps: &[Step]| TestPath { route: Some(route(steps)), ..path.clone() };
-    let (us, nowhere) = (Step::strict(ip4("10.0.9.2")), ip4("10.0.1.77"));
-    assert_eq!(answer(&mut lab, &with(&[Step::strict(nowhere)])), Error::BAD_FIRST_NODE);
-    assert_eq!(answer(&mut lab, &with(&[us, Step::strict(nowhere)])), Error::BAD_STRICT_NODE);
+    let us = Step::strict(ip4("10.0.9.2"));
+    assert_eq!(answer(&mut lab, &with(&[Step::strict(NOWHERE)])), Error::BAD_FIRST_NODE);
+    assert_eq!(answer(&mut lab, &with(&[us, Step::strict(NOWHERE)])), Error::BAD_STRICT_NODE);
     assert_eq!(answer(&mut lab, &with(&[])), Error::BAD_ROUTE);
     let looping = TestPath { record: Some(record(&["10.0.9.1", "10.0.2.1"])), ..path.clone() };
     assert_eq!(answer(&mut lab, &looping), Error::LOOP);
     lab.world.ways.remove(&Prefix::new(Ip4::NONE, 0));
     assert_eq!(answer(&mut lab, &path), Error::NO_ROUTE);
-    assert_eq!(answer(&mut lab, &with(&[us, Step::loose(nowhere)])), Error::BAD_LOOSE_NODE);
+    assert_eq!(answer(&mut lab, &with(&[us, Step::loose(NOWHERE)])), Error::BAD_LOOSE_NODE);
     // Back to where it came from
     lab.world.ways.insert(host("192.0.2.9"), (X, false));
     assert_eq!(answer(&mut lab, &path), Error::NO_ROUTE);

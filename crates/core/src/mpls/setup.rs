@@ -62,6 +62,11 @@ impl Core {
     pub fn mpls_kernel(&self) -> Option<MplsKernel> {
         self.mpls_setup.kernel.as_ref().map(|k| k.state)
     }
+    /// May this router announce labels? Not while the kernel would drop packets with them. Nobody knows that when
+    /// no protocol `kernel` installs label routes.
+    pub fn mpls_can_forward(&self) -> bool {
+        self.mpls_kernel().is_none_or(|k| k.limit > 0)
+    }
     /// Call a hook when the answer of [`Core::mpls_kernel`] has changed, until the protocol goes down.
     /// A protocol has just one, the last. It takes the time between two scans until a change made by the
     /// administrator is noticed.

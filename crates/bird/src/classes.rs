@@ -24,5 +24,6 @@ pub const CLASSES: &[&ProtoClass] = &[
     &bird_proto_radv::RADV,
     &bird_proto_rip::RIP,
     &bird_proto_rpki::RPKI,
+    &bird_proto_rsvp::RSVP,
     &bird_proto_static::STATIC,
 ];

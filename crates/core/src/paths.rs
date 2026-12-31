@@ -8,14 +8,21 @@
 //! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
 //! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
 
-use crate::attrs::Rts;
+mod own;
+mod tables;
+
+pub use own::OwnAddresses;
+pub use tables::{PathHop, PathTables};
+
+use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::conf::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
-use crate::proto::{rte_better, PreExport, Proto, ProtoId};
+use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
 use crate::table::{RaMode, Rte};
 use crate::Core;
 use bird_lib::{NetAddr, NetType};
+use std::fmt::Write;
 use std::rc::Rc;
 
 /// Name of the channel which follows the IGP.
@@ -136,4 +143,54 @@ impl Core {
         let exported = routes.filter(|r| c.export_map.test(r.id));
         exported.reduce(|best, r| if rte_better(self, n, r, Some(best)) { r } else { best })
     }
+    /// The way to addresses in this network: the same for the longest one which contains it and has such a
+    /// route.
+    pub fn rt_way_exported(&self, ch: ChannelId, to: &NetAddr) -> Option<(&NetAddr, &Rte)> {
+        let table = &self.tables[self.channels.get(ch)?.table];
+        table.longest_match(to, |n| Some((&n.addr, self.rt_best_exported(ch, &n.addr)?)))
+    }
+    /// Why there is none with a next hop, in words for users. When only routes of one protocol are followed, it is given by `igp`.
+    pub fn rt_why_no_way(&self, ch: ChannelId, to: &NetAddr, igp: Option<&str>) -> String {
+        let c = &self.channels[ch];
+        let table = &self.tables[c.table];
+        let is_from = |r: &Rte, name: &str| self.protos.get(r.src.proto).is_some_and(|p| *p.name == *name);
+        let (mut is_there, mut is_of_igp, mut is_plain) = (false, false, false);
+        table.longest_match(to, |n| {
+            for r in n.valid().filter(|r| r.sender_proto(self) != c.proto) {
+                let of_igp = igp.is_none_or(|name| is_from(r, name));
+                is_there = true;
+                is_of_igp |= of_igp;
+                is_plain |= of_igp && path_preexport(r) != PreExport::Reject;
+            }
+            None::<()>
+        });
+        let why = match igp {
+            _ if !is_there => "no route in".into(),
+            Some(name) if !is_of_igp => format!("no route of {name} in"),
+            _ if !is_plain => "only routes of BGP or with labels of others are in".into(),
+            _ if self.rt_way_exported(ch, to).is_some() => "packets are dropped by the route in".into(),
+            _ => String::from("the export filter refuses its routes in"),
+        };
+        format!("{why} {}", table.name)
+    }
+}
+
+/// Paths of several instances of a class are compared by the metric of the IGP.
+pub const PATH_HOOKS: RteHooks = RteHooks {
+    better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
+    mergable: None,
+    recalculate: None,
+    modify: None,
+    igp_metric: None,
+    route_info: Some(route_info),
+    attr_text: None,
+};
+fn igp_metric(r: &Rte) -> u32 {
+    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)
+}
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
+    let _ = match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
+        Some(e) => write!(out, " ({}/{})", r.attrs.pref, e.val.int()),
+        None => write!(out, " ({})", r.attrs.pref),
+    };
 }

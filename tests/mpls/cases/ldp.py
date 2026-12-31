@@ -149,9 +149,14 @@ def test_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md with its settings of the kernel, as somebody would do it who reads it."""
+    return documented(lab, "```bird complete\n")
+
+
+def documented(lab, mark):
+    """Three routers with configurations of docs/MPLS.md which begin with this mark"""
     with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
         text = f.read()
-    configs = [part.split("```")[0] for part in text.split("```bird complete\n")[1:]]
+    configs = [part.split("```")[0] for part in text.split(mark)[1:]]
     # What is for `explicit null` only is left out.
     settings = re.findall(r"sysctl -w (\S+)=(\d+)(?!.*explicit null)", text)
     check(len(configs) == len(settings) == 3, f"{len(configs)} configurations and the settings {settings}")

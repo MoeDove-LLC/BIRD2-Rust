@@ -3,23 +3,22 @@
 
 use super::*;
 
-/// Contents of a packet, and how it is sent.
-#[derive(Clone, PartialEq, Debug)]
-pub enum Packet {
-    /// A message for the neighbor itself. The system makes the IP header.
-    Message(Vec<u8>),
-    /// One or more packets with IP headers. Their destination is another one than the neighbor to
-    /// which they are sent.
-    Whole(Vec<Vec<u8>>),
-}
+/// A message for the network.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Datagram {
-    /// Where it is sent. There is no search for a route.
+    /// Where it is sent. There is no search for a route, and the destination in the IP header may be another one.
     pub to: NextHop,
-    /// Address of ours, and TTL, for the IP header of a [`Packet::Message`].
-    pub source: Ip4,
-    pub ttl: u8,
-    pub packet: Packet,
+    /// One packet with its IP header, or several ones when the message does not fit into it.
+    pub packets: Vec<Vec<u8>>,
+}
+
+/// What waits for the socket of an interface. One which is full, as its neighbors do not answer the kernel, does
+/// not hold up others.
+#[derive(Default)]
+pub(super) struct Outbox {
+    pub messages: VecDeque<Out>,
+    /// [`Action::Write`] was given or is due, and there may be something left.
+    is_writing: bool,
 }
 
 pub(super) enum Out {
@@ -37,21 +36,26 @@ const TICK: Btime = Btime::millis(50);
 /// The highest growth of the time between messages from one to the next, in percent (Slew.Max in RFC 2205
 /// 3.7).
 const MAX_GROWTH: u64 = 30;
+/// The next router may just be starting, and nobody hears about messages which it has lost. So Path without an answer is
+/// sent again after this part of [`Options::first_refresh`] for the first time, and when the LSP begins here, always after
+/// so many times it at the latest.
+const HURRY: i64 = 4;
+const MAX_SILENCE: i64 = 4;
 /// PathErr about a route which is too large is sent once in this time, or less often (RFC 3209 4.4.3).
 const QUIET_TIME: Btime = Btime::secs(15);
 /// The longest IP header of our messages.
 const IP_HEADER: usize = 24;
 /// The longest message. One which was longer than usual when it came can become too long here.
 const MAX_MESSAGE: usize = u16::MAX as usize - IP_HEADER;
-/// Answers and news are dropped when more messages wait. They come again when they matter.
+/// Answers and news are dropped when more messages wait for the same interface. They come again when they matter.
 const MAX_WAITING: usize = 10_000;
 
 impl Speaker {
-    /// The next packet. Nothing means that everything was sent, and [`Action::Write`] will tell when there is
-    /// more. All actions have to be taken before, and requests to the kernel to be finished, also when the
-    /// socket was full in the meantime: [`Action::Write`] is not repeated then.
-    pub fn transmit(&mut self, now: Btime) -> Option<Datagram> {
-        while let Some(out) = self.outbox.pop_front() {
+    /// The next packet for an interface. Nothing means that everything was sent, and [`Action::Write`] will tell
+    /// when there is more. All actions have to be taken before, and requests to the kernel to be finished, also
+    /// when the socket was full in the meantime: [`Action::Write`] is not repeated then.
+    pub fn transmit(&mut self, now: Btime, iface: u32) -> Option<Datagram> {
+        while let Some(out) = self.outboxes.get_mut(&iface)?.messages.pop_front() {
             let made = match out {
                 Out::Message(d) => Some(*d),
                 Out::State { side, neighbor, ticket } => self.make(now, side, neighbor, ticket),
@@ -60,40 +64,61 @@ impl Speaker {
                 return made;
             }
         }
-        self.is_writing = false;
+        if !self.ifaces.contains_key(&iface) {
+            self.outboxes.remove(&iface);
+        } else if let Some(o) = self.outboxes.get_mut(&iface) {
+            o.is_writing = false;
+        }
         None
+    }
+    fn put(&mut self, iface: u32, out: Out) {
+        let outbox = self.outboxes.entry(iface).or_default();
+        outbox.messages.push_back(out);
+        if !std::mem::replace(&mut outbox.is_writing, true) {
+            self.unwritten.push_back(iface);
+        }
+    }
+    /// Nothing can be sent there any more. When [`Action::Write`] was given, [`Self::transmit`] will be called.
+    pub(super) fn drop_messages(&mut self, iface: u32) {
+        let Some(o) = self.outboxes.get_mut(&iface) else { return };
+        if o.is_writing {
+            o.messages = VecDeque::new();
+        } else {
+            self.outboxes.remove(&iface);
+        }
     }
 
     // Messages which are made at once
 
     /// Send an answer or news to a neighbor, unless too many messages wait.
-    pub(super) fn send_answer(&mut self, to: NextHop, message: Vec<u8>) {
+    pub(super) fn send_answer(&mut self, to: NextHop, message: &[u8]) {
         let datagram = self.direct(to, None, TTL, message);
         self.send(datagram);
     }
     pub(super) fn send(&mut self, datagram: Option<Datagram>) {
-        if self.outbox.len() < MAX_WAITING {
-            self.send_tear(datagram);
-        }
+        let waiting = |d: &Datagram| self.outboxes.get(&d.to.iface).map_or(0, |o| o.messages.len());
+        let datagram = datagram.filter(|d| waiting(d) < MAX_WAITING);
+        self.send_tear(datagram);
     }
     /// Send the end of a state in any case. There is at most one for each state of which a neighbor has
     /// heard ([`Timing::is_known`]), so their number is limited, too.
     pub(super) fn send_tear(&mut self, datagram: Option<Datagram>) {
-        self.outbox.extend(datagram.map(|d| Out::Message(Box::new(d))));
+        if let Some(d) = datagram {
+            self.put(d.to.iface, Out::Message(Box::new(d)));
+        }
     }
     /// A message for the neighbor itself. `source` is the address of the interface when it is not given.
     pub(super) fn direct(
-        &self,
+        &mut self,
         to: NextHop,
         source: Option<Ip4>,
         ttl: u8,
-        message: Vec<u8>,
+        message: &[u8],
     ) -> Option<Datagram> {
         let source = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address))?;
-        let is_possible = message.len() <= MAX_MESSAGE;
-        is_possible.then_some(Datagram { to, source, ttl, packet: Packet::Message(message) })
+        self.datagram(to, source, to.address, ttl, message, false)
     }
-    /// A message to somebody behind the neighbor.
+    /// A message to somebody behind the neighbor, which has to look at it nevertheless.
     pub(super) fn alert(
         &mut self,
         to: NextHop,
@@ -102,10 +127,21 @@ impl Speaker {
         ttl: u8,
         message: &[u8],
     ) -> Option<Datagram> {
+        self.datagram(to, source, destination, ttl, message, true)
+    }
+    fn datagram(
+        &mut self,
+        to: NextHop,
+        source: Ip4,
+        destination: Ip4,
+        ttl: u8,
+        message: &[u8],
+        has_alert: bool,
+    ) -> Option<Datagram> {
         let mtu = self.ifaces.get(&to.iface).filter(|_| message.len() <= MAX_MESSAGE)?.mtu;
         self.packet_id = self.packet_id.checked_add(1).unwrap_or(1);
-        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu);
-        Some(Datagram { to, source, ttl, packet: Packet::Whole(packets) })
+        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu, has_alert);
+        Some(Datagram { to, packets })
     }
 
     // Messages from states
@@ -113,16 +149,18 @@ impl Speaker {
     /// Let the message about a state wait. Before the queue grows, places are given back of messages which
     /// are not needed any more. So its length depends on what is needed, not on the number of changes.
     pub(super) fn wait_for_socket(&mut self, side: Side, neighbor: u32, ticket: u32) {
-        if self.outbox.len() == self.outbox.capacity() {
-            let Speaker { outbox, lsps, .. } = self;
-            outbox.retain(|out| {
+        let Some(iface) = self.neighbors.get(neighbor).map(|n| n.address.iface) else { return };
+        let Speaker { outboxes, lsps, .. } = self;
+        let messages = &mut outboxes.entry(iface).or_default().messages;
+        if messages.len() == messages.capacity() {
+            messages.retain(|out| {
                 let Out::State { side, neighbor, ticket } = out else { return true };
                 let timing = lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, *neighbor));
                 timing.is_some_and(|t| t.ticket == *ticket)
             });
-            outbox.reserve(outbox.len().max(16));
+            messages.reserve(messages.len().max(16));
         }
-        self.outbox.push_back(Out::State { side, neighbor, ticket });
+        self.put(iface, Out::State { side, neighbor, ticket });
     }
 
     fn make(&mut self, now: Btime, side: Side, n: u32, ticket: u32) -> Option<Datagram> {
@@ -143,9 +181,11 @@ impl Speaker {
     /// A message was made: when does the next one follow? Returns the time between messages which it tells.
     fn sent(&mut self, now: Btime, side: Side, n: u32, iface: &InterfaceOptions) -> u32 {
         let first = self.options.first_refresh;
-        let Some(timing) = self.lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n)) else {
-            return 0;
-        };
+        let Some(lsp) = self.lsps.get_mut(side.lsp) else { return 0 };
+        let begins_here = lsp.inputs.first().is_some_and(|i| i.from.is_none());
+        let output = lsp.output_to(n).filter(|_| side.is_output);
+        let has_no_answer = output.is_some_and(|o| lsp.outputs[o].reservation.is_none());
+        let Some(timing) = lsp.timing(side.is_output, n) else { return 0 };
         let wanted = u32::try_from(iface.refresh.to_ms()).unwrap_or(u32::MAX);
         let limit = u64::from(timing.period) * (100 + MAX_GROWTH) / 100;
         if timing.period != 0 && u64::from(wanted) > limit {
@@ -157,6 +197,8 @@ impl Speaker {
         let period = timing.period;
         let usual = Btime::millis(period.into());
         let early = first * (1 << timing.early.min(20));
+        let early = if has_no_answer { early / HURRY } else { early };
+        let early = if has_no_answer && begins_here { early.min(first * MAX_SILENCE) } else { early };
         let time = if Btime::ZERO < early && early < usual {
             timing.early += 1;
             early
@@ -261,7 +303,7 @@ impl Speaker {
             }
             self.check_record(now, *member, n, &members, refresh);
         }
-        Some(Datagram { to, source: iface.address, ttl: TTL, packet: Packet::Message(message) })
+        self.direct(to, None, TTL, &message)
     }
 
     /// LSPs for one Resv, beginning with this one: those with a label whose Path came with the same handle, as

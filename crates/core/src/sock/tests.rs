@@ -602,4 +602,59 @@ fn raw_and_multicast() {
         ids.into_iter().for_each(|s| core.sk_close(s));
     }
 }
+
+/// A packet with a header of its own goes to the chosen neighbor. That one looks at it because of the option
+/// router alert, although it is for somebody else.
+fn router_alert() {
+    use bird_sys::testns::cmd;
+    cmd("ip link add va type veth peer name vb");
+    cmd("ip link add far type dummy");
+    for name in ["ip_forward", "conf/vb/accept_local"] {
+        std::fs::write(format!("/proc/sys/net/ipv4/{name}"), "1").unwrap();
+    }
+    for i in ["all", "vb"] {
+        std::fs::write(format!("/proc/sys/net/ipv4/conf/{i}/rp_filter"), "0").unwrap();
+    }
+    for l in ["va", "vb", "far", "lo"] {
+        cmd(&format!("ip link set {l} up"));
+    }
+    cmd("ip addr add 10.1.0.1/24 dev va");
+    cmd("ip addr add 10.1.0.2/24 dev vb");
+    cmd("ip route add 198.51.100.0/24 dev far");
+    let mut core = Core::new(vec![]);
+    let [va, vb] = ["va", "vb"].map(|n| {
+        let i = core.if_get_by_name(n);
+        i.index.set(cmd(&format!("ip -o link show {n}")).split(':').next().unwrap().parse().unwrap());
+        i
+    });
+    let mut par = SockParams::new(SkType::Ip);
+    (par.af, par.dport, par.iface) = (Some(Af::Ip4), 46, Some(vb.clone()));
+    par.flags = SkFlags::LADDR_RX | SkFlags::TTL_RX | SkFlags::ROUTER_ALERT;
+    let came = Rc::new(RefCell::new(vec![]));
+    let list = came.clone();
+    par.hooks.rx = Some(Rc::new(move |_: &mut Core, _, data: &[u8], info: &RxInfo| {
+        list.borrow_mut().push((String::from_utf8_lossy(data).into_owned(), *info));
+        0
+    }));
+    core.sk_open(Owner::Core, par).unwrap();
+    let mut par = SockParams::new(SkType::Ip);
+    (par.af, par.dport, par.iface) = (Some(Af::Ip4), 46, Some(va));
+    par.flags = SkFlags::HDRINCL;
+    let sk = core.sk_open(Owner::Core, par).unwrap();
+    let mut packet = |option: [u8; 4], text: &[u8]| {
+        let mut p = vec![0x46, 0, 0, 24 + text.len() as u8, 0, 0, 0, 0, 7, 46, 0, 0];
+        p.extend([203, 0, 113, 1, 198, 51, 100, 9]);
+        p.extend(option);
+        p.extend(text);
+        assert_eq!(core.sk_send_to(sk, &p, ip("10.1.0.2"), 0), SkSend::Done);
+        idle(&mut core);
+        came.take()
+    };
+    // No operations instead of the option: it is forwarded.
+    assert_eq!(packet([1; 4], b"for others"), []);
+    let [(text, info)] = &packet([148, 4, 0, 0], b"look")[..] else { panic!("nothing came") };
+    assert_eq!(text, "look");
+    let addresses = (info.faddr, info.laddr, info.lifindex, info.ttl);
+    assert_eq!(addresses, (ip("203.0.113.1"), ip("198.51.100.9"), vb.index.get(), 7));
+}
 }

@@ -283,7 +283,10 @@ kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
 Interoperability scenarios and load tests always run the original itself. Those in
 `scenarios/others.py` need FRR, StayRTR and OpenSSH, which nothing else does: unpack their
 packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it. `tests/mpls/run.py`
-uses ldpd of FRR from there, too.
+uses ldpd of FRR from there, too. `scenarios/freertr.py` and a case of `tests/mpls/run.py` try
+protocol `rsvp` with freeRtr, which is written in Java.
+`tools/freertr.sh DIR` makes a directory with both, one fixed version, for the variable `OTHERS_JAVA`. Nothing is installed in the
+system. Scenarios are skipped without these variables, so run them before a release.
 
 Scenarios `random_*` compare both programs with random input: programs in the language of
 filters (`random_filters`), damaged configurations (`random_config`), commands.
@@ -305,7 +308,7 @@ with these, the quickest one which is sufficient first:
   network, whose links lose, delay and reorder packets, and the clock is moved, so a minute of ten routers
   takes a fraction of a second. `check_paths("lsp4")` follows the labels of every path in a table through all
   nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
-  knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
+  knows. `set_full` takes the space of a raw socket away. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
   hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
 - **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
   and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
@@ -314,9 +317,10 @@ with these, the quickest one which is sufficient first:
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
-- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR. Other load tests
-  compare it with the original. `tests/perf/indirect.py` does so in a test kernel for one moved path of many routes, and measures
-  how long the kernel needs for packets which go through `lo`. With `--here`, it uses the kernel of the computer.
+- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR.
+  **`tests/perf/rsvp_lsps.py`** sends many LSPs of RSVP through it. Other load tests compare it with the original.
+  `tests/perf/indirect.py` does so in a test kernel for one moved path of many routes, and measures how long the kernel needs
+  for packets which go through `lo`. With `--here`, it uses the kernel of the computer.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with

@@ -56,12 +56,28 @@ impl Speaker {
         let Speaker { lsps, neighbors, ifaces, actions, .. } = self;
         let timing = lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n));
         let (Some(neighbor), Some(timing)) = (neighbors.get_mut(n), timing) else { return };
-        if !neighbor.has_states() && ifaces.get(&neighbor.address.iface).is_some_and(|i| i.hello.is_some()) {
-            neighbor.hello.track(now, true);
+        let (mut is_new, mut is_back) = (false, false);
+        if !neighbor.has_states() {
+            // We send nothing to one which was silent, so it has begun, and lives.
+            is_back = std::mem::take(&mut neighbor.is_silent);
+            neighbor.is_heard = false;
+            neighbor.hello.begin();
+            if ifaces.get(&neighbor.address.iface).is_some_and(|i| i.hello.is_some()) {
+                neighbor.hello.track(now, true);
+            }
+            is_new = true;
         }
         neighbor.enter(side, timing);
         if !std::mem::replace(&mut neighbor.is_told, true) {
             actions.push_back(Action::Neighbor { address: neighbor.address, is_present: true });
+        }
+        if is_new {
+            // Before any message about the state. When this router has begun a new life, the neighbor sees that by our
+            // number, and forgets everything which it has heard until then.
+            self.ask(now, n);
+        }
+        if is_back {
+            self.neighbor_back(now, n);
         }
     }
     fn leave(&mut self, now: Btime, side: Side, n: u32, timing: &Timing) {
@@ -455,6 +471,16 @@ impl Speaker {
             self.actions.push_back(Action::FreeLabel { label: *label, rest });
         }
     }
+    /// Tell the outside about all entries again.
+    pub fn repeat_entries(&mut self) {
+        let Speaker { lsps, actions, .. } = self;
+        for (_, lsp) in lsps.iter() {
+            let (session, sender) = (lsp.session, lsp.sender);
+            let entry =
+                |(label, e): &(u32, Entry)| Action::Entry { label: *label, session, sender, entry: Some(*e) };
+            actions.extend(lsp.labels.iter().map(entry));
+        }
+    }
     /// The previous hop gets this label, or hears that it cannot use the last one any more.
     fn set_label(&mut self, l: u32, i: usize, label: Option<u32>, tear: &Objects<'_>) {
         let Some(lsp) = self.lsps.get_mut(l) else { return };
@@ -495,8 +521,8 @@ impl Speaker {
         let (Some(from), session) = (input.from, lsp.session) else { return };
         let Some(to) = self.neighbors.get(from.neighbor).map(|n| n.address) else { return };
         let Some(us) = self.our_hop(from.neighbor) else { return };
-        let filter =
-            Filter { flow: &[], sender: lsp.sender, label: None, record: None, passed: Objects::default() };
+        let (flow, sender) = (ended_flow(), lsp.sender);
+        let filter = Filter { flow: &flow, sender, label: None, record: None, passed: Objects::default() };
         let message = ResvTear {
             ttl: TTL,
             session,
@@ -506,7 +532,7 @@ impl Speaker {
             filters: vec![filter],
         };
         let (message, style, ended) = (message.encode(), input.style, lsp.sender);
-        let datagram = self.direct(to, None, TTL, message);
+        let datagram = self.direct(to, None, TTL, &message);
         self.send_tear(datagram);
         if style == Style::Shared {
             self.mark_sharer(&session, from.neighbor, |lsp| lsp.sender != ended);
@@ -560,17 +586,13 @@ impl Speaker {
         let Some(from) = input.from else {
             return self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::End(Cause::Error(error))));
         };
-        let message = PathErr {
-            ttl: TTL,
-            session: lsp.session,
-            error,
-            passed: passed.clone(),
-            sender: lsp.sender,
-            traffic: Objects::new(&input.content.traffic),
-        };
+        let mut traffic = Objects::new(&input.content.traffic);
+        input.content.adspec.iter().for_each(|a| traffic.push(a));
+        let (session, sender, passed) = (lsp.session, lsp.sender, passed.clone());
+        let message = PathErr { ttl: TTL, session, error, passed, sender, traffic };
         let message = message.encode();
         if let Some(to) = self.neighbors.get(from.neighbor).map(|n| n.address) {
-            self.send_answer(to, message);
+            self.send_answer(to, &message);
         }
     }
     /// The LSP cannot go on from this input: tell it to the routers before us and forget the input (RFC 5711

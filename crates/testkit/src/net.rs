@@ -275,6 +275,12 @@ impl Net {
         self.note(format!("link {l}: {quality:?}"));
         self.links[l].quality = quality;
     }
+    /// Raw sockets of a node for this protocol have no space on a link, as if its neighbors did not answer the
+    /// kernel, or have it again.
+    pub fn set_full(&mut self, n: NodeId, l: LinkId, protocol: u8, is_full: bool) {
+        self.note(format!("sockets for protocol {protocol} on link {l} of node {n}: full: {is_full}"));
+        self.sockets.set_full((n, index_of(l), protocol), is_full);
+    }
     /// Take the carrier of a link away from all its members, or give it back.
     pub fn cut(&mut self, l: LinkId, is_cut: bool) {
         if self.links[l].is_cut == is_cut {
@@ -384,7 +390,8 @@ impl Net {
             if p.from.is_zero2() {
                 p.from = self.source_on(n, l, p.to);
             }
-            return self.transmit(n, l, None, p);
+            let Ok(next) = p.next_hop.map(|a| self.neighbor(l, a)).transpose() else { return };
+            return self.transmit(n, l, next, p);
         }
         if self.has_addr(n, p.to) {
             let arrives = self.now() + TICK;
@@ -457,6 +464,12 @@ impl Net {
         let is_own = packet.to.is_multicast() || self.has_addr(n, packet.to);
         if packet.labels.is_empty() && is_own {
             return self.receive(n, link.map_or(LOOPBACK, index_of), packet);
+        }
+        // Linux looks for a route first.
+        let is_seen =
+            packet.has_alert && packet.labels.is_empty() && self.next_hops(n, &[], packet.to, None).is_ok();
+        if is_seen && self.sockets.deliver_alert(n, link.map_or(LOOPBACK, index_of), &packet) {
+            return;
         }
         if packet.ttl <= 1 || packet.to.is_link_local() {
             return;

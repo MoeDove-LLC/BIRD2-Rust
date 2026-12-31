@@ -11,7 +11,7 @@ use bird_sys::poll::hung_up;
 use bird_sys::sock::{Endpoint, Opened, SockKind, SockSpec};
 use bird_sys::test_net::TestNet;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -19,6 +19,8 @@ use std::rc::Rc;
 
 /// Datagrams waiting for a daemon. More of them are lost.
 const MAX_WAITING: usize = 1000;
+/// Type and length of the option of IPv4 (RFC 2113 2.1)
+const ROUTER_ALERT: [u8; 2] = [148, 4];
 /// Ports for sockets which did not ask for any
 const FIRST_PORT: u16 = 32768;
 
@@ -30,6 +32,10 @@ pub(super) struct Packet {
     pub ttl: u8,
     /// Interface it has to leave by, zero when tables decide
     pub iface: u32,
+    /// Neighbor on the interface to which it goes, whatever its destination is
+    pub next_hop: Option<IpAddr>,
+    /// Routers on the way look at it: it has the option router alert.
+    pub has_alert: bool,
     /// From the outer one
     pub labels: Vec<u32>,
     pub body: Body,
@@ -76,6 +82,9 @@ pub(super) struct Socket {
     is_over: bool,
 }
 
+/// Node, interface to which a raw socket is bound, and its protocol
+pub(super) type Place = (NodeId, u32, u8);
+
 #[derive(Default)]
 struct State {
     running: NodeId,
@@ -90,6 +99,8 @@ struct State {
     addrs: HashMap<NodeId, Addrs>,
     /// The highest index of an interface
     last_iface: u32,
+    /// Raw sockets without space, see [`Sockets::set_full`]
+    full: BTreeSet<Place>,
 }
 /// Addresses of a node and the state of its interfaces which they belong to
 #[derive(Default)]
@@ -116,6 +127,12 @@ impl Socket {
     pub fn is_closed(&self) -> bool {
         hung_up(self.wire.as_raw_fd())
     }
+    fn place(&self) -> Option<Place> {
+        match self.kind {
+            SockKind::Ip(protocol) => Some((self.node, self.iface, protocol)),
+            _ => None,
+        }
+    }
     fn is_bound_to(&self, iface: u32) -> bool {
         self.iface == 0 || self.iface == iface
     }
@@ -135,6 +152,13 @@ impl Socket {
         };
         let is_member = !p.to.is_multicast() || self.groups.contains(&(iface, p.to));
         fits && is_member && self.is_bound_to(iface) && self.has_local(p.to) && self.af.accepts(p.to)
+    }
+    /// The same for a packet with the option router alert, which is for somebody else
+    fn wants_alert(&self, iface: u32, p: &Packet) -> bool {
+        let is_for = |protocol| self.kind == SockKind::Ip(protocol);
+        self.flags.contains(SkFlags::ROUTER_ALERT)
+            && matches!(&p.body, Body::Ip { protocol, .. } if is_for(*protocol))
+            && self.is_bound_to(iface)
     }
     /// Tell the daemon that a list is not empty any more.
     fn signal(&mut self, was_empty: bool) {
@@ -166,6 +190,24 @@ impl Socket {
         self.datagrams.push_back((data, info));
         self.signal(was_empty);
     }
+}
+
+/// A packet which has a header of its own. Those in several parts are not simulated.
+fn whole_packet(octets: &[u8], iface: u32, next_hop: IpAddr) -> Option<Packet> {
+    let ip4 = |at: usize| Some(Ip4::from_bytes(*octets.get(at..)?.first_chunk()?).into());
+    let is_part = octets.get(6..8)? != [0, 0];
+    let length = usize::from(octets[0] & 15) * 4;
+    let data = octets.get(length..).filter(|_| !is_part)?;
+    Some(Packet {
+        from: ip4(12)?,
+        to: ip4(16)?,
+        ttl: octets[8],
+        iface,
+        next_hop: Some(next_hop),
+        has_alert: octets.get(20..length)?.starts_with(&ROUTER_ALERT),
+        labels: vec![],
+        body: Body::Ip { protocol: octets[9], data: data.into() },
+    })
 }
 
 /// Raw sockets for IPv4 get packets with their headers.
@@ -237,6 +279,17 @@ impl Sockets {
     pub fn set_last_iface(&self, index: u32) {
         self.0.borrow_mut().last_iface = index;
     }
+    /// Raw sockets there have no space for more packets, or have it again.
+    pub fn set_full(&self, place: Place, is_full: bool) {
+        let mut state = self.0.borrow_mut();
+        if is_full {
+            state.full.insert(place);
+        } else if state.full.remove(&place) {
+            for s in state.sockets.values_mut().filter(|s| s.place() == Some(place)) {
+                while matches!(s.wire.read(&mut [0; 4096]), Ok(1..)) {}
+            }
+        }
+    }
     /// Sockets opened from now on belong to a node. They may be bound to its addresses.
     pub fn set_running(&self, node: NodeId, core: &Core) {
         let mut state = self.0.borrow_mut();
@@ -290,6 +343,13 @@ impl Sockets {
             found.truncate(1);
         }
         found.into_iter().for_each(|s| s.put(iface, p));
+    }
+    /// Give a packet with the option router alert to those who want such packets for others. `false` when nobody
+    /// does.
+    pub fn deliver_alert(&self, node: NodeId, iface: u32, p: &Packet) -> bool {
+        let mut state = self.0.borrow_mut();
+        let sockets = state.sockets.values_mut().filter(|s| s.node == node && !s.is_closed());
+        sockets.filter(|s| s.wants_alert(iface, p)).map(|s| s.put(iface, p)).count() > 0
     }
     /// Socket which waits for connections to this address
     pub fn listener(&self, node: NodeId, iface: u32, to: Endpoint) -> Option<SocketId> {
@@ -460,6 +520,12 @@ impl TestNet for Sockets {
         source: Option<Endpoint>,
     ) -> io::Result<usize> {
         let mut state = self.0.borrow_mut();
+        let place = state.by_fd(fd)?.place();
+        if place.is_some_and(|p| state.full.contains(&p)) {
+            // Nobody reads what is written there, so the daemon can wait for space as with a real socket.
+            while bird_sys::sock::write(fd, &[0; 4096]).is_ok() {}
+            return Err(os_error(libc::EAGAIN));
+        }
         let s = state.by_fd(fd)?;
         let is_multicast = to.addr.is_multicast();
         let ifaces = [
@@ -468,11 +534,19 @@ impl TestNet for Sockets {
             to.scope,
             if is_multicast { s.multicast_iface } else { 0 },
         ];
+        if s.flags.contains(SkFlags::HDRINCL) {
+            let packet = whole_packet(data, s.iface, to.addr).ok_or_else(|| os_error(libc::EINVAL))?;
+            let node = s.node;
+            state.sent.push((node, packet));
+            return Ok(data.len());
+        }
         let packet = Packet {
             from: source.map(|e| e.addr).filter(|a| !a.is_zero2()).unwrap_or(s.local.addr),
             to: to.addr,
             ttl: if is_multicast { s.multicast_ttl } else { s.ttl },
             iface: ifaces.into_iter().find(|i| *i != 0).unwrap_or(0),
+            next_hop: None,
+            has_alert: false,
             labels: vec![],
             body: match s.kind {
                 SockKind::Ip(protocol) => Body::Ip { protocol, data: data.into() },
