@@ -1,7 +1,7 @@
 //! Tests of the whole protocol on an interface without a socket: packets of
 //! neighbors are passed to it directly and its queue is read instead of sending.
 
-use crate::iface::IfaceId;
+use crate::iface::{next_time, IfaceId};
 use crate::packet::{split_packet, Message, Parser, Seqno, Update, Writer, INFINITY};
 use crate::table::{EntrySet, Tables, Validity};
 use crate::{Babel, BABEL};
@@ -55,15 +55,23 @@ impl Router {
     fn new(iface_options: &str, config: &str) -> Router {
         Router::with_address(LOCAL, iface_options, config)
     }
+    /// Neighbors on one interface get their own routes back, unless options say something else.
     fn with_address(addr: &'static str, iface_options: &str, config: &str) -> Router {
         let mut lab = Lab::new(&[&BABEL, &bird_testkit::DUMMY]);
         lab.iface("eth0", 1, &["10.0.0.1/24", &format!("{addr}/64")]);
         lab.configure(&format!(
-            "ipv6 sadr table s6; protocol babel b {{ {config} interface \"eth*\" {{ {iface_options} }}; }}"
+            "ipv6 sadr table s6; protocol babel b {{ {config}
+               interface \"eth*\" {{ split horizon no; {iface_options} }}; }}"
         ));
         let mut r = Router { lab, iface: IfaceId::NONE, addr };
-        r.iface = r.with(|p, core| {
-            let id = p.iface_order[0];
+        r.start_iface();
+        r.lab.log();
+        r
+    }
+    /// Work with the last interface.
+    fn start_iface(&mut self) {
+        self.iface = self.with(|p, core| {
+            let id = p.iface_order[p.iface_order.len() - 1];
             p.force_iface(core, id);
             // Nothing is sent without a reason.
             let i = &mut p.ifaces[id];
@@ -71,8 +79,6 @@ impl Router {
             i.next_hello = i.next_regular;
             id
         });
-        r.lab.log();
-        r
     }
     fn with<R>(&mut self, f: impl FnOnce(&mut Babel, &mut Core) -> R) -> R {
         let pid = self.lab.core.find_proto("b").unwrap();
@@ -82,9 +88,12 @@ impl Router {
     }
     fn receive_packet(&mut self, from: &str, to: &str, pkt: &[u8]) {
         let id = self.iface;
-        let info =
-            RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex: 1, ttl: 1, truncated: false };
-        self.with(|p, core| p.receive(core, id, pkt, &info));
+        self.with(|p, core| {
+            let lifindex = p.ifaces[id].iface.index.get();
+            let info =
+                RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex, ttl: 1, truncated: false };
+            p.receive(core, id, pkt, &info);
+        });
     }
     fn receive(&mut self, from: &str, messages: &[Message]) {
         let mut w = Writer::new(vec![], 1400, ip(from));
@@ -246,8 +255,10 @@ fn routes_with_different_intervals() {
     };
     r.receive(N2, &[every("10.1.0.0/16", 4), every("10.2.0.0/16", 100), every("10.3.0.0/16", 20)]);
     let mut lost_after = |seconds| {
-        // The timer has to run at each planned time.
+        // The timer has to run at each planned time. The neighbor hears about the routes, but it does not
+        // acknowledge anything.
         for _ in 0..seconds {
+            r.sent();
             Lab::skip_time(Btime::secs(1));
         r.lab.settle();
             r.lab.wait(Btime::millis(2));
@@ -366,6 +377,15 @@ fn received_seqno_requests() {
     assert_eq!(r.sent_updates(), (vec![], vec![]));
     r.receive(N2, &[request(9, 9)]);
     assert_eq!(r.sent_updates(), (vec![], vec![(Some(ip(N3)), request(9, 8))]));
+
+    // Another route with the same metric comes from another router, which cannot give a new number.
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N3, &[update("10.1.0.0/16", 6, 7, 20)]);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.receive(N3, &[update("10.1.0.0/16", 6, 7, 10)]);
+    r.triggered_updates();
+    r.receive("fe80::4", &[hello(1), request(8, 9)]);
+    assert!(r.sent_updates().1.contains(&(Some(ip(N2)), request(8, 8))));
 }
 
 /// Changes which neighbors have to know are repeated until they confirm them.
@@ -905,7 +925,8 @@ fn unusable_updates_replace_routes() {
 }
 
 /// The core knows about changes of routes after the whole packet, but a lost route is asked
-/// for according to its last source.
+/// for according to its last source. Nothing was advertised for that one, so its present number is
+/// enough.
 #[test]
 fn lost_route_with_a_new_source() {
     let mut r = Router::new("", CHANNELS);
@@ -913,7 +934,7 @@ fn lost_route_with_a_new_source() {
     r.triggered_updates();
     r.receive(N2, &[update("10.1.0.0/16", 6, 3, 10), retraction(Some("10.1.0.0/16"))]);
     let wanted =
-        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 6, seqno: Seqno(4), hop_count: 255 };
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 6, seqno: Seqno(3), hop_count: 255 };
     let (_, others) = r.sent_updates();
     assert!(others.contains(&(None, wanted)), "{others:?}");
 }
@@ -1047,7 +1068,8 @@ fn greeting_of_many_neighbors() {
     let sent = r.sent();
     let count = |f: fn(&Message) -> bool| sent.iter().filter(|m| f(&m.1)).count();
     let hellos = count(|m| matches!(m, Message::Hello { .. }));
-    assert!((5..=7).contains(&hellos), "{hellos}");
+    // Two of them would be in one packet, as nothing was sent meanwhile.
+    assert!((1..=2).contains(&hellos), "{hellos}");
     let ihus = count(|m| matches!(m, Message::Ihu { .. }));
     assert!((500..=510).contains(&ihus), "{ihus}");
 }
@@ -1251,7 +1273,9 @@ fn restart_with_authentication() {
 /// Neighbors learn a new cost and new next hops soon, not by the next regular messages.
 #[test]
 fn reconfiguration_is_announced() {
-    let config = |iface: &str| format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {iface} }}; }}");
+    let config = |iface: &str| {
+        format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ split horizon no; {iface} }}; }}")
+    };
     let mut r = Router::new("", CHANNELS);
     r.lab.configure(&config(""));
     r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
@@ -1262,4 +1286,682 @@ fn reconfiguration_is_announced() {
     assert!(sent.iter().any(|m| matches!(m.1, Message::Ihu { rxcost: 300, .. })), "{sent:?}");
     let has_next_hop = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip("10.0.0.9"));
     assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
+}
+
+/// A link does not cost nothing, whatever the neighbor says.
+#[test]
+fn cost_of_zero() {
+    for options in ["", "type wireless;", "type tunnel;"] {
+        let mut r = Router::new(options, CHANNELS);
+        r.receive(N2, &[hello(1), ihu(0)]);
+        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, 10)]);
+        r.receive(N2, &[update("10.3.0.0/16", 5, 7, INFINITY - 1)]);
+        let mut metrics = r.with(|p, _| p.tables.iter().map(|en| en.routes[0].metric).collect::<Vec<_>>());
+        metrics.sort();
+        assert_eq!(metrics, [1, 11, INFINITY]);
+    }
+}
+
+/// The number in a request for a lost route follows from the advertised one, which is in the table of
+/// sources (RFC 8966, section 3.8.2.1).
+#[test]
+fn number_in_requests() {
+    let requests = |r: &mut Router| {
+        let wanted = |m: &Message| match m {
+            Message::SeqnoRequest { router_id, seqno, .. } => Some((*router_id, seqno.0)),
+            _ => None,
+        };
+        r.sent().iter().filter_map(|(to, m)| wanted(m).filter(|_| to.is_none())).collect::<Vec<_>>()
+    };
+    let net4 = "10.1.0.0/16";
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    r.triggered_updates();
+    r.receive(N3, &[update(net4, 5, 7, 106)]);
+    // A newer one was not advertised yet, so 8 is enough.
+    r.receive(N2, &[update(net4, 5, 9, 10), retraction(Some(net4))]);
+    assert_eq!(requests(&mut r), [(5, 8)]);
+    // It is repeated until there is any route.
+    r.lab.wait(Btime::millis(2100));
+    assert_eq!(requests(&mut r), [(5, 8)]);
+    r.receive(N3, &[hello(2), update(net4, 6, 1, 300)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    Lab::skip_time(Btime::secs(4));
+    r.lab.wait(Btime::millis(1100));
+    assert_eq!(requests(&mut r), []);
+
+    // Neighbors with routes which are not feasible are asked also when nothing is advertised
+    // now, but not when the network is our own.
+    let lost = |valid, router_id| {
+        let mut r = Router::new("", CHANNELS);
+        r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+        r.triggered_updates();
+        r.neighbor(N3, &[update(net4, 5, 7, 106)]);
+        r.with(|p, _| {
+            let id = p.tables.find(&net(net4)).unwrap();
+            let en = p.tables.get_mut(id).unwrap();
+            (en.valid, en.router_id) = (valid, router_id);
+        });
+        r.receive(N2, &[retraction(Some(net4))]);
+        requests(&mut r)
+    };
+    assert_eq!(lost(Validity::Dummy, 0), [(5, 8)]);
+    assert_eq!(lost(Validity::Stale, OWN_ID), [(5, 8)]);
+    assert_eq!(lost(Validity::Valid, OWN_ID), []);
+}
+
+/// A route which was worse a moment ago is not used until it is better for some time, but a new route
+/// is used at once, and a lost or much worse one is left at once (RFC 8966, sections 3.6 and A.3).
+#[test]
+fn hysteresis() {
+    let net4 = "10.1.0.0/16";
+    // Metrics which are advertised by the second neighbor, and how long the last one waits.
+    let wait = |options: &str| {
+        let mut r = Router::new("hello interval 400 ms;", &format!("{options} {CHANNELS}"));
+        r.neighbor(N2, &[update(net4, 5, 1, 200)]);
+        r.neighbor(N3, &[update(net4, 6, 1, 100)]);
+        let metric = |r: &mut Router| {
+            r.with(|p, _| {
+                let en = p.tables.get(p.tables.find(&net(net4)).unwrap()).unwrap();
+                en.selected_route().unwrap().metric
+            })
+        };
+        let new = metric(&mut r);
+        r.receive(N3, &[update(net4, 6, 1, 1000)]);
+        assert_eq!(metric(&mut r), 296);
+        r.receive(N3, &[retraction(Some(net4))]);
+        Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
+        r.receive(N3, &[update(net4, 6, 1, 100)]);
+        let mut steps = 0;
+        while metric(&mut r) != 196 {
+            Lab::skip_time(Btime::millis(100));
+            r.lab.wait(Btime::millis(2));
+            steps += 1;
+            assert!(steps < 60);
+        }
+        (new, steps)
+    };
+    let (new, steps) = wait("");
+    assert_eq!(new, 196);
+    // After 2.1 seconds, and it is checked once a second.
+    assert!((20..=35).contains(&steps), "{steps}");
+    assert_eq!(wait("metric smoothing 0;"), (196, 0));
+    // The same with a configured time, which is valid also for new routes.
+    let (new, steps) = wait("metric smoothing 200 ms;");
+    assert_eq!(new, 296);
+    assert!((10..45).contains(&steps), "{steps}");
+}
+
+/// A retraction does not change what is feasible (RFC 8966, section 3.7.3).
+#[test]
+fn retractions_do_not_change_distances() {
+    let net4 = "10.1.0.0/16";
+    let source = |r: &mut Router| {
+        r.with(|p, _| {
+            let en = p.tables.get(p.tables.find(&net(net4)).unwrap()).unwrap();
+            en.source(5).map(|s| (s.seqno.0, s.metric, s.expires))
+        })
+    };
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.triggered_updates();
+    let before = source(&mut r);
+    assert!(before.is_some_and(|(seqno, metric, _)| (seqno, metric) == (7, 106)));
+    // A newer number which was never advertised with a metric.
+    r.receive(N2, &[update(net4, 5, 9, 10), retraction(Some(net4))]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
+    assert_eq!(source(&mut r), before);
+    r.neighbor(N3, &[update(net4, 5, 8, 500)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    // Nothing is remembered about a route which was never advertised.
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10), retraction(Some(net4))]);
+    r.triggered_updates();
+    assert_eq!(source(&mut r), None);
+}
+
+/// Router with two links, and the last neighbor on the second one. Returns its interfaces.
+fn router_with_two_links(options: &str) -> (Router, [IfaceId; 2]) {
+    let mut r = Router::new(options, CHANNELS);
+    let first = r.iface;
+    r.lab.iface("eth1", 2, &["10.0.1.1/24", "fe80::1/64"]);
+    r.start_iface();
+    let second = r.iface;
+    r.neighbor(N3, &[]);
+    r.iface = first;
+    r.neighbor(N2, &[]);
+    (r, [first, second])
+}
+const SPLIT: &str = "split horizon yes;";
+
+/// Tells whether there was something to be acknowledged.
+fn acknowledge(r: &mut Router, from: &str, messages: &[(Option<IpAddr>, Message)]) -> bool {
+    let nonces = messages.iter().filter_map(|(_, m)| match m {
+        Message::AckRequest { nonce, .. } => Some(Message::Ack { nonce: *nonce }),
+        _ => None,
+    });
+    let answers: Vec<_> = nonces.collect();
+    r.receive(from, &answers);
+    !answers.is_empty()
+}
+/// Updates sent soon to both links, and whether they have to be acknowledged.
+fn updates_of_links(r: &mut Router, links: [IfaceId; 2]) -> [(Vec<String>, bool); 2] {
+    r.lab.wait(Btime::millis(1200));
+    [(links[0], N2), (links[1], N3)].map(|(link, neighbor)| {
+        r.iface = link;
+        let (updates, others) = r.sent_updates();
+        (updates, acknowledge(r, neighbor, &others))
+    })
+}
+
+/// A route is not advertised to the link from which it has come (RFC 8966, section 3.7.4).
+#[test]
+fn split_horizon() {
+    let net4 = "10.1.0.0/16";
+    let known = |texts: &[&str], is_urgent| {
+        (texts.iter().map(|t| format!("{net4} {t}")).collect::<Vec<_>>(), is_urgent)
+    };
+    let nothing = || known(&[], false);
+    let (mut r, links) = router_with_two_links(SPLIT);
+    updates_of_links(&mut r, links);
+    r.iface = links[0];
+    r.receive(N2, &[update(net4, 5, 7, 10)]);
+    assert_eq!(updates_of_links(&mut r, links), [nothing(), known(&["106"], false)]);
+    // The whole table does not have it either.
+    r.with(|p, core| links.map(|id| p.send_update(core, id, Btime::ZERO, None)));
+    assert_eq!(updates_of_links(&mut r, links), [nothing(), known(&["106"], false)]);
+
+    // Another link is better, so the route is hidden there now. Neighbors do not keep the old one,
+    // and those on the first link can use it.
+    r.iface = links[1];
+    r.receive(N3, &[update(net4, 5, 8, 9)]);
+    let [first, second] = updates_of_links(&mut r, links);
+    assert_eq!((first.0, second), (known(&["105"], true).0, known(&["65535"], true)));
+    // A regular update has nothing for them.
+    r.with(|p, core| p.send_update(core, links[1], Btime::ZERO, None));
+    assert!(updates_of_links(&mut r, links)[1].0.is_empty());
+
+    // The first link is used again when the second route is lost, and at last there is none.
+    r.iface = links[1];
+    r.receive(N3, &[hello(2), retraction(Some(net4))]);
+    r.iface = links[0];
+    r.receive(N2, &[hello(2), update(net4, 5, 9, 10)]);
+    let [first, second] = updates_of_links(&mut r, links);
+    assert_eq!((first, second.0), (known(&["65535"], true), known(&["106"], true).0));
+    r.iface = links[0];
+    r.receive(N2, &[retraction(Some(net4))]);
+    assert_eq!(updates_of_links(&mut r, links)[1], known(&["65535"], true));
+}
+
+/// Links look for changes together, but none of them misses anything.
+#[test]
+fn changes_for_several_links() {
+    let (mut r, links) = router_with_two_links("");
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"];
+    let announce = |r: &mut Router, k: usize| {
+        Lab::skip_time(Btime::millis(1));
+        r.lab.settle();
+        let now = r.with(|_, core| core.now());
+        r.iface = links[0];
+        r.receive(N2, &[update(nets[k], 5, 7, 10)]);
+        now
+    };
+    let updates = |r: &mut Router, link: usize, since| {
+        r.with(|p, core| p.send_update(core, links[link], since, None));
+        r.iface = links[link];
+        r.sent_updates().0
+    };
+    let known = |k: usize| format!("{} 106", nets[k]);
+    let (first, second) = (announce(&mut r, 0), announce(&mut r, 1));
+    assert!(updates(&mut r, 0, second).contains(&known(1)));
+    // This one was not told for a longer time.
+    assert_eq!(updates(&mut r, 1, first), [known(0), known(1)]);
+    announce(&mut r, 2);
+    assert_eq!(updates(&mut r, 0, first), [known(0), known(1), known(2)]);
+}
+
+/// Which links have the split horizon without the option.
+#[test]
+fn split_horizon_by_type() {
+    let is_used = |options: &str, flags: IfFlags| {
+        let mut r = Router::new("", CHANNELS);
+        r.lab.iface_flags("l0", 7, flags, &["10.0.7.1/24", "fe80::1/64"]);
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"l0\" {{ {options} }}; }}"));
+        r.with(|p, _| p.ifaces[p.iface_order[0]].has_split_horizon())
+    };
+    let ptp = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST;
+    let lan = ptp | IfFlags::MULTIACCESS;
+    assert!(is_used("", lan) && is_used("type wired;", lan) && is_used("type tunnel;", ptp));
+    assert!(!is_used("type tunnel;", lan) && !is_used("type wireless;", lan));
+    assert!(!is_used("type wireless;", ptp));
+    assert!(!is_used("split horizon no;", lan) && is_used("type wireless; split horizon;", lan));
+}
+
+/// Requests are answered also when the split horizon hides the route (RFC 8966, section 3.8.1), but just
+/// to the neighbor which has asked.
+#[test]
+fn split_horizon_and_requests() {
+    let net4 = "10.1.0.0/16";
+    let answers = |r: &mut Router| {
+        r.lab.wait(Btime::millis(1200));
+        let sent = r.sent().into_iter().filter_map(|(to, m)| match m {
+            Message::Update(u) => Some((to, u.seqno.0, u.metric, u.interval)),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let seqno_request =
+        |seqno| Message::SeqnoRequest { net: net(net4), router_id: 5, seqno: Seqno(seqno), hop_count: 9 };
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    assert_eq!(answers(&mut r).len(), 1, "just the retraction of everything");
+    let forever = Btime::millis(655_350);
+    for request in [Message::RouteRequest(Some(net(net4))), seqno_request(7)] {
+        r.receive(N3, &[request]);
+        assert_eq!(answers(&mut r), [(Some(ip(N3)), 7, 106, forever)]);
+    }
+    // It is told when the route is lost.
+    r.with(|p, core| p.send_update(core, p.iface_order[0], Btime::ZERO, None));
+    assert_eq!(answers(&mut r), []);
+    r.receive(N2, &[retraction(Some(net4))]);
+    let lost = answers(&mut r);
+    assert!(!lost.is_empty() && lost.iter().all(|(_, _, metric, _)| *metric == INFINITY), "{lost:?}");
+    r.receive(N3, &[Message::RouteRequest(Some(net(net4)))]);
+    assert!(answers(&mut r).iter().any(|(_, _, metric, _)| *metric == INFINITY));
+
+    // The answer to a request which was passed on may have come only to us.
+    r.receive(N3, &[hello(2)]);
+    r.receive(N2, &[hello(2), update(net4, 5, 8, 10)]);
+    answers(&mut r);
+    r.receive(N3, &[seqno_request(9)]);
+    let is_forwarded = |(to, m): &(Option<IpAddr>, Message)| {
+        *to == Some(ip(N2)) && matches!(m, Message::SeqnoRequest { seqno: Seqno(9), hop_count: 8, .. })
+    };
+    let (_, sent) = r.sent_updates();
+    assert!(sent.iter().any(is_forwarded), "{sent:?}");
+    r.receive(N2, &[update(net4, 5, 9, 10)]);
+    assert_eq!(answers(&mut r), [(Some(ip(N3)), 9, 106, forever)]);
+
+    // Neither is there an address for the next hop, so the answer is a retraction.
+    let mut r = Router::new("extended next hop no;", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.with(|p, _| p.ifaces[p.iface_order[0]].next_hop4 = IpAddr::NONE);
+    answers(&mut r);
+    r.receive(N3, &[Message::RouteRequest(Some(net(net4)))]);
+    assert_eq!(answers(&mut r).iter().map(|a| (a.0, a.2)).collect::<Vec<_>>(), [(Some(ip(N3)), INFINITY)]);
+}
+
+/// A route which some routers on the link cannot use, as its next hop is of the other family, is
+/// advertised there with our address.
+#[test]
+fn split_horizon_and_families() {
+    let to = |m: Message, hop| {
+        let Message::Update(u) = m else { unreachable!() };
+        Message::Update(Update { next_hop: ip(hop), ..u })
+    };
+    let routes = [
+        to(update("10.1.0.0/16", 5, 7, 10), N2),
+        update("10.2.0.0/16", 5, 7, 10),
+        update("2001:db8::/32", 5, 7, 10),
+    ];
+    for (options, updates) in [("", &["10.1.0.0/16 106"][..]), ("next hop prefer ipv6;", &[])] {
+        let mut r = Router::new(&format!("{SPLIT} {options}"), CHANNELS);
+        r.neighbor(N2, &routes);
+        assert_eq!(r.triggered_updates().0, updates);
+    }
+}
+
+/// A lost route is not unreachable any more when all neighbors know that they cannot use us (RFC 8966,
+/// section 3.5.4).
+#[test]
+fn acknowledged_retractions() {
+    let net4 = "10.1.0.0/16";
+    let nonces = |r: &mut Router| {
+        let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
+            Message::AckRequest { nonce, .. } => Some(Message::Ack { nonce }),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let is_unreachable = |r: &mut Router| {
+        Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
+        r.lab.wait(Btime::millis(20));
+        r.routes("master4") == ["10.1.0.0/16 unreachable [b]"]
+    };
+    let lose = |r: &mut Router| {
+        r.receive(N2, &[retraction(Some(net4))]);
+        r.lab.wait(Btime::millis(120));
+        let acks = nonces(r);
+        // The test may be slow.
+        r.with(|p, core| {
+            let late = core.now() + Btime::secs(60);
+            p.ifaces.iter_mut().for_each(|(_, i)| i.pending.iter_mut().for_each(|a| a.expires = late));
+        });
+        acks
+    };
+    // Two neighbors with a route advertised to them, long after the start.
+    let start = |hears_us| {
+        let mut r = Router::new("", CHANNELS);
+        r.receive(N3, &[hello(1), ihu(if hears_us { 96 } else { INFINITY })]);
+        r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+        r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
+        r
+    };
+    let mut r = start(true);
+    let acks = lose(&mut r);
+    assert_eq!(acks.len(), 1);
+    assert!(is_unreachable(&mut r));
+    r.receive(N2, &acks);
+    assert!(is_unreachable(&mut r));
+    r.receive(N3, &acks);
+    assert!(!is_unreachable(&mut r));
+    assert_eq!(r.routes("master4"), [""; 0]);
+
+    // Somebody may use us without telling that it hears us.
+    let mut r = start(false);
+    let acks = lose(&mut r);
+    r.receive(N2, &acks);
+    assert!(is_unreachable(&mut r));
+
+    // Acknowledgments of an older retraction do not count.
+    let mut r = start(true);
+    let old = lose(&mut r);
+    r.receive(N2, &[update(net4, 5, 8, 10)]);
+    r.triggered_updates();
+    let new = lose(&mut r);
+    for (acks, result) in [(old, true), (new, false)] {
+        [N2, N3].iter().for_each(|n| r.receive(n, &acks));
+        assert_eq!(is_unreachable(&mut r), result);
+    }
+
+    // After a start of the link, neighbors may have older routes.
+    let mut r = start(true);
+    r.with(|p, core| p.ifaces.iter_mut().for_each(|(_, i)| i.started = core.now()));
+    let acks = lose(&mut r);
+    [N2, N3].iter().for_each(|n| r.receive(n, &acks));
+    assert!(is_unreachable(&mut r));
+
+    // Nobody has ever heard about it.
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    assert_eq!(lose(&mut r), []);
+    assert!(!is_unreachable(&mut r));
+}
+
+/// Neighbors learn about a changed split horizon at once.
+#[test]
+fn reconfigured_split_horizon() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    let mut configure = |options: &str| {
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+        let (updates, others) = r.triggered_updates();
+        acknowledge(&mut r, N2, &others);
+        updates
+    };
+    assert_eq!(configure(""), ["10.1.0.0/16 65535"]);
+    assert_eq!(configure("rxcost 100;"), [""; 0]);
+    assert_eq!(configure("split horizon off;"), ["10.1.0.0/16 106"]);
+}
+
+/// A change of the source and a loss are sent in 200 ms, also just after another update. Other changes wait
+/// for a second (RFC 8966, sections 3.1 and 3.7.2).
+#[test]
+fn urgent_changes() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"];
+    let soon = |r: &mut Router, m: Message| {
+        r.receive(N2, &[m]);
+        r.lab.wait(Btime::millis(190));
+        r.sent_updates().0
+    };
+    r.neighbor(N2, &[update(nets[0], 5, 1, 10)]);
+    r.triggered_updates();
+    r.triggered_updates();
+    assert_eq!(soon(&mut r, update(nets[1], 5, 1, 10)), ["10.2.0.0/16 106"]);
+    assert_eq!(soon(&mut r, update(nets[2], 5, 1, 10)), [""; 0]);
+    assert_eq!(soon(&mut r, update(nets[1], 6, 1, 10)), ["10.2.0.0/16 106", "10.3.0.0/16 106"]);
+    assert_eq!(soon(&mut r, retraction(Some(nets[1]))), ["10.2.0.0/16 65535"]);
+    // It comes back from another router.
+    assert_eq!(soon(&mut r, update(nets[1], 7, 1, 10)), ["10.2.0.0/16 106"]);
+    // An answer is passed on, although it is only a new number.
+    let request = Message::SeqnoRequest { net: net(nets[0]), router_id: 5, seqno: Seqno(2), hop_count: 9 };
+    r.receive(N3, &[hello(1), request]);
+    r.sent();
+    assert!(soon(&mut r, update(nets[0], 5, 2, 10)).contains(&"10.1.0.0/16 106".into()));
+
+    // Changes all the time are not urgent.
+    let mut count = 0;
+    for i in 0..100 {
+        r.receive(N2, &[hello(2 + i / 4), ihu(96), update(nets[3], 10 + u64::from(i), 1, 10)]);
+        Lab::skip_time(Btime::millis(200));
+        r.lab.wait(Btime::millis(2));
+        // Others are repetitions.
+        let is_for_all =
+            |(to, m): &(Option<IpAddr>, Message)| to.is_none() && matches!(m, Message::Update(_));
+        count += usize::from(r.sent().iter().any(is_for_all));
+    }
+    assert!((30..80).contains(&count), "{count}");
+}
+
+/// Regular messages are never late, and their times are random.
+#[test]
+fn times_of_regular_messages() {
+    let mut r = Router::new("hello interval 400 ms; update interval 1 s;", CHANNELS);
+    let id = r.iface;
+    r.with(|p, core| {
+        let i = &mut p.ifaces[id];
+        (i.next_hello, i.next_regular) = (core.now(), core.now());
+        // The timer does not know that.
+        p.trigger_iface(core, id, false);
+    });
+    r.lab.wait(Btime::millis(110));
+    let (mut hellos, mut updates) = (vec![], vec![]);
+    for _ in 0..40 {
+        r.lab.wait(Btime::millis(1));
+        let (now, hello, update) =
+            r.with(|p, core| (core.now(), p.ifaces[id].next_hello, p.ifaces[id].next_regular));
+        hellos.push((hello - now).to_ms());
+        updates.push((update - now).to_ms());
+        Lab::skip_time((hello - now).max(Btime::ZERO));
+        r.lab.settle();
+    }
+    // Some time may have passed since the timer has run.
+    assert!(hellos.iter().all(|t| *t <= 400) && updates.iter().all(|t| *t <= 1000), "{hellos:?} {updates:?}");
+    hellos.sort();
+    hellos.dedup();
+    assert!(hellos.len() > 8, "{hellos:?}");
+
+    // They may wait in the queue for up to 60 ms, but not longer than a tenth of the period.
+    for (period, longest) in [(4000, 3940), (100, 90)] {
+        let next = || next_time(Btime::secs(100), Btime::millis(period)) - Btime::secs(100);
+        let times: Vec<_> = (0..1000).map(|_| next().to_us() as f64 / 1000.0).collect();
+        let (shortest, part) = (longest - period / 10, period as f64 / 80.0);
+        assert!(times.iter().all(|t| (shortest as f64..=longest as f64).contains(t)));
+        assert!(times.iter().any(|t| *t < shortest as f64 + part));
+        assert!(times.iter().any(|t| *t > longest as f64 - part));
+    }
+}
+
+/// There is one hello in a packet, and an IHU goes with each of them when some were lost or when the
+/// interval gets longer (RFC 8966, sections 3.4.2, 4.6.5 and appendix B).
+#[test]
+fn hellos_and_their_answers() {
+    let count = |r: &mut Router| {
+        let sent = r.sent();
+        let hellos: Vec<_> = sent.iter().filter(|m| matches!(m.1, Message::Hello { .. })).collect();
+        (hellos.len(), sent.iter().filter(|m| matches!(m.1, Message::Ihu { .. })).count())
+    };
+    let send = |r: &mut Router| {
+        let id = r.iface;
+        r.with(|p, core| p.send_hello(core, id, None));
+    };
+    // The cost does not depend on lost hellos, as its change would cause an IHU, too.
+    let mut r = Router::new("limit 1;", CHANNELS);
+    let first =
+        r.sent().iter().find_map(|m| if let Message::Hello { seqno, .. } = m.1 { Some(seqno) } else { None });
+    (0..3).for_each(|_| send(&mut r));
+    assert_eq!(count(&mut r), (1, 0));
+    // No number was left out.
+    let id = r.iface;
+    assert_eq!(Some(r.with(|p, _| p.ifaces[id].hello_seqno)), first.map(|s| s.next().next()));
+
+    r.receive(N2, &[hello(1), ihu(96)]);
+    r.sent();
+    // An IHU goes to the packet with the hello, not behind a long queue.
+    r.with(|p, core| {
+        p.send_hello(core, id, None);
+        (0..200).for_each(|i| p.send_retraction(core, id, &net(&format!("10.1.{i}.0/24"))));
+        p.neighbors.iter_mut().for_each(|(_, n)| n.ihu_countdown = 0);
+        p.send_hello(core, id, None);
+    });
+    let sent = r.sent();
+    assert!(matches!([&sent[0].1, &sent[1].1], [Message::Hello { .. }, Message::Ihu { .. }]), "{sent:?}");
+    r.with(|p, _| p.neighbors.iter_mut().for_each(|(_, n)| n.ihu_countdown = 3));
+    let next = |r: &mut Router| {
+        send(r);
+        count(r).1
+    };
+    assert_eq!([next(&mut r), next(&mut r), next(&mut r), next(&mut r)], [0, 0, 1, 0]);
+    r.receive(N2, &[hello(3)]);
+    assert_eq!([next(&mut r), next(&mut r)], [1, 1]);
+    r.receive(N2, &(4..20).map(hello).collect::<Vec<_>>());
+    assert_eq!([next(&mut r), next(&mut r), next(&mut r)], [0, 0, 1]);
+    let options = "limit 1; hello interval 20 s;";
+    r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+    r.lab.wait(Btime::millis(120));
+    assert_eq!(count(&mut r), (1, 1));
+}
+
+/// A long queue is sent in portions, but not for a long time. Urgent updates which wait in it are
+/// still urgent when the whole table is added.
+#[test]
+fn portions_of_a_queue() {
+    let mut r = Router::new("", CHANNELS);
+    r.sent();
+    let nets: Vec<_> = (0..12800).map(|i| net(&format!("10.{}.{}.0/24", i >> 8, i & 255))).collect();
+    let id = r.iface;
+    let portions = r.with(|p, core| {
+        let before = p.ifaces[id].queue.next_portion();
+        nets.iter().for_each(|n| p.send_retraction(core, id, n));
+        (before, p.ifaces[id].queue.next_portion())
+    });
+    assert_eq!(portions, (1, 9));
+    let packets = r.with(|p, core| p.take_packets(core, id)).len();
+    assert!(packets <= 9 * 50, "{packets}");
+
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.receive(N2, &[retraction(None)]);
+    r.with(|p, core| {
+        p.send_update(core, id, Btime::ZERO, Some(Btime::ZERO));
+        p.send_update(core, id, Btime::ZERO, None);
+    });
+    assert!(r.sent().iter().any(|m| matches!(m.1, Message::AckRequest { .. })));
+}
+
+/// Packets are not longer than the MTU, and all packets of that length can be received, whatever
+/// is configured (RFC 8966, section 4). The highest interval of updates has another meaning.
+#[test]
+fn limits_of_options() {
+    let id_of = |r: &mut Router, options: &str| {
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+        r.with(|p, _| {
+            let i = &p.ifaces[p.iface_order[0]];
+            (i.body_limit, i.cf.update_interval)
+        })
+    };
+    let mut r = Router::new("", CHANNELS);
+    assert_eq!(id_of(&mut r, "tx length 9000;").0, 1500 - 48);
+    assert_eq!(id_of(&mut r, "tx length 1000;").0, 1000 - 48);
+    assert_eq!(id_of(&mut r, "update interval 655350 ms;").1, Btime::millis(655_340));
+}
+
+/// A request for a new number of ours is answered by one update, and others get the number when they are
+/// sent for another reason (RFC 8966, section 3.7.2).
+#[test]
+fn new_number_of_own_networks() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 1, 10)));
+    // As if they were from another protocol
+    r.with(|p, _| {
+        let own = p.router_id;
+        p.tables.iter_mut().for_each(|(_, en)| (en.router_id, en.seqno, en.metric) = (own, Seqno(1), 0));
+    });
+    r.triggered_updates();
+    let request =
+        Message::SeqnoRequest { net: net(nets[0]), router_id: OWN_ID, seqno: Seqno(9), hop_count: 1 };
+    r.receive(N3, &[hello(1), request]);
+    r.lab.wait(Btime::millis(1200));
+    let numbers = |r: &mut Router| {
+        let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
+            Message::Update(Update { net: Some(n), seqno, .. }) => Some((n.to_string(), seqno.0)),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(&mut r), [(nets[0].to_string(), 2)]);
+    r.with(|p, core| p.send_update(core, p.iface_order[0], Btime::ZERO, None));
+    let mut all = numbers(&mut r);
+    all.sort();
+    assert_eq!(all, nets.map(|n| (n.to_string(), 2)));
+}
+
+/// A neighbor which has asked for a route hidden by the split horizon may use it for a long time,
+/// as nobody repeats the answer. Its distance has to be known for that time, otherwise we could use the
+/// neighbor when our route is lost.
+#[test]
+fn distances_of_answers() {
+    let net4 = "10.1.0.0/16";
+    let forever = |m: Message| match m {
+        Message::Update(u) => Message::Update(Update { interval: Btime::secs(600), ..u }),
+        Message::Hello { seqno, .. } => {
+            Message::Hello { is_unicast: false, seqno, interval: Btime::secs(600), timestamp: None }
+        }
+        Message::Ihu { to, rxcost, .. } => {
+            Message::Ihu { to, rxcost, interval: Btime::secs(600), timestamps: None }
+        }
+        m => m,
+    };
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.receive(N2, &[hello(1), ihu(96), update(net4, 5, 7, 10)].map(forever));
+    r.receive(N3, &[hello(1), ihu(96), Message::RouteRequest(Some(net(net4)))].map(forever));
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    for _ in 0..70 {
+        Lab::skip_time(Btime::secs(10));
+        r.lab.settle();
+        r.lab.wait(Btime::millis(2));
+    }
+    // Without the split horizon, the neighbor sends the route back.
+    r.receive(N3, &[update(net4, 5, 7, 202)].map(forever));
+    r.receive(N2, &[retraction(Some(net4))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+}
+
+/// Routes which wait are used when metrics are not smoothed any more.
+#[test]
+fn smoothing_is_switched_off() {
+    let net4 = "10.1.0.0/16";
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 1, 200)]);
+    r.neighbor(N3, &[update(net4, 6, 1, 100)]);
+    r.receive(N3, &[retraction(Some(net4))]);
+    Lab::skip_time(Btime::secs(3));
+    r.lab.settle();
+    r.receive(N3, &[update(net4, 6, 1, 100)]);
+    let metric =
+        |r: &mut Router| r.with(|p, _| p.tables.iter().next().unwrap().selected_route().map(|r| r.metric));
+    assert_eq!(metric(&mut r), Some(296));
+    let options = "interface \"eth0\" { split horizon no; };";
+    r.lab.configure(&format!("protocol babel b {{ {CHANNELS} metric smoothing 0; {options} }}"));
+    r.lab.wait(Btime::millis(1200));
+    assert_eq!(metric(&mut r), Some(196));
 }

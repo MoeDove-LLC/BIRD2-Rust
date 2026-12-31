@@ -603,3 +603,99 @@ protocol ospf v2 {
   - Before: The default of `wait` was `dead count` times the hello interval, also when `dead` gave another interval.
   - Now: It is the dead interval, however that is configured.
   - Old behaviour: `wait <seconds>`
+
+## Protocol babel
+
+- **Cost of a link is never zero** (RFC 8966 3.4.3)
+  - Before: A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic.
+  - Now: The cost of a link is at least 1, for all types of interfaces.
+- **A refused TLV does not affect others in the packet** (RFC 8966 4.3, 4.6)
+  - Before: The first TLV with an error ended the processing of its packet, so all updates behind it were lost, again and again when the neighbor sent it regularly.
+  - Now: Only that TLV is left out and the fault is logged as before. Just a TLV longer than the rest of the packet ends the reading. TLVs with an unknown encoding of addresses are ignored silently.
+- **State established by ignored updates** (RFC 8966 4.5, 4.6.9)
+  - Before: An update without a usable next hop, or one for link-local networks, did not set the default prefix and the router ID for following updates. Bits behind the length of a prefix got into the router ID.
+  - Now: The state is updated by every such TLV, also when it is ignored for any reason. When it cannot be read, that part of the state is unknown, and routes which need it are ignored until the next one.
+- **Router IDs of zeros or ones** (RFC 8966 4.1.3, 4.6.7, 4.6.11)
+  - Before: Routes and requests with a router ID of eight zero octets, or of eight octets 255, were accepted.
+  - Now: Such an ID is reported as a wrong TLV and is not used, so routes with a finite metric which would have it are ignored.
+- **Timestamps which are short or in a wrong TLV** (RFC 9616 6.1, 6.2; RFC 8966 4.4)
+  - Before: A timestamp sub-TLV which was too short, or in a TLV where it does not belong, was an error of the whole TLV and packet.
+  - Now: Only the sub-TLV is ignored, the rest of the TLV is used.
+- **Requests for link-local prefixes are answered** (RFC 8966 3.8.1.1, 4.1.4)
+  - Before: A route request with the encoding for link-local addresses (AE 3) was an error.
+  - Now: It is read, and answered by a retraction when there is no such route. Updates for such networks are still ignored.
+- **Sequence number in requests for lost routes** (RFC 8966 3.8.2.1)
+  - Before: The request asked for the number of the lost route plus 1. When a newer route was lost before it was advertised, the source was asked for a higher number than needed.
+  - Now: It is the number in the table of sources, that is the advertised one, plus 1. When nothing was advertised for the source, the present number is asked for, and the source does not have to change it.
+- **Requests when neighbors have unfeasible routes only** (RFC 8966 3.8.2.1, B)
+  - Before: After a loss, a newer route was asked for only when the lost one was exported back to the protocol. The request was repeated four times, also when another route was found meanwhile.
+  - Now: The request is always sent when a neighbor has a route which is not feasible, unless the network is our own. It is repeated three times at most, and not when there is a route again.
+- **Requests for a newer route go to a router which can answer** (RFC 8966 3.8.1.2)
+  - Before: A forwarded request went to the neighbor with the lowest metric. When two sources had the same metric, that could be a neighbor with a route from another source, whose answer was of no use, so the router which asked used a worse route forever.
+  - Now: Neighbors with a route from the wanted source go first, then those with the lowest metric.
+- **Hysteresis of the route selection** (RFC 8966 3.6, A.3)
+  - Before: A better route was used at once, so routes with metrics around one value alternated. The option `metric smoothing` was off.
+  - Now: Metrics are smoothed by default with the time constant of A.3, three hello intervals of the interface. A lost or much worse route is replaced at once, and a new better route is used at once. Only a route which was worse or lost a while ago has to wait, with default intervals mostly 10 to 40 s.
+  - Old behaviour: `metric smoothing 0`
+- **Split horizon** (RFC 8966 3.7.4, 3.8.1; RFC 9229 5)
+  - Before: Every route was advertised to all interfaces, also to the one from which it had come.
+  - Now: It is not sent back on interfaces of the type `wired`, nor on point-to-point tunnels. When the used route moves to a link where neighbors have our old one, it is retracted there with an acknowledgment. A neighbor which asks for a hidden route gets it by unicast. An IPv4 route with an IPv6 next hop is not hidden when we have an IPv4 address there, since some routers can use only that.
+  - Old behaviour: `split horizon no` in the interface
+
+```bird
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "vpn*" { split horizon no; };        # its spokes do not hear each other
+}
+```
+
+- **Distances of hidden routes are remembered** (RFC 8966 2.4, 3.7.3, 3.8.2.3)
+  - Before: In main every route is advertised regularly, so this case comes with the split horizon: an answer about a hidden route is valid for more than half an hour, but its feasibility distance was forgotten after 5 minutes.
+  - Now: The distance is remembered as long as the neighbor may use the answer. Without that, we could use the neighbor which uses us after a loss of our route.
+- **Random delays and gaps between packets** (RFC 8966 3.1)
+  - Before: Hellos and regular updates had an exact period, answers were sent at once, and all packets of a table were sent without gaps, so slow neighbors lost some of them.
+  - Now: Regular messages are sent up to a tenth of their interval sooner, and never later than promised, also when they wait in the queue. Triggered updates follow after 50 to 110 ms, others after up to 10 ms. There is 1 ms between packets; a long queue goes in larger portions, about 50 ms for the whole.
+- **Urgent updates in 200 ms** (RFC 8966 3.1, 3.7.2, 3.8.1.2)
+  - Before: A change of the source of a route could wait for a second behind another triggered update. When the route was withdrawn just before, the change was not recognized as important.
+  - Now: Changes of the source, lost routes and answers to passed requests are sent in 200 ms. A route which changes all the time gets two such updates in a second, after a burst of 20.
+- **Wired links need 2 of the last 3 hellos** (RFC 8966 A.2.1, B)
+  - Before: A wired link worked when 12 of the last 16 hellos were received. A dead link was found in 22 seconds, and after 20 seconds without hellos it was used again only after five of them.
+  - Now: 2 of the last 3 hellos are needed, so a dead link is found in 10 seconds and a repaired one is used after two hellos. The first hello of a new neighbor is enough, as before.
+  - Old behaviour: `limit 12` in the interface
+
+```bird
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "radio*" { limit 12; };       # 12 of the last 16 hellos, for a link which loses some
+}
+```
+
+- **Unreachable routes end with acknowledgments** (RFC 8966 3.5.4)
+  - Before: A lost route was replaced by an unreachable one for four update intervals, 64 seconds by default, also when a less specific route could be used.
+  - Now: The unreachable route ends when all neighbors on all links have acknowledged the retraction, usually in a second. The whole time is used when somebody does not answer the first time, does not hear us, or may remember something from before the start of a link.
+- **Retractions do not change feasibility distances** (RFC 8966 3.7.3)
+  - Before: A sent retraction updated the table of sources as an advertised route did. Safe routes with an older number could become unfeasible, and the distance was remembered longer.
+  - Now: Only updates with a finite metric change the distance and its time.
+- **One hello in a packet** (RFC 8966 4.6.5; RFC 9616 3.2)
+  - Before: Several hellos could be in one packet, for example when new neighbors were greeted.
+  - Now: No other hello is made while one is waiting for transmission. An IHU for a new neighbor goes directly behind the waiting hello, as its timestamps are useful only in the same packet.
+- **IHU with each hello after losses or a longer interval** (RFC 8966 3.4.2, B)
+  - Before: An IHU was sent with every third hello. After a configured longer hello interval, the next one could come later than it was promised, and the link was lost.
+  - Now: There is one with each hello when some of the last 16 hellos of the neighbor were lost, and at once when the interval gets longer.
+- **Lengths of packets and the MTU** (RFC 8966 4)
+  - Before: `tx length` higher than the MTU gave packets which had to be fragmented, and with a low `rx buffer`, packets allowed by the MTU could not be received.
+  - Now: Packets have at most the length of the MTU, and all up to it can be received. The options are accepted as before.
+- **Longest update interval** (RFC 8966 4.6.9)
+  - Before: `update interval` of 655.35 s was sent as the value which means that updates are not repeated.
+  - Now: 655.34 s is used instead.
+- **New sequence number of our own networks** (RFC 8966 3.7.2, 3.8.1.2)
+  - Before: A request for a new number of one of our networks caused updates of all our networks.
+  - Now: Only the wanted network is sent at once. Others have the new number in the next regular update.
+- **Encoding of link-local next hops** (RFC 8966 4.6.8, 4.1.4)
+  - Before: A configured link-local next hop was sent as a whole IPv6 address. The address in an IHU was cut to its last 8 octets even when it was not in fe80::/64.
+  - Now: The recommended shorter encoding is used for next hops in fe80::/64, and whole addresses for all others.
+- **Requests on interfaces without a next hop** (RFC 8966 3.8.1.1)
+  - Before: A request for an IPv4 network on an interface without an IPv4 address and with `extended next hop no` was not answered.
+  - Now: The answer is a retraction.

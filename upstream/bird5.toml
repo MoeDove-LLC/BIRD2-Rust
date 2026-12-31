@@ -927,3 +927,212 @@ now = "It is the dead interval, however that is configured."
 option = "`wait <seconds>`"
 files = ["crates/proto/ospf/src/config/grammar.rs"]
 tests = ["wait_as_long_as_the_dead_interval", "rfc1583compat and wait as before"]
+
+[["Protocol babel"]]
+title = "Cost of a link is never zero"
+rfc = "RFC 8966 3.4.3"
+before = "A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic."
+now = "The cost of a link is at least 1, for all types of interfaces."
+files = ["crates/proto/babel/src/neighbor.rs"]
+tests = ["cost_of_zero", "refused_tlvs"]
+
+[["Protocol babel"]]
+title = "A refused TLV does not affect others in the packet"
+rfc = "RFC 8966 4.3, 4.6"
+before = "The first TLV with an error ended the processing of its packet, so all updates behind it were lost, again and again when the neighbor sent it regularly."
+now = "Only that TLV is left out and the fault is logged as before. Just a TLV longer than the rest of the packet ends the reading. TLVs with an unknown encoding of addresses are ignored silently."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["refused_tlvs_do_not_affect_others", "damaged_tlvs", "unknown_tlvs", "refused_tlvs"]
+
+[["Protocol babel"]]
+title = "State established by ignored updates"
+rfc = "RFC 8966 4.5, 4.6.9"
+before = "An update without a usable next hop, or one for link-local networks, did not set the default prefix and the router ID for following updates. Bits behind the length of a prefix got into the router ID."
+now = "The state is updated by every such TLV, also when it is ignored for any reason. When it cannot be read, that part of the state is unknown, and routes which need it are ignored until the next one."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["state_of_ignored_tlvs", "next_hops_and_router_ids"]
+
+[["Protocol babel"]]
+title = "Router IDs of zeros or ones"
+rfc = "RFC 8966 4.1.3, 4.6.7, 4.6.11"
+before = "Routes and requests with a router ID of eight zero octets, or of eight octets 255, were accepted."
+now = "Such an ID is reported as a wrong TLV and is not used, so routes with a finite metric which would have it are ignored."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["damaged_tlvs", "state_of_ignored_tlvs"]
+
+[["Protocol babel"]]
+title = "Timestamps which are short or in a wrong TLV"
+rfc = "RFC 9616 6.1, 6.2; RFC 8966 4.4"
+before = "A timestamp sub-TLV which was too short, or in a TLV where it does not belong, was an error of the whole TLV and packet."
+now = "Only the sub-TLV is ignored, the rest of the TLV is used."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["damaged_tlvs"]
+
+[["Protocol babel"]]
+title = "Requests for link-local prefixes are answered"
+rfc = "RFC 8966 3.8.1.1, 4.1.4"
+before = "A route request with the encoding for link-local addresses (AE 3) was an error."
+now = "It is read, and answered by a retraction when there is no such route. Updates for such networks are still ignored."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["damaged_tlvs"]
+
+[["Protocol babel"]]
+title = "Sequence number in requests for lost routes"
+rfc = "RFC 8966 3.8.2.1"
+before = "The request asked for the number of the lost route plus 1. When a newer route was lost before it was advertised, the source was asked for a higher number than needed."
+now = "It is the number in the table of sources, that is the advertised one, plus 1. When nothing was advertised for the source, the present number is asked for, and the source does not have to change it."
+files = ["crates/proto/babel/src/table.rs"]
+tests = ["number_in_requests", "lost_route_with_a_new_source"]
+
+[["Protocol babel"]]
+title = "Requests when neighbors have unfeasible routes only"
+rfc = "RFC 8966 3.8.2.1, B"
+before = "After a loss, a newer route was asked for only when the lost one was exported back to the protocol. The request was repeated four times, also when another route was found meanwhile."
+now = "The request is always sent when a neighbor has a route which is not feasible, unless the network is our own. It is repeated three times at most, and not when there is a route again."
+files = ["crates/proto/babel/src/table.rs"]
+tests = ["number_in_requests"]
+
+[["Protocol babel"]]
+title = "Requests for a newer route go to a router which can answer"
+rfc = "RFC 8966 3.8.1.2"
+before = "A forwarded request went to the neighbor with the lowest metric. When two sources had the same metric, that could be a neighbor with a route from another source, whose answer was of no use, so the router which asked used a worse route forever."
+now = "Neighbors with a route from the wanted source go first, then those with the lowest metric."
+files = ["crates/proto/babel/src/receive.rs"]
+tests = ["received_seqno_requests", "random_networks"]
+
+[["Protocol babel"]]
+title = "Hysteresis of the route selection"
+rfc = "RFC 8966 3.6, A.3"
+before = "A better route was used at once, so routes with metrics around one value alternated. The option `metric smoothing` was off."
+now = "Metrics are smoothed by default with the time constant of A.3, three hello intervals of the interface. A lost or much worse route is replaced at once, and a new better route is used at once. Only a route which was worse or lost a while ago has to wait, with default intervals mostly 10 to 40 s."
+option = "`metric smoothing 0`"
+files = ["crates/proto/babel/src/config.rs", "crates/proto/babel/src/neighbor.rs", "crates/proto/babel/src/receive.rs", "crates/proto/babel/src/table.rs"]
+tests = ["hysteresis", "oscillating_metrics", "smoothed_metrics", "times_of_changes", "size_of_routes", "smoothing_is_switched_off", "metrics without smoothing"]
+
+[["Protocol babel"]]
+title = "Split horizon"
+rfc = "RFC 8966 3.7.4, 3.8.1; RFC 9229 5"
+before = "Every route was advertised to all interfaces, also to the one from which it had come."
+now = "It is not sent back on interfaces of the type `wired`, nor on point-to-point tunnels. When the used route moves to a link where neighbors have our old one, it is retracted there with an acknowledgment. A neighbor which asks for a hidden route gets it by unicast. An IPv4 route with an IPv6 next hop is not hidden when we have an IPv4 address there, since some routers can use only that."
+option = "`split horizon no` in the interface"
+example = '''
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "vpn*" { split horizon no; };        # its spokes do not hear each other
+}
+'''
+files = ["crates/proto/babel/src/config.rs", "crates/proto/babel/src/iface.rs", "crates/proto/babel/src/receive.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/table.rs"]
+tests = ["split_horizon", "split_horizon_by_type", "split_horizon_and_requests", "split_horizon_and_families", "reconfigured_split_horizon", "random_networks", "split horizon of interfaces", "split horizon without its second word"]
+
+[["Protocol babel"]]
+title = "Distances of hidden routes are remembered"
+rfc = "RFC 8966 2.4, 3.7.3, 3.8.2.3"
+before = "In main every route is advertised regularly, so this case comes with the split horizon: an answer about a hidden route is valid for more than half an hour, but its feasibility distance was forgotten after 5 minutes."
+now = "The distance is remembered as long as the neighbor may use the answer. Without that, we could use the neighbor which uses us after a loss of our route."
+files = ["crates/proto/babel/src/config.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/table.rs"]
+tests = ["distances_of_answers", "distances_with_long_intervals", "feasibility_distances"]
+
+[["Protocol babel"]]
+title = "Random delays and gaps between packets"
+rfc = "RFC 8966 3.1"
+before = "Hellos and regular updates had an exact period, answers were sent at once, and all packets of a table were sent without gaps, so slow neighbors lost some of them."
+now = "Regular messages are sent up to a tenth of their interval sooner, and never later than promised, also when they wait in the queue. Triggered updates follow after 50 to 110 ms, others after up to 10 ms. There is 1 ms between packets; a long queue goes in larger portions, about 50 ms for the whole."
+files = ["crates/proto/babel/src/iface.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/receive.rs"]
+tests = ["times_of_regular_messages", "portions_of_a_queue", "pacing"]
+
+[["Protocol babel"]]
+title = "Urgent updates in 200 ms"
+rfc = "RFC 8966 3.1, 3.7.2, 3.8.1.2"
+before = "A change of the source of a route could wait for a second behind another triggered update. When the route was withdrawn just before, the change was not recognized as important."
+now = "Changes of the source, lost routes and answers to passed requests are sent in 200 ms. A route which changes all the time gets two such updates in a second, after a burst of 20."
+files = ["crates/proto/babel/src/iface.rs", "crates/proto/babel/src/lib.rs", "crates/proto/babel/src/table.rs", "crates/proto/babel/src/receive.rs", "crates/proto/babel/src/send.rs"]
+tests = ["urgent_changes", "urgent_updates", "changes_for_several_links"]
+
+[["Protocol babel"]]
+title = "Wired links need 2 of the last 3 hellos"
+rfc = "RFC 8966 A.2.1, B"
+before = "A wired link worked when 12 of the last 16 hellos were received. A dead link was found in 22 seconds, and after 20 seconds without hellos it was used again only after five of them."
+now = "2 of the last 3 hellos are needed, so a dead link is found in 10 seconds and a repaired one is used after two hellos. The first hello of a new neighbor is enough, as before."
+option = "`limit 12` in the interface"
+example = '''
+protocol babel {
+        ipv6 { import all; export all; };
+        interface "eth*" { type wired; };
+        interface "radio*" { limit 12; };       # 12 of the last 16 hellos, for a link which loses some
+}
+'''
+files = ["crates/proto/babel/src/config.rs", "crates/proto/babel/src/neighbor.rs"]
+tests = ["link_sensing", "lost_link"]
+
+[["Protocol babel"]]
+title = "Unreachable routes end with acknowledgments"
+rfc = "RFC 8966 3.5.4"
+before = "A lost route was replaced by an unreachable one for four update intervals, 64 seconds by default, also when a less specific route could be used."
+now = "The unreachable route ends when all neighbors on all links have acknowledged the retraction, usually in a second. The whole time is used when somebody does not answer the first time, does not hear us, or may remember something from before the start of a link."
+files = ["crates/proto/babel/src/iface.rs", "crates/proto/babel/src/receive.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/table.rs"]
+tests = ["acknowledged_retractions", "random_networks", "routes_with_different_intervals"]
+
+[["Protocol babel"]]
+title = "Retractions do not change feasibility distances"
+rfc = "RFC 8966 3.7.3"
+before = "A sent retraction updated the table of sources as an advertised route did. Safe routes with an older number could become unfeasible, and the distance was remembered longer."
+now = "Only updates with a finite metric change the distance and its time."
+files = ["crates/proto/babel/src/table.rs"]
+tests = ["retractions_do_not_change_distances"]
+
+[["Protocol babel"]]
+title = "One hello in a packet"
+rfc = "RFC 8966 4.6.5; RFC 9616 3.2"
+before = "Several hellos could be in one packet, for example when new neighbors were greeted."
+now = "No other hello is made while one is waiting for transmission. An IHU for a new neighbor goes directly behind the waiting hello, as its timestamps are useful only in the same packet."
+files = ["crates/proto/babel/src/send.rs"]
+tests = ["hellos_and_their_answers", "greeting_of_many_neighbors"]
+
+[["Protocol babel"]]
+title = "IHU with each hello after losses or a longer interval"
+rfc = "RFC 8966 3.4.2, B"
+before = "An IHU was sent with every third hello. After a configured longer hello interval, the next one could come later than it was promised, and the link was lost."
+now = "There is one with each hello when some of the last 16 hellos of the neighbor were lost, and at once when the interval gets longer."
+files = ["crates/proto/babel/src/send.rs", "crates/proto/babel/src/iface.rs", "crates/proto/babel/src/neighbor.rs"]
+tests = ["hellos_and_their_answers"]
+
+[["Protocol babel"]]
+title = "Lengths of packets and the MTU"
+rfc = "RFC 8966 4"
+before = "`tx length` higher than the MTU gave packets which had to be fragmented, and with a low `rx buffer`, packets allowed by the MTU could not be received."
+now = "Packets have at most the length of the MTU, and all up to it can be received. The options are accepted as before."
+files = ["crates/proto/babel/src/iface.rs"]
+tests = ["limits_of_options"]
+
+[["Protocol babel"]]
+title = "Longest update interval"
+rfc = "RFC 8966 4.6.9"
+before = "`update interval` of 655.35 s was sent as the value which means that updates are not repeated."
+now = "655.34 s is used instead."
+files = ["crates/proto/babel/src/config.rs"]
+tests = ["limits_of_options"]
+
+[["Protocol babel"]]
+title = "New sequence number of our own networks"
+rfc = "RFC 8966 3.7.2, 3.8.1.2"
+before = "A request for a new number of one of our networks caused updates of all our networks."
+now = "Only the wanted network is sent at once. Others have the new number in the next regular update."
+files = ["crates/proto/babel/src/receive.rs", "crates/proto/babel/src/send.rs"]
+tests = ["new_number_of_own_networks"]
+
+[["Protocol babel"]]
+title = "Encoding of link-local next hops"
+rfc = "RFC 8966 4.6.8, 4.1.4"
+before = "A configured link-local next hop was sent as a whole IPv6 address. The address in an IHU was cut to its last 8 octets even when it was not in fe80::/64."
+now = "The recommended shorter encoding is used for next hops in fe80::/64, and whole addresses for all others."
+files = ["crates/proto/babel/src/packet.rs"]
+tests = ["compression", "round_trip", "next_hops"]
+
+[["Protocol babel"]]
+title = "Requests on interfaces without a next hop"
+rfc = "RFC 8966 3.8.1.1"
+before = "A request for an IPv4 network on an interface without an IPv4 address and with `extended next hop no` was not answered."
+now = "The answer is a retraction."
+files = ["crates/proto/babel/src/receive.rs", "crates/proto/babel/src/send.rs"]
+tests = ["split_horizon_and_requests"]

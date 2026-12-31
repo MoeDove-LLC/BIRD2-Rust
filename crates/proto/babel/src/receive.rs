@@ -6,7 +6,7 @@ use crate::iface::IfaceId;
 use crate::neighbor::{BabelNeighbor, Contact, NeighborId};
 use crate::packet::{split_packet, Body, Fault, HeaderError, Message, Parser, Seqno, Update};
 use crate::packet::{HEADER_LENGTH, INFINITY};
-use crate::table::{Entry, Route, Validity};
+use crate::table::{Entry, EntryId, Request, Route, Validity};
 use crate::Babel;
 use bird_core::channel::ChState;
 use bird_core::lib::ip::RouterId64;
@@ -209,11 +209,12 @@ impl Babel {
             Message::AckRequest { nonce, interval } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK request nonce {nonce} interval {interval}");
                 self.send_ack(core, id, from, nonce);
+                self.hurry(core, id, interval);
             }
             Message::Ack { nonce } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK nonce {nonce}");
                 if let Some(n) = self.find_neighbor(id, from) {
-                    self.ifaces[id].acknowledge(nonce, n);
+                    self.acknowledge(core, id, nonce, n);
                 }
             }
             Message::Hello { is_unicast, seqno, interval, timestamp } => {
@@ -239,7 +240,7 @@ impl Babel {
                     self.greet(core, id, n);
                 }
             }
-            Message::RouteRequest(Some(net)) => self.handle_route_request(core, id, &net),
+            Message::RouteRequest(Some(net)) => self.handle_route_request(core, id, from, &net),
             Message::SeqnoRequest { net, router_id, seqno, hop_count } => {
                 trace!(
                     core,
@@ -370,9 +371,9 @@ impl Babel {
         }
     }
     fn receive_route(&mut self, core: &mut Core, nid: NeighborId, net: &NetAddr, u: &Update) {
-        let (now, smoothing) = (core.now(), self.conf().smoothing);
+        let now = core.now();
         let n = &mut self.neighbors[nid];
-        let metric = n.metric(u.metric);
+        let (metric, smoothing) = (n.metric(u.metric), n.smoothing);
         let id = self.tables.get_or_insert(net, now);
         let Some(en) = self.tables.get_mut(id) else { return };
         let source = en.source(u.router_id);
@@ -420,9 +421,10 @@ impl Babel {
             (r.is_feasible, r.seqno, r.advertised_metric) = (is_feasible, u.seqno, u.metric);
             (r.router_id, r.next_hop) = (u.router_id, u.next_hop);
             // Those who asked for it have to know.
-            if en.satisfy_request(u.router_id, u.seqno) {
+            if let Some(request) = en.satisfy_request(u.router_id, u.seqno) {
                 en.updated = now;
-                self.trigger_update(core);
+                self.trigger_update(core, true);
+                self.pass_answer(core, id, nid, request.asked_by);
             }
             self.select_route(core, id, Some(nid));
         }
@@ -431,14 +433,35 @@ impl Babel {
 
     /// Answer by an update, or by a retraction when there is no route (RFC 8966,
     /// section 3.8.1.1).
-    fn handle_route_request(&mut self, core: &mut Core, id: IfaceId, net: &NetAddr) {
+    fn handle_route_request(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, net: &NetAddr) {
         trace!(core, self.id, D_PACKETS, "Handling route request for {net}");
-        let entry = self.tables.find(net).and_then(|e| self.tables.get_mut(e));
-        if let Some(en) = entry.filter(|en| en.valid != Validity::Dummy) {
-            en.updated = core.now();
-            self.trigger_iface(core, id);
+        let is_known = |e: &EntryId| self.tables.get(*e).is_some_and(|en| en.valid != Validity::Dummy);
+        if let Some(e) = self.tables.find(net).filter(is_known) {
+            self.answer_request(core, id, from, e);
         } else if self.may_answer_to_all(id) {
             self.send_retraction(core, id, net);
+        }
+    }
+    /// Send an update about an entry, by a request. When such ones are not sent on the link
+    /// otherwise, it is only for the neighbor which has asked.
+    fn answer_request(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, e: EntryId) {
+        if self.is_advertised(id, e) {
+            if let Some(en) = self.tables.get_mut(e) {
+                en.updated = core.now();
+            }
+            self.trigger_iface(core, id, false);
+        } else {
+            self.send_entry(core, id, from, e);
+        }
+    }
+    /// A route which somebody was asking for has come from the neighbor `from`. The one who
+    /// asked may be on the same link, and the split horizon is not valid for the answer: the
+    /// update may have been only for us.
+    fn pass_answer(&mut self, core: &mut Core, e: EntryId, from: NeighborId, asked_by: Option<NeighborId>) {
+        let Some(asking) = asked_by.and_then(|n| self.neighbors.get(n)) else { return };
+        let (id, addr) = (asking.iface, asking.addr);
+        if self.neighbors[from].iface == id && self.ifaces[id].has_split_horizon() {
+            self.send_entry(core, id, addr, e);
         }
     }
 
@@ -454,20 +477,22 @@ impl Babel {
         hop_count: u8,
     ) {
         let Some(e) = self.tables.find(net) else { return };
-        let Some(en) = self.tables.get_mut(e) else { return };
+        let Some(en) = self.tables.get(e) else { return };
         if en.valid == Validity::Dummy || en.metric == INFINITY {
             return;
         }
         if en.router_id != router_id || en.seqno.is_at_least(seqno) {
             // The current route is good enough.
-            en.updated = core.now();
-            self.trigger_iface(core, id);
+            self.answer_request(core, id, from, e);
         } else if router_id == self.router_id {
             self.increase_seqno = true;
-            self.trigger_update(core);
+            if let Some(en) = self.tables.get_mut(e) {
+                en.updated = core.now();
+            }
+            self.trigger_update(core, false);
         } else if hop_count > 1 {
             let Some(asking) = self.find_neighbor(id, from) else { return };
-            let Some(target) = self.tables.get(e).and_then(|en| en.request_target(asking)) else {
+            let Some(target) = self.tables.get(e).and_then(|en| en.request_target(asking, router_id)) else {
                 trace!(
                     core,
                     self.id,
@@ -478,29 +503,26 @@ impl Babel {
                 );
                 return;
             };
-            self.add_request(core, e, (router_id, seqno), Some((hop_count - 1, target)));
+            self.add_request(core, e, (router_id, seqno), Some((hop_count - 1, target, asking)));
         }
     }
 }
 
 impl Entry {
-    /// Remove a request answered by a route. Tells whether there was one
-    /// (`babel_satisfy_seqno_request`).
-    fn satisfy_request(&mut self, router_id: u64, seqno: Seqno) -> bool {
-        let is_answered = |r: &crate::table::Request| r.router_id == router_id && seqno.is_at_least(r.seqno);
-        match self.requests.iter().position(is_answered) {
-            Some(i) => {
-                self.requests.remove(i);
-                true
-            }
-            None => false,
-        }
+    /// Remove a request answered by a route (`babel_satisfy_seqno_request`).
+    fn satisfy_request(&mut self, router_id: u64, seqno: Seqno) -> Option<Request> {
+        let is_answered = |r: &Request| r.router_id == router_id && seqno.is_at_least(r.seqno);
+        let i = self.requests.iter().position(is_answered)?;
+        Some(self.requests.remove(i))
     }
     /// Neighbor which shall forward a request: with the best feasible route, or
-    /// with the best one at all (`babel_find_seqno_request_target`).
-    fn request_target(&self, asking: NeighborId) -> Option<NeighborId> {
+    /// with the best one at all (`babel_find_seqno_request_target`). Those with a route from the
+    /// wanted router go first. Others would answer by their own route, and we would not use it when it is not
+    /// better than ours, so the one who asks would never get anything usable.
+    fn request_target(&self, asking: NeighborId, router_id: u64) -> Option<NeighborId> {
         let routes = || self.routes.iter().filter(|r| r.from != asking && r.metric < INFINITY);
-        let best = routes().filter(|r| self.is_still_feasible(r)).min_by_key(|r| r.metric);
-        best.or_else(|| routes().min_by_key(|r| r.metric)).map(|r| r.from)
+        let key = |r: &&Route| (r.router_id != router_id, r.metric);
+        let best = routes().filter(|r| self.is_still_feasible(r)).min_by_key(key);
+        best.or_else(|| routes().min_by_key(key)).map(|r| r.from)
     }
 }

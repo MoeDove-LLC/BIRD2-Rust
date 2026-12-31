@@ -12,7 +12,7 @@ import time
 from netlab import Failure, check
 
 from ._raw import Udp, no_generated_address, wait_ready
-from .babel import GROUP, SLOW, alone, config, exchanged, hello, ihu, is_lost, next_hop, packet, parse, request, router_id, tlv, update
+from .babel import GROUP, SLOW, alone, config, exchanged, hello, ihu, is_lost, next_hop, packet, parse, request, router_id, tlv, to_all_links, update
 from .rip import has, pair
 
 OWN_ID = bytes.fromhex("0000000001010101")
@@ -62,7 +62,7 @@ def started(lab, impl, i=1, **kw):
 def test_updates(lab, a, b):
     """Retractions, router IDs and host bits."""
     c = Checks(lab)
-    n, u = started(lab, a, iface=QUIET)
+    n, u = started(lab, a, iface=QUIET + to_all_links(a))
     nets = [f"10.7.{k}.0/24" for k in range(6)]
     u.send(packet(*(route(x) for x in nets)), GROUP)
     c.wait(lambda: has(n, nets[5], "via"), 3, "routes")
