@@ -871,3 +871,161 @@ fn restart_without_routes() {
         net.wait_route(true);
     }
 }
+
+/// Any sequence of events of restarts: timers run only when they are needed, routes of the
+/// present session are never removed, and nothing stale is left at the end.
+#[test]
+fn random_restarts() {
+    use crate::af::Afi;
+    use crate::proto::{BgpProto, FeedState, GrActive};
+    const CAPS_OF_RESTARTS: &[&str] = &[
+        "",
+        "4002 0078",
+        GR,
+        "4006 0078 0001 01 00",
+        "4006 8078 0001 01 80",
+        "400a 0078 0001 01 80 0002 01 80",
+        "4006 4078 0001 01 80",
+        "4006 4078 0002 01 80",
+        "4002 0078 4707 0001 01 80 000200",
+        "4002 4000 4707 0002 01 80 000200",
+        "4006 0078 0001 01 80 4707 0001 01 80 000200",
+        "4006 0078 0001 01 80 4707 0001 01 00 000200",
+        "4006 0078 0002 01 80 4707 0001 01 80 000000",
+        "400a 4078 0001 01 80 0002 01 80 470e 0001 01 80 000200 0002 01 80 000100",
+    ];
+    const OPTS: &[&str] = &[
+        "",
+        "long lived graceful restart aware;",
+        "graceful restart notification; long lived graceful restart; graceful restart;",
+        "graceful restart notification; graceful restart stale time 100;",
+        "long lived graceful restart aware; graceful restart stale time 0; hold timer graceful;",
+    ];
+    let count = |net: &Net| net.lab.table("master4").fib.iter().filter(|n| !n.routes.is_empty()).count();
+    let seeds: u64 = std::env::var("BGP_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+    for seed in 12..12 + seeds {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % n
+        };
+        let opts = format!("{} hold time 1000; error wait time 1, 1; debug all;", OPTS[random(OPTS.len())]);
+        let channel = ["", "import table;"][random(2)];
+        let config = passive(&opts, channel).replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {");
+        let mut net = Net::new(&config);
+        let mut peer: Option<Peer> = None;
+        let mut caps = CAPS_OF_RESTARTS[random(CAPS_OF_RESTARTS.len())];
+        let mut has_notification = false;
+        // Networks announced in the present session or refresh
+        let mut fresh = std::collections::BTreeSet::new();
+        let mut steps = vec![opts.clone() + channel];
+        for step in 0..60 {
+            let what = random(12);
+            let mut before = None;
+            match (what, &mut peer) {
+                (0..=3, None) => {
+                    // The neighbor is the same one in most cases.
+                    if random(4) == 0 {
+                        caps = CAPS_OF_RESTARTS[random(CAPS_OF_RESTARTS.len())];
+                    }
+                    steps.push(format!("open {caps}"));
+                    has_notification = opts.contains("notification") && caps.get(5..6) == Some("4");
+                    let caps = format!("{CAPS} 0104 0002 0001 4600 {caps}");
+                    Lab::skip_time(Btime::secs(2));
+                    net.lab.wait(Btime::millis(2));
+                    peer = Some(net.establish(&open_msg(65002, 1000, [2, 2, 2, 2], &caps)));
+                    fresh.clear();
+                }
+                (4..=6, Some(p)) => {
+                    let i = random(4);
+                    steps.push(format!("route {i}"));
+                    fresh.insert(i);
+                    p.send(UPDATE, &update("", ATTRS, &format!("10 0a0{i}")));
+                }
+                (7, Some(p)) => {
+                    steps.push("end of rib".into());
+                    p.end_of_rib();
+                }
+                (8, Some(p)) => {
+                    steps.push("refresh".into());
+                    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+                    let i = random(4);
+                    p.send(UPDATE, &update("", ATTRS, &format!("10 0a0{i}")));
+                    if random(2) == 0 {
+                        p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+                    }
+                    // It is ignored before End-of-RIB.
+                    fresh = [i].into();
+                }
+                (9, Some(p)) => {
+                    let e = [&[4, 0][..], &[6, 4], &[6, 9, 6, 4], &[3, 1]][random(4)];
+                    steps.push(format!("notification {e:?}"));
+                    p.send(NOTIFICATION, e);
+                    peer = None;
+                }
+                (0 | 10, Some(_)) => {
+                    steps.push("lost".into());
+                    net.lab.wait(Btime::millis(2));
+                    let id = net.lab.proto("b1").id;
+                    let p = net.lab.core.proto_ref::<BgpProto>(id).unwrap();
+                    let c = &p.channels[p.channel_index(Afi::IPV4).unwrap()];
+                    // Nothing is removed with these ones.
+                    before = (has_notification || c.llgr_time > 0).then_some(count(&net));
+                    peer = None;
+                }
+                (11 | 1, _) => {
+                    let t = [1, 90, 130, 200, 300][random(5)];
+                    steps.push(format!("time {t}"));
+                    if let Some(p) = &mut peer {
+                        p.send(KEEPALIVE, &[]);
+                        net.lab.wait(Btime::millis(2));
+                    }
+                    Lab::skip_time(Btime::secs(t));
+                }
+                _ => continue,
+            }
+            net.lab.wait(Btime::millis(3));
+            net.lab.settle();
+            let text = || format!("seed {seed} step {step}: {steps:#?}");
+            let core = &net.lab.core;
+            let slot = net.lab.proto("b1");
+            let p = core.proto_ref::<BgpProto>(slot.id).unwrap();
+            assert_eq!(p.conn.is_some(), peer.is_some(), "{}", text());
+            let is_regular = p.channels.iter().any(|c| c.gr_active == GrActive::Regular);
+            assert!(!core.timer_active(p.gr_timer) || is_regular && p.conn.is_none(), "{}", text());
+            for c in &p.channels {
+                let is_long = c.gr_active == GrActive::LongLived;
+                assert_eq!(core.timer_active(c.stale_timer), is_long, "{}", text());
+                let is_refresh = c.load_state == FeedState::Refreshing;
+                let is_limited = is_regular || is_long || is_refresh;
+                assert!(!core.timer_active(c.refresh_timer) || is_limited, "{}", text());
+            }
+            let c4 = &p.channels[p.channel_index(Afi::IPV4).unwrap()];
+            let is_kept = c4.gr_active != GrActive::None;
+            assert!(is_kept || p.conn.is_some() || count(&net) == 0, "routes are left: {}", text());
+            if let Some(before) = before.filter(|_| is_kept) {
+                assert_eq!(count(&net), before, "{}", text());
+            }
+            if p.conn.is_some() {
+                let has = |i: &usize| {
+                    let n = format!("10.{i}.0.0/16");
+                    net.lab.routes("master4").iter().any(|r| r.starts_with(&n))
+                };
+                assert!(fresh.iter().all(has), "a route is missing: {fresh:?} {}", text());
+            }
+        }
+        drop(peer);
+        net.lab.wait(Btime::millis(5));
+        Lab::skip_time(Btime::secs(5));
+        net.lab.wait(Btime::millis(5));
+        let mut p = net.establish(&open_msg(65002, 1000, [2, 2, 2, 2], &format!("{CAPS} {GR}")));
+        p.send(UPDATE, &update("", ATTRS, "10 0a09"));
+        p.end_of_rib();
+        net.lab.wait(Btime::millis(5));
+        net.lab.settle();
+        assert_eq!(count(&net), 1, "seed {seed}: {steps:#?}");
+        assert!(!is_stale(&net), "seed {seed}: {steps:#?}");
+    }
+}
