@@ -111,7 +111,7 @@ def verdict(growth, max_growth, took, max_time):
     return text
 
 
-def test_many_paths(lab, a, b):
+def test_many_paths(lab, a):
     """Very many paths to one network, in tables where all of them matter."""
     config = """ipv4 table t1; ipv4 table t2 { sorted; }; ipv4 table t3;
         protocol pipe { table t1; peer table t2; import none; export all; }
@@ -134,7 +134,7 @@ def test_many_paths(lab, a, b):
 test_many_paths.new_only = True
 
 
-def test_merged_paths(lab, a, b):
+def test_merged_paths(lab, a):
     """Every path to a network has another next hop, and the kernel uses 16 of them. The original
     needs 1.5 s."""
     kernel = "protocol kernel { ipv6 { export all; }; merge paths limit 16; } "
@@ -163,7 +163,7 @@ def mac_route(rd, mac, ip=b""):
     return bytes([2, len(body)]) + body
 
 
-def test_evpn_address(lab, a, b):
+def test_evpn_address(lab, a):
     """Another router announces one ethernet address with ever new IP addresses, and then with
     ever new route distinguishers, while it is seen here too."""
     n = lab.node("n1")
@@ -211,7 +211,7 @@ def test_evpn_address(lab, a, b):
 test_evpn_address.new_only = True
 
 
-def test_kernel_objects(lab, a, b):
+def test_kernel_objects(lab, a):
     """Another program gives a new number to every next hop in the kernel, and routes tell just
     these numbers. The kernel does not tell when next hops end with their interface."""
     n = lab.node("n1")

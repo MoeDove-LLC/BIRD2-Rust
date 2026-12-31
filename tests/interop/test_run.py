@@ -19,14 +19,20 @@ class Selection(unittest.TestCase):
             ("--baseline", "random_filters"), ("-j", "0"), ("--places", "0"),
         ]:
             with self.subTest(args=args):
-                self.assertNotEqual(self.invoke("--list", *args).returncode, 0)
+                self.assertEqual(self.invoke("--list", *args).returncode, 2)
+
+    def test_single_sided_scenarios_do_not_invent_a_second_peer(self):
+        result = self.invoke("--list", "commands.down", "ldp.last_words")
+        self.assertCountEqual(result.stdout.splitlines(), ["commands.down new", "commands.down ref", "ldp.last_words new"])
 
     def test_differential_case_runs_once_with_distinct_sides(self):
         result = self.invoke("--list", "--pair", "ref-new", "random_config.damaged")
         self.assertEqual(result.stdout.splitlines(), ["random_config.damaged ref-new"])
-        same = self.invoke("--new", sys.executable, "--ref", sys.executable, "random_config.damaged")
-        self.assertNotEqual(same.returncode, 0)
-        self.assertIn("distinct", same.stderr)
+        for case in ("random_config.damaged", "commands.down"):
+            with self.subTest(case=case):
+                same = self.invoke("--new", sys.executable, "--ref", sys.executable, case)
+                self.assertEqual(same.returncode, 2)
+                self.assertIn("distinct", same.stderr)
 
     def test_both_sides_of_each_repair_are_required(self):
         result = self.invoke("--list", "--check-repaired")
@@ -38,7 +44,7 @@ class Selection(unittest.TestCase):
 
     def test_mpls_checks_selectors_before_launch(self):
         result = self.invoke("ldp.vpn", "typo", runner=HERE.parent / "mpls/run.py")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("typo", result.stderr)
 
 

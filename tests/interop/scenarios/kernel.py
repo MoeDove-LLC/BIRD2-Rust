@@ -305,7 +305,7 @@ protocol static { ipv4; route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 blackh
 """
 
 
-def test_scan(lab, a, b):
+def test_scan(lab, a):
     """Changes made by others are corrected by the next scan."""
     n = lab.node("n1")
     devices(n)
@@ -375,7 +375,7 @@ def test_two_daemons(lab, a, b):
     check(routes() == [r for r in want if "64" in r], f"routes after the end of one daemon: {routes()}")
 
 
-def test_shutdown(lab, a, b):
+def test_shutdown(lab, a):
     """Persistence, disabling, conflicting instances."""
     n = lab.node("n1")
     devices(n)
@@ -413,7 +413,7 @@ def test_shutdown(lab, a, b):
     check(n.proto_state("k5")[0] == "start", "state of the second protocol")
 
 
-def test_defects(lab, a, b):
+def test_defects(lab, a):
     """Behaviour which is wrong in the original, see DIFFERENCES.md."""
     n = lab.node("n1")
     devices(n)
@@ -611,7 +611,7 @@ protocol bgp b1 { local 10.0.1.3 as 65003; neighbor 10.0.1.1 as 65001; connect d
 test_unresolved.new_only = True
 
 
-def test_learn_defects(lab, a, b):
+def test_learn_defects(lab, a):
     """Learned routes where the original is wrong."""
     n = lab.node("n1")
     devices(n)
@@ -680,7 +680,7 @@ def test_learn_defects(lab, a, b):
     expect("10.6.0.0/16", "via 10.0.0.9 on eth0 weight 5", "via 10.0.1.77 on eth1 weight 2")
 
 
-def test_overrun(lab, a, b):
+def test_overrun(lab, a):
     """Notifications lost by a busy daemon are replaced by a scan."""
     n = lab.node("n1")
     devices(n)
@@ -781,7 +781,7 @@ def test_same_for_the_kernel(lab, a, b):
     lab.wait(lambda: len(tables(n1)) == len(first), 5, "installation of routes removed by somebody else")
 
 
-def test_renamed(lab, a, b):
+def test_renamed(lab, a):
     """Another name of the protocol, or another order of those without names, in a new configuration."""
     n = lab.node("n1")
     devices(n)

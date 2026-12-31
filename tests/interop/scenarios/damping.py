@@ -273,7 +273,7 @@ protocol aggregator sum { table blue; peer table sums; export all; aggregate on 
 """
 
 
-def test_special_protocols(lab, a, b):
+def test_special_protocols(lab, a):
     """Damping in a VRF; an aggregator does not get suppressed routes."""
     n = lab.node("n1")
     n.start(a, SPECIAL.replace("DAMP", SLOW))

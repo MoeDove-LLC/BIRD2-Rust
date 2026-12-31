@@ -74,9 +74,7 @@ def run_one(name, fn, pair, args):
     try:
         r = fn(lab, *pair)
         msg = r if isinstance(r, str) else ""
-        netlab.check(lab.started and lab.started <= set(pair), f"expected {pair}, ran {sorted(lab.started)}")
-        if args.pair or getattr(fn, "differential", False):
-            netlab.check(set(pair) == lab.started, f"expected {pair}, ran {sorted(lab.started)}")
+        netlab.check(set(pair) == lab.started, f"expected {pair}, ran {sorted(lab.started)}")
     except SkipTest as e:
         status, msg = SKIPPED, str(e)
     except netlab.Failure as e:
@@ -92,8 +90,6 @@ def run_one(name, fn, pair, args):
         keep = os.path.join(args.keep, f"{name}-{label}")
         os.makedirs(keep, exist_ok=True)
     lab.close(keep)
-    if not status and set(pair) != lab.started:
-        label = "-".join(sorted(lab.started))
     outcome = {0: "ok", SKIPPED: "SKIP", 1: "FAIL"}[status]
     print(f"{outcome:4} {name} [{label}]" + (f": {msg}" if msg else ""), flush=True)
     return status
@@ -120,15 +116,24 @@ def main():
     if min(args.j, args.places) < 1:
         ap.error("-j and --places must be positive")
     args.new = os.path.abspath(args.new)
+
+    def check_peers(roles):
+        if {"new", "ref"} <= set(roles) and netlab.same_binary(args.new, args.ref):
+            ap.error("comparison requires distinct --new and --ref executables")
+
     if args.single:
         name, *pair = args.single
         fn = dict(discover([name])).get(name)
         if not fn or len(pair) != peer_count(fn):
             ap.error("invalid scenario or peers")
-        if not set(pair) <= {"new", "ref"} or (args.pair and args.pair.split("-")[:len(pair)] != pair):
+        if example := getattr(fn, "example", None):
+            if pair != [example] or (args.pair and not args.pair.startswith("new-")):
+                ap.error("invalid example program")
+        elif not set(pair) <= {"new", "ref"} or (args.pair and args.pair.split("-")[:len(pair)] != pair):
             ap.error("invalid implementation pair")
         if getattr(fn, "differential", False) and len(set(pair)) != 2:
             ap.error("differential scenarios require both implementations")
+        check_peers(pair)
         return run_one(name, fn, pair, args)
     if sum(map(bool, (args.baseline, args.pair, args.check_repaired))) > 1:
         ap.error("choose only one of --baseline, --pair and --check-repaired")
@@ -149,6 +154,10 @@ def main():
         for pair in jobs:
             if marked and pair[0] != "new" and not (args.baseline and (args.names or args.marked)):
                 continue
+            if example := getattr(fn, "example", None):
+                if pair[0] != "new":
+                    continue
+                pair = (example,)
             todo.append((name, pair, getattr(fn, "weight", 1)))
     missing = [s for s in args.names if not s or not any(s in name for name, _, _ in todo)]
     if missing or not todo:
@@ -157,8 +166,7 @@ def main():
         for name, pair, _ in todo:
             print(name, "-".join(pair))
         return 0
-    if (args.check_repaired or any(len(set(p)) > 1 for _, p, _ in todo)) and netlab.same_binary(args.new, args.ref):
-        ap.error("comparison requires distinct --new and --ref executables")
+    check_peers(side for _, pair, _ in todo for side in pair)
 
     # Long scenarios first, so that they do not run alone at the end.
     todo.sort(key=lambda t: -t[2])

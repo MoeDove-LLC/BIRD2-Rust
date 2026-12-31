@@ -17,13 +17,13 @@ class Unavailable(Exception):
 def requires(probe, *tools):
     def decorate(fn):
         @wraps(fn)
-        def run(lab, a, b):
+        def run(lab, *peers):
             try:
                 probe()
                 for tool in tools:
                     if not shutil.which(tool):
                         raise Unavailable(f"missing program: {tool}")
-                return fn(lab, a, b)
+                return fn(lab, *peers)
             except Unavailable as e:
                 raise SkipTest(str(e)) from e
 

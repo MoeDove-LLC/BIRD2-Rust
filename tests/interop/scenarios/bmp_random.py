@@ -193,7 +193,7 @@ def networks_of(data, f):
 ALL_VIEWS = "monitoring rib in pre_policy; monitoring rib in post_policy; monitoring rib out pre_policy; monitoring rib out post_policy; monitoring rib local; route mirroring;"
 
 
-def test_station(lab, a, b):
+def test_station(lab, a):
     rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BMP_ROUNDS", 12), ("BMP_SEED", 1)))
     w = World(lab, "1", a, seed, ALL_VIEWS)
     history = []

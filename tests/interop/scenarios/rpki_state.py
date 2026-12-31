@@ -129,7 +129,7 @@ def test_cache_without_data(lab, a, b):
     both(lab, a, b, run)
 
 
-def test_backup(lab, a, b):
+def test_backup(lab, a):
     """Backup servers, reload and reconfiguration without a loss of routes."""
     n, srv = router(lab)
     srv.ip("addr", "add", "192.0.2.3/24", "dev", srv.ip("-br", "link").split("\n")[1].split("@")[0])
@@ -166,7 +166,7 @@ def certificates(node):
         ssl("x509", "-req", "-in", f(name + ".csr"), *issuer, "-extfile", f(name + ".ext"), "-out", f(name + ".pem"), "-days", "30")
 
 
-def test_tls(lab, a, b):
+def test_tls(lab, a):
     """TLS with certificates of both sides, after a wrong name of the server."""
     n, srv = router(lab)
     certificates(srv)
@@ -257,11 +257,11 @@ def damaged(lab, a, change):
     return f"memory +{grown} kB"
 
 
-def test_damaged_data(lab, a, b):
+def test_damaged_data(lab, a):
     return damaged(lab, a, False)
 
 
-def test_changes_of_configuration(lab, a, b):
+def test_changes_of_configuration(lab, a):
     """The same with changes of options in every state of a connection."""
     return damaged(lab, a, True)
 

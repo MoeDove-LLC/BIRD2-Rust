@@ -63,7 +63,7 @@ def history(n, args="p1"):
     return rows
 
 
-def test_suppression(lab, a, b):
+def test_suppression(lab, a):
     n = start(lab, a, damping=FAST)
     check(history(n) == {}, "history without flaps")
     flap(lab, n, 1)
@@ -82,7 +82,7 @@ def test_suppression(lab, a, b):
     lab.wait(lambda: history(n) == {}, 9, "removal of the history")
 
 
-def test_commands(lab, a, b):
+def test_commands(lab, a):
     n = start(lab, a)
     check(n.cli("show damping p1")[0][0] == 2029, "heading of `show damping`")
     flap(lab, n, 2)
@@ -120,7 +120,7 @@ def test_commands(lab, a, b):
     check(history(n) == {}, "history after `clear damping`")
 
 
-def test_changes_of_attributes(lab, a, b):
+def test_changes_of_attributes(lab, a):
     n = start(lab, a, attrs="my_med = 0;")
     for i in range(1, 5):
         check(is_used(n), f"suppressed after {i - 1} changes")
@@ -133,7 +133,7 @@ def test_changes_of_attributes(lab, a, b):
     lab.wait(lambda: "my_med: 4" in "\n".join(n.routes(f"{NET} all")[NET]), 5, "attributes after release")
 
 
-def test_not_flaps(lab, a, b):
+def test_not_flaps(lab, a):
     n = start(lab, a)
     for i in range(4):
         n.cli("reload in p1")
@@ -149,7 +149,7 @@ def test_not_flaps(lab, a, b):
     check(history(n)[NET][1] == 2, f"restart is a flap: {history(n)}")
 
 
-def test_reconfiguration(lab, a, b):
+def test_reconfiguration(lab, a):
     n = start(lab, a)
     since = n.show("show protocols p1").splitlines()[-1]
     flap(lab, n, 2)
@@ -168,7 +168,7 @@ def test_reconfiguration(lab, a, b):
     check(n.show("show protocols p1").splitlines()[-1] == since, "the protocol was restarted")
 
 
-def test_exemption(lab, a, b):
+def test_exemption(lab, a):
     exempt = f"if net = {NET} then damping = false;"
     n = start(lab, a, filter=exempt)
     flap(lab, n, 3)
@@ -180,7 +180,7 @@ def test_exemption(lab, a, b):
     lab.wait(lambda: is_used(n), 5, "release of an exempted route")
 
 
-def test_configuration(lab, a, b):
+def test_configuration(lab, a):
     """Errors in configuration are reported and the old one stays."""
     n = start(lab, a)
     for text, message in (

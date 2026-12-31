@@ -73,7 +73,7 @@ def end(n, sp):
     sp.stop()
 
 
-def test_labels(lab, a, b):
+def test_labels(lab, a):
     """Labels come, change and go, with addresses before and after them."""
     far = "route 198.51.100.1/32 via 10.0.0.2; route 198.51.100.2/32 via 10.0.0.2;"
     n, sp = pair(lab, a, {"sends_addresses": False}, routes=far)
@@ -112,7 +112,7 @@ def test_labels(lab, a, b):
     end(n, sp)
 
 
-def test_mistakes(lab, a, b):
+def test_mistakes(lab, a):
     """Every mistake in the list gets its answer, and only fatal ones end the session, in both roles."""
     n, s1 = nodes(lab, THEIRS[0])
     n.start(a, config(THEIRS[0], routes=f"route {THEIRS[1]}/32 via 10.0.0.2;"))
@@ -155,7 +155,7 @@ def test_mistakes(lab, a, b):
         lab.wait(lambda: router not in n.show("show ldp neighbors"), 10, "the end of the neighbor")
 
 
-def test_transport(lab, a, b):
+def test_transport(lab, a):
     """The neighbor is waited for, and it is not connected to before there is a route."""
     n, s = nodes(lab, THEIRS[1])
     n.start(a, config("198.51.100.1"))
@@ -181,7 +181,7 @@ def test_transport(lab, a, b):
     end(n, sp)
 
 
-def test_password(lab, a, b):
+def test_password(lab, a):
     """TCP-MD5: the right one, a wrong one, another one, and one which is required."""
     neighbor = lambda text: f'neighbor {THEIRS[0]} {{ password "{text}"; }};'
     n, sp = pair(lab, a, {"password": "secret"}, options=neighbor("secret"))
@@ -205,7 +205,7 @@ def test_password(lab, a, b):
     end(n, sp)
 
 
-def test_no_answer(lab, a, b):
+def test_no_answer(lab, a):
     """The neighbor drops our segments, as with a wrong password or a firewall. Everybody can see that, also when there
     was another reason before."""
     n, s = nodes(lab, THEIRS[1])
@@ -227,7 +227,7 @@ def test_no_answer(lab, a, b):
     end(n, sp)
 
 
-def test_late_route(lab, a, b):
+def test_late_route(lab, a):
     """When both have a route to each other, they connect at once: packets of VPNs are lost until then."""
     n, s = nodes(lab, THEIRS[1])
     s.ip("route", "del", f"{OURS}/32")
@@ -282,7 +282,7 @@ def check_refused(conn):
             check(struct.pack("!H", ldp.INITIALIZATION) not in data, "the session of a stranger was accepted")
 
 
-def test_connection_before_the_key(lab, a, b):
+def test_connection_before_the_key(lab, a):
     """Somebody with the address of a neighbor connects before the first Hello, thus before its key is known."""
     n, s = nodes(lab, THEIRS[0])
     n.start(a, config(THEIRS[0], options=f'neighbor {THEIRS[0]} {{ password "secret"; }};'))
@@ -295,7 +295,7 @@ def test_connection_before_the_key(lab, a, b):
     end(n, sp)
 
 
-def test_connection_before_the_password(lab, a, b):
+def test_connection_before_the_password(lab, a):
     """The same before the neighbor gets a password in the configuration."""
     n, s = nodes(lab, THEIRS[0])
     n.start(a, config(THEIRS[0]))
@@ -313,7 +313,7 @@ def test_connection_before_the_password(lab, a, b):
     end(n, sp)
 
 
-def test_key_of_an_address(lab, a, b):
+def test_key_of_an_address(lab, a):
     """Another router pretends to have the address of a neighbor and goes away again, as when a neighbor has got another
     router ID. The key of this address stays."""
     n, sp = pair(lab, a, {"password": "secret"}, options=f'targeted {THEIRS[0]} {{ hello 1; hold 3; password "secret"; }};')
@@ -334,7 +334,7 @@ def test_key_of_an_address(lab, a, b):
     end(n, sp)
 
 
-def test_ttl_security(lab, a, b):
+def test_ttl_security(lab, a):
     """RFC 6720: segments from farther away are ignored when both sides want that, and only then."""
     n, sp = pair(lab, a)
     ttl = lambda s, value: s.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, value)
@@ -360,7 +360,7 @@ def test_ttl_security(lab, a, b):
     end(n, sp)
 
 
-def test_long_way(lab, a, b):
+def test_long_way(lab, a):
     """A new link in a ring: until the IGP uses it, packets to the neighbor make a detour of two routers, which TTL
     security does not allow. The session comes up as soon as both sides use the link, whoever is first."""
     n, s = nodes(lab, THEIRS[1])
@@ -393,7 +393,7 @@ def test_long_way(lab, a, b):
         check(sorted(times)[2] < 0.3, f"{order[1].name} is last: sessions after {[round(t, 2) for t in times]} s")
 
 
-def test_targeted(lab, a, b):
+def test_targeted(lab, a):
     """Hellos to an address, asked for by one side: ours, or that of the neighbor when it is allowed."""
     n, s = nodes(lab, THEIRS[0])
     text = lambda options="": config(THEIRS[0], options=options).replace('interface "to-*"', 'interface "none"')
@@ -420,7 +420,7 @@ def test_targeted(lab, a, b):
     end(n, sp)
 
 
-def test_crash(lab, a, b):
+def test_crash(lab, a):
     """The daemon dies and is started with `-R`. The neighbor hears nothing of the end, and gets a new session as soon as
     it connects again."""
     n, sp = pair(lab, a, routes="route 198.51.100.1/32 via 10.0.0.2;")
@@ -442,7 +442,7 @@ def memory(n):
         return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") / 1e6
 
 
-def test_floods(lab, a, b):
+def test_floods(lab, a):
     """A neighbor invents routers, opens connections and announces labels without an end. The daemon needs little
     memory, and another neighbor with short times does not lose its session."""
     n, s = nodes(lab, THEIRS[0])
@@ -502,7 +502,7 @@ def test_floods(lab, a, b):
     return f"{count} Hellos, {known} neighbors, {files} files, {used - before:.0f} MB for 262144 networks"
 
 
-def test_bfd(lab, a, b):
+def test_bfd(lab, a):
     """BFD finds a failure long before the hold time. A session needs LDP first."""
     n, s = nodes(lab, THEIRS[0])
     bfd = 'protocol bfd { interface "to-*" { interval 50 ms; multiplier 3; }; }'
@@ -532,7 +532,7 @@ def test_bfd(lab, a, b):
     return f"noticed after {took:.1f} s"
 
 
-def test_vrf(lab, a, b):
+def test_vrf(lab, a):
     """Customers in a VRF have nothing to do with LDP, whatever the names of their interfaces are."""
     n, sp = pair(lab, a)
     x = lab.node("x")
@@ -553,7 +553,7 @@ def test_vrf(lab, a, b):
     end(n, sp)
 
 
-def test_two_instances(lab, a, b):
+def test_two_instances(lab, a):
     """Two instances have neighbors of their own, but one address and one port. Hellos to this address come to the
     interface of the other instance."""
     n, x, y = lab.node("n"), lab.node("x"), lab.node("y")
@@ -585,7 +585,7 @@ def test_two_instances(lab, a, b):
         check("<BUG>" not in node.log() and "<ERR>" not in node.log(), node.log()[-2000:])
 
 
-def test_port_in_use(lab, a, b):
+def test_port_in_use(lab, a):
     """Another program has the port at the beginning."""
     n, s = nodes(lab, THEIRS[0])
     with inside(n):
@@ -598,7 +598,7 @@ def test_port_in_use(lab, a, b):
     sp.stop()
 
 
-def test_pause(lab, a, b):
+def test_pause(lab, a):
     """The daemon does nothing for longer than the hold time. Hellos which have come meanwhile count."""
     n, sp = pair(lab, a)
     s = sp.session(OURS)
@@ -614,7 +614,7 @@ def test_pause(lab, a, b):
     sp.stop()
 
 
-def test_congestion(lab, a, b):
+def test_congestion(lab, a):
     """A neighbor sends requests, but does not read our answers for a while. It gets all of them later."""
     n, sp = pair(lab, a)
     s = sp.session(OURS)
@@ -639,7 +639,7 @@ def test_congestion(lab, a, b):
     end(n, sp)
 
 
-def test_last_words(lab, a, b):
+def test_last_words(lab, a):
     """The end of the protocol is told to a neighbor which has not read everything yet."""
     n, s = nodes(lab, THEIRS[0])
     networks = "".join(f"route 11.{i >> 16}.{i >> 8 & 255}.{i & 255}/32 via 10.0.0.2;" for i in range(100_000))

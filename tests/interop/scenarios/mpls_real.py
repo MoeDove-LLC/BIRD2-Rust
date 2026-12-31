@@ -76,7 +76,7 @@ def has(n, prefix, family="mpls"):
 
 
 @requires(probe)
-def test_multipath(lab, a, b):
+def test_multipath(lab, a):
     """The original 2.20.1 fails to install the two next hops of label 105. The usual module of the kernel has no weights,
     so the second one is there three times (docs/RFC.md). The enhanced one has a version, and weights, which iproute2 does not show."""
     r1, _ = routes(lab, a, MULTI)
@@ -96,7 +96,7 @@ test_multipath.new_only = True
 
 
 @requires(probe)
-def test_routes(lab, a, b):
+def test_routes(lab, a):
     r1, conf = routes(lab, a)
     want = ["100 as to 200 via inet 192.0.2.2", "101 as to 201/202 via inet 192.0.2.2",
             "102 via inet 192.0.2.2", "103 as to 300 via inet6 2001:db8::2"]

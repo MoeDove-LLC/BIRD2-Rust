@@ -438,7 +438,7 @@ def test_floods(lab, a, b):
 test_floods.new_only = True
 
 
-def test_flapping_neighbors(lab, a, b):
+def test_flapping_neighbors(lab, a):
     """A session of BFD which changes with every packet, and routes of Babel which come and go
     among many neighbors which do not acknowledge that. Work and memory do not grow with the flood,
     and the daemon answers commands all the time."""

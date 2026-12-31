@@ -175,7 +175,7 @@ BGP_FLOODS = [
 ]
 
 
-def test_bgp(lab, a, b):
+def test_bgp(lab, a):
     n1, bad = pair(lab)
     results = []
     for name, conf, (before, count), data, limit in BGP_FLOODS:
@@ -206,7 +206,7 @@ def test_bgp(lab, a, b):
 test_bgp.new_only = True
 
 
-def test_bmp(lab, a, b):
+def test_bmp(lab, a):
     """A station which does not read, while everything changes."""
     n1, bad = pair(lab)
     with inside(bad):
@@ -238,7 +238,7 @@ def record(i):
     return rtr(4, 0, struct.pack("!BBBBII", 1, 24, 24, 0, 0x0B000000 + (i % 50_000 << 8), 1 + i // 50_000))
 
 
-def test_rpki(lab, a, b):
+def test_rpki(lab, a):
     """Records without end which are refused, and endless new versions of all data. The former wait
     for End of Data in 32 MB of memory at most."""
     n1, bad = pair(lab)
@@ -275,7 +275,7 @@ def test_rpki(lab, a, b):
 test_rpki.new_only = True
 
 
-def test_clients(lab, a, b):
+def test_clients(lab, a):
     """Clients which do not read what they have asked for, while routes and the log change."""
     n1, bad = pair(lab)
     n1.start(a, bgp())

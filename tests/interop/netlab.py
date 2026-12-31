@@ -136,11 +136,10 @@ class Node:
         self.note_started(impl)
 
     def note_started(self, impl):
-        if impl in ("new", "ref"):
-            binary = self.lab.binaries[impl]
-            check(os.path.samefile(f"/proc/{self.proc.pid}/exe", shutil.which(binary)),
-                  f"{self.name} did not start {binary}")
-            self.lab.started.add(impl)
+        binary = self.lab.binaries[impl]
+        check(os.path.samefile(f"/proc/{self.proc.pid}/exe", shutil.which(binary)),
+              f"{self.name} did not start {binary}")
+        self.lab.started.add(impl)
 
     def stop(self, sig=signal.SIGTERM, timeout=15):
         if self.proc and self.proc.poll() is None:
@@ -206,11 +205,17 @@ class Node:
         return "\n".join(t for c, t in r if c != 0)
 
     def proto_state(self, name):
-        for line in self.show(f"show protocols {name}").splitlines():
-            w = line.split()
-            if w and w[0] == name:
-                return w[3], " ".join(w[5:]) if len(w) > 5 else ""
-        return None, None
+        # A lookup by a missing name produces a syntax error on both daemons.
+        # Only the complete list can establish absence.
+        reply = self.cli("show protocols")
+        check(reply and reply[0][0] == 2002 and reply[-1] == (0, ""), f"invalid protocol list: {reply[-2:]}")
+        state = None, None
+        for code, line in reply[1:-1]:
+            fields = line.split()
+            check(code == 1002 and len(fields) >= 4, f"invalid protocol row: {code} {line}")
+            if fields[0] == name:
+                state = fields[3], " ".join(fields[5:])
+        return state
 
     def routes(self, args=""):
         """Networks shown by `show route`, with the text of each of them."""

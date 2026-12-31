@@ -198,7 +198,7 @@ def test_commands(lab, a, b):
     return f"{total} commands"
 
 
-def test_down(lab, a, b):
+def test_down(lab, a):
     """The daemon ends after the command and accepts no more changes."""
     n = lab.node("n1")
     n.start(a, CONFIG)
@@ -210,7 +210,7 @@ def test_down(lab, a, b):
     n.proc = None
 
 
-def test_undo_timeout(lab, a, b):
+def test_undo_timeout(lab, a):
     """An unconfirmed configuration is reverted and the session is told."""
     import socket
 

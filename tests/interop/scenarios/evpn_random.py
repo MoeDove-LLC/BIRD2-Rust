@@ -233,11 +233,11 @@ def run(lab, a, vlans):
     return f"{len(state['fdb'])} entries, {len(state['etab'])} addresses"
 
 
-def test_bridge(lab, a, b):
+def test_bridge(lab, a):
     return run(lab, a, False)
 
 
-def test_vlans(lab, a, b):
+def test_vlans(lab, a):
     return run(lab, a, True)
 
 

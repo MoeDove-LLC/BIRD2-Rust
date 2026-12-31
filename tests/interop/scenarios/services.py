@@ -246,7 +246,7 @@ def test_useless_options(lab, a, b):
         n.proc = None
 
 
-def test_slow_names(lab, a, b):
+def test_slow_names(lab, a):
     """Names of servers may be found later than the next attempt to connect would come."""
     r, srv = lab.node("r1"), lab.node("s1")
     lab.link(r, srv, ("192.0.2.1/24", "192.0.2.2/24"))
