@@ -355,8 +355,10 @@ fn repeated_restarts_do_not_extend_the_limit() {
     Lab::skip_time(Btime::secs(81));
     net.wait_log(NO_END);
     net.wait_route(false);
+    // The restart is over, so the end of its time does not matter.
     Lab::skip_time(Btime::secs(50));
     net.lab.settle();
+    assert_eq!(net.lab.log().iter().find(|l| l.contains("restart timeout")), None);
     assert_eq!(net.lab.state("b1"), "start");
     let mut p = net.establish(&open);
     p.announce();
@@ -698,4 +700,133 @@ fn hold_timer_and_long_lived_restart() {
     p.expect_error(&mut net.lab, 4, 0);
     net.wait_state("start");
     assert!(is_stale(&net));
+}
+
+/// The long-lived restart of a family is over when its session is: the neighbor has said that
+/// its routes should not be kept any more. A later restart has its own time.
+#[test]
+fn long_lived_time_of_a_flushed_family() {
+    let open = |ipv4: &str| {
+        let caps = format!("{CAPS} 0104 0002 0001 {ipv4}");
+        open_msg(65002, 1000, [2, 2, 2, 2], &caps)
+    };
+    let kept = open("400a 0078 0001 01 80 0002 01 80 4707 0001 01 80 000200");
+    let config = passive("long lived graceful restart aware; hold time 1000;", "")
+        .replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {");
+    let mut net = Net::new(&config);
+    let mut p = net.establish(&kept);
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    Lab::skip_time(Btime::secs(121));
+    net.wait_log("Neighbor graceful restart timeout");
+    // IPv6 is still kept.
+    let p = net.establish(&open("4006 0078 0002 01 80 4707 0001 01 80 000000"));
+    assert!(is_stale(&net));
+    drop(p);
+    net.wait_state("start");
+    net.wait_route(false);
+    assert!(!net.show().contains("LL stale timer:"), "{}", net.show());
+    let mut p = net.establish(&kept);
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    Lab::skip_time(Btime::secs(520));
+    net.lab.settle();
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    assert!(is_stale(&net));
+}
+
+/// RFC 4724 4.1: the first session with a neighbor says nothing about another one with it.
+#[test]
+fn forwarding_flag_of_two_sessions() {
+    let other = listen();
+    let port = other.local_addr().unwrap().port().to_string();
+    let one = active("graceful restart; long lived graceful restart;");
+    let two = one.replace("b1", "b2").replace("PEER", &port).replace("PORT", &free_port().to_string());
+    let mut net = Net::new(&format!("{one} {two}"));
+    let mut p = net.accept();
+    assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
+    net.wait_state("up");
+    net.listener = other;
+    let mut p = net.accept();
+    assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
+}
+
+/// Routes which wait for the neighbor are found in the import table, too, and paths are
+/// distinguished.
+#[test]
+fn stale_routes_with_an_import_table() {
+    for channel in ["", "import table;", "add paths rx;", "import table; add paths rx;"] {
+        let caps = "4006 0078 0001 01 80 4707 0001 01 80 000100 4504 0001 01 03";
+        let mut net = Net::passive("long lived graceful restart aware; debug all;", channel);
+        let has_paths = channel.contains("add paths");
+        // One network with two paths, or two networks
+        let route = |i: u32| match has_paths {
+            true => update("", ATTRS, &format!("0000000{i} {NET}")),
+            false => update("", ATTRS, &format!("10 0a0{i}")),
+        };
+        let count =
+            |net: &Net| net.lab.table("master4").fib.iter().map(|n| n.routes.iter().count()).sum::<usize>();
+        let mut p = net.establish(&open_with(caps));
+        p.send(UPDATE, &route(1));
+        p.send(UPDATE, &route(2));
+        p.end_of_rib();
+        net.wait_log("Got END-OF-RIB");
+        for _ in 0..3 {
+            drop(p);
+            net.wait_state("start");
+            net.lab.settle();
+            assert_eq!(count(&net), 2, "{channel}");
+            p = net.establish(&open_with(caps));
+            assert_eq!(count(&net), 2, "{channel}");
+        }
+        p.send(UPDATE, &route(1));
+        net.lab.command("reload in b1");
+        net.lab.settle();
+        assert_eq!(count(&net), 2, "{channel}");
+        p.end_of_rib();
+        net.wait_log("Neighbor graceful restart done");
+        net.lab.settle();
+        assert_eq!(count(&net), 1, "{channel}");
+        net.lab.command("reload in b1");
+        net.lab.settle();
+        assert_eq!(count(&net), 1, "{channel}");
+    }
+}
+
+/// Nothing is left to be kept, as the long-lived time has ended during the transfer. The
+/// protocol starts again as after any other end of a session.
+#[test]
+fn restart_without_routes() {
+    let opts = "long lived graceful restart aware; graceful restart notification; hold time 1000;";
+    let caps = "4006 4078 0001 01 80 4707 0001 01 80 000100";
+    for end in ["lost", "notification", "error", "another connection"] {
+        let (mut net, mut p, open) = without_end_of_rib(opts, caps);
+        Lab::skip_time(Btime::secs(181));
+        net.wait_log("stale routes are long-lived now");
+        Lab::skip_time(Btime::secs(257));
+        net.wait_log("Long-lived stale timeout");
+        p.announce();
+        net.wait_route(true);
+        match end {
+            "notification" => p.send(NOTIFICATION, &[4, 0]),
+            "error" => p.send(9, &[]),
+            // It cannot be used while the protocol stops.
+            "another connection" => net.connect().expect_close(&mut net.lab),
+            _ => drop(p),
+        }
+        net.wait_log("b1: Down");
+        net.wait_route(false);
+        net.wait_state("start");
+        net.lab.settle();
+        assert!(!net.show().contains("Neighbor graceful restart active"), "{end}: {}", net.show());
+        let mut p = net.establish(&open);
+        p.announce();
+        net.wait_route(true);
+    }
 }

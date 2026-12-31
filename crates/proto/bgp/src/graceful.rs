@@ -19,18 +19,20 @@ const STALE_TIME: u32 = 180;
 /// neighbors before it announces its own (RFC 4724 4.1), in BIRD for up to 240 s.
 const RESTARTED_STALE_TIME: u32 = 360;
 
-/// Neighbors which have had a session since the start of the daemon. A link-local address
-/// belongs to an interface, others to a VRF.
+/// Neighbors which have had a session since the start of the daemon.
 #[derive(Default)]
-struct KnownNeighbors(HashSet<(IpAddr, u32)>);
+struct KnownNeighbors(HashSet<NeighborKey>);
+/// Address and port of the neighbor, our configured address, and an interface: a link-local
+/// address belongs to one, others to a VRF. There may be several sessions with one neighbor.
+type NeighborKey = (IpAddr, u16, IpAddr, u32);
 
 impl BgpProto {
-    fn neighbor_key(&self, core: &Core) -> (IpAddr, u32) {
+    fn neighbor_key(&self, core: &Core) -> NeighborKey {
         let place = match self.remote_ip.is_link_local() {
             true => self.conf.iface.clone(),
             false => core.protos[self.id].vrf.clone(),
         };
-        (self.remote_ip, place.map_or(0, |i| i.index.get()))
+        (self.remote_ip, self.conf.remote_port, self.conf.local_ip, place.map_or(0, |i| i.index.get()))
     }
     /// All routes which the neighbor may have from us were announced by this daemon, which has
     /// not stopped forwarding since then. Before the first session, they may be from a previous
@@ -85,6 +87,7 @@ impl BgpProto {
                 }
             } else {
                 c.gr_active = GrActive::None;
+                core.timer_stop(c.stale_timer);
             }
             c.tx.clear();
             c.origins.clear();
