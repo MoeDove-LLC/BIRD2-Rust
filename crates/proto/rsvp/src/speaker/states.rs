@@ -56,7 +56,7 @@ impl Speaker {
         let Speaker { lsps, neighbors, ifaces, actions, .. } = self;
         let timing = lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n));
         let (Some(neighbor), Some(timing)) = (neighbors.get_mut(n), timing) else { return };
-        let mut is_back = false;
+        let (mut is_new, mut is_back) = (false, false);
         if !neighbor.has_states() {
             // We send nothing to one which was silent, so it has begun, and lives.
             is_back = std::mem::take(&mut neighbor.is_silent);
@@ -64,10 +64,16 @@ impl Speaker {
             if ifaces.get(&neighbor.address.iface).is_some_and(|i| i.hello.is_some()) {
                 neighbor.hello.track(now, true);
             }
+            is_new = true;
         }
         neighbor.enter(side, timing);
         if !std::mem::replace(&mut neighbor.is_told, true) {
             actions.push_back(Action::Neighbor { address: neighbor.address, is_present: true });
+        }
+        if is_new {
+            // Before any message about the state. When this router has begun a new life, the neighbor sees that by our
+            // number, and forgets everything which it has heard until then.
+            self.ask(now, n);
         }
         if is_back {
             self.neighbor_back(now, n);

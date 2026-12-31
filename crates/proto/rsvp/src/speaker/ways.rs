@@ -289,8 +289,13 @@ impl Speaker {
             self.neighbor_lost(now, outside, n);
             self.neighbor_idle(now, n);
         }
-        let request = self.neighbors.get_mut(n).and_then(|x| x.hello.request(now, interval?));
-        if let Some(h) = request {
+        self.ask(now, n);
+    }
+    pub(super) fn ask(&mut self, now: Btime, n: u32) {
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
+        let address = neighbor.address;
+        let interval = self.ifaces.get(&address.iface).and_then(|i| i.hello);
+        if let Some(h) = interval.and_then(|t| neighbor.hello.request(now, t)) {
             let datagram = self.direct(address, None, h.ttl, &h.encode());
             self.send(datagram);
         }

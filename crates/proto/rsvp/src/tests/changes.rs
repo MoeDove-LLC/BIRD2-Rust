@@ -8,7 +8,8 @@ fn transit() -> Lab {
 fn transit_with(mut lab: Lab) -> Lab {
     lab.receive(X, &TestPath::new(1).from(X));
     lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
-    assert_eq!(lab.log(), ["a: Path 1", "x: Resv 1=100"]);
+    let states = lab.log().into_iter().filter(|l| !l.contains("Hello"));
+    assert_eq!(states.collect::<Vec<_>>(), ["a: Path 1", "x: Resv 1=100"]);
     lab
 }
 fn next_hop(lab: &Lab, label: u32) -> (NextHop, Option<u32>) {
@@ -746,6 +747,22 @@ fn neighbor_restarts() {
     }
 }
 
+/// The first message for a neighbor is a Hello. A router which begins a new life has another number there, so the
+/// neighbor forgets what it knows of the old one. It must not get anything new before.
+#[test]
+fn question_comes_first() {
+    let mut lab = Lab::with(Lab::options(), |i| i.hello = Some(secs(9)));
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["x: Hello request", "a: Hello request", "a: Path 1"]);
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    assert_eq!(lab.log(), ["x: Resv 1=100"]);
+    // The next questions come at their time.
+    lab.pass(secs(8));
+    assert!(!lab.log().iter().any(|l| l.contains("Hello")));
+    lab.pass(secs(1));
+    assert_eq!(lab.log().iter().filter(|l| l.contains("Hello request")).count(), 2);
+}
+
 /// The neighbor has changed its number because ours has changed. If we answered this by another change,
 /// it would never end.
 #[test]
@@ -817,7 +834,8 @@ fn silence() {
     lab.receive(A, &TestResv { refresh: 1_000_000, ..TestResv::new(&[(1, 500)]) }.from(A));
     lab.pass(secs(100));
     let asked = lab.hellos();
-    assert_eq!(asked.len(), 2 * 12, "{asked:?}");
+    // The first questions were there already.
+    assert_eq!(asked.len(), 2 * 11, "{asked:?}");
     assert_eq!((lab.world.entries.len(), &lab.world.reports), (1, &vec![]));
     let ours = asked.iter().find(|h| h.0 == A).unwrap().2;
     // a asks itself.
@@ -845,7 +863,7 @@ fn silence() {
     );
     lab.hello(A, false, 7, asked[0].2);
     lab.receive(X, &TestPath::new(1).from(X));
-    assert_eq!(lab.log(), ["a: Path 1"]);
+    assert_eq!(lab.log(), ["x: Hello request", "a: Hello request", "a: Path 1"]);
     // Without common states, nobody is asked.
     lab.receive(X, &TestPath::new(1).tear(X));
     lab.log();
@@ -893,12 +911,12 @@ fn silence_ends_without_a_hello() {
     lab.speaker.set_interface(lab.now, &mut lab.world, A.iface, Some(Lab::iface(A.iface)));
     lab.settle();
     lab.receive(X, &TestPath::new(1).from(X));
-    assert_eq!(lab.log(), ["a: Path 1"]);
+    assert_eq!(lab.log(), ["x: Hello request", "a: Path 1"]);
 
     let mut lab = silent();
     let session = Session { endpoint: ip4(WE), ..session() };
     lab.receive(A, &TestPath { session, ..TestPath::new(2) }.from(A));
     lab.log();
     lab.receive(X, &TestPath::new(1).from(X));
-    assert_eq!(lab.log(), ["a: Path 1"]);
+    assert_eq!(lab.log(), ["x: Hello request", "a: Path 1"]);
 }
