@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-129 changes, 38 of them with an option.
+129 changes, 37 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -363,7 +363,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Repeated large communities | 8092 3 |  |
 | Deterministic comparison of MED | 4271 9.1.2.2 c | `deterministic med off` |
 | Validation of flow specifications from external neighbors | 8955 6, 8956 5, 9117 1 and 4 | `validate off` |
-| Communities on a route server | 7947 2.2, 2.2.4 | `interpret communities on` |
+| Communities on a route server | 7947 2.2, 2.2.4, 8097 2 | `interpret communities on` |
 | The attribute Prefix-SID stays inside of the network | 8669 4, 5.1, 6 and 8, 9252 7 | `prefix sid on` |
 | VPN routes with an SRv6 SID have no label | 9252 3.2.1, 5, 6 and 7 |  |
 | Routes over labelled paths are announced with our own address and label | 8277 3.2.2, 4271 5.1.3 |  |
@@ -376,7 +376,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | IPv4 next hops of IPv6 VPNs | 4659 3.2.1.2 |  |
 | **[Protocol aggregator](RFC.md#protocol-aggregator)**, 2 | | |
 | ATOMIC_AGGREGATE and AGGREGATOR of aggregates | 4271 5.1.6, 5.1.7, 9.1.4, 9.2.2.2 | `unset(bgp_atomic_aggr);` |
-| Origin of aggregates | 4271 9.2.2.2 | `bgp_origin = ORIGIN_IGP;` |
+| Origin of aggregates | 4271 9.2.2.2 |  |
 | **[BGP: sessions](RFC.md#bgp-sessions)**, 17 | | |
 | BGP defaults in derived protocols | 8212 3, 7311 3.3, 8669 5.1 and 8 |  |
 | Forwarding continues when only the session has ended | 8538 4, 4724 4.2 |  |

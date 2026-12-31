@@ -146,10 +146,10 @@ tests = ["best_usable_route", "last_choice", "stale_routes", "random_moves"]
 title = "Communities and OTC of converted routes"
 rfc = "RFC 1997, RFC 9234 5, RFC 9494 4.3"
 before = "A route from a BGP neighbor which went through l3vpn or got a source of its own in the aggregator was exported by BGP in spite of NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED, LLGR_STALE or OTC."
-now = "The rules hold for such routes too. An own route with NO_EXPORT given by the user is still sent, as the community is for the neighbor. A merged route obeys one of these four communities when a component received by BGP has it, and not when only `merge by` has added it. A route with OTC is never sent to providers, peers and route servers, whatever its origin is."
-option = "`interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure"
-files = ["crates/core/src/attrs.rs", "crates/proto/bgp/src/export.rs", "crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/vpn/src/lib.rs"]
-tests = ["converted_routes", "converted_routes_and_filters"]
+now = "Conversion through l3vpn and aggregation preserve propagation restrictions. Groups of the same output prefix in one aggregator share them. If components disagree on the received MED or, for unicast, OTC, the aggregator withdraws all groups for that prefix. A missing MED differs from zero even when an import filter assigns the same MED to every route. BGP withholds each aggregate from its contributing neighbors. A community set in `merge by` also applies to the aggregate. To give the neighbor a new NO_EXPORT instruction, set it in the final BGP export filter. A neighbor must understand long-lived restart to receive LLGR_STALE. On unicast sessions with roles, a route carrying OTC cannot go to a provider, peer or route server. At a confederation boundary, an OTC added on export must use the confederation identifier. A known member number cannot leave the confederation, even after a filter rewrites AS_PATH. BIRD identifies members from the receiving session and confederation path segments. BIRD also checks members configured on other sessions of each contributing confederation and of the exit confederation. Changes to those memberships trigger a new export pass on affected unicast channels. If an OTC set by the merge matches members of several contributing confederations, BIRD withholds the aggregate from member eBGP sessions."
+option = "`interpret communities off` for NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED only"
+files = ["crates/core/src/attrs.rs", "crates/core/src/attrs/propagation.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/bgp/src/reconf.rs", "crates/proto/bgp/src/aggregate.rs", "crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/aggregator/src/input.rs", "crates/proto/aggregator/src/policy.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/bgp/src/attrs.rs"]
+tests = ["converted_routes", "converted_routes_and_filters", "agreement_before_grouping", "restrictions_cover_sibling_groups_until_last_withdrawal", "split_horizon_includes_every_contributor", "confederation_otc_after_policy", "confederation_otc_after_merge", "confederation_otc_on_egress", "confederation_otc_overlapping_members", "confederation_otc_configured_members", "confederation_otc_internal_sessions", "confederation_otc_derived_sources", "confederation_otc_preview"]
 
 [["BGP: messages and routes"]]
 title = "Unknown attributes of converted routes"
@@ -213,10 +213,9 @@ tests = ["aggregates"]
 title = "Origin of aggregates"
 rfc = "RFC 4271 9.2.2.2"
 before = "A route merged by `aggregate to` was announced with the origin IGP, whatever its components had."
-now = "It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP."
-option = "`bgp_origin = ORIGIN_IGP;` in `merge by`"
-files = ["crates/proto/aggregator/src/lib.rs"]
-tests = ["origin_of_aggregates"]
+now = "An aggregate takes the least certain origin of its components, with INCOMPLETE before EGP and EGP before IGP. A missing origin counts as IGP on a local static route and INCOMPLETE on a learned BGP route. Neither the merge nor the export filter can make the origin more certain than that of a contributing BGP route."
+files = ["crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/input.rs", "crates/proto/bgp/src/aggregate.rs"]
+tests = ["origin_of_aggregates", "aggregate_community_and_origin"]
 
 [["BGP: sessions"]]
 title = "BGP defaults in derived protocols"
@@ -697,12 +696,12 @@ tests = ["flowspec_is_validated", "flowspec_fallback", "flowspec_received_attrib
 
 [["BGP: messages and routes"]]
 title = "Communities on a route server"
-rfc = "RFC 7947 2.2, 2.2.4"
+rfc = "RFC 7947 2.2, 2.2.4, RFC 8097 2"
 before = "A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive."
-now = "Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients."
-option = "`interpret communities on`"
+now = "Between two route server clients, BIRD passes ordinary communities, non-transitive extended communities and unknown attributes by default. For routes from other neighbors, it applies the ordinary community restrictions. LLGR_STALE still requires a capable neighbor (RFC 9494 4.3). On eBGP, including between confederation members and between route server clients, BIRD discards the origin validation state extended community on receipt and omits it on export. It preserves this community on iBGP."
+option = "`interpret communities on` for ordinary communities"
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/attrs.rs"]
-tests = ["route_server", "communities of clients of a route server"]
+tests = ["route_server", "origin_validation_in_a_confederation", "communities of clients of a route server"]
 
 [["Filters"]]
 title = "ATOMIC_AGGREGATE can be set"

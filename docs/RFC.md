@@ -157,8 +157,8 @@ protocol rip {
 
 - **Communities and OTC of converted routes** (RFC 1997, RFC 9234 5, RFC 9494 4.3)
   - Before: A route from a BGP neighbor which went through l3vpn or got a source of its own in the aggregator was exported by BGP in spite of NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED, LLGR_STALE or OTC.
-  - Now: The rules hold for such routes too. An own route with NO_EXPORT given by the user is still sent, as the community is for the neighbor. A merged route obeys one of these four communities when a component received by BGP has it, and not when only `merge by` has added it. A route with OTC is never sent to providers, peers and route servers, whatever its origin is.
-  - Old behaviour: `interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure
+  - Now: Conversion through l3vpn and aggregation preserve propagation restrictions. Groups of the same output prefix in one aggregator share them. If components disagree on the received MED or, for unicast, OTC, the aggregator withdraws all groups for that prefix. A missing MED differs from zero even when an import filter assigns the same MED to every route. BGP withholds each aggregate from its contributing neighbors. A community set in `merge by` also applies to the aggregate. To give the neighbor a new NO_EXPORT instruction, set it in the final BGP export filter. A neighbor must understand long-lived restart to receive LLGR_STALE. On unicast sessions with roles, a route carrying OTC cannot go to a provider, peer or route server. At a confederation boundary, an OTC added on export must use the confederation identifier. A known member number cannot leave the confederation, even after a filter rewrites AS_PATH. BIRD identifies members from the receiving session and confederation path segments. BIRD also checks members configured on other sessions of each contributing confederation and of the exit confederation. Changes to those memberships trigger a new export pass on affected unicast channels. If an OTC set by the merge matches members of several contributing confederations, BIRD withholds the aggregate from member eBGP sessions.
+  - Old behaviour: `interpret communities off` for NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED only
 - **Unknown attributes of converted routes** (RFC 4271 5)
   - Before: Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial.
   - Now: Unknown transitive attributes get Partial as on other forwarded routes. A new optional transitive attribute attached to a learned route after VPN conversion also gets Partial. Locally originated routes keep their own attributes complete.
@@ -240,10 +240,10 @@ protocol bgp {
   - Before: Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others.
   - Now: External sessions validate by default. Sessions inside the AS or confederation still require explicit validation. Failed rules stay available for revalidation but cannot displace a valid route or be exported. Validation uses the received originator and AS path on both sides, including after filter changes. For an external rule both received paths must have matching leftmost AS numbers. Only the corresponding unicast family supplies coverage. Every eligible more-specific unicast path counts, even a backup. A locally originated rule may have another originator but still needs coverage and must pass the subnet check. Each session defaults to its own unicast table and warns when it has no matching channel. Validation builds a missing trie in place unless the configuration explicitly disables it.
   - Old behaviour: `validate off` in the channel
-- **Communities on a route server** (RFC 7947 2.2, 2.2.4)
+- **Communities on a route server** (RFC 7947 2.2, 2.2.4, RFC 8097 2)
   - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
-  - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.
-  - Old behaviour: `interpret communities on`
+  - Now: Between two route server clients, BIRD passes ordinary communities, non-transitive extended communities and unknown attributes by default. For routes from other neighbors, it applies the ordinary community restrictions. LLGR_STALE still requires a capable neighbor (RFC 9494 4.3). On eBGP, including between confederation members and between route server clients, BIRD discards the origin validation state extended community on receipt and omits it on export. It preserves this community on iBGP.
+  - Old behaviour: `interpret communities on` for ordinary communities
 - **The attribute Prefix-SID stays inside of the network** (RFC 8669 4, 5.1, 6 and 8, RFC 9252 7)
   - Before: The attribute (code 40) was unknown, so it was accepted from everybody and sent to everybody, whatever its contents were.
   - Now: It is known (`BGP.prefix_sid` in `show route all`, `bgp_prefix_sid` in filters) and checked. Neighbors in the same AS or confederation get it as it was received, without repeated TLVs of known kinds. From other neighbors it is discarded with a message, and it is not sent to them. A malformed one is discarded, or the routes are treated as withdrawn when they belong to a service over SRv6, a VPN or EVPN. `attribute bgp 40 bytestring <name>` works as before.
@@ -295,8 +295,7 @@ protocol bgp {
   - Old behaviour: `unset(bgp_atomic_aggr);` in `merge by`; `unset(bgp_aggregator);` in the export filter of BGP for the second attribute alone
 - **Origin of aggregates** (RFC 4271 9.2.2.2)
   - Before: A route merged by `aggregate to` was announced with the origin IGP, whatever its components had.
-  - Now: It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP.
-  - Old behaviour: `bgp_origin = ORIGIN_IGP;` in `merge by`
+  - Now: An aggregate takes the least certain origin of its components, with INCOMPLETE before EGP and EGP before IGP. A missing origin counts as IGP on a local static route and INCOMPLETE on a learned BGP route. Neither the merge nor the export filter can make the origin more certain than that of a contributing BGP route.
 
 ## BGP: sessions
 

@@ -78,7 +78,14 @@ impl BgpProto {
             self.refusal = Refusal::default();
             core.event_schedule(self.event);
         }
+        let members = self.info.confed_members.clone();
         self.publish_session(core, clusters);
+        let changed = |id: &u32| members.get(id) != self.info.confed_members.get(id);
+        for c in self.channels.iter().filter(|c| c.active && c.afi.is_role_applicable()) {
+            if c.otc_sources.borrow().iter().any(changed) {
+                core.channel_request_feeding(c.id);
+            }
+        }
         self.ask_missed_neighbors(core);
         true
     }

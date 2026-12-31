@@ -13,7 +13,7 @@ use crate::prefix_sid;
 use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
-use bird_core::attrs::EA_AGG_INPUTS;
+use bird_core::attrs::{EA_AGG_INPUTS, EA_OTC_MEMBERS};
 use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
@@ -403,11 +403,11 @@ fn decode_unknown(a: &RawAttr, to: &mut EaList) -> Result<(), Fault> {
     Ok(())
 }
 
-/// RFC 8097 section 3. Never import a neighbor's origin validation
+/// RFC 8097 section 2. Never import a neighbor's origin validation
 /// decision across the AS boundary, even between route-server clients.
 fn without_origin_validation(s: &SessionInfo, data: &[u8]) -> Option<Adata> {
     let keep = |ec: &u64| ec >> 48 != 0x4300;
-    if s.is_interior || sets::iter::<u64>(data).all(|ec| keep(&ec)) {
+    if s.is_internal || sets::iter::<u64>(data).all(|ec| keep(&ec)) {
         return None;
     }
     Some(sets::from_iter(sets::iter::<u64>(data).filter(keep)))
@@ -805,8 +805,8 @@ fn normalize_known(
         (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => {
-            if is_transparent {
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_internal => {
+            if s.is_interior || is_transparent {
                 sets::sorted::<u64>(without_origin_validation(s, v).as_ref().unwrap_or(v))
             } else {
                 sets::sorted::<u64>(&sets::ec_del_nontrans(v))
@@ -999,15 +999,35 @@ pub fn set_label_stack(to: &mut EaList, labels: &[u32]) {
 
 /// Only the confederation segments identify member AS numbers. An OTC
 /// matching an unrelated AS in the public path is still valid.
-fn member_number(s: &SessionInfo, attrs: &EaList, asn: u32) -> bool {
-    asn == s.local_as
-        || asn == s.remote_as
-        || attrs.get_data(EA_AS_PATH).is_some_and(|path| {
-            aspath::segments(path).any(|(kind, mut numbers)| {
-                matches!(kind, aspath::AS_PATH_CONFED_SEQUENCE | aspath::AS_PATH_CONFED_SET)
-                    && numbers.any(|n| n == asn)
-            })
-        })
+fn record_members(s: &SessionInfo, attrs: &mut EaList) {
+    let confed = s.conf.confederation;
+    if confed == 0 || !s.is_interior {
+        return;
+    }
+    let path = attrs.get_data(EA_AS_PATH).map_or(&[][..], |p| p);
+    let members = || {
+        let segments = aspath::segments(path).filter(|(kind, _)| {
+            matches!(*kind, aspath::AS_PATH_CONFED_SEQUENCE | aspath::AS_PATH_CONFED_SET)
+        });
+        [s.local_as, s.remote_as].into_iter().chain(segments.flat_map(|(_, ns)| ns))
+    };
+    let pair = |n| u64::from(confed) << 32 | u64::from(n);
+    let data = if let Some(otc) = attrs.bgp_otc() {
+        if otc == confed {
+            return;
+        }
+        if members().any(|n| n == otc) {
+            attrs.record_confed_otc(confed);
+            return;
+        }
+        // A different session may identify this number later. Keep the
+        // source confederation across a merge or VPN conversion.
+        sets::from_iter([pair(s.local_as)])
+    } else {
+        // Policy may first remove the path and then add an OTC.
+        sets::from_iter(members().map(pair))
+    };
+    attrs.set(Eattr::new(EA_OTC_MEMBERS, 0, EaType::Opaque, data.into()));
 }
 
 /// Checks done when the family of networks and the next hop are known
@@ -1039,13 +1059,6 @@ pub fn finish_attrs(
         }
         _ => {}
     }
-    // Membership may disappear from the path at the first policy rewrite.
-    let confed = s.conf.confederation;
-    if confed != 0
-        && s.is_interior
-        && attrs.bgp_otc().is_some_and(|asn| asn != confed && member_number(s, attrs, asn))
-    {
-        attrs.record_confed_otc(confed);
-    }
+    record_members(s, attrs);
     Ok(())
 }

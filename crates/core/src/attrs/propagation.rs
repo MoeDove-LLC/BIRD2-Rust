@@ -110,8 +110,17 @@ impl EaList {
     }
 
     /// Confederation in which this OTC is known to be a member AS number.
+    /// Zero means conflicting memberships and matches no member session.
     pub fn otc_confed(&self) -> Option<u32> {
-        self.find(EA_OTC_CONFED).map(|a| a.val.int())
+        if let Some(a) = self.find(EA_OTC_CONFED) {
+            return Some(a.val.int());
+        }
+        let otc = self.bgp_otc()?;
+        let members = self.get_data(EA_OTC_MEMBERS)?;
+        sets::iter::<u64>(members)
+            .filter(|&pair| pair as u32 == otc && (pair >> 32) as u32 != otc)
+            .map(|pair| (pair >> 32) as u32)
+            .reduce(|a, b| if a == b { a } else { 0 })
     }
 
     pub fn record_confed_otc(&mut self, confed: u32) {

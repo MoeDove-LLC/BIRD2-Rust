@@ -359,6 +359,32 @@ fn route_server() {
     }
 }
 
+/// RFC 8097 section 2 applies to eBGP between member ASes too.
+/// Keep other non-transitive communities within the confederation.
+#[test]
+fn origin_validation_in_a_confederation() {
+    for (from_member, to_member) in [(false, false), (true, false), (false, true)] {
+        let src = if from_member { "65011; confederation member" } else { "65001; rr client" };
+        let dst = if to_member { "65012; confederation member" } else { "65001" };
+        let config = format!(
+            "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as {src};
+               direct; confederation 65000; ipv4 {{ import all; export none; }}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as {dst};
+               direct; confederation 65000; ipv4 {{ import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        let path = if from_member { "40020603010000fdf3" } else { "400200" };
+        let communities = "c01010 4004fdea4b800000 4300000000000002";
+        let attrs_in = format!("40010100 {path} 4003040a000002 40050400000064 {communities}");
+        w.receive("src", &update("", &attrs_in, "180a0102")).unwrap();
+        let input = attrs(&mut w, "table master4").join(" ");
+        assert!(input.contains("0x4004"), "{input}");
+        assert_eq!(input.contains("43000000"), !from_member, "{input}");
+        let expected = if from_member || to_member { "c01008 4004fdea4b800000" } else { communities };
+        assert_eq!(find_attr(&w.sent("dst")[0], BA_EXT_COMMUNITY), Some(hex(expected)), "{src} to {dst}");
+    }
+}
+
 /// RFC 8955 6: flow specifications from external neighbors are validated without any option.
 #[test]
 fn flowspec_is_validated() {

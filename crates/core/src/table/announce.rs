@@ -888,8 +888,10 @@ impl Core {
         ch: ChannelId,
         n: &NetAddr,
         r: &Rte,
+        silent: bool,
     ) -> PreExport {
-        let verdict = inst.preexport(self, ch, n, r);
+        let verdict =
+            if silent { inst.preexport(self, ch, n, r) } else { inst.preexport_update(self, ch, n, r) };
         if !r.attrs.is_discard() {
             return verdict;
         }
@@ -915,7 +917,7 @@ impl Core {
             }
             return None;
         }
-        match self.ask_preexport(inst, ch, n, r) {
+        match self.ask_preexport(inst, ch, n, r, silent) {
             PreExport::Accept => {
                 if !silent {
                     self.rte_trace_out(D_FILTERS, ch, n, r, "forced accept by protocol");
@@ -1093,7 +1095,7 @@ impl Core {
         let Some(mut r) = self.tables[t].find_valid(n).and_then(|net| net.best()).cloned() else {
             return false;
         };
-        match self.ask_preexport(inst, ch, n, &r) {
+        match self.ask_preexport(inst, ch, n, &r, true) {
             PreExport::Accept => true,
             PreExport::Process => {
                 let accepted = match filter {

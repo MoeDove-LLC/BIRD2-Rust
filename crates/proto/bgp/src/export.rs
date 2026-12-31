@@ -9,6 +9,7 @@ use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
 use crate::write::UpdateFormat;
 use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
+use bird_core::attrs::EA_OTC_MEMBERS;
 use bird_core::prelude::*;
 use bird_core::sets;
 use std::any::Any;
@@ -147,14 +148,8 @@ fn first_hop(r: &Rte) -> bool {
 
 impl BgpProto {
     /// Refuse routes which must not be sent to the neighbor (`bgp_preexport`).
-    pub(crate) fn preexport_route(
-        &mut self,
-        _: &mut Core,
-        channel: usize,
-        _: &NetAddr,
-        r: &Rte,
-    ) -> PreExport {
-        if self.is_exportable(channel, r) {
+    pub(crate) fn preexport_route(&self, channel: usize, r: &Rte, track: bool) -> PreExport {
+        if self.is_exportable(channel, r) && self.is_allowed_by_otc(channel, &r.attrs.eattrs, track) {
             PreExport::Process
         } else {
             PreExport::Reject
@@ -190,7 +185,6 @@ impl BgpProto {
         }
         let limits = attrs.propagation();
         self.is_allowed_by_communities(src.as_deref(), limits, first_hop(r))
-            && self.is_allowed_by_otc(channel, attrs)
     }
 
     fn supports_llgr(&self) -> bool {
@@ -223,7 +217,7 @@ impl BgpProto {
                 && (self.is_interior || !limits.contains(COMM_NO_EXPORT)))
     }
 
-    fn is_allowed_by_otc(&self, channel: usize, attrs: &EaList) -> bool {
+    fn is_allowed_by_otc(&self, channel: usize, attrs: &EaList, track: bool) -> bool {
         if !self.channels[channel].afi.is_role_applicable() {
             return true;
         }
@@ -236,15 +230,39 @@ impl BgpProto {
         // RFC 9234 section 5. If OTC identifies a member, it cannot cross
         // the border. Replacing the number with the public AS is forbidden.
         let confed = self.conf.confederation;
-        if let Some(id) = attrs.otc_confed() {
-            return self.is_internal || (self.is_interior && id == confed);
+        // An internal session may omit its confederation.
+        if self.is_internal && confed == 0 {
+            return true;
         }
-        self.is_interior || confed == 0 || asn == confed || asn != self.local_as
+        if attrs.otc_confed().is_some_and(|id| !self.is_interior || id != confed) {
+            return false;
+        }
+        // Only consult the exit and the actual sources. Unrelated
+        // confederations may reuse the same member number.
+        let restricted = |id| {
+            if id == 0 || id == asn || self.is_interior && id == confed {
+                return false;
+            }
+            if track {
+                self.channels[channel].otc_sources.borrow_mut().insert(id);
+            }
+            self.info.confed_members.get(&id).is_some_and(|members| members.contains(&asn))
+        };
+        !restricted(confed)
+            && !attrs
+                .get_data(EA_OTC_MEMBERS)
+                .is_some_and(|pairs| sets::iter::<u64>(pairs).any(|pair| restricted((pair >> 32) as u32)))
     }
 
     /// Policy can give the neighbor a new ordinary first-hop instruction.
     /// LLGR and OTC restrictions still apply to the final announcement.
-    fn check_export_restrictions(&self, channel: usize, r: &Rte, attrs: &EaList) -> Result<(), String> {
+    fn check_export_restrictions(
+        &self,
+        channel: usize,
+        r: &Rte,
+        attrs: &EaList,
+        track: bool,
+    ) -> Result<(), String> {
         let policy = &r.attrs.eattrs;
         let stale = attrs.llgr_stale();
         if (stale && !self.supports_llgr()) || (!stale && policy.llgr_stale()) {
@@ -252,13 +270,14 @@ impl BgpProto {
         }
         if self.channels[channel].afi.is_role_applicable() {
             let otc = attrs.bgp_otc();
+            // A new OTC must identify the confederation on egress, even without a role.
+            let require_own = self.conf.confederation != 0 && !self.is_interior
+                || matches!(self.conf.local_role, Some(Role::Provider | Role::Peer | Role::RsServer));
             // A peer can receive a newly generated OTC, never one carried
             // by the candidate. An existing OTC must pass through unchanged.
-            if !self.is_allowed_by_otc(channel, policy)
+            if !self.is_allowed_by_otc(channel, policy, track)
                 || policy.received_otc().is_some_and(|old| Some(old) != otc)
-                || (matches!(self.conf.local_role, Some(Role::Provider | Role::Peer | Role::RsServer))
-                    && policy.otc_added_by_filter()
-                    && otc != Some(self.info.public_as))
+                || (require_own && policy.otc_added_by_filter() && otc != Some(self.info.public_as))
             {
                 return Err("Cannot advertise route with incompatible OTC".into());
             }
@@ -301,7 +320,7 @@ impl BgpProto {
         silent: bool,
     ) -> bool {
         if silent {
-            return self.export_attrs(core, channel, n, r).is_ok();
+            return self.export_attrs(core, channel, n, r, false).is_ok();
         }
         self.prepared = None;
         let c = &mut self.channels[channel];
@@ -320,7 +339,7 @@ impl BgpProto {
         {
             let known = self.channels[channel].tx.attrs_of(bucket);
             debug_assert_eq!(
-                self.export_attrs(core, channel, n, r).as_ref(),
+                self.export_attrs(core, channel, n, r, false).as_ref(),
                 Ok(known),
                 "{}: exported attributes depend on something else",
                 self.info.name
@@ -328,7 +347,7 @@ impl BgpProto {
             self.prepared = Some(Prepared::Cached(bucket));
             return true;
         }
-        match self.export_attrs(core, channel, n, r) {
+        match self.export_attrs(core, channel, n, r, true) {
             Ok(attrs) => {
                 // A reduced projection must not become the template for
                 // other prefixes. It can still share an output bucket.
@@ -356,12 +375,19 @@ impl BgpProto {
     /// exported routes.
     pub fn exported_attrs(&self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> Result<EaList, String> {
         let channel = self.channel_by_id(ch).ok_or("unknown channel")?;
-        self.export_attrs(core, channel, n, r)
+        self.export_attrs(core, channel, n, r, false)
     }
 
     /// Attributes of a route for the neighbor (`bgp_update_attrs`). An error means
     /// that the route cannot be sent.
-    fn export_attrs(&self, core: &Core, channel: usize, n: &NetAddr, r: &Rte) -> Result<EaList, String> {
+    fn export_attrs(
+        &self,
+        core: &Core,
+        channel: usize,
+        n: &NetAddr,
+        r: &Rte,
+        track: bool,
+    ) -> Result<EaList, String> {
         let (s, c) = (&*self.info, &self.channels[channel]);
         let src = r.src.info_ref();
         let src = src.as_deref();
@@ -423,7 +449,7 @@ impl BgpProto {
             }
         }
         normalize_exported(s, &mut attrs, c.conf.aigp, src, learned)?;
-        self.check_export_restrictions(channel, r, &attrs)?;
+        self.check_export_restrictions(channel, r, &attrs, track)?;
         if !self.fits(channel, n, &attrs) {
             // RFC 8654 §4. Only an optional learned AGGREGATOR and its
             // AS4 companion can be omitted here. Keep ATOMIC_AGGREGATE,

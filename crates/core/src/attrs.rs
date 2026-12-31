@@ -312,6 +312,8 @@ pub(crate) const EA_FLOW_ORIGINATOR: EaCode = ea_code(ProtoClassId::None, 11);
 const EA_PROPAGATION: EaCode = ea_code(ProtoClassId::None, 12);
 const EA_RECEIVED_OTC: EaCode = ea_code(ProtoClassId::None, 13);
 const EA_OTC_CONFED: EaCode = ea_code(ProtoClassId::None, 14);
+/// Pairs of originating confederation ID and local or observed member AS.
+pub const EA_OTC_MEMBERS: EaCode = ea_code(ProtoClassId::None, 15);
 
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
@@ -1289,6 +1291,7 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
                 | EA_PROPAGATION
                 | EA_RECEIVED_OTC
                 | EA_OTC_CONFED
+                | EA_OTC_MEMBERS
                 | EA_RECEIVED_MED
                 | EA_BGP_INPUT
                 | EA_AGG_INPUTS

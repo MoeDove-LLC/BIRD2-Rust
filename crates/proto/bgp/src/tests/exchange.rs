@@ -197,6 +197,209 @@ fn confederation_otc() {
     }
 }
 
+// AS_CONFED_SEQUENCE 65011 65010, AS_SEQUENCE 64496
+const MEMBER_PATH: &str =
+    "40010100 400210 0302 0000fdf3 0000fdf2 0201 0000fbf0 4003040a000003 40050400000032";
+
+/// RFC 9234 section 5 also covers OTC first set after receipt. Even after
+/// clearing the path, only member numbers must stay inside the confederation.
+#[test]
+fn confederation_otc_after_policy() {
+    let outside = format!("as 65002; confederation 65000; local role provider; {CH}");
+    let inside = format!("as 65012; confederation 65000; confederation member yes; {CH}");
+    for asn in [65000, 64496, 64497, 65011, 65010, 65001] {
+        let src = format!(
+            "as 65011; confederation 65000; confederation member yes;
+             ipv4 {{ import filter {{ bgp_path = +empty+; bgp_otc = {asn}; accept; }}; export none; }}"
+        );
+        let otc = format!("otc: {asn}");
+        assert!(forwarded(&src, &inside, MEMBER_PATH).0.contains(&otc), "{asn}");
+        let exported = forwarded(&src, &outside, MEMBER_PATH).0;
+        if matches!(asn, 65011 | 65010 | 65001) {
+            assert!(exported.is_empty(), "{asn}: {exported:?}");
+        } else {
+            assert!(exported.contains(&otc), "{asn}: {exported:?}");
+        }
+    }
+}
+
+/// An OTC first attached on egress must identify the confederation,
+/// even when the external session has no configured role.
+#[test]
+fn confederation_otc_on_egress() {
+    let src = format!("as 65011; confederation 65000; confederation member yes; {CH}");
+    for asn in [65000, 64496, 64497, 65011, 65010, 65001] {
+        let dst = format!(
+            "as 65002; confederation 65000;
+             ipv4 {{ import none; export filter {{ bgp_otc = {asn}; accept; }}; }}"
+        );
+        let sent = forwarded(&src, &dst, MEMBER_PATH).0;
+        assert_eq!(!sent.is_empty(), asn == 65000, "{asn}: {sent:?}");
+        // Reassigning the same value does not turn a received OTC into a new one.
+        let received = forwarded(&src, &dst, &format!("{MEMBER_PATH} c02304{asn:08x}")).0;
+        assert_eq!(!received.is_empty(), matches!(asn, 65000 | 64496 | 64497), "{asn}: {received:?}");
+        if !received.is_empty() {
+            assert!(received.contains(&format!("otc: {asn}")));
+        }
+    }
+}
+
+#[test]
+fn confederation_otc_after_merge() {
+    let config = format!(
+        "{} protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member yes;
+               ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               confederation 65000; local role provider;
+               ipv4 {{ table t2; import none; export all; }}; }}",
+        merge("aggregate on net; merge by { for route r in routes do bgp_otc = r.bgp_med; accept; }")
+    );
+    let mut w = Wire::new(&[&AGGREGATOR], &config);
+    // Same input path, varying MED. The merge drops AS_PATH and supplies OTC.
+    let send = |w: &mut Wire, med: u32| {
+        w.receive("src", &update("", &format!("{MEMBER_PATH} 800404{med:08x}"), "180a0102")).unwrap();
+        assert_eq!(w.lab.routes("t2").len(), 1);
+        w.sent("dst")
+    };
+    let before = send(&mut w, 64497);
+    assert_eq!(super::find_attr(&before[0], 35), Some(super::hex("c023040000fbf1")));
+    assert_eq!(send(&mut w, 65010), [update("180a0102", "", "")]);
+    assert_eq!(send(&mut w, 64497), before);
+}
+
+/// Two confederations reuse member AS 65010. A merge takes the OTC from
+/// one input. Adding the other must not switch export to the lower ID.
+#[test]
+fn confederation_otc_overlapping_members() {
+    let project = merge(
+        "aggregate to length 8; aggregate on net; merge by {
+        for route r in routes do if r.from = 10.0.0.3 then bgp_otc = r.bgp_local_pref;
+        accept; }",
+    );
+    let config = format!(
+        "{project}
+         protocol bgp src1 {{ local 10.0.0.1 as 65021; neighbor 10.0.0.3 as 65011;
+           confederation 65020; confederation member yes; ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp src2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.5 as 65011;
+           confederation 65000; confederation member yes; ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp dst1 {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 as 65012;
+           confederation 65020; confederation member yes; ipv4 {{ table t2; import none; export all; }}; }}
+         protocol bgp dst2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+           confederation 65000; confederation member yes; ipv4 {{ table t2; import none; export all; }}; }}"
+    );
+    let mut w = Wire::new(&[&AGGREGATOR], &config);
+    let first = MEMBER_PATH.replace("00000032", "0000fdf2");
+    w.receive("src1", &update("", &first, "180a0101")).unwrap();
+    let before = w.sent("dst1");
+    assert_eq!(super::find_attr(&before[0], 35), Some(super::hex("c023040000fdf2")));
+    assert!(w.sent("dst2").is_empty());
+    let second = MEMBER_PATH.replace("0a000003", "0a000005");
+    w.receive("src2", &update("", &second, "180a0102")).unwrap();
+    assert_eq!(w.lab.routes("t2").len(), 1);
+    assert_eq!(w.sent("dst1"), [update("080a", "", "")]);
+    let other = w.sent("dst2");
+    assert!(other.is_empty(), "{other:02x?}");
+    w.receive("src2", &update("180a0102", "", "")).unwrap();
+    assert_eq!(w.sent("dst1"), before);
+    assert!(w.sent("dst2").is_empty());
+}
+
+/// A different member session supplies the only evidence for AS 65012.
+/// Changing that session must revisit exports without another input.
+#[test]
+fn confederation_otc_configured_members() {
+    let config = |confed| {
+        format!(
+            "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member; {CH}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               confederation 65000; ipv4 {{ import none; export all; export table; }}; }}
+             protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+               confederation {confed}; confederation member; {CH}; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config(65020));
+    w.receive("src", &update("", &format!("{MEMBER_PATH} c023040000fdf4"), "180a0102")).unwrap();
+    let original = w.sent("dst");
+    assert_eq!(super::find_attr(&original[0], 35), Some(super::hex("c023040000fdf4")));
+    w.lab.configure(&config(65030));
+    assert!(w.sent("dst").is_empty());
+    w.lab.configure(&config(65000));
+    assert_eq!(w.sent("dst"), [update("180a0102", "", "")]);
+    assert!(w.show("export dst").is_empty());
+    assert!(w.show("export table dst.ipv4").is_empty());
+    w.lab.configure(&config(65020));
+    assert_eq!(w.sent("dst"), original);
+}
+
+/// The only evidence for member AS 65012 is a sibling of the input.
+/// A different confederation must honour it even after a change of source.
+#[test]
+fn confederation_otc_derived_sources() {
+    let pipe = "ipv4 table t1; ipv4 table t2;
+                protocol pipe { table t1; peer table t2; import none; export all; }";
+    let supplied = merge("aggregate on net; merge by { bgp_otc = 65012; accept; }");
+    let otc = "c023040000fdf4";
+    for (way, mark) in [(pipe.to_string(), otc), (vpns(), otc), (supplied, "")] {
+        for peer in ["as 65021; confederation 65020", "as 64497"] {
+            let config = |confed| {
+                format!(
+                    "{way}
+                     protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                       confederation 65000; confederation member;
+                       ipv4 {{ table t1; import filter {{ bgp_path = +empty+; accept; }}; export none; }}; }}
+                     protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+                       confederation {confed}; confederation member; {CH}; }}
+                     protocol bgp dst {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 {peer};
+                       ipv4 {{ table t2; import none; export all; export table; }}; }}"
+                )
+            };
+            let mut w = Wire::new(&[&L3VPN, &AGGREGATOR, &bird_proto_pipe::PIPE], &config(65030));
+            w.receive("src", &update("", &format!("{MEMBER_PATH} {mark}"), "180a0102")).unwrap();
+            let before = w.sent("dst");
+            assert_eq!(super::find_attr(&before[0], 35), Some(super::hex(otc)));
+            w.lab.configure(&config(65000));
+            assert_eq!(w.sent("dst"), [update("180a0102", "", "")]);
+            assert!(w.show("export table dst.ipv4").is_empty());
+            w.lab.configure(&config(65030));
+            assert_eq!(w.sent("dst"), before);
+        }
+    }
+}
+
+/// An internal session may omit its confederation. A session explicitly
+/// belonging to a different one cannot receive a member's OTC.
+#[test]
+fn confederation_otc_internal_sessions() {
+    for (asn, confed, allowed) in [
+        (65001, "", true),
+        (65021, "", true),
+        (65001, "confederation 65000;", true),
+        (65021, "confederation 65020;", false),
+    ] {
+        let mut w = Wire::new(
+            &[],
+            &format!(
+                "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                   confederation 65000; confederation member;
+                   ipv4 {{ import filter {{ bgp_path = +empty+; accept; }}; export none; }}; }}
+                 protocol bgp dst {{ local 10.0.0.1 as {asn}; neighbor 10.0.0.2 as {asn}; {confed} {CH}; }}"
+            ),
+        );
+        for (otc, send) in [(64497, true), (65010, allowed)] {
+            let attr = format!("c02304{otc:08x}");
+            w.receive("src", &update("", &format!("{MEMBER_PATH} {attr}"), "180a0102")).unwrap();
+            let sent = w.sent("dst");
+            if send {
+                assert_eq!(super::find_attr(&sent[0], 35), Some(super::hex(&attr)));
+            } else {
+                assert_eq!(sent, [update("180a0102", "", "")]);
+            }
+        }
+    }
+}
+
 #[test]
 fn reflection_and_communities() {
     let from_ibgp = "40010100 40020602010000fdeb 4003040a000003 40050400000032";
@@ -550,6 +753,45 @@ fn origin_of_aggregates() {
         let changed = if origins.contains(&2) { "origin: Incomplete" } else { "origin: EGP" };
         assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), changed);
         assert_eq!(run(to_8, "unset(bgp_origin);", origins), expected);
+    }
+}
+
+/// A restored NO_EXPORT is no evidence that a local route came from BGP.
+#[test]
+fn aggregate_community_and_origin() {
+    use super::{find_attr, hex};
+    use crate::attrs::{BA_COMMUNITY, BA_LARGE_COMMUNITY, BA_ORIGIN};
+
+    for keys in ["", ", bgp_community"] {
+        let config = format!(
+            "{} protocol static {{ ipv4 {{ table t1; }};
+                 route 10.1.1.0/24 blackhole {{ bgp_community.add((65535,65281)); }}; }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                 confederation 65000; confederation member yes;
+                 ipv4 {{ table t1; import all; export none; }}; }}
+             protocol bgp inside {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+                 ipv4 {{ table t2; import none;
+                   export filter {{ bgp_large_community.add((1,2,3)); accept; }}; }}; }}
+             protocol bgp outside {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 64497;
+                 confederation 65000; ipv4 {{ table t2; import none; export all; }}; }}",
+            merge(&format!("aggregate to length 8; aggregate on net{keys}; merge by {{ accept; }}"))
+        );
+        let mut w = Wire::new(&[&STATIC, &AGGREGATOR], &config);
+        let check = |w: &mut Wire, origin| {
+            let messages = w.sent("inside");
+            let [msg] = messages.as_slice() else { panic!("{keys}: {messages:?}") };
+            assert_eq!(find_attr(msg, BA_ORIGIN), Some(hex(origin)), "{keys}");
+            assert_eq!(find_attr(msg, BA_COMMUNITY), Some(hex("c00804ffffff01")));
+            assert_eq!(find_attr(msg, BA_LARGE_COMMUNITY), Some(hex("c0200c000000010000000200000003")));
+            assert!(w.sent("outside").is_empty());
+        };
+        check(&mut w, "40010100");
+        let input =
+            "40010102 40020c 0301 0000fdf3 0201 0000fbf0 4003040a000003 40050400000032 c00804ffffff01";
+        w.receive("src", &update("", input, "180a0102")).unwrap();
+        check(&mut w, "40010102");
+        w.receive("src", &update("180a0102", "", "")).unwrap();
+        check(&mut w, "40010100");
     }
 }
 
@@ -1228,4 +1470,36 @@ fn private_network_at_an_internet_edge() {
     let selected = attrs(&mut w, "received");
     assert!(selected.contains(&"as_path: 64496 64498".into()));
     assert!(selected.contains(&"otc: 65080".into()));
+}
+
+/// Previewing a backup must not make an unrelated membership change
+/// activate a soft export policy on the advertised static route.
+#[test]
+fn confederation_otc_preview() {
+    let config = |confed, policy| {
+        format!(
+            "ipv4 table tab sorted;
+             protocol static preferred {{ ipv4 {{ table tab; }}; route 10.1.2.0/24 blackhole; }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member;
+               ipv4 {{ table tab; import all; export none; }}; }}
+             protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+               confederation {confed}; confederation member; {CH}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 as 64497;
+               ipv4 {{ table tab; import none; secondary; export {policy}; }}; }}"
+        )
+    };
+    for inspect in [false, true] {
+        let mut w = Wire::new(&[&STATIC], &config(65030, "all"));
+        assert_eq!(w.sent("dst").len(), 1);
+        w.receive("src", &update("", &format!("{MEMBER_PATH} c023040000fdf4"), "180a0102")).unwrap();
+        assert!(w.sent("dst").is_empty());
+        if inspect {
+            w.show("noexport dst");
+        }
+        w.lab.commit(&config(65000, "none"), bird_core::conf::Reconfig::Soft);
+        w.lab.settle();
+        let update = w.sent("dst");
+        assert!(update.is_empty(), "inspect {inspect} changed the wire {update:02x?}");
+    }
 }

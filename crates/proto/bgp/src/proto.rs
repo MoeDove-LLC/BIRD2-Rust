@@ -16,6 +16,8 @@ use bird_core::hostcache::Vias;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Weak;
 
 /// Length of the common header of messages.
 pub const HEADER_LENGTH: usize = 19;
@@ -259,6 +261,8 @@ pub struct BgpChannel {
     /// Routes to be sent.
     pub tx: TxQueue,
     pub(crate) origins: Origins,
+    /// Confederations consulted for this channel, including rejected routes.
+    pub(crate) otc_sources: RefCell<BTreeSet<u32>>,
     pub(crate) received_next_hop: NextHopCache,
     pub(crate) direct_next_hop: DirectCache,
     pub(crate) sent_next_hop: NextHopCache,
@@ -313,6 +317,7 @@ impl BgpChannel {
             base_table: conf.base_table.as_ref().map(|t| t.table.get()),
             tx: TxQueue::new(conf.desc.net == NetType::Ip4),
             origins: Origins::default(),
+            otc_sources: RefCell::default(),
             received_next_hop: NextHopCache::default(),
             direct_next_hop: DirectCache::default(),
             sent_next_hop: NextHopCache::default(),
@@ -353,6 +358,38 @@ pub struct Stats {
     pub established_transitions: u64,
 }
 
+/// Member numbers known from any session in the configuration, including
+/// those absent from the path of a particular route (RFC 9234 section 5).
+#[derive(Default)]
+struct Confederations {
+    config: Weak<bird_core::conf::Config>,
+    members: Rc<BTreeMap<u32, BTreeSet<u32>>>,
+}
+
+impl Confederations {
+    fn members(core: &mut Core) -> Rc<BTreeMap<u32, BTreeSet<u32>>> {
+        let Some(config) = core.config.clone() else { return Rc::default() };
+        let index = core.shared_state::<Self>();
+        if !std::ptr::eq(index.config.as_ptr(), &*config) {
+            index.config = Rc::downgrade(&config);
+            let mut map = BTreeMap::<u32, BTreeSet<u32>>::new();
+            for cf in config.protos.iter().filter(|cf| cf.class.id == ProtoClassId::Bgp) {
+                let c = cf.spec::<Rc<BgpConfig>>();
+                if c.confederation == 0 {
+                    continue;
+                }
+                let members = map.entry(c.confederation).or_default();
+                members.insert(c.local_as);
+                if c.confederation_member && c.remote_as != 0 {
+                    members.insert(c.remote_as);
+                }
+            }
+            index.members = Rc::new(map);
+        }
+        index.members.clone()
+    }
+}
+
 /// What functions without access to the instance need to know about the session
 /// which a route comes from; published in [`RteSrc::info`].
 ///
@@ -371,6 +408,7 @@ pub struct SessionInfo {
     pub rr_cluster_id: u32,
     /// Received routes which have been in these clusters are ignored.
     pub clusters: Rc<[u32]>,
+    pub(crate) confed_members: Rc<BTreeMap<u32, BTreeSet<u32>>>,
     pub is_internal: bool,
     pub is_interior: bool,
     pub as4_session: bool,
@@ -422,6 +460,7 @@ impl SessionInfo {
             remote_id: 0,
             rr_cluster_id: 0,
             clusters: [].into(),
+            confed_members: Rc::default(),
             is_internal: conf.is_internal(),
             is_interior: conf.is_interior(),
             as4_session: false,
@@ -637,8 +676,10 @@ impl BgpProto {
     }
 
     pub(crate) fn publish_session(&mut self, core: &mut Core, clusters: Rc<[u32]>) {
+        let confed_members = Confederations::members(core);
         let slot = &core.protos[self.id];
         self.info = Rc::new(SessionInfo {
+            confed_members,
             local_ip: self.local_ip,
             remote_ip: self.remote_ip,
             local_as: self.local_as,
@@ -744,9 +785,16 @@ impl Proto for BgpProto {
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         match self.channel_by_id(ch) {
-            Some(i) => self.preexport_route(core, i, n, r),
+            Some(i) => self.preexport_route(i, r, false),
             None if self.nbr_channel == Some(ch) && self.accepts_neighbor(core, n) => PreExport::Process,
             None => PreExport::Reject,
+        }
+    }
+
+    fn preexport_update(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        match self.channel_by_id(ch) {
+            Some(i) => self.preexport_route(i, r, true),
+            None => self.preexport(core, ch, n, r),
         }
     }
 
@@ -771,6 +819,7 @@ impl Proto for BgpProto {
     }
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {
         if let Some(i) = self.channel_by_id(ch) {
+            self.channels[i].otc_sources.get_mut().clear();
             self.begin_feed(core, i, initial);
         }
     }

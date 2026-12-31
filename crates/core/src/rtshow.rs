@@ -559,7 +559,9 @@ impl Show {
         }
         let verdict = match core.is_kept_from(ch, net) {
             true => PreExport::Reject,
-            false => core.with_inst(pid, |p, core| core.ask_preexport(p, ch, net, r)).unwrap_or(PreExport::Reject),
+            false => core
+                .with_inst(pid, |p, core| core.ask_preexport(p, ch, net, r, true))
+                .unwrap_or(PreExport::Reject),
         };
         *pass |= matches!(ra_mode, RaMode::Optimal | RaMode::Merged);
         if matches!(verdict, PreExport::Reject | PreExport::Drop) {

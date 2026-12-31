@@ -285,6 +285,11 @@ pub trait Proto: Any {
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process
     }
+    /// A real export may depend on future changes, even for a candidate
+    /// rejected before the filter. Previews use `preexport` directly.
+    fn preexport_update(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        self.preexport(core, ch, n, r)
+    }
     /// Can this candidate be sent after the export filter? This runs before
     /// choosing a secondary path, recording an export or charging its limit.
     /// A silent check is a preview and must not stage a notification.
