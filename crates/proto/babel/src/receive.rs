@@ -492,7 +492,7 @@ impl Babel {
             self.trigger_update(core, false);
         } else if hop_count > 1 {
             let Some(asking) = self.find_neighbor(id, from) else { return };
-            let Some(target) = self.tables.get(e).and_then(|en| en.request_target(asking)) else {
+            let Some(target) = self.tables.get(e).and_then(|en| en.request_target(asking, router_id)) else {
                 trace!(
                     core,
                     self.id,
@@ -516,10 +516,13 @@ impl Entry {
         Some(self.requests.remove(i))
     }
     /// Neighbor which shall forward a request: with the best feasible route, or
-    /// with the best one at all (`babel_find_seqno_request_target`).
-    fn request_target(&self, asking: NeighborId) -> Option<NeighborId> {
+    /// with the best one at all (`babel_find_seqno_request_target`). Those with a route from the
+    /// wanted router go first. Others would answer by their own route, and we would not use it when it is not
+    /// better than ours, so the one who asks would never get anything usable.
+    fn request_target(&self, asking: NeighborId, router_id: u64) -> Option<NeighborId> {
         let routes = || self.routes.iter().filter(|r| r.from != asking && r.metric < INFINITY);
-        let best = routes().filter(|r| self.is_still_feasible(r)).min_by_key(|r| r.metric);
-        best.or_else(|| routes().min_by_key(|r| r.metric)).map(|r| r.from)
+        let key = |r: &&Route| (r.router_id != router_id, r.metric);
+        let best = routes().filter(|r| self.is_still_feasible(r)).min_by_key(key);
+        best.or_else(|| routes().min_by_key(key)).map(|r| r.from)
     }
 }

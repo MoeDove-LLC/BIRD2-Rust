@@ -375,6 +375,15 @@ fn received_seqno_requests() {
     assert_eq!(r.sent_updates(), (vec![], vec![]));
     r.receive(N2, &[request(9, 9)]);
     assert_eq!(r.sent_updates(), (vec![], vec![(Some(ip(N3)), request(9, 8))]));
+
+    // Another route with the same metric comes from another router, which cannot give a new number.
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N3, &[update("10.1.0.0/16", 6, 7, 20)]);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.receive(N3, &[update("10.1.0.0/16", 6, 7, 10)]);
+    r.triggered_updates();
+    r.receive("fe80::4", &[hello(1), request(8, 9)]);
+    assert!(r.sent_updates().1.contains(&(Some(ip(N2)), request(8, 8))));
 }
 
 /// Changes which neighbors have to know are repeated until they confirm them.
