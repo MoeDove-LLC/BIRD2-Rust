@@ -275,7 +275,9 @@ impl OspfProto {
         let is_visible = |id: &LsaId| {
             let e = &self.lsdb[*id];
             // The calculation of routes marks only the LSAs which it has used.
-            !filter.is_reachable || e.is_reachable || e.ty != LsaType::EXT && self.has_boundary_router(e.lsa.rt)
+            !filter.is_reachable
+                || e.is_reachable
+                || e.ty != LsaType::EXT && self.has_boundary_router(e.lsa.rt)
         };
         let mut last = None;
         for (rid, id) in externals.unused().filter(|(_, id)| is_visible(id)) {
