@@ -3,7 +3,7 @@
 
 use super::model::{pipe, Random};
 use super::*;
-use crate::channel::{Limit, LimitAction};
+use crate::channel::{ChannelLimit, Limit, LimitAction};
 use crate::krt::{Accepted, InstalledRoute};
 use crate::log::{log_capture, Level};
 use bird_sys::netlink::{Route, RouteOp};
@@ -240,8 +240,8 @@ fn export_traces_and_filter() {
     assert!(l.record.borrow().known.is_empty());
 }
 
-fn limit(limit: u32, action: LimitAction) -> Limit {
-    Limit { limit, action, ..Limit::default() }
+fn limit(limit: u32, action: LimitAction) -> ChannelLimit {
+    Limit { limit, action }.into()
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::dump::Dump;
-use crate::channel::ChState;
+use crate::channel::{ChState, InputState};
 use crate::{cli_msg, log_info};
 use std::fmt::Write;
 
@@ -216,10 +216,7 @@ impl Core {
             cli_msg!(cli, -8, "{}: is not UP", p.name);
             return;
         }
-        let incomplete = |ch: &ChannelId| {
-            let c = &self.channels[*ch];
-            c.in_table.is_none() || c.in_table_is_late || c.in_table_lacks
-        };
+        let incomplete = |ch: &ChannelId| self.channels[*ch].input_state != InputState::Complete;
         if paused && channels.iter().any(incomplete) {
             cli_msg!(cli, -8006, "{}: reload failed (no complete import table)", p.name);
             return;

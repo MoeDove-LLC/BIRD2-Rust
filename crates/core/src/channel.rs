@@ -18,6 +18,39 @@ use bird_lib::{bits::Bmap, Btime, NetType};
 use std::any::Any;
 use std::rc::Rc;
 
+/// Coverage of the retained pre-policy paths. A refresh request alone
+/// cannot prove that an incomplete input has been replenished.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputState {
+    Retired,
+    Filling,
+    /// A refresh started with missing paths. It may still recover them.
+    Refilling,
+    Complete,
+    /// Incomplete history, e.g. an import table was attached late.
+    Gap,
+    /// At least one received path did not fit the receive limit.
+    Limited,
+}
+
+impl InputState {
+    pub fn has_gap(self) -> bool {
+        matches!(self, Self::Gap | Self::Limited | Self::Refilling)
+    }
+
+    pub fn begin_refresh(&mut self) {
+        *self = if self.has_gap() { Self::Refilling } else { Self::Filling };
+    }
+
+    /// A refusal during this feed leaves the state at Limited even after
+    /// the end marker. A table attached mid-feed still has a gap too.
+    pub fn finish_fill(&mut self, complete: bool) {
+        if matches!(self, Self::Filling | Self::Refilling) {
+            *self = if complete { Self::Complete } else { Self::Gap };
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ChState {
@@ -63,6 +96,12 @@ pub enum LimitState {
 pub struct Limit {
     pub limit: u32,
     pub action: LimitAction,
+}
+
+/// State belongs to a live channel and never travels with a configuration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ChannelLimit {
+    pub config: Limit,
     pub state: LimitState,
     /// Some routes may have been refused and were not requested again since then.
     pub(crate) has_refused: bool,
@@ -196,9 +235,9 @@ pub struct Channel {
     pub out_filter: FilterRef,
     /// Identifiers of routes which passed the export filter.
     pub export_map: Bmap,
-    pub rx_limit: Limit,
-    pub in_limit: Limit,
-    pub out_limit: Limit,
+    pub rx_limit: ChannelLimit,
+    pub in_limit: ChannelLimit,
+    pub out_limit: ChannelLimit,
     pub stats: ChannelStats,
     pub refeed_count: u32,
     pub net_type: NetType,
@@ -226,10 +265,7 @@ pub struct Channel {
     pub gr_wait: bool,
     pub last_state_change: Btime,
     pub in_table: Option<TableId>,
-    /// Some routes are missing in the import table because of the receive limit.
-    pub(crate) in_table_lacks: bool,
-    /// Others may be missing there, as they were received before the table was made.
-    pub(crate) in_table_is_late: bool,
+    pub input_state: InputState,
     pub out_table: Option<TableId>,
     pub rpki_reload: bool,
     pub bmp_hack: bool,
@@ -252,7 +288,7 @@ pub struct Channel {
 impl Channel {
     /// Is the number of imported routes limited?
     pub fn has_import_limit(&self) -> bool {
-        self.rx_limit.action != LimitAction::None || self.in_limit.action != LimitAction::None
+        self.rx_limit.config.action != LimitAction::None || self.in_limit.config.action != LimitAction::None
     }
 }
 pub type ChannelId = Id<Channel>;

@@ -5,6 +5,24 @@ use crate::proto::*;
 use bird_core::prelude::*;
 
 impl BgpProto {
+    pub(crate) fn check_soft_import(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
+        for (cf, bgp) in bgp_channels(new) {
+            let Some(i) = self.channel_index(bgp.afi) else { continue };
+            let ch = &core.channels[self.channels[i].id];
+            if ch.is_active()
+                && !ch.disabled
+                && !cf.in_filter.roa_tables().is_empty()
+                && (ch.in_table.is_none() || ch.input_state.has_gap() && ch.in_filter.roa_tables().is_empty())
+            {
+                return Err(format!(
+                    "{}.{}: Incomplete import table for validation, use configure without soft",
+                    new.name, ch.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Switch to new options; `false` when a restart is needed
     /// (`bgp_reconfigure`). The documentation describes which changes force it.
     pub(crate) fn do_reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
@@ -26,7 +44,12 @@ impl BgpProto {
         let same_llgr = |c: &BgpChannelConfig| {
             self.channel_index(c.afi).is_none_or(|i| self.channels[i].conf.llgr_aware == c.llgr_aware)
         };
+        // Cluster loops are discarded before the import table. A different
+        // set can both invalidate retained routes and admit previously ignored
+        // ones. A local replay alone cannot recover the latter.
+        let clusters = self.ignored_clusters(core);
         let is_same = !old.needs_restart(&conf)
+            && (self.info.clusters == clusters || self.conn.is_none() && !self.is_restarting())
             && bgp_channels(new).all(|(_, c)| same_llgr(c))
             && BgpProto::iface_wants(&old) == BgpProto::iface_wants(&conf)
             && self.has_allowed_ifaces(core, &conf)
@@ -55,7 +78,7 @@ impl BgpProto {
             self.refusal = Refusal::default();
             core.event_schedule(self.event);
         }
-        self.publish_info(core);
+        self.publish_session(core, clusters);
         self.ask_missed_neighbors(core);
         true
     }
@@ -146,11 +169,14 @@ impl BgpProto {
         (self.channels[i].conf, self.channels[i].igp) = (new.clone(), new.vias());
         core.channel_set_needs_next_hop(self.channels[i].id, !new.allow_unresolved);
         core.channels[self.channels[i].id].rt.needs_installed = !new.allow_uninstalled;
-        // The filter has begun to use RPKI. That is no reason to lose the session: the neighbor
-        // can send its routes again. If it cannot, they are kept from the next session.
+        // A newly attached table does not cover paths received earlier.
+        // Recover over the current session if possible, else start afresh.
         let c = &self.channels[i];
         let is_missing = c.is_prepared && new.import_table && core.channels[c.id].in_table.is_none();
-        if is_missing && (self.conn.is_none() || self.route_refresh) && core.channel_begin_in_table(c.id) {
+        if is_missing && core.channel_begin_in_table(c.id) {
+            if is_up && !self.route_refresh {
+                return false;
+            }
             self.request_refresh(core, i);
             *import_changed = true;
         }

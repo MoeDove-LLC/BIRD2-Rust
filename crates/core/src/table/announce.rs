@@ -863,7 +863,7 @@ impl Core {
             c.refeed_count += 1;
         }
         // Usually there is neither of them.
-        let (has_limit, has_table) = (c.out_limit.action != LimitAction::None, c.out_table.is_some());
+        let (has_limit, has_table) = (c.out_limit.config.action != LimitAction::None, c.out_table.is_some());
         if let (Some(new), None, true) = (new, old, has_limit) {
             if !self.is_within_limit(ch, LimitDir::Out, self.channels[ch].stats.exp_routes) {
                 self.channels[ch].stats.exp_updates_rejected += 1;

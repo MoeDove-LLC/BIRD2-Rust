@@ -53,6 +53,8 @@ pub struct ConfState {
     generation: u64,
     /// The previous configuration may be needed for retirement even after undo is consumed.
     undo: Option<Reconfig>,
+    /// A failed rollback still needs attention until a configuration is published.
+    undo_failed: bool,
     queued: Option<Change>,
     /// Shutdown was requested, no changes are accepted.
     pub shutting_down: bool,
@@ -91,16 +93,35 @@ impl Core {
         self.conf.generation
     }
 
+    /// Check the candidate before changing timers or consuming an undo.
+    /// Repeat after queueing because the active sessions may have changed.
+    fn prepare_config(&self, cf: &Config, ty: Reconfig) -> Result<(), String> {
+        if ty == Reconfig::Soft {
+            self.check_soft_reconfiguration(cf)?;
+        }
+        self.prepare_rds(cf)
+    }
+
     /// Use a new configuration (`config_commit`). A nonzero timeout asks for a
     /// confirmation. Must not be called from hooks of protocols.
     pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
+        self.try_config_commit(cf, ty, timeout).unwrap_or(CommitResult::Rejected)
+    }
+
+    /// Return this request's diagnostic directly to the submitting client.
+    pub(crate) fn try_config_commit(
+        &mut self,
+        cf: Config,
+        ty: Reconfig,
+        timeout: Btime,
+    ) -> Result<CommitResult, String> {
         if self.conf.shutting_down {
-            return CommitResult::Shutdown;
+            return Ok(CommitResult::Shutdown);
         }
         // The running configuration may have changed since this one was parsed.
-        if let Err(msg) = self.prepare_rds(&cf) {
+        if let Err(msg) = self.prepare_config(&cf, ty) {
             log_err!("{msg}");
-            return CommitResult::Rejected;
+            return Err(msg);
         }
         self.config_timer_stop();
         self.conf.undo_session = Weak::new();
@@ -116,9 +137,9 @@ impl Core {
                 log_info!("Queueing new configuration");
             }
             self.conf.queued = Some(change);
-            return CommitResult::Queued;
+            return Ok(CommitResult::Queued);
         }
-        self.commit_result(change)
+        Ok(self.commit_result(change))
     }
 
     fn commit_result(&mut self, change: Change) -> CommitResult {
@@ -146,6 +167,7 @@ impl Core {
             Change::Undo(ty) => (self.conf.old.take().expect("undo without previous configuration"), ty),
         };
         self.conf.generation += 1;
+        self.conf.undo_failed = false;
         let old = self.config.replace(new.clone());
         let dropped = std::mem::replace(&mut self.conf.old, old.clone());
         self.conf.is_large |= new.is_large() || dropped.is_some_and(|c| c.is_large());
@@ -245,14 +267,17 @@ impl Core {
             };
             // Retiring instances have now gone away and the router ID may
             // depend on an interface which has changed in the meantime.
-            let cf = match &change {
-                Change::New(cf, ..) => cf,
-                Change::Undo(_) => self.conf.old.as_ref().expect("undo without previous configuration"),
+            let (cf, ty) = match &change {
+                Change::New(cf, ty, _) => (cf, *ty),
+                Change::Undo(ty) => {
+                    (self.conf.old.as_ref().expect("undo without previous configuration"), *ty)
+                }
             };
-            if let Err(msg) = self.prepare_rds(cf) {
+            if let Err(msg) = self.prepare_config(cf, ty) {
                 log_err!("Cannot apply queued configuration: {msg}");
                 if let Change::Undo(ty) = change {
                     self.conf.undo = Some(ty);
+                    self.conf.undo_failed = true;
                 }
                 self.conf.undo_session = Weak::new();
                 return;
@@ -275,39 +300,48 @@ impl Core {
 
     /// Return to the previous configuration, or forget the queued one.
     pub fn config_undo(&mut self) -> CommitResult {
+        self.try_config_undo().unwrap_or(CommitResult::Rejected)
+    }
+
+    pub(crate) fn try_config_undo(&mut self) -> Result<CommitResult, String> {
         if self.conf.shutting_down {
-            return CommitResult::Shutdown;
+            return Ok(CommitResult::Shutdown);
         }
         // A cancelled candidate never replaced the active configuration's undo.
         if matches!(self.conf.queued, Some(Change::New(..))) {
             self.conf.queued = None;
             self.conf.undo_session = Weak::new();
             log_info!("Removing queued configuration");
-            return CommitResult::Unqueued;
+            return Ok(CommitResult::Unqueued);
         }
-        let Some(ty) = self.conf.undo else { return CommitResult::Nothing };
+        let Some(ty) = self.conf.undo else { return Ok(CommitResult::Nothing) };
         let old = self.conf.old.as_ref().expect("undo without previous configuration");
-        if let Err(msg) = self.prepare_rds(old) {
+        if let Err(msg) = self.prepare_config(old, ty) {
             log_err!("Cannot undo configuration: {msg}");
-            return CommitResult::Rejected;
+            self.conf.undo_failed = true;
+            return Err(msg);
         }
         self.conf.undo = None;
         self.config_timer_stop();
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
             self.conf.queued = Some(Change::Undo(ty));
-            return CommitResult::Queued;
+            return Ok(CommitResult::Queued);
         }
-        self.commit_result(Change::Undo(ty))
+        Ok(self.commit_result(Change::Undo(ty)))
     }
 
-    /// State of reconfiguration: `Done`, `Progress`, `Queued` or `Shutdown`; and
-    /// the remaining time to the automatic undo.
+    /// State of reconfiguration and time remaining to the automatic undo.
+    /// `Rejected` here means the last rollback could not be applied.
     pub fn config_status(&self) -> (CommitResult, Option<Btime>) {
         let status = if self.conf.shutting_down {
             CommitResult::Shutdown
         } else if !self.conf.configuring {
-            CommitResult::Done
+            if self.conf.undo_failed {
+                CommitResult::Rejected
+            } else {
+                CommitResult::Done
+            }
         } else if self.conf.queued.is_some() {
             CommitResult::Queued
         } else {
@@ -375,7 +409,10 @@ impl Core {
         if let Some(cli) = self.conf.undo_session.upgrade() {
             self.cli_async(&cli, format_args!("Config timeout expired, starting undo"));
         }
-        if matches!(self.config_undo(), CommitResult::Nothing | CommitResult::Shutdown | CommitResult::Rejected) {
+        if matches!(
+            self.config_undo(),
+            CommitResult::Nothing | CommitResult::Shutdown | CommitResult::Rejected
+        ) {
             log_err!("Undo request failed");
         }
     }

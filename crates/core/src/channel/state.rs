@@ -57,9 +57,9 @@ impl Core {
             in_filter: cf.in_filter.clone(),
             out_filter: cf.out_filter.clone(),
             export_map: Bmap::new(),
-            rx_limit: cf.rx_limit,
-            in_limit: cf.in_limit,
-            out_limit: cf.out_limit,
+            rx_limit: cf.rx_limit.into(),
+            in_limit: cf.in_limit.into(),
+            out_limit: cf.out_limit.into(),
             stats: ChannelStats::default(),
             refeed_count: 0,
             net_type: cf.net_type,
@@ -79,8 +79,7 @@ impl Core {
             gr_wait: false,
             last_state_change: now,
             in_table: None,
-            in_table_lacks: false,
-            in_table_is_late: false,
+            input_state: InputState::Retired,
             out_table: None,
             rpki_reload: cf.rpki_reload,
             bmp_hack: cf.bmp_hack,
@@ -202,7 +201,6 @@ impl Core {
     fn channel_do_start(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.export_map.reset();
-        c.in_table_lacks = false;
         c.stats = ChannelStats::default();
         for l in [&mut c.rx_limit, &mut c.in_limit, &mut c.out_limit] {
             l.reset();
@@ -239,6 +237,7 @@ impl Core {
         self.damping_channel_down(ch);
     }
     pub(crate) fn channel_discard_input(&mut self, ch: ChannelId) {
+        self.channels[ch].input_state = InputState::Retired;
         self.channel_abort_reload(ch);
         self.channel_roa_unsubscribe(ch);
         if let Some(t) = self.channels[ch].in_table {
@@ -370,14 +369,14 @@ impl Core {
         let l = &mut c.out_limit;
         if !c.refeeding
             || l.state != LimitState::Blocked
-            || c.refeed_count > l.limit
-            || c.stats.exp_routes > l.limit
+            || c.refeed_count > l.config.limit
+            || c.stats.exp_routes > l.config.limit
         {
             return false;
         }
         l.reset();
         c.refeed_count = 0;
-        log_info!("Protocol {} resets route export limit ({})", self.protos[c.proto].name, l.limit);
+        log_info!("Protocol {} resets route export limit ({})", self.protos[c.proto].name, l.config.limit);
         true
     }
     /// Export all routes again (`channel_request_feeding`). A feed which is
@@ -464,14 +463,12 @@ impl Core {
             self.event_schedule_work(event);
         }
     }
-    /// Whether a reload from the import table is not enough, as some routes were refused by
-    /// the receive limit and there is space for them now. The protocol should get
-    /// them again then; this is told once.
-    pub fn channel_lacks_routes(&mut self, ch: ChannelId) -> bool {
-        let count = self.channels[ch].in_table.map_or(0, |t| self.tables[t].rt_count);
-        let c = &mut self.channels[ch];
-        let has_space = c.rx_limit.action == LimitAction::None || count < c.rx_limit.limit;
-        has_space && std::mem::take(&mut c.in_table_lacks)
+    /// A local replay cannot fill missing paths. Only ask for more if
+    /// we can accept them, and keep the gap until a whole feed succeeds.
+    pub fn channel_lacks_routes(&self, ch: ChannelId) -> bool {
+        let c = &self.channels[ch];
+        let count = c.in_table.map_or(0, |t| self.tables[t].rt_count);
+        matches!(c.input_state, InputState::Gap | InputState::Limited) && c.rx_limit.config.admits(count)
     }
     /// Give up a running reload (`rt_reload_channel_abort`), also a scheduled one.
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {
@@ -498,7 +495,7 @@ impl Core {
     pub fn channel_setup_in_table(&mut self, ch: ChannelId) {
         let t = self.channel_new_table(ch, "import");
         let c = &mut self.channels[ch];
-        (c.in_table, c.in_table_is_late) = (Some(t), false);
+        (c.in_table, c.input_state) = (Some(t), InputState::Complete);
     }
     /// The same for a channel which has routes already, unless they should be left alone
     /// (`configure soft`) or are being removed. The protocol has to get all routes again.
@@ -506,8 +503,14 @@ impl Core {
         if self.pstate.soft_reconfig || !self.channels[ch].is_active() {
             return false;
         }
+        // The old post-policy routes cannot be revalidated from their
+        // modified attributes. Retire them before attaching an empty input.
+        self.rt_refresh_begin(self.channels[ch].table, ch);
+        self.rt_discard_stale(ch, |_, _| true);
         self.channel_setup_in_table(ch);
-        self.channels[ch].in_table_is_late = true;
+        let c = &mut self.channels[ch];
+        c.input_state = InputState::Gap;
+        c.reloadable = true;
         true
     }
     /// Keep all exported routes in a private table (`channel_setup_out_table`).

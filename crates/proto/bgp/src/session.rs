@@ -114,7 +114,7 @@ impl BgpProto {
         }
         let ch = &mut core.channels[id];
         ch.disabled = !is_active;
-        ch.reloadable = self.route_refresh || cf.import_table;
+        ch.reloadable = self.route_refresh || cf.import_table || ch.in_table.is_some();
         ch.ra_mode = ra_mode(c.add_path_tx, cf.secondary);
 
         // Withdrawals must still be able to identify the retained paths.
@@ -145,10 +145,17 @@ impl BgpProto {
     fn prepare_channel(&mut self, core: &mut Core, i: usize) {
         if !self.channels[i].is_prepared {
             self.lock_tables(core, i);
-        } else if self.channels[i].conf.import_table && core.channels[self.channels[i].id].in_table.is_none()
-        {
-            // Kept over a restart, while the import filter has begun to use RPKI
-            core.channel_begin_in_table(self.channels[i].id);
+        }
+        let c = &self.channels[i];
+        let ch = &mut core.channels[c.id];
+        if ch.in_table.is_some() {
+            // An initial feed without GR has no missing history if the
+            // table has been attached since before the first UPDATE.
+            ch.input_state = if c.load_state == FeedState::Loading {
+                InputState::Filling
+            } else {
+                InputState::Complete
+            };
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;

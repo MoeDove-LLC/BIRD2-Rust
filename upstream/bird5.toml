@@ -715,10 +715,9 @@ tests = ["atomic_aggregate", "an aggregate without some AS numbers"]
 title = "Changes of RPKI data are applied to received routes"
 rfc = "RFC 6811 4, RFC 9324 4 and 5"
 before = "When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning."
-now = "A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change."
-option = "`import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before"
+now = "An import filter using ROA or ASPA validation, including through functions, requires a local copy of the received paths. Remove any conflicting import table off before upgrading. Disabling automatic reload or setting a reload interval still keeps that copy. Adding validation to a running session with no retained inputs withdraws the old results and requests a refresh, or restarts a session without refresh support. Use configure without soft for the first fill. During a graceful restart or an enhanced refresh, policy changes revalidate the saved paths without confirming them for the peer."
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/reconf.rs", "crates/proto/bgp/src/session.rs", "crates/core/src/filter/code.rs", "crates/core/src/filter/mod.rs", "crates/core/src/channel.rs", "crates/core/src/channel/state.rs", "crates/core/src/table/update.rs"]
-tests = ["rpki_changes", "rpki_used_later", "rpki_used_from_the_next_session", "reconfiguration_of_a_closing_session", "received routes are kept when the import filter uses RPKI"]
+tests = ["rpki_changes", "rpki_used_later", "rpki_used_from_the_next_session", "reconfiguration_of_a_closing_session", "received routes are kept when the import filter uses RPKI", "explicit import table off with inbound validation", "soft_validation_requires_retained_input", "restart_with_an_import_table", "reload_during_a_refresh"]
 
 [["Protocol ospf: database and routes"]]
 title = "Addresses of the other ends of point-to-point links are announced"

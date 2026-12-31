@@ -702,11 +702,11 @@ fn unresolved_and_refused() {
     let mut s = Setup::new(false);
     s.w.core.channel_set_needs_next_hop(s.bgp, true);
     s.w.core.channels[s.bgp].in_keep_filtered = true;
-    s.w.core.channels[s.bgp].in_limit = Limit { limit: 2, action: LimitAction::Block, ..Limit::default() };
+    s.w.core.channels[s.bgp].in_limit = Limit { limit: 2, action: LimitAction::Block }.into();
     log_capture(|| (0..4).for_each(|i| s.update(&net(i), 0, HOST)));
     let c = s.w.stats(s.bgp);
     assert_eq!((c.imp_routes, c.unresolved_routes, c.filt_routes), (2, 2, 2));
-    s.w.core.channels[s.bgp].in_limit = Limit::default();
+    s.w.core.channels[s.bgp].in_limit = Limit::default().into();
     s.w.core.channels[s.bgp].in_filter = FilterRef::Reject;
     s.update(&net(1), 0, HOST);
     let l = s.w.listener(s.t, RaMode::Optimal);

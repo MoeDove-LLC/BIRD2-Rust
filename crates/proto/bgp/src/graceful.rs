@@ -69,6 +69,7 @@ impl BgpProto {
                 core.timer_stop(c.refresh_timer);
                 c.gr_started = core.now();
             }
+            finish_input(core, c.id, false);
             c.load_state = FeedState::None;
             if !is_kept || c.gr_active == GrActive::Regular && !is_old_kept {
                 // Nothing else than a flush of routes which are not fresh.
@@ -170,6 +171,7 @@ impl BgpProto {
             } else {
                 trace!(core, p.id, D_EVENTS, "Long-lived stale timeout");
                 p.channels[i].is_overdue = p.conn.is_some();
+                finish_input(core, p.channels[i].id, false);
                 p.restart_done(core, i);
             }
         });
@@ -204,6 +206,7 @@ impl BgpProto {
     }
     fn stale_limit(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
+        finish_input(core, c.id, false);
         let (name, channel) = (&core.protos[self.id].name, &core.channels[c.id].name);
         let mark = if c.load_state == FeedState::Refreshing { "END-OF-RR" } else { "END-OF-RIB" };
         if c.gr_active == GrActive::Regular && c.llgr_pending && self.conf.stale_time.is_none() {
@@ -232,6 +235,7 @@ impl BgpProto {
         }
         c.load_state = FeedState::None;
         c.is_overdue = false;
+        finish_input(core, c.id, true);
         core.channel_graceful_restart_unlock(c.id);
         if c.gr_active != GrActive::None {
             self.restart_done(core, i);
@@ -251,6 +255,9 @@ impl BgpProto {
         c.load_state = FeedState::Refreshing;
         core.damping_refresh(c.id);
         begin_input(core, c.id);
+        if core.channels[c.id].in_table.is_some() {
+            core.channels[c.id].input_state.begin_refresh();
+        }
         // A repeated BoRR replaces the set of stale paths, not the deadline.
         if first {
             self.limit_stale(core, i);
@@ -263,6 +270,7 @@ impl BgpProto {
             self.info.report(Level::Warn, text);
             return;
         }
+        finish_input(core, self.channels[i].id, true);
         self.finish_refresh(core, i);
     }
     fn finish_refresh(&mut self, core: &mut Core, i: usize) {
@@ -278,8 +286,7 @@ impl BgpProto {
         if core.channels[self.channels[i].id].in_table.is_none() {
             return self.request_refresh(core, i);
         }
-        // Known routes come from the table. When the neighbor marks the begin of its
-        // announcements, they are examined again then.
+        // A request cannot prove that a previous gap has been filled.
         if core.channel_lacks_routes(self.channels[i].id) {
             self.request_refresh(core, i);
         }
@@ -322,6 +329,12 @@ impl BgpProto {
         };
         self.schedule_channel(core, i, ChanPending::UPDATE);
     }
+}
+
+/// Only a matching end marker can prove coverage, and only if the
+/// table was present at the beginning and the receive limit did not fire.
+fn finish_input(core: &mut Core, id: ChannelId, complete: bool) {
+    core.channels[id].input_state.finish_fill(complete);
 }
 
 /// Mark and expire retained paths in both the policy input and its result.

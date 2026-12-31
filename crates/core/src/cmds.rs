@@ -609,8 +609,11 @@ impl Core {
             return;
         }
         let Some(cf) = self.cmd_read_config(cli, name) else { return };
-        let r = self.config_commit(cf, ty, Btime::secs(timeout as i64));
-        if !matches!(r, CommitResult::Shutdown | CommitResult::Rejected) && timeout > 0 {
+        let r = match self.try_config_commit(cf, ty, Btime::secs(timeout as i64)) {
+            Ok(r) => r,
+            Err(msg) => return cli_msg!(cli, 8002, "{msg}"),
+        };
+        if r != CommitResult::Shutdown && timeout > 0 {
             self.conf.undo_session = Rc::downgrade(cli);
             if r != CommitResult::Queued {
                 cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
@@ -626,7 +629,10 @@ impl Core {
     fn cmd_reconfig_undo(&mut self, cli: &CliRef) {
         if !cli.access_restricted() {
             cli_msg!(cli, -21, "Undo requested");
-            reconfig_msg(cli, self.config_undo());
+            match self.try_config_undo() {
+                Ok(r) => reconfig_msg(cli, r),
+                Err(msg) => cli_msg!(cli, 8002, "{msg}"),
+            }
         }
     }
     fn cmd_reconfig_status(&mut self, cli: &CliRef) {
@@ -635,10 +641,14 @@ impl Core {
             CommitResult::Progress => cli_msg!(cli, -4, "Reconfiguration in progress"),
             CommitResult::Queued => cli_msg!(cli, -5, "Reconfiguration in progress, next one enqueued"),
             CommitResult::Shutdown => cli_msg!(cli, -6, "Shutdown in progress"),
+            CommitResult::Rejected => (),
             _ => cli_msg!(cli, -3, "Daemon is up and running"),
         }
         if let Some(t) = undo {
             cli_msg!(cli, -22, "Configuration unconfirmed, undo in {t} s");
+        }
+        if status == CommitResult::Rejected {
+            return cli_msg!(cli, 8002, "Configuration undo failed");
         }
         cli.end();
     }

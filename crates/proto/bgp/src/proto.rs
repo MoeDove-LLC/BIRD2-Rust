@@ -613,7 +613,10 @@ impl BgpProto {
     /// them is changed: before any route is imported or exported, after changes of
     /// the neighbor and after reconfiguration.
     pub(crate) fn publish_info(&mut self, core: &mut Core) {
-        let clusters = self.ignored_clusters(core);
+        self.publish_session(core, self.ignored_clusters(core));
+    }
+
+    pub(crate) fn publish_session(&mut self, core: &mut Core, clusters: Rc<[u32]>) {
         let slot = &core.protos[self.id];
         self.info = Rc::new(SessionInfo {
             local_ip: self.local_ip,
@@ -642,7 +645,7 @@ impl BgpProto {
     }
     /// Clusters from which the neighbor should not return routes, RFC 4456 8: that of a
     /// client, and all our clusters for other internal neighbors.
-    fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
+    pub(crate) fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
         if self.rr_client {
             return [self.rr_cluster_id].into();
         }
@@ -677,6 +680,9 @@ impl Proto for BgpProto {
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         self.do_shutdown(core)
+    }
+    fn check_soft_reconfigure(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
+        self.check_soft_import(core, new)
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.do_reconfigure(core, new)

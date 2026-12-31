@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-128 changes, 39 of them with an option.
+128 changes, 38 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -393,7 +393,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Type of an unexpected message in the notification | 6608 4 |  |
 | Long messages from a neighbor without the capability | 8654 4, 5, 6 |  |
 | Notification for a silent neighbor with long-lived restarts | 4271 6.5, 4724 4, 8538 4 | `hold timer graceful` |
-| Changes of RPKI data are applied to received routes | 6811 4, 9324 4 and 5 | `import table off` |
+| Changes of RPKI data are applied to received routes | 6811 4, 9324 4 and 5 |  |
 | **[BFD: sessions](RFC.md#bfd-sessions)**, 11 | | |
 | First packets on point-to-point links | 5881 6 |  |
 | Neighbor which has started again | 5881 3 |  |

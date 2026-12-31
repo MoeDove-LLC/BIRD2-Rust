@@ -154,6 +154,34 @@ fn own_cluster() {
     }
 }
 
+/// A non-client's own configuration is unchanged. Its input still depends
+/// on the other sessions of this reflector, even with an import table.
+#[test]
+fn changing_reflector_clusters() {
+    let config = |cluster: &str, other: &str| format!(
+        "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+             ipv4 {{ import all; import table; export none; }}; }}
+         protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001;
+             rr client; rr cluster id {cluster}; ipv4 {{ import none; export none; }}; }}
+         protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001;
+             rr client; rr cluster id {other}; router id 9.9.9.9; ipv4 {{ import none; export none; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config("2.2.2.2", "3.3.3.3"));
+    let path = "40010100 400200 4003040a000002 40050400000064 800a0407070707";
+    let route = update("", path, "180a0102");
+    w.receive("b1", &route).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 1);
+    w.lab.configure(&config("2.2.2.2", "7.7.7.7"));
+    assert_eq!(w.lab.routes("master4").len(), 1);
+    w.lab.configure(&config("7.7.7.7", "7.7.7.7"));
+    assert!(w.lab.routes("master4").is_empty());
+    w.receive("b1", &route).unwrap();
+    assert!(w.lab.routes("master4").is_empty());
+    w.lab.configure(&config("2.2.2.2", "3.3.3.3"));
+    w.receive("b1", &route).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 1);
+}
+
 /// RFC 5004 3: older routes are preferred only when they are from outside of the confederation.
 #[test]
 fn older_routes_in_a_confederation() {

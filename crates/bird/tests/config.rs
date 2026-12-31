@@ -18,8 +18,8 @@
 //! `BIRD_RECORD=1` it is only the one of the original (`tools/original.py record`).
 //! Where it has changed, our different output is removed to be reviewed again.
 //!
-//! What the original accepts must be accepted here, whatever is recorded: a daemon
-//! which does not start after an upgrade is worse than one which warns.
+//! Acceptance follows the original except for the reviewed cases in REFUSED.
+//! A recorded diagnostic alone cannot authorize a new incompatibility.
 
 use bird_core::log::log_capture;
 use bird_core::Core;
@@ -36,6 +36,8 @@ const REFUSED: &[&str] = &[
     "no merge by",
     // Its check of the same thing overflows.
     "collision with the greatest tag",
+    // Without the original paths validation cannot track authorization changes.
+    "explicit import table off with inbound validation",
 ];
 
 #[derive(Default, Clone, Debug)]

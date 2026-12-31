@@ -151,8 +151,8 @@ impl Twin {
         let mut added = vec![];
         for (t, ra_mode) in chans {
             let limit = |rnd: &mut Random, max: u32| match rnd.below(6) {
-                0 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Block, ..Limit::default() },
-                1 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Warn, ..Limit::default() },
+                0 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Block },
+                1 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Warn },
                 _ => Limit::default(),
             };
             let is_source = role == Role::Source;

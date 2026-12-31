@@ -1038,10 +1038,16 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
     }
 
     cc.set_defaults(c);
-    // When RPKI data change, routes have to be validated again without asking the neighbor,
-    // RFC 6811 4 and RFC 9324 5. The interval is a consent to asking.
-    let is_reloaded = ch.rpki_reload && ch.rpki_interval == Btime::ZERO && ch.in_filter.uses_rpki();
-    cc.import_table = cc.given.import_table.unwrap_or(is_reloaded);
+    // The validation input is needed even if revalidation is manual
+    // or rate-limited. Outbound validation does not require this table.
+    let validates = !ch.in_filter.roa_tables().is_empty();
+    if validates && cc.given.import_table == Some(false) {
+        return p.err(format!(
+            "{}.{}: import table off conflicts with inbound validation, remove import table off",
+            cf.name, ch.name
+        ));
+    }
+    cc.import_table = cc.given.import_table.unwrap_or(validates);
     cc.set_tables(p, cf, &ch)?;
     cc.check(p, c, &ch)?;
     *ch.spec_mut::<Rc<BgpChannelConfig>>() = Rc::new(cc);

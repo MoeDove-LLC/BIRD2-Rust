@@ -179,12 +179,23 @@ fn reload_when_an_empty_list_becomes_defined() {
 
 #[test]
 fn limits() {
-    let mut l = lab("protocol pipe p { table t1; peer table t2; export all; export limit 1 action block; }");
-    assert_eq!(l.routes("t2").len(), 2);
-    let text = l.cli("show protocols all p");
-    assert!(text.contains("     Export limit:   1 [HIT]\n       Action:       block\n"), "{text}");
-    configure(&mut l, "protocol pipe p { table t1; peer table t2; export all; }");
-    assert_eq!(l.routes("t2").len(), 3);
+    for (from, to, direction) in [("t1", "t2", "export"), ("t2", "t1", "import")] {
+        let pipe = |limit: &str| {
+            format!(
+                "protocol pipe p {{ table {from}; peer table {to}; import all; export all;
+                    {direction} limit {limit}; }}"
+            )
+        };
+        for limit in ["1 action warn", "off", "2 action block"] {
+            let mut l = lab(&pipe("1 action block"));
+            assert_eq!(l.routes("t2").len(), 2);
+            assert!(l.cli("show protocols all p").contains("1 [HIT]"));
+            let expected = l.routes("t1");
+            configure(&mut l, &pipe(limit));
+            assert_eq!(l.routes("t2"), expected, "{direction} {limit}");
+            assert_eq!(l.routes("t1"), expected);
+        }
+    }
 }
 
 /// Large tables are walked quicker in the order of insertion, but limits accept the first

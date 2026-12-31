@@ -175,10 +175,13 @@ impl Net {
     fn passive(opts: &str, channel: &str) -> Net {
         Net::new(&passive(opts, channel))
     }
-    fn configure(&mut self, config: &str) {
+    fn config_text(&self, config: &str) -> String {
         let peer = self.listener.local_addr().unwrap().port();
         let config = config.replace("PORT", &self.port.to_string()).replace("PEER", &peer.to_string());
-        self.lab.configure(&format!("router id 1.1.1.1; {config}"));
+        format!("router id 1.1.1.1; {config}")
+    }
+    fn configure(&mut self, config: &str) {
+        self.lab.configure(&self.config_text(config));
     }
     fn connect(&mut self) -> Peer {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
@@ -1596,15 +1599,21 @@ fn rpki_changes() {
     assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
     p.expect(&mut net.lab, NOTIFICATION);
 
-    // The user has decided, or nothing depends on RPKI.
-    let limited = format!("{checked} rpki reload interval 60;");
-    for options in
-        [&format!("{checked} import table off;"), "", &format!("{checked} rpki reload off;"), &limited]
-    {
+    // Retain input for validation even with manual or delayed reload. A
+    // dependency solely in the export filter needs no import table.
+    for (options, expected) in [
+        ("", false),
+        ("export where is_valid();", false),
+        ("import table;", true),
+        ("import where is_valid(); rpki reload off;", true),
+        ("import where is_valid(); rpki reload interval 60;", true),
+    ] {
         let mut net = Net::new(&config(options));
         let _p = net.establish(&standard_open());
-        assert!(!has_table(&net), "{options}");
+        assert_eq!(has_table(&net), expected, "{options}");
     }
+    let off = config("import where is_valid(); import table off;").replace("PORT", "10001").replace("PEER", "10002");
+    assert!(net.lab.config_error(&off).contains("import table off"));
 }
 
 /// The import filter of an established session begins to use RPKI. The session is not lost, and
@@ -1627,8 +1636,8 @@ fn rpki_used_later() {
     net.wait_route(true);
     net.configure(&checked);
     assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
-    // The route is not in the new table yet, but it is known.
-    net.wait_route(true);
+    // No path without its pre-policy attributes may retain an old result.
+    assert_eq!(net.lab.table("master4").rt_count, 0);
     p.send(UPDATE, &update(NET, "", ""));
     net.wait_route(false);
     p.announce();
@@ -1642,9 +1651,6 @@ fn rpki_used_later() {
     net.lab.command("enable roas");
     net.wait_route(false);
     assert_eq!(net.lab.state("b1"), "up");
-    // An explicit option needs a new session.
-    net.configure(&checked.replace("import where", "import table off; import where"));
-    p.expect(&mut net.lab, NOTIFICATION);
 }
 
 /// Both sides send their routes again when the attribute is allowed, and the session stays.
@@ -1709,8 +1715,8 @@ fn reconfiguration_of_a_closing_session() {
     }
 }
 
-/// The table is made by the next session when the filter was changed by `configure soft` or
-/// while the neighbor restarts.
+/// Installing the first validation dependency during a pause invalidates
+/// results for which no pre-policy input can be recovered.
 #[test]
 fn rpki_used_from_the_next_session() {
     let config = |options: &str| {
@@ -1720,37 +1726,69 @@ fn rpki_used_from_the_next_session() {
             passive("", options)
         )
     };
-    let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
-    for is_soft in [true, false] {
-        let mut net = Net::new(&config(""));
-        let mut p = net.establish(&open_with(GR));
-        p.announce();
-        p.end_of_rib();
-        net.wait_route(true);
-        if is_soft {
-            let ports = [("PORT", net.port), ("PEER", net.listener.local_addr().unwrap().port())];
-            let text =
-                ports.iter().fold(checked.clone(), |t, (name, port)| t.replace(name, &port.to_string()));
-            net.lab.commit(&format!("router id 1.1.1.1; {text}"), bird_core::conf::Reconfig::Soft);
-            assert!(net.lab.channel("b1").in_table.is_none());
-        }
-        drop(p);
-        net.wait_state("start");
-        assert!(is_stale(&net));
-        if !is_soft {
-            net.configure(&checked);
-        }
-        let mut p = net.establish(&open_with(GR));
-        p.announce();
-        p.end_of_rib();
-        net.wait_log("Neighbor graceful restart done");
-        net.wait_route(true);
-        net.lab.command("enable roas");
-        net.wait_route(false);
-        net.lab.command("disable roas");
-        net.wait_route(true);
-        assert_eq!(net.lab.state("b1"), "up");
-    }
+    let mut net = Net::new(&config(""));
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    net.configure(&config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;"));
+    assert_eq!(net.lab.table("master4").rt_count, 0);
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    net.lab.command("enable roas");
+    net.wait_route(false);
+    net.lab.command("disable roas");
+    net.wait_route(true);
+}
+
+#[test]
+fn soft_validation_requires_retained_input() {
+    use bird_core::conf::{CommitResult, Reconfig};
+    let config = |checked: bool| {
+        let policy = if checked { "import where roa_check(r, net, bgp_path.last) != ROA_INVALID;" } else { "" };
+        format!("roa4 table r; {}", passive("", policy))
+    };
+    let mut net = Net::new(&config(false));
+    let (checked, plain) = (net.config_text(&config(true)), net.config_text(&config(false)));
+    let mut p = net.establish(&standard_open());
+    p.announce();
+    net.wait_route(true);
+    net.lab.run(|core| {
+        let cf = core.config_parse_str("test.conf", &plain).unwrap();
+        core.config_commit(cf, Reconfig::Hard, Btime::secs(120));
+    });
+    assert!(net.lab.core.config_status().1.is_some());
+    assert_eq!(net.lab.commit(&checked, Reconfig::Soft), CommitResult::Rejected);
+    assert!(net.lab.core.config_status().1.is_some());
+    assert!(net.lab.channel("b1").in_table.is_none());
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    assert_ne!(net.lab.run(Core::config_undo), CommitResult::Rejected);
+
+    // Undo has the same precondition if the new session no longer keeps inputs.
+    let mut net = Net::new(&config(true));
+    let mut p = net.establish(&standard_open());
+    let text = net.config_text(&config(false));
+    net.lab.commit(&text, Reconfig::Soft);
+    net.lab.settle();
+    net.lab.command("restart b1");
+    p.expect(&mut net.lab, UPDATE);
+    p.expect(&mut net.lab, NOTIFICATION);
+    net.wait_state("start");
+    let mut p = net.establish(&standard_open());
+    p.announce();
+    net.wait_route(true);
+    assert!(net.lab.channel("b1").in_table.is_none());
+    let undo = net.lab.cli("configure undo");
+    assert!(undo.contains("8002 b1.ipv4") && undo.contains("configure without soft"), "{undo}");
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    assert_eq!(net.lab.state("b1"), "up");
+    assert_eq!(net.lab.cli("configure status"), "8002 Configuration undo failed\n");
+    net.lab.configure(&text);
+    assert!(net.lab.cli("configure status").starts_with("0003-"));
 }
 
 /// Reconnecting without support for stacked labels retires only paths

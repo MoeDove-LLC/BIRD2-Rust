@@ -408,8 +408,7 @@ protocol bgp a4 {
 
 - **Changes of RPKI data are applied to received routes** (RFC 6811 4, RFC 9324 4 and 5)
   - Before: When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning.
-  - Now: A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change.
-  - Old behaviour: `import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before
+  - Now: An import filter using ROA or ASPA validation, including through functions, requires a local copy of the received paths. Remove any conflicting import table off before upgrading. Disabling automatic reload or setting a reload interval still keeps that copy. Adding validation to a running session with no retained inputs withdraws the old results and requests a refresh, or restarts a session without refresh support. Use configure without soft for the first fill. During a graceful restart or an enhanced refresh, policy changes revalidate the saved paths without confirming them for the peer.
 
 ## BFD: sessions
 

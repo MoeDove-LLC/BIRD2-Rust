@@ -228,6 +228,11 @@ pub trait Proto: Any {
     /// locks and BFD requests of the protocol were freed already when it went
     /// down.
     fn cleanup(&mut self, core: &mut Core) {}
+    /// Reject a soft change which cannot preserve the inputs required by
+    /// the new policy. This check runs before any protocol is reconfigured.
+    fn check_soft_reconfigure(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
+        Ok(())
+    }
     /// Try to switch to a new configuration; `false` asks for a restart. The
     /// instance is responsible for its channels, see
     /// [`Core::proto_configure_channel`].

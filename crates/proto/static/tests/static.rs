@@ -506,3 +506,20 @@ fn routes_refused_by_a_limit() {
     l.configure(&config(&[1, 2, 3]));
     assert_eq!((nets(&l), l.channel("s").stats.imp_routes), (known, 2));
 }
+
+#[test]
+fn changing_block_to_warn_retries_missing_routes() {
+    for direction in ["receive", "import"] {
+        let config = |action| {
+            format!(
+                "protocol static s {{ ipv4 {{ {direction} limit 1 action {action}; }};
+                     route 10.1.0.0/16 blackhole; route 10.2.0.0/16 unreachable; }}"
+            )
+        };
+        let mut l = Lab::new(&[&STATIC]);
+        l.configure(&config("block"));
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]"]);
+        l.configure(&config("warn"));
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]", "10.2.0.0/16 unreachable [s]"]);
+    }
+}

@@ -26,27 +26,39 @@ impl LimitDir {
 }
 
 impl Limit {
+    /// Whether this policy admits one more path, ignoring any earlier lockout.
+    pub(crate) fn admits(self, count: u32) -> bool {
+        matches!(self.action, LimitAction::None | LimitAction::Warn) || count < self.limit
+    }
+}
+
+impl From<Limit> for ChannelLimit {
+    fn from(config: Limit) -> Self {
+        Self { config, ..Self::default() }
+    }
+}
+
+impl ChannelLimit {
     pub(super) fn reset(&mut self) {
         self.state = LimitState::Initial;
         self.has_refused = false;
     }
     fn is_exceeded(&self, count: u32) -> bool {
-        self.action != LimitAction::None && count > self.limit
+        self.config.action != LimitAction::None && count > self.config.limit
     }
     /// Use a limit from a new configuration. Tells whether routes refused earlier would
     /// be accepted now, as the limit was raised or there are fewer routes than before.
     fn reconfigure(&mut self, new: &Limit, count: u32) -> bool {
-        let has_space = new.action == LimitAction::None || count < new.limit;
-        let is_due = self.has_refused && has_space;
-        *self = Limit { has_refused: self.has_refused && !has_space, ..*new };
-        is_due
+        self.config = *new;
+        self.state = LimitState::Initial;
+        new.admits(count) && std::mem::take(&mut self.has_refused)
     }
     /// Lines of `show protocols all` (`channel_show_limit`).
     pub fn show(&self, cli: &CliRef, dsc: &str) {
-        if self.action != LimitAction::None {
+        if self.config.action != LimitAction::None {
             let hit = if self.state == LimitState::Initial { "" } else { " [HIT]" };
-            cli_msg!(cli, -1006, "    {dsc:<16}{}{hit}", self.limit);
-            cli_msg!(cli, -1006, "      Action:       {}", self.action.name());
+            cli_msg!(cli, -1006, "    {dsc:<16}{}{hit}", self.config.limit);
+            cli_msg!(cli, -1006, "      Action:       {}", self.config.action.name());
         }
     }
 }
@@ -58,22 +70,21 @@ impl Core {
         let c = &mut self.channels[ch];
         let pid = c.proto;
         let l = c.limit_mut(dir);
-        if l.state == LimitState::Blocked || l.action == LimitAction::None {
+        if l.state == LimitState::Blocked || l.config.action == LimitAction::None {
             return;
         }
         // The action `warn` logs a message every time the limit is hit.
-        if l.state == LimitState::Initial || (l.action == LimitAction::Warn && count == l.limit) {
+        if l.state == LimitState::Initial || (l.config.action == LimitAction::Warn && count == l.config.limit) {
             log_warn!(
                 "Protocol {} hits route {} limit ({}), action: {}",
                 self.protos[pid].name,
                 dir.name(),
-                l.limit,
-                l.action.name()
+                l.config.limit,
+                l.config.action.name()
             );
         }
-        let action = l.action;
-        l.state = if action == LimitAction::Warn { LimitState::Active } else { LimitState::Blocked };
-        l.has_refused |= l.state == LimitState::Blocked;
+        let action = l.config.action;
+        l.state = if l.config.admits(count) { LimitState::Active } else { LimitState::Blocked };
         if matches!(action, LimitAction::Restart | LimitAction::Disable) {
             let code = match dir {
                 LimitDir::Rx => DownCode::RxLimitHit,
@@ -103,7 +114,7 @@ impl Core {
     }
 }
 impl Channel {
-    pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut Limit {
+    pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut ChannelLimit {
         match dir {
             LimitDir::Rx => &mut self.rx_limit,
             LimitDir::In => &mut self.in_limit,
@@ -197,11 +208,15 @@ impl Core {
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();
-        // A reload from the import table resets the limit, but it cannot find these routes.
-        c.rx_limit.has_refused |= c.in_table_lacks;
         for (dir, count) in counts {
             let new = match dir {
-                LimitDir::Rx => &cf.rx_limit,
+                LimitDir::Rx => {
+                    // Local replay does not replace missing input from the peer.
+                    if !c.rx_limit.config.admits(count) && c.input_state == InputState::Limited {
+                        c.rx_limit.has_refused = true;
+                    }
+                    &cf.rx_limit
+                }
                 LimitDir::In => &cf.in_limit,
                 LimitDir::Out => &cf.out_limit,
             };

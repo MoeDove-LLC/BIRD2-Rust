@@ -4,7 +4,7 @@
 use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
 use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
-use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
+use crate::channel::{ChState, ChannelId, ChannelLimit, ChannelStats, InputState, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{
     rte_better, GroupSelection, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS,
@@ -328,7 +328,7 @@ impl Core {
     ) -> Option<Selection> {
         let c = &self.channels[ch];
         let (t, pid) = (c.table, c.proto);
-        let is_limited = |l: &Limit| l.action != LimitAction::None;
+        let is_limited = |l: &ChannelLimit| l.config.action != LimitAction::None;
         let (has_rx_limit, has_in_limit) = (is_limited(&c.rx_limit), is_limited(&c.in_limit));
         let tab = &self.tables[t];
         let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map(|net| &net.routes);
@@ -713,19 +713,18 @@ impl Core {
     /// triggers its action.
     #[inline]
     pub(super) fn is_within_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
-        let action = |c: &Channel| match dir {
-            LimitDir::Rx => c.rx_limit.action,
-            LimitDir::In => c.in_limit.action,
-            LimitDir::Out => c.out_limit.action,
-        };
-        action(&self.channels[ch]) == LimitAction::None || self.check_limit(ch, dir, count)
-    }
-    #[inline(never)]
-    fn check_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
-        if count >= self.channels[ch].limit_mut(dir).limit {
+        let limit = self.channels[ch].limit_mut(dir);
+        if limit.config.action == LimitAction::None {
+            return true;
+        }
+        let config = limit.config;
+        if count >= config.limit {
             self.channel_notify_limit(ch, dir, count);
         }
-        self.channels[ch].limit_mut(dir).state != LimitState::Blocked
+        let limit = self.channels[ch].limit_mut(dir);
+        let admitted = config.admits(count) && limit.state != LimitState::Blocked;
+        limit.has_refused |= !admitted;
+        admitted
     }
 
     pub(super) fn count_change(
@@ -1004,9 +1003,6 @@ impl Core {
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
         let Some(new) = new else {
-            if pos.is_none() && self.channels[ch].in_table_is_late {
-                return Ok(None);
-            }
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
                 s.imp_withdraws_received += 1;
@@ -1033,7 +1029,7 @@ impl Core {
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
         } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
-            self.channels[ch].in_table_lacks = true;
+            self.channels[ch].input_state = InputState::Limited;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }
@@ -1085,42 +1081,38 @@ impl Core {
         self.rte_updates_done();
         let Some(c) = self.channels.get(ch) else { return };
         let (main, input) = (c.table, c.in_table);
-        // A late import table may lack the inputs of routes received before
-        // it was set up. Only then do we also need a walk of the main table.
-        let walk_main = input.is_none() || c.in_table_is_late;
         let stale = |r: &Rte| r.sender == ch && r.flags.contains(RteFlags::STALE);
         let current = |core: &Self| {
             core.channels.get(ch).is_some_and(|c| c.table == main && c.in_table == input)
         };
-        for t in [input, walk_main.then_some(main)].into_iter().flatten() {
-            let mut cursor = super::FibCursor::default();
-            while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
-                // Discard from the end. Each announcement may change this network.
-                while let Some(net) = self.tables[t].fib.slot(slot) {
-                    let remove = |r: &Rte| {
-                        if !stale(r) {
-                            return false;
-                        }
-                        let imported = || self.tables[main].fib.find(&net.addr)?.find_src(&r.src);
-                        discard(r, (t != main).then(imported).flatten().filter(|r| stale(r)))
-                    };
-                    let Some(i) = net.routes.last_position(remove) else { break };
-                    if t == main {
-                        self.rte_discard_at(t, slot, i, false);
-                    } else {
-                        let (n, src) = (net.addr.clone(), net.routes[i].src.clone());
-                        self.replace_simple(t, &n, None, Ok(slot), Some(i));
-                        if !current(self) {
-                            return;
-                        }
-                        let same = |r: &Rte| stale(r) && Rc::ptr_eq(&r.src, &src);
-                        if let Some((slot, i)) = self.find_route(main, &n, same) {
-                            self.rte_discard_at(main, slot, i, false);
-                        }
+        let t = input.unwrap_or(main);
+        let mut cursor = super::FibCursor::default();
+        while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
+            // Discard from the end. Each announcement may change this network.
+            while let Some(net) = self.tables[t].fib.slot(slot) {
+                let remove = |r: &Rte| {
+                    if !stale(r) {
+                        return false;
                     }
+                    let imported = || self.tables[main].fib.find(&net.addr)?.find_src(&r.src);
+                    discard(r, (t != main).then(imported).flatten().filter(|r| stale(r)))
+                };
+                let Some(i) = net.routes.last_position(remove) else { break };
+                if t == main {
+                    self.rte_discard_at(t, slot, i, false);
+                } else {
+                    let (n, src) = (net.addr.clone(), net.routes[i].src.clone());
+                    self.replace_simple(t, &n, None, Ok(slot), Some(i));
                     if !current(self) {
                         return;
                     }
+                    let same = |r: &Rte| stale(r) && Rc::ptr_eq(&r.src, &src);
+                    if let Some((slot, i)) = self.find_route(main, &n, same) {
+                        self.rte_discard_at(main, slot, i, false);
+                    }
+                }
+                if !current(self) {
+                    return;
                 }
             }
         }

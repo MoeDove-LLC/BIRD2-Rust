@@ -525,7 +525,7 @@ impl Parser<'_> {
             self.expect_kw(name)?;
             action = *a;
         }
-        Ok(Limit { limit, action, ..Limit::default() })
+        Ok(Limit { limit, action })
     }
     /// Checks at the end of a channel block; stores the channel.
     pub fn channel_end(&mut self, cf: &mut ProtoConfig, ch: ChannelConfig) -> CfResult {

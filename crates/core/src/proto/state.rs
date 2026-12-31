@@ -501,6 +501,21 @@ impl Core {
         cf.parent = Some(parent);
         Some(Rc::new(cf))
     }
+    pub(crate) fn check_soft_reconfiguration(&self, new: &Config) -> Result<(), String> {
+        for &pid in &self.proto_order {
+            let p = &self.protos[pid];
+            if p.disabled || p.state == PState::Down {
+                continue;
+            }
+            let Some(cf) = self.proto_new_config(pid, new) else { continue };
+            if cf.class.id == p.class.id && !cf.disabled {
+                if let Some(inst) = &p.inst {
+                    inst.check_soft_reconfigure(self, &cf)?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// Reconfigure, restart or remove one instance.
     fn proto_commit(&mut self, pid: ProtoId, new: &Rc<Config>, old: &Rc<Config>, force_restart: bool) {
         let mut nc = self.proto_new_config(pid, new);

@@ -339,7 +339,7 @@ impl Stage {
         self.actors.push(actor);
         for (t, mode) in chans {
             let mut merge_limit = 16;
-            let block = |limit| Limit { limit, action: LimitAction::Block, ..Limit::default() };
+            let block = |limit| Limit { limit, action: LimitAction::Block };
             let (mut in_limit, mut out_limit) = (Limit::default(), Limit::default());
             match (role, self.roll(8)) {
                 (Role::Restless, 0 | 1) => merge_limit |= IMPORT_TABLE,
@@ -520,7 +520,7 @@ impl Stage {
                 }
                 let known: Told =
                     told.iter().filter(|(k, _)| k.0 == ch).map(|(k, v)| (k.clone(), v.clone())).collect();
-                if c.out_limit.action == LimitAction::None {
+                if c.out_limit.config.action == LimitAction::None {
                     assert_eq!(known, want, "{name}.{} in mode {:?}", c.name, c.ra_mode);
                 } else {
                     let is_right = known.iter().all(|(k, v)| want.get(k) == Some(v));
