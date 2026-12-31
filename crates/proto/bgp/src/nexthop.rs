@@ -333,7 +333,12 @@ impl Exported<'_> {
         let [nh] = &route.attrs.nh[..] else { return None };
         // The way to a site of a VPN leads through this router and has its label, RFC 4364 4.3.2.
         let is_site = route.attrs.source == Rts::L3vpn && !matches_source(c.conf.next_hop_keep, src);
+        // The gateway of a path is not its end, and it has given the label to us only. The neighbor needs
+        // one which belongs to the next hop, RFC 8277 3.2.2.
+        let is_through_path = route.attrs.source.is_path()
+            || route.attrs.hostentry.is_some() && nh.labels.len() > nh.labels_orig as usize;
         let is_wanted = !is_site
+            && !is_through_path
             && !matches_source(c.conf.next_hop_self, src)
             && route.attrs.dest == Rtd::Unicast
             && !nh.gw.is_zero()

@@ -89,6 +89,34 @@ fn several_tables() {
     assert_eq!(l.log_level(Level::Err), [""; 0]);
 }
 
+/// With `export all`, an IGP announces other routes but no paths, also when these are in the main table.
+#[test]
+fn igps_refuse_paths() {
+    let mut l = lab();
+    l.configure(
+        "ipv4 table lsp4;
+         protocol paths ldp1 { ipv4 { table master4; }; path 192.0.2.5/32 via 10.0.0.2 mpls 100; }
+         protocol static s1 { ipv4; route 172.16.0.0/16 via 10.0.1.2; route 192.0.2.5/32 via 10.0.1.2 { preference = 150; }; }
+         protocol pipe p1 { table master4; peer table lsp4; import none; export all; }
+         protocol ospf v2 o1 { ipv4 { import all; export all; }; area 0 { interface \"eth0\"; }; }
+         protocol rip r1 { ipv4 { import all; export all; }; interface \"eth0\"; }
+         protocol babel b1 { ipv4 { import all; export all; }; interface \"eth0\"; }",
+    );
+    let nets = |l: &mut Lab, command: &str| -> Vec<String> {
+        let text = show(l, command);
+        let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_string();
+        text.lines().map(first).filter(|n| n.contains('/')).collect()
+    };
+    let mut exported = |p: &str| nets(&mut l, &format!("show route export {p}"));
+    for p in ["o1", "r1", "b1"] {
+        assert_eq!(exported(p), ["172.16.0.0/16"], "{p}");
+    }
+    // Others get them.
+    assert_eq!(exported("p1").len(), 2);
+    let text = l.cli("show protocols all o1");
+    assert!(text.contains("Export updates:              2          1          0"), "{text}");
+}
+
 /// A VPN without paths would send packets to routers which do not know its labels, RFC 4364 5.
 #[test]
 fn labelled_channels_without_paths() {

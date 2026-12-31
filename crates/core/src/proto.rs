@@ -188,6 +188,13 @@ pub enum PreExport {
     /// Reject without counting and tracing.
     Drop,
 }
+impl PreExport {
+    /// The verdict of an IGP. A path is for this router only: others would send packets for the
+    /// router at its end to us, although they know the way from the IGP or have paths of their own.
+    pub fn of_igp(r: &Rte) -> PreExport {
+        if r.attrs.source.is_path() { PreExport::Reject } else { PreExport::Process }
+    }
+}
 
 /// Text of an attribute (`GA_*`).
 pub enum AttrText {

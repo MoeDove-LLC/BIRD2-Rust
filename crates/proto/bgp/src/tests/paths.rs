@@ -121,3 +121,62 @@ fn changed_lists() {
     let lists = ["lsp4, igp4", "igp4, lsp4", "igp4", "igp4", "igp4, master4", "igp4, master4"];
     assert_eq!(lists.map(&mut is_restarted), [false, true, true, false, true, false]);
 }
+
+/// The gateway of a path knows neither our routes nor labels which it has given to others, so neighbors get
+/// our address and our label. RFC 8277 3.2.2: a label belongs to the next hop.
+#[test]
+fn paths_are_not_passed_on() {
+    let announced = |source: &str, asn: u32, channel: &str, options: &str| {
+        let family = channel.split(' ').collect::<Vec<_>>();
+        let config = format!(
+            "{TABLES} mpls domain m2; mpls table mt2;
+             protocol paths ldp2 {{ ipv4 {{ table lsp4; }};
+               path 192.0.2.9/32 via 10.0.0.7 mpls 100; path 192.0.2.8/32 via 10.0.0.8; }}
+             {source}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as {asn};
+               {channel} {{ table t1; import none; export all; {options} }}; mpls {{ table mt; domain md; }}; }}
+             protocol bgp b2 {{ local 10.0.0.2 as {asn}; neighbor 10.0.0.1 as 65001; router id 10.0.0.2; multihop;
+               {channel} {{ table t2; import all; export none; allow unresolved next hop; }}; mpls {{ table mt2; domain m2; }}; }}"
+        );
+        assert!(family.len() <= 2);
+        let mut w = Wire::new(&[&STATIC, &PATHS], &config);
+        w.pass("b1", "b2");
+        let text = w.show("table t2 all").join("\n");
+        let of =
+            |name: &str| text.lines().find_map(|a| a.trim().strip_prefix(name)).unwrap_or("none").to_string();
+        (of("BGP.next_hop: "), of("BGP.mpls_label_stack: "))
+    };
+    let is = |nh: &str, label: &str| (nh.to_string(), label.to_string());
+    let fixed = |route: &str| {
+        format!(
+            "protocol static s1 {{ ipv4 {{ table t1; }}; mpls {{ table mt; domain md; }}; igp table lsp4, igp4; {route} }}
+             protocol static igp1 {{ ipv4 {{ table igp4; }}; route 192.0.2.0/24 via 10.0.0.9; }}"
+        )
+    };
+    let paths = |path: &str| {
+        format!("protocol paths ldp1 {{ ipv4 {{ table t1; }}; path 192.0.2.9/32 via 10.0.0.7 {path}; }}")
+    };
+    for asn in [65001, 65002] {
+        // A path itself, also when the next router is its end
+        for path in ["mpls 100", ""] {
+            assert_eq!(
+                announced(&paths(&format!("{path} metric 5 label 17")), asn, "ipv4 mpls", ""),
+                is("10.0.0.1", "17")
+            );
+        }
+        // A route which goes over a path to its next hop
+        let route = fixed("route 10.1.0.0/16 recursive 192.0.2.9;");
+        assert_eq!(announced(&route, asn, "ipv4 mpls", ""), is("10.0.0.1", "1000"));
+        assert_eq!(announced(&route, asn, "ipv4", ""), is("10.0.0.1", "none"));
+        // Without labels, or with those of the route only, the gateway is right as before.
+        for (route, nh, label) in [
+            ("recursive 192.0.2.8 mpls 77", "10.0.0.8", "77"),
+            ("recursive 192.0.2.7", "10.0.0.9", "3"),
+            ("recursive 192.0.2.7 mpls 77", "10.0.0.9", "77"),
+            ("via 10.0.0.9 mpls 77", "10.0.0.9", "77"),
+        ] {
+            let route = fixed(&format!("route 10.1.0.0/16 {route};"));
+            assert_eq!(announced(&route, asn, "ipv4 mpls", ""), is(nh, label));
+        }
+    }
+}
