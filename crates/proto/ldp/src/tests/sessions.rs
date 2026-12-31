@@ -151,15 +151,26 @@ fn accepted_hellos() {
     // Without the parameter, the source of the packet counts.
     assert_eq!(view(&lab, 1).transport, gateway(1));
 
-    // Everybody on a link can invent routers.
-    let mut lab = Lab::new();
-    lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
-    let mut hear = |k: u32| {
-        let hello = datagram(LdpId::platform(0x0a00_0001 + k), &Body::Hello(hello(1)));
-        lab.speaker.receive_hello(lab.now, &at(1, "10.0.1.2"), &hello).is_ok()
+}
+
+/// Everybody on a link can invent routers. Others elsewhere have their places nevertheless.
+#[test]
+fn invented_routers() {
+    let mut lab = Lab::with(Options { accept_targeted: vec![net("10.0.0.0/8")], ..Lab::options() });
+    (1..=20).for_each(|i| lab.speaker.set_interface(lab.now, i, Some(HelloTimes::LINK)));
+    // On an interface, or to our address
+    let mut hear = |iface: Option<u32>, k: u32| {
+        let router = 0x0a00_0001 + k;
+        let from = Ip4(router).into();
+        let hello = Hello { targeted: iface.is_none(), transport: None, ..hello(1) };
+        let arrival = Arrival { iface: iface.unwrap_or(1), from, is_multicast: iface.is_some() };
+        let data = datagram(LdpId::platform(router), &Body::Hello(hello));
+        lab.speaker.receive_hello(lab.now, &arrival, &data).is_ok()
     };
-    assert_eq!((0..5000).filter(|k| hear(*k)).count(), 4096);
-    assert!(hear(0), "one who is known already");
+    let mut accepted = |iface| (0..5000).filter(|k| hear(iface, *k)).count();
+    assert_eq!((accepted(Some(1)), accepted(Some(1))), (256, 256), "those who are known stay");
+    assert_eq!((accepted(None), accepted(Some(2))), (1024, 256));
+    assert_eq!((3..=20).map(|i| accepted(Some(i))).sum::<usize>(), 4096 - 2 * 256 - 1024);
 }
 
 /// Only routers from the list get answers, as long as they ask (RFC 5036 3.5.2).

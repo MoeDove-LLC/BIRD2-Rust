@@ -371,7 +371,7 @@ def test_floods(lab, a, b):
         say_hello(udp, f"203.0.{chance.randrange(256)}.{chance.randrange(1, 255)}", None, chance.choice((0, 5, 0xFFFF)), chance.choice((0, ldp.GTSM)))
         count += 1
     known = n.show("show ldp neighbors").count("\n203.0.")
-    check(1000 < known <= 4096, f"{known} neighbors after {count} Hellos")
+    check(200 < known <= 256, f"{known} neighbors after {count} Hellos")
 
     # Connections without a word, and with half of one
     conns = []

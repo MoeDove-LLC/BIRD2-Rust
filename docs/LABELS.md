@@ -302,6 +302,9 @@ make more of them.
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
 
+**Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
+1024 by targeted Hellos and 4096 in all.
+
 **Synchronization with the IGP** (RFC 5443) is an option of the interface in OSPF, `ldp sync;`. The cost is
 0xffff until LDP is ready. It is off by default, otherwise the first router with LDP would move traffic
 away from itself. **Choice:** it is in OSPF, as with other routers, so that the cost is also raised when

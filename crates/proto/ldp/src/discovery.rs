@@ -10,8 +10,11 @@ const LINK_HOLD: u16 = 15;
 const TARGETED_HOLD: u16 = 45;
 /// Hellos are sent three times in a hold time.
 const HELLOS_PER_HOLD: i64 = 3;
-/// Everybody on a link can invent routers, so there is a limit.
+/// Everybody on a link can invent routers, so there are limits: for all together, for each link, so that others
+/// still work, and for routers with targeted Hellos.
 const MAX_ADJACENCIES: usize = 4096;
+const MAX_ON_LINK: usize = 256;
+const MAX_TARGETED: usize = 1024;
 
 /// Where Hellos are exchanged.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -159,7 +162,7 @@ impl Discovery {
         }
         let place = if hello.targeted { Place::Target(arrival.from) } else { Place::Link(arrival.iface) };
         let is_new = !self.adjacencies.contains_key(&(place, router));
-        if is_new && self.adjacencies.len() >= MAX_ADJACENCIES {
+        if is_new && self.is_full(place) {
             return Err("too many neighbors");
         }
         let times = match self.senders.get(&place) {
@@ -185,6 +188,19 @@ impl Discovery {
             s.next = if is_new { now } else { s.next.min(now + interval) };
         }
         Ok(Heard { place, router, transport, sequence: hello.sequence, is_new, is_new_address })
+    }
+
+    /// Is there no space for one more router?
+    fn is_full(&self, place: Place) -> bool {
+        let is_place_full = match place {
+            Place::Link(_) => self.at(place).count() >= MAX_ON_LINK,
+            // They are behind all links.
+            Place::Target(_) => {
+                let first = (Place::Target(IpAddr::default()), 0);
+                self.adjacencies.range(first..).count() >= MAX_TARGETED
+            }
+        };
+        is_place_full || self.adjacencies.len() >= MAX_ADJACENCIES
     }
 
     /// The most impatient neighbor decides.
