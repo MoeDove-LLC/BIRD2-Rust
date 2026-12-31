@@ -293,8 +293,8 @@ labels. Without such a protocol `kernel` there is only a warning, so tests need 
 - `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
 - An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
   taken out of the configuration is not.
-- When protocol `kernel` restarts, there is none for a moment (`mpls_kernel_restarts`). `ldp` does not begin, end or warn
-  because of that.
+- When protocol `kernel` restarts or gets another name, there is none for a moment (`mpls_kernel_restarts`). `ldp` does not
+  begin, end or warn because of that.
 - When the daemon ends, `ldp` ends before protocol `kernel`, and its wishes with it. Protocol `kernel` ignores that: before a
   graceful restart, interfaces have to accept labels as long as the routes stay.
 

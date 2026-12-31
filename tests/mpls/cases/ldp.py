@@ -433,6 +433,38 @@ def test_foreign_labels(lab):
     net.stop()
 
 
+def test_reconfiguration(lab):
+    """The protocol kernel for labels gets another name or other options under traffic. LDP hears nothing of that, and no packet
+    is lost."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    configs = {i: config(i, table="master4") for i in net.routers}
+    net.start(configs)
+    ends = LOOPBACK.format(1), LOOPBACK.format(3)
+    lab.wait(lambda: "encap mpls" in r1.ip("route", "show", ends[1]) and "encap mpls" in r3.ip("route", "show", ends[0]), 30, "paths")
+    net.wait_for_settings({"lo"})
+    before = accepting(r2)
+    stream = Stream((r1, r3, *ends, None), (r3, r1, *ends[::-1], None))
+    text = configs[2]
+    for step in (
+        text.replace("protocol kernel klabels", "protocol kernel"),
+        # It is `kernel3` then, and `kernel2` is another one.
+        text.replace("protocol kernel klabels", 'ipv4 table red4; protocol kernel { ipv4 { table red4; }; kernel table 100; } protocol kernel'),
+        text.replace("mpls setup;", ""),
+        text.replace("mpls setup;", "mpls setup; persist;"),
+        text,
+    ):
+        r2.reconfigure(step)
+        time.sleep(1.5)
+        check(accepting(r2) == before, f"settings are {accepting(r2)}")
+    count = stream.stop()
+    log = r2.log()
+    check("is down" not in log and " l: Kernel" not in log and " l: Packets" not in log, log)
+    # The settings were given to the administrator in between.
+    net.stop(others=(r2,))
+    return f"{count} packets"
+
+
 def test_restart(lab):
     """Two VPNs with the same addresses between r1 and r3. The daemon of r2 is told to restart, and that of r3 is killed. LDP
     cannot keep paths over a restart, but nobody gets an old label before its route is removed, no packet comes to the other

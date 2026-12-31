@@ -5,6 +5,7 @@
 //! [`Core::mpls_use_iface`]. Labels must not be accepted from others (RFC 8402 8.1): who can send
 //! them gets to any VPN.
 
+use crate::conf::ProtoConfig;
 use crate::evloop::Hook;
 use crate::iface::Iface;
 use crate::proto::{PState, ProtoClassId, ProtoId, ProtoSlot};
@@ -77,13 +78,18 @@ impl Core {
     /// The answer of [`Core::mpls_kernel`] is `None` just for a moment, as protocol `kernel` for label routes is
     /// restarting, or another one takes its place.
     pub fn mpls_kernel_restarts(&self) -> bool {
+        let has_labels =
+            |c: &Rc<ProtoConfig>| c.class.id == ProtoClassId::Kernel && c.channel(NetType::Mpls).is_some();
         let is_coming = |p: &ProtoSlot| {
             let cf = if p.reconfiguring { p.cf_new.as_ref() } else { Some(&p.cf) };
-            let has_labels = cf.is_some_and(|c| c.channel(NetType::Mpls).is_some());
             // One which is up without an answer has another table, which Linux does not have for labels.
-            p.class.id == ProtoClassId::Kernel && !p.disabled && p.state != PState::Up && has_labels
+            !p.disabled && p.state != PState::Up && cf.is_some_and(has_labels)
         };
-        self.mpls_kernel().is_none() && self.protos_iter().any(is_coming)
+        // During a reconfiguration, old protocols end before new ones are there.
+        let mut configs = self.config.iter().flat_map(|c| &c.protos);
+        let is_new = |c: &Rc<ProtoConfig>| !c.disabled && !self.protos.contains(c.proto.get());
+        self.mpls_kernel().is_none()
+            && (self.protos_iter().any(is_coming) || configs.any(|c| is_new(c) && has_labels(c)))
     }
     /// The protocol needs, or does not need any more, that packets with labels are accepted from an
     /// interface. All of its wishes end with it. When the interface is deleted, one stays for

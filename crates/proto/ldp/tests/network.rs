@@ -733,6 +733,14 @@ fn end_of_the_kernel() {
     c.net.run(secs(5));
     let log = c.log(1);
     assert!(count_of(&log, warning) == 0 && count_of(&log, "is down") == 0, "{log:?}");
+    // The same for one with another name, as that of unnamed protocols depends on their order
+    for name in ["k2", "k"] {
+        c.configure(1, &with_kernel(5000, "").replace("forwarder k ", &format!("forwarder {name} ")));
+        c.net.run(secs(5));
+        let log = c.log(1);
+        assert!(log.contains(&format!("Adding protocol {name}")), "{log:?}");
+        assert!(count_of(&log, warning) == 0 && count_of(&log, "is down") == 0, "{log:?}");
+    }
     c.net.lab_mut(c.nodes[1]).command("disable k");
     c.net.run(secs(5));
     let log = c.log(1);
@@ -746,6 +754,12 @@ fn end_of_the_kernel() {
     restart(&mut c);
     c.net.run(secs(5));
     assert_eq!((state_of(&c, 1).0, c.log(1)), ("start", vec!["Restarting protocol k".to_string()]));
+    let waiting = with_kernel(0, "");
+    for name in ["k2", "k"] {
+        c.configure(1, &waiting.replace("forwarder k ", &format!("forwarder {name} ")));
+        c.net.run(secs(5));
+        assert_eq!((state_of(&c, 1).0, count_of(&c.log(1), "l: ")), ("start", 0));
+    }
     // The same when something else changes in this moment.
     let lab = c.net.lab_mut(c.nodes[1]);
     lab.cli("restart k");
