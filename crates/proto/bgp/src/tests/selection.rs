@@ -148,6 +148,55 @@ fn deterministic_med() {
     }
     assert!(changes > 200, "{changes}");
 }
+/// The same when next hops come and go, those of several routes at once.
+#[test]
+fn deterministic_med_and_next_hops() {
+    let mut config = "ipv4 table ti;".to_string();
+    for i in 0..3 {
+        config +=
+            &format!("protocol static s{i} {{ ipv4 {{ table ti; }}; route 10.9.{i}.0/24 via 10.0.0.9; }}\n");
+    }
+    for i in 0..7 {
+        config += &format!(
+            "protocol bgp b{i} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{} as {}; deterministic med;
+               ipv4 {{ gateway recursive; igp table ti; import all; export none; }}; }}\n",
+            i + 2,
+            65002 + i / 4
+        );
+    }
+    let mut w = Wire::new(&[&STATIC], &config);
+    let mut seed = 7u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    let mut counts = [0; 8];
+    for step in 0..600 {
+        for _ in 0..=random(3) {
+            let i = random(7);
+            match random(8) {
+                0 => {
+                    w.lab.cli(&format!("disable s{}", i % 3));
+                }
+                1 | 2 => {
+                    w.lab.cli(&format!("enable s{}", i % 3));
+                }
+                3 => w.receive(&format!("b{i}"), &update("180a0102", "", "")).unwrap(),
+                _ => {
+                    let base = attrs(&[65002 + i / 4], 2, &format!("800404{:08x}", random(3)));
+                    let base = base.replace("0a000002", &format!("0a09{:02x}01", random(3)));
+                    w.receive(&format!("b{i}"), &update("", &base, "180a0102")).unwrap();
+                }
+            }
+        }
+        w.lab.settle();
+        let Some(net) = w.lab.table("master4").fib.iter().next() else { continue };
+        let best = net.best().map(|r| r.src.global_id);
+        assert_eq!(best, expected(&w.lab.core, net).map(|r| r.src.global_id), "step {step}: {:?}", order(&w));
+        counts[net.routes.iter().filter(|r| r.attrs.dest == Rtd::Unicast).count()] += 1;
+    }
+    assert!(counts.iter().all(|c| *c > 5), "{counts:?}");
+}
 /// The best route of each group and then the best one of them.
 fn expected(core: &Core, net: &Net) -> Option<Rte> {
     let asn = |r: &Rte| r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).map(|p| p[2..6].to_vec());
