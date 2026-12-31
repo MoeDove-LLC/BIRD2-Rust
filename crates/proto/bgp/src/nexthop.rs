@@ -366,6 +366,10 @@ impl Exported<'_> {
                 None => {
                     is_local = true;
                     let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
+                    // Without a label (implicit null) packets of the VPN would come as if they were our own.
+                    if label.is_none() && c.desc.net.is_vpn() {
+                        return Err("This router has no MPLS label for the route of a VPN".into());
+                    }
                     (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
                 }
             };
