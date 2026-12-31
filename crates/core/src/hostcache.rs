@@ -313,6 +313,14 @@ impl Core {
         }
         he
     }
+    /// Entries for an address which routes have. Others are just used when the table before has no way.
+    pub(crate) fn rt_used_hostentries(&self, a: IpAddr) -> Vec<&Rc<HostEntry>> {
+        let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
+        let all: Vec<_> = caches.flat_map(|hc| &hc.entries).filter(|he| he.addr == a).collect();
+        let is_next = |he: &Rc<HostEntry>, x: &HostEntry| x.next.as_ref().is_some_and(|n| Rc::ptr_eq(n, he));
+        let chained = |he: &Rc<HostEntry>| all.iter().filter(|x| is_next(he, x)).count();
+        all.iter().filter(|he| HostCache::count_users(he) > chained(he)).copied().collect()
+    }
     /// Names of tables as they are written after `igp table`
     pub fn rt_table_names(&self, tables: impl Iterator<Item = TableId>) -> String {
         let names: Vec<&str> = tables.filter_map(|t| Some(&*self.tables.get(t)?.name)).collect();

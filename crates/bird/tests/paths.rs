@@ -89,6 +89,82 @@ fn several_tables() {
     assert_eq!(l.log_level(Level::Err), [""; 0]);
 }
 
+#[test]
+fn command() {
+    let mut l = lab();
+    l.configure(&config(PATH, IGP));
+    let full = "\
+192.0.2.9 for routes in services, mt: path in table lsp4
+  lsp4: 192.0.2.9/32 [lu1], next hop 192.0.2.5
+\tvia 10.0.0.2 on eth0 mpls 100/300
+    192.0.2.5: path in table lsp4
+      lsp4: 192.0.2.5/32 [ldp1], metric 10
+\tvia 10.0.0.2 on eth0 mpls 100
+      ldp1: announced
+  ldp1: nobody has a label for 192.0.2.9
+
+";
+    assert_eq!(show(&mut l, "show mpls path 192.0.2.9"), full);
+    let given = full.replace(" for routes in services, mt", "");
+    assert_eq!(show(&mut l, "show mpls path 192.0.2.9 table lsp4, master4"), given);
+    // Two lists: `lu1` has no other table.
+    let both = show(&mut l, "show mpls path 192.0.2.5");
+    let heads: Vec<&str> = both.lines().filter(|s| s.starts_with("192")).collect();
+    assert_eq!(
+        heads,
+        [
+            "192.0.2.5 for routes in lu4: path in table lsp4",
+            "192.0.2.5 for routes in services, mt: path in table lsp4"
+        ]
+    );
+
+    l.configure(&config("", IGP));
+    let plain = "\
+192.0.2.9 for routes in services, mt: path without labels in table master4
+  lsp4: no route
+  master4: 192.0.2.0/24 [igp1]
+\tvia 10.0.1.2 on eth1
+  ldp1: nobody has a label for 192.0.2.9
+
+";
+    assert_eq!(show(&mut l, "show mpls path 192.0.2.9"), plain);
+    let nothing = "\
+192.0.2.9: no path
+  lsp4: no route
+  ldp1: nobody has a label for 192.0.2.9
+
+";
+    assert_eq!(show(&mut l, "show mpls path 192.0.2.9 table lsp4"), nothing);
+    // An address which nobody uses is looked for in the usual table.
+    let step = |l: &mut Lab, a: &str| {
+        let text = show(l, &format!("show mpls path {a}"));
+        text.lines().take(2).collect::<Vec<_>>().join("|")
+    };
+    assert_eq!(step(&mut l, "198.51.100.1"), "198.51.100.1: no path|  master4: no route");
+    let igp = "route 192.0.2.0/24 unreachable; route 198.51.100.0/24 blackhole;
+        route 10.9.0.0/16 recursive 198.51.100.1; route 10.0.0.0/24 via \"eth0\";";
+    l.configure(&config("", igp));
+    assert_eq!(step(&mut l, "192.0.2.77"), "192.0.2.77: no path|  master4: 192.0.2.0/24 unreachable [igp1]");
+    assert_eq!(
+        step(&mut l, "198.51.100.1"),
+        "198.51.100.1 for routes in master4: blackhole in table master4|  master4: 198.51.100.0/24 blackhole [igp1]"
+    );
+    assert_eq!(
+        step(&mut l, "10.9.0.1"),
+        "10.9.0.1: no path|  master4: route to 10.9.0.0/16 needs another next hop and is not followed"
+    );
+    assert_eq!(
+        step(&mut l, "10.0.0.1"),
+        "10.0.0.1: own address of this router|  master4: own address on eth0"
+    );
+    assert_eq!(step(&mut l, "2001:db8::1"), "2001:db8::1: no path|  master6: no route");
+
+    let mut error = |args: &str| l.cli(&format!("show mpls path {args}"));
+    assert_eq!(error("10.0.0.1 table master6"), "9001 Address and table of different types\n");
+    assert!(error("10.0.0.1 table mt").starts_with("9001 Next hops are looked for in tables of the types"));
+    assert_eq!(error("10.0.0.1 table lsp4, lsp4"), "9001 IGP table lsp4 is given twice\n");
+}
+
 /// With `export all`, an IGP announces other routes but no paths, also when these are in the main table.
 #[test]
 fn igps_refuse_paths() {

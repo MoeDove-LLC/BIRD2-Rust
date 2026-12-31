@@ -17,11 +17,13 @@
 mod domain;
 mod fec;
 mod lease;
+mod path;
 mod show;
 
 pub use domain::{DomainId, MplsDomain, MplsRange, RangeId};
 pub use fec::FecMap;
 pub use lease::LabelTaken;
+pub use path::SHOW_MPLS_PATH;
 pub use show::{SHOW_MPLS_LABELS, SHOW_MPLS_RANGES};
 
 use crate::attrs::Rta;

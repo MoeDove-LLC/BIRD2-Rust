@@ -172,8 +172,13 @@ fn shared_entries() {
     assert!(!Rc::ptr_eq(&copy, &chain) && Rc::ptr_eq(&copy, &s.entry(3, h, &[1, 2])));
     assert_eq!(count(&s), [4, 3, 1]);
 
+    // The command shows lists which routes have, and not their ends.
+    drop((single, others));
+    let used: Vec<_> = s.w.core.rt_used_hostentries(h).iter().map(|he| (he.via(), he.dep)).collect();
+    assert_eq!(used, [0, 3].map(|i| (s.via(&[1, 2]), s.tables[i])));
+
     // An entry goes when the one before it in its chain is gone.
-    drop((single, others, chain, copy));
+    drop((chain, copy));
     for _ in 0..2 {
         s.tables.iter().for_each(|t| s.w.core.rt_update_hostcache(*t));
     }
