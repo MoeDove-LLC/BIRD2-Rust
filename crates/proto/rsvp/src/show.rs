@@ -103,8 +103,20 @@ fn record_text(records: &[Record]) -> String {
 }
 
 impl Rsvp {
+    /// The name of the protocol above its table. `false` when it waits for something and has nothing to show.
+    fn show_name(&self, core: &Core, cli: &CliRef, code: i32) -> bool {
+        let why = self.waits_for(core);
+        match &why {
+            Some(why) => cli_msg!(cli, -code, "{}: {why}", self.name(core)),
+            None => cli_msg!(cli, -code, "{}:", self.name(core)),
+        }
+        why.is_none()
+    }
+
     fn show_neighbors(&self, core: &Core, cli: &CliRef) {
-        cli_msg!(cli, -CODE_NEIGHBOR, "{}:", self.name(core));
+        if !self.show_name(core, cli, CODE_NEIGHBOR) {
+            return;
+        }
         let heading = ["Address", "Interface", "State", "LSPs", "Hellos", "BFD"];
         let row = |[address, iface, state, states, hellos, bfd]: [&str; 6]| {
             let text = format!("{address:<16}{iface:<16}{state:<8}{states:>7}  {hellos:<8}{bfd}");
@@ -129,7 +141,9 @@ impl Rsvp {
     }
 
     fn show_interfaces(&self, core: &Core, cli: &CliRef) {
-        cli_msg!(cli, -CODE_IFACE, "{}:", self.name(core));
+        if !self.show_name(core, cli, CODE_IFACE) {
+            return;
+        }
         let row = |[iface, address, refresh, hello, bfd, neighbors, states]: [&str; 7]| {
             cli_msg!(
                 cli,
@@ -182,7 +196,9 @@ impl Rsvp {
     }
 
     fn show_tunnels(&self, core: &Core, cli: &CliRef) {
-        cli_msg!(cli, -CODE_TUNNEL, "{}:", self.name(core));
+        if !self.show_name(core, cli, CODE_TUNNEL) {
+            return;
+        }
         let row = |[name, to, state, time, path, details]: [&str; 6]| {
             let text = format!("{name:<20}{to:<16}{state:<7}{time:>9} {path:>5}  {details}");
             cli_msg!(cli, -CODE_TUNNEL, "{}", text.trim_end());
@@ -309,6 +325,10 @@ fn show_tunnel(core: &mut Core, cli: &CliRef, name: &str) {
     let protocols = core.proto_walk_named(cli, None, ProtoClassId::Rsvp);
     for pid in &protocols {
         let Some(p) = core.proto_ref::<Rsvp>(*pid) else { continue };
+        if p.waits_for(core).is_some() {
+            p.show_name(core, cli, CODE_TUNNEL);
+            return cli.end();
+        }
         if let Some(t) = p.speaker.tunnels().iter().find(|t| t.options.name == name) {
             p.show_tunnel(core, cli, t);
             return cli.end();
@@ -337,7 +357,9 @@ fn show_sessions(core: &mut Core, cli: &CliRef, name: Option<&str>) {
             let Some(p) = core.proto_ref::<Rsvp>(pid) else { continue };
             let Some((session, sender)) = lsp else {
                 cli.separator();
-                cli_msg!(cli, -CODE_SESSION, "{}: {} LSPs", p.name(core), p.speaker.number_of_lsps());
+                let lsps = || format!("{} LSPs", p.speaker.number_of_lsps());
+                let state = p.waits_for(core).unwrap_or_else(lsps);
+                cli_msg!(cli, -CODE_SESSION, "{}: {state}", p.name(core));
                 continue;
             };
             if let Some(l) = p.speaker.lsp(&session, &sender) {

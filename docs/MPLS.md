@@ -573,8 +573,8 @@ to pe2 to 192.0.2.2: up for 0:12:07, path 1
 | `More LSPs than a router allows` | Its option `limit` |
 | `Reservation was withdrawn` | The next router has ended the LSP. Its log says why |
 
-**`show protocols` says** `Kernel has no MPLS`: protocol `kernel` has logged the command which is missing. `Waiting for
-address`: the router ID, or `router address`, is not an address of this router. Put it on `lo`.
+**`show protocols`, and all commands of RSVP, say** `Kernel has no MPLS`: protocol `kernel` has logged the command which is
+missing. `Waiting for address`: the router ID, or `router address`, is not an address of this router. Put it on `lo`.
 
 **A tunnel is up, but packets are lost.** The labels on the way are in `show rsvp sessions`; compare them with
 `ip -f mpls route` on each router. `net.mpls.conf.IFACE.input` is forgotten most often.

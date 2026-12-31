@@ -262,6 +262,10 @@ impl Rsvp {
         }
         (!core.has_stable_address(self.router)).then(|| format!("Waiting for address {}", self.router))
     }
+    /// The same while it waits for that.
+    pub fn waits_for(&self, core: &Core) -> Option<String> {
+        self.obstacle(core).filter(|_| core.protos[self.id].state == PState::Start)
+    }
     /// Begin when nothing is missing any more. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
         let router = self.conf().router_address(core.proto_router_id(&self.cf));

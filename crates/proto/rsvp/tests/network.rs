@@ -524,6 +524,11 @@ fn kernel_without_labels() {
         c.net.run(secs(10));
         assert_eq!((c.net.lab(1).state("r"), status(&c.net, 1)), ("start", "Kernel has no MPLS".into()));
         assert!(c.routes(0, "lsp4").is_empty() && c.routes(1, "mtab").is_empty());
+        // Empty tables would look as if nothing were configured.
+        for what in ["neighbors", "interfaces", "sessions", "tunnels", "tunnels \"one\""] {
+            let text = c.cli(1, &format!("show rsvp {what}"));
+            assert!(text.contains("r: Kernel has no MPLS") && text.lines().count() < 3, "{what}: {text}");
+        }
         c.net.configure(1, &text(5000));
         c.wait_for_path(2);
         assert_eq!(c.net.lab(1).state("r"), "up");
