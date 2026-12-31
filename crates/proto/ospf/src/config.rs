@@ -3,10 +3,10 @@
 mod grammar;
 
 use bird_core::damping::DampingConfig;
-use bird_core::linkstate::Groups;
 use bird_core::password::Password;
 use bird_core::prelude::*;
 use bird_core::lib::ip::IP_PREC_INTERNET_CONTROL;
+use bird_core::linkstate::Groups;
 
 pub use grammar::{parse_item, parse_start, postconfig};
 

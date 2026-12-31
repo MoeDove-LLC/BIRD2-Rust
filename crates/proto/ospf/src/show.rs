@@ -240,7 +240,8 @@ impl OspfProto {
             LsaType::SUM_NET | LsaType::SUM_RT | LsaType::NSSA | LsaType::PREFIX => filter.is_verbose,
             _ => filter.is_verbose && self.ospf2 && ls::USED.contains(&ty) && ty.scope() == LsaScope::Area,
         };
-        let is_external = |ty| ty == LsaType::EXT || self.ospf2 && ls::USED.contains(&ty) && ty.scope() == LsaScope::As;
+        let is_external =
+            |ty| ty == LsaType::EXT || self.ospf2 && ls::USED.contains(&ty) && ty.scope() == LsaScope::As;
         let live = || self.lsdb.iter().filter(|(_, e)| !e.is_max_age() && e.has_body());
         let nodes = live().filter(|(_, e)| is_wanted(e.ty));
         let mut nodes: Vec<_> = nodes.filter_map(|(id, e)| Some((e.domain, self.node_of(e)?, id))).collect();
@@ -498,8 +499,9 @@ impl OspfProto {
         let (id, rt) = (RouterId(l.id).to_string(), RouterId(l.rt).to_string());
         let ty = l.etype(self.ospf2);
         let words = ls::describe(e).filter(|w| self.ospf2 && !w.is_empty());
-        let words = words.map_or(String::new(), |w| format!("  {}", w.join("; ")));
-        cli_msg!(cli, -1017, " {ty:04x}  {id:<15} {rt:<15}  {:08x} {:>5}    {:04x}{words}", l.sn, l.age, l.checksum);
+        let end = words.map_or(String::new(), |w| format!("  {}", w.join("; ")));
+        let sum = l.checksum;
+        cli_msg!(cli, -1017, " {ty:04x}  {id:<15} {rt:<15}  {:08x} {:>5}    {sum:04x}{end}", l.sn, l.age);
     }
     /// Name of the interface with LSAs of link scope.
     fn link_name(&self, core: &Core, iface_id: u32) -> String {

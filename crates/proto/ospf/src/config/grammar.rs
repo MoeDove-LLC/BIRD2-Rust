@@ -563,7 +563,8 @@ fn proto_finish(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if c.asbr && is_single && c.areas[0].ty == AreaType::Stub {
         return p.err("ASBR must be in non-stub area");
     }
-    let has_te = |i: &Rc<OspfIfaceConfig>| i.te_metric.is_some() || !i.admin_groups.is_empty() || !i.srlg.is_empty();
+    let has_te =
+        |i: &Rc<OspfIfaceConfig>| i.te_metric.is_some() || !i.admin_groups.is_empty() || !i.srlg.is_empty();
     if !c.traffic_engineering && c.areas.iter().flat_map(|a| &a.ifaces).any(has_te) {
         p.warn("Metric, groups and SRLG of links do not make sense without option traffic engineering");
     }

@@ -350,7 +350,7 @@ read the registry when it comes.
   extended prefix and link (types 7 and 8, RFC 7684, OSPFv2 only, inside 0xBFF7 and 0xBFF8).
 - One router information LSA, instance 0, area scope, with everything of SR in it. FRR forgets
   a router whose other router information LSA has no block of labels.
-- Identifiers of opaque LSAs are given to a network or link once and stay with it.
+- Identifiers of opaque LSAs are given to a network or link once and stay with it, until an hour after its last LSA.
 - Border routers pass SIDs on together with their summaries (RFC 8665 7.2).
 - LSAs without influence on routes do not start the calculation of routes. Today every changed one does
   (`topology.rs:74`), which would be a full calculation for each change of bandwidth. This goes to
