@@ -7,6 +7,7 @@ import random
 import signal
 import socket
 import struct
+import threading
 import time
 
 from netlab import check
@@ -457,35 +458,98 @@ def test_vrf(lab, a, b):
 
 
 def test_two_instances(lab, a, b):
-    """Two instances with neighbors of their own have one address and one port, also for targeted Hellos."""
+    """Two instances have neighbors of their own, but one address and one port. Hellos to this address come to the
+    interface of the other instance."""
     n, x, y = lab.node("n"), lab.node("x"), lab.node("y")
     n.ip("addr", "add", f"{OURS}/32", "dev", "lo")
+    lab.link(n, x, ("10.0.0.1/24", "10.0.0.2/24"))
+    lab.link(x, y, ("10.0.1.1/24", "10.0.1.2/24"))
     # One neighbor connects to us, and we connect to the other one.
-    for i, (other, router) in enumerate(((x, THEIRS[0]), (y, THEIRS[1]))):
-        lab.link(n, other, (f"10.0.{i}.1/24", f"10.0.{i}.2/24"))
-        other.ip("addr", "add", f"{router}/32", "dev", "lo")
-        other.start(a, config(OURS, own=router, gateway=f"10.0.{i}.1", options="accept targeted 192.0.2.0/24;"))
+    for node, router, gateway, routes in ((x, THEIRS[0], "10.0.0.1", f"route {THEIRS[1]}/32 via 10.0.1.2;"), (y, THEIRS[1], "10.0.1.1", "")):
+        node.ip("addr", "add", f"{router}/32", "dev", "lo")
+        text = config(OURS, own=router, gateway=gateway, routes=routes, options="accept targeted 192.0.2.0/24;")
+        node.start(a, text.replace("to-*", "to-n"))
     second = f'''ipv4 table lsp5;
         protocol ldp l2 {{ ipv4 {{ table lsp5; }}; mpls {{ table mtab; }}; targeted {THEIRS[1]} {{ hello 1; hold 3; }}; }}'''
-    routes = f"route {THEIRS[1]}/32 via 10.0.1.2;"
-    text = config(THEIRS[0], gateway="10.0.0.2", routes=routes, more=second).replace("to-*", "to-x")
-    n.start(a, text)
+    n.start(a, config(THEIRS[0], routes=f"route {THEIRS[1]}/32 via 10.0.0.2;", more=second))
     up = lambda: n.show("show ldp neighbors").count(" Up ")
     lab.wait(lambda: up() == 2, 20, "both sessions")
     lines = [line.split()[0] for line in n.show("show ldp neighbors").splitlines() if line.strip()]
     check(lines == ["l:", "Router", THEIRS[0], "l2:", "Router", THEIRS[1]], lines)
     # The end of one instance does not concern the other one.
-    for first, router in (("l2", THEIRS[0]), ("l", THEIRS[1])):
+    for first, other in (("l2", x), ("l", y)):
         n.cli(f"disable {first}")
         lab.wait(lambda: up() == 1, 10, "the end of one")
-        peer = x if router == THEIRS[0] else y
-        peer.cli("restart l")
+        other.cli("restart l")
         lab.wait(lambda: up() == 0, 10, "the end of the session of the other one")
         lab.wait(lambda: up() == 1, 20, "a new session of the other one")
         n.cli(f"enable {first}")
         lab.wait(lambda: up() == 2, 20, "both sessions again")
     for node in (n, x, y):
         check("<BUG>" not in node.log() and "<ERR>" not in node.log(), node.log()[-2000:])
+
+
+def test_port_in_use(lab, a, b):
+    """Another program has the port at the beginning."""
+    n, s = nodes(lab, THEIRS[0])
+    with inside(n):
+        other = socket.create_server((OURS, ldp.PORT))
+    n.start(a, config(THEIRS[0]))
+    sp = speaker(s, THEIRS[0])
+    lab.wait(lambda: "Cannot open socket for connections" in n.log(), 5, "a message")
+    other.close()
+    sp.session(OURS, timeout=20)
+    sp.stop()
+
+
+def test_pause(lab, a, b):
+    """The daemon does nothing for longer than the hold time. Hellos which have come meanwhile count."""
+    n, sp = pair(lab, a)
+    s = sp.session(OURS)
+    n.proc.send_signal(signal.SIGSTOP)
+    with sp.lock:
+        for x in sp.adjacencies.values():
+            x.expires = float("inf")
+    time.sleep(4.5)
+    n.proc.send_signal(signal.SIGCONT)
+    time.sleep(2)
+    check(s.state == ldp.OPERATIONAL, f"the neighbor was blamed for our delay: {n.log()[-500:]}")
+    check(len(sp.problems) == 1 and "between Hellos" in sp.problems[0], sp.problems)
+    sp.stop()
+
+
+def test_congestion(lab, a, b):
+    """A neighbor sends requests, but does not read our answers for a while. It gets all of them later."""
+    n, sp = pair(lab, a)
+    s = sp.session(OURS)
+    s.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.is_reading = False
+    together, times = 150, 2000
+    pdu = ldp.pdu(THEIRS[0], *(ldp.Message(ldp.REQUEST, [ldp.fec("198.51.100.0/24")], i + 1) for i in range(together)))
+
+    def send():
+        for _ in range(times):
+            s.sock.settimeout(30)
+            s.sock.sendall(pdu)
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    lab.wait(lambda: is_idle(n), 20, "the daemon to wait")
+    check(sender.is_alive(), "the daemon has read everything")
+    s.is_reading = True
+    sender.join(30)
+    answers = lambda: sum(m.kind == ldp.NOTIFICATION and m[ldp.STATUS].code == ldp.NO_ROUTE for m in list(s.inbox))
+    lab.wait(lambda: len(s.inbox) >= together * times, 60, "all answers")
+    check(answers() == together * times and s.state == ldp.OPERATIONAL, f"{answers()} answers")
+    end(n, sp)
+
+
+def is_idle(n):
+    """The daemon has done nothing for a while."""
+    cpu_time = lambda: time.clock_gettime((~n.proc.pid << 3) | 2)
+    before = cpu_time()
+    time.sleep(0.5)
+    return cpu_time() - before < 0.001
 
 
 for t in [t for name, t in list(globals().items()) if name.startswith("test_")]:

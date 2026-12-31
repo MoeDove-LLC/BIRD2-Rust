@@ -30,8 +30,10 @@ fn ldp(channel: &str, options: &str) -> String {
             interface \"l*\" {{ hello 1; hold 3; }}; {options} }}"
     )
 }
+/// The end of a connection to a router which was started again is noticed soon, also when packets are lost.
+const KEEPALIVE: &str = "keepalive time 9;";
 fn usual() -> String {
-    ldp("table lsp4; import all;", "")
+    ldp("table lsp4; import all;", KEEPALIVE)
 }
 
 fn has_path(net: &Net, from: NodeId, to: NodeId) -> bool {
@@ -40,6 +42,42 @@ fn has_path(net: &Net, from: NodeId, to: NodeId) -> bool {
 /// Every router has a path to all others.
 fn all_have_paths(net: &Net, nodes: &[NodeId]) -> bool {
     nodes.iter().all(|a| nodes.iter().all(|b| a == b || has_path(net, *a, *b)))
+}
+/// What everybody knows, for messages of failed tests
+fn state(net: &mut Net, nodes: &[NodeId]) -> String {
+    let mut text = net.events();
+    for n in nodes {
+        for command in [
+            "show ospf neighbors",
+            "show ospf state all",
+            "show route table master4",
+            "show ldp neighbors",
+            "show ldp interfaces",
+            "show ldp bindings",
+        ] {
+            text += &format!("\nrouter {n}, {command}:\n{}", net.cli(*n, command));
+        }
+        text += &net.lab_mut(*n).log().join("\n");
+    }
+    text
+}
+/// Wait until every router has a path to all others.
+fn wait_for_all(net: &mut Net, nodes: &[NodeId]) {
+    for _ in 0..180 {
+        if all_have_paths(net, nodes) {
+            return;
+        }
+        net.run(secs(1));
+    }
+    panic!("paths are missing\n{}", state(net, nodes));
+}
+/// All paths lead to the right routers.
+fn check_all(net: &mut Net, nodes: &[NodeId]) {
+    for (a, b) in nodes.iter().flat_map(|a| nodes.iter().map(move |b| (*a, *b))).filter(|(a, b)| a != b) {
+        if let Err(fault) = net.walk_path(a, "lsp4", net.addr(b)) {
+            panic!("path from {a} to {b}: {fault:?}\n{}", state(net, nodes));
+        }
+    }
 }
 /// Sessions of a router which are up, and its neighbors
 fn sessions(net: &Net, n: NodeId) -> String {
@@ -69,11 +107,10 @@ impl Chain {
         c.wait_for_paths();
         c
     }
-    fn wait_for_paths(&mut self) -> Btime {
-        let time = self.net.run_until("all paths", secs(120), |net| all_have_paths(net, &self.nodes));
+    fn wait_for_paths(&mut self) {
+        wait_for_all(&mut self.net, &self.nodes);
         let count = self.nodes.len();
         assert_eq!(self.net.check_paths("lsp4"), count * (count - 1));
-        time
     }
     fn addr(&self, i: usize) -> IpAddr {
         self.net.addr(self.nodes[i])
@@ -99,6 +136,9 @@ fn chain() {
     let text = c.cli(0, "show route table lsp4 all");
     let path = text.split("192.0.2.4/32").nth(1).unwrap();
     assert!(path.contains("(160/30)") && path.contains("igp_metric: 30"), "{text}");
+    let own =
+        c.cli(0, "show ldp bindings 192.0.2.4").lines().nth(1).unwrap().replace("192.0.2.4/32: label ", "");
+    assert!(path.contains(&format!("mpls_label: {}", own.trim())), "{own}: {path}");
     let text = c.cli(2, "show route table mtab");
     assert!(text.contains("via 10.0.2.4 on l2\n"), "{text}");
     // Who has a label for what
@@ -151,10 +191,10 @@ fn random_networks() {
                 net.run(secs(5));
             }
             net.repair();
-            net.run_until("paths to all", secs(180), |net| all_have_paths(net, &nodes));
+            wait_for_all(&mut net, &nodes);
             // Everything gets to rest: no old labels and no missing next hops.
             net.run(secs(30));
-            assert_eq!(net.check_paths("lsp4"), count * (count - 1));
+            check_all(&mut net, &nodes);
             for n in &nodes {
                 assert_eq!(labels_in_use(&mut net, *n), count - 1, "router {n}\n{}", net.events());
                 let hops = |table: &str| net.lab(*n).routes(table).join("\n").matches("10.0.").count();
@@ -200,9 +240,9 @@ fn random_configurations() {
             net.configure(*n, &usual());
             net.lab_mut(*n).command("enable l");
         }
-        net.run_until("paths to all", secs(180), |net| all_have_paths(net, &nodes));
+        wait_for_all(&mut net, &nodes);
         net.run(secs(30));
-        assert_eq!(net.check_paths("lsp4"), 4 * 3, "seed {seed}\n{}", net.events());
+        check_all(&mut net, &nodes);
         for n in &nodes {
             assert_eq!(labels_in_use(&mut net, *n), 3, "seed {seed}, router {n}\n{}", net.events());
             assert_eq!(net.lab(*n).routes("lsp4").len(), 3, "seed {seed}, router {n}");
@@ -263,7 +303,7 @@ impl Random {
 /// Packets are lost, repeated and overtaken.
 #[test]
 fn bad_links() {
-    let mut c = Chain::new(3, &ldp("table lsp4; import all;", "interface \"x\";"));
+    let mut c = Chain::new(3, &ldp("table lsp4; import all;", &format!("interface \"x\"; {KEEPALIVE}")));
     for l in 0..2 {
         c.net.set_quality(l, Quality { loss: 15, delay: 10..300 });
     }
@@ -334,6 +374,7 @@ fn paths_which_come_back() {
 #[test]
 fn chosen_networks() {
     let statics = "protocol static s { ipv4; route 198.51.100.1/32 via 10.0.0.2; route 198.51.100.0/24 via 10.0.0.2;
+        route 10.0.0.1/32 via 10.0.0.2;
         route 198.51.100.2/32 via 10.0.0.2 mpls 77; route 198.51.100.3/32 blackhole; route 198.51.100.4/32 via \"l0\"; }";
     let text = |export: &str| format!("{} {statics}", ldp(&format!("table lsp4; {export}"), ""));
     let mut c = Chain::new(2, &usual());
@@ -347,8 +388,10 @@ fn chosen_networks() {
     let refused = "the export filter refuses its routes in master4";
     assert_eq!(bindings(&mut c, "198.51.100.0/24"), format!("198.51.100.0/24: {refused}"));
     assert_eq!(bindings(&mut c, "198.51.100.2"), format!("198.51.100.2/32: {refused}"));
-    // A network of ours has a null label, one which drops packets has none.
+    // A network of ours has a null label, and so has an address of ours, whatever others say. One which drops packets
+    // has none.
     assert_eq!(bindings(&mut c, "198.51.100.4"), "198.51.100.4/32: implicit null");
+    assert_eq!(bindings(&mut c, "10.0.0.1"), "10.0.0.1/32: implicit null");
     let dropped = "198.51.100.3/32: packets are dropped by the route in master4";
     assert_eq!(bindings(&mut c, "198.51.100.3"), dropped);
     // Other networks have labels for transit, but they are no paths.
@@ -365,6 +408,16 @@ fn chosen_networks() {
     assert_eq!(c.cli(0, "show mpls labels").lines().count(), 2);
     assert_eq!(bindings(&mut c, "192.0.2.1"), "192.0.2.1/32: implicit null");
     assert!(has_path(&c.net, c.nodes[1], c.nodes[0]) && !has_path(&c.net, c.nodes[0], c.nodes[1]));
+    // That holds for addresses of the loopback only, also when they were elsewhere before.
+    let set = |c: &mut Chain, name: &str, index, addrs: &[&str]| {
+        let flags = c.net.lab(0).core.if_find_by_name(name).unwrap().flags.get();
+        c.net.lab_mut(0).iface_flags(name, index, flags, addrs);
+        c.net.run(secs(1));
+    };
+    set(&mut c, "l0", 2, &["10.0.0.1/24", "192.0.2.77/32"]);
+    assert!(bindings(&mut c, "192.0.2.77").ends_with(refused));
+    set(&mut c, "lo", 1, &["192.0.2.1/32", "192.0.2.77/32"]);
+    assert_eq!(bindings(&mut c, "192.0.2.77"), "192.0.2.77/32: implicit null");
 }
 
 /// Other options apply to a running session where that is possible.
@@ -402,6 +455,16 @@ fn reconfiguration() {
     c.configure(1, &kept[1]);
     c.net.run(secs(1));
     assert!(c.cli(1, "show route table lsp4").contains("(170/10)"));
+    c.configure(1, &text("", link, "").replace("mpls { table mtab; }", "mpls { table mtab; import none; }"));
+    c.net.run(secs(1));
+    assert!(c.routes(1, "mtab").is_empty() && c.routes(1, "lsp4").len() == 2);
+    // A neighbor hears about another hold time.
+    c.configure(1, &text("", "interface \"l*\" { hello 500 ms; hold 2; };", ""));
+    for _ in 0..5 {
+        c.net.run(Btime::millis(1300));
+        let text = c.cli(0, "show ldp interfaces");
+        assert!(text.contains("expires in 2 s") || text.contains("expires in 1 s"), "{text}");
+    }
     // A filter of paths does not concern labels for others.
     c.configure(1, &text("import none;", link, ""));
     c.net.run(secs(1));
@@ -417,6 +480,7 @@ fn reconfiguration() {
         text("", &format!("{link} keepalive time 60;"), ""),
         text("", &format!("{link} explicit null;"), ""),
         text("", &format!("{link} transport address 10.0.0.2;"), ""),
+        text("", link, ""),
         text("", link, "label range dynamic { start 2000; length 100; };"),
     ] {
         c.configure(1, &t);
@@ -425,6 +489,7 @@ fn reconfiguration() {
         assert!(is_up(&log, "192.0.2.1") && is_up(&log, "192.0.2.3"), "{log:?}\n{t}");
         assert_eq!(c.net.check_paths("lsp4"), 6, "{t}");
     }
+    assert!(c.routes(1, "mtab").iter().all(|r| r.starts_with("20")), "{:?}", c.routes(1, "mtab"));
     // An interface is taken away.
     c.configure(1, &text("", "interface \"l0\" { hello 1; hold 3; };", ""));
     c.net.run(secs(10));
@@ -449,9 +514,17 @@ fn targeted_neighbors() {
     assert!(text.contains(&format!("{last} from {last}")), "{text}");
     assert!(c.cli(0, "show ldp bindings 192.0.2.4").contains("from 192.0.2.4: implicit null"));
     assert_eq!(c.net.check_paths("lsp4"), 12);
-    // Nobody asks any more.
-    c.configure(0, &usual());
+    // We ask others now, and then nobody any more.
+    let sockets = |c: &Chain| {
+        let all = c.net.lab(c.nodes[0]).core.socks.iter();
+        all.filter(|(_, s)| s.par.ty == SkType::Udp).count()
+    };
+    let before = sockets(&c);
+    c.configure(0, &ldp("table lsp4;", "targeted 192.0.2.77;"));
     c.net.run_until("its end", secs(20), |net| sessions(net, 3) == "1 of 1 sessions");
+    assert_eq!(sockets(&c), before);
+    c.configure(0, &usual());
+    assert_eq!(sockets(&c), before - 1);
 }
 
 /// The end of our connections is there later than the protocol, is removed, and comes again.
@@ -640,6 +713,24 @@ fn end_and_beginning() {
     c.wait_for_paths();
 }
 
+/// Properties of next hops go from the route to the path. A route which has no metric gives none to it.
+#[test]
+fn weights() {
+    let mut net = Net::new(5);
+    let [a, b] = [(); 2].map(|()| net.node(&[LDP, OSPF, STATIC]));
+    net.link(&[a, b]);
+    net.link(&[a, b]);
+    let ways = "via 10.0.0.2 weight 2 via 10.0.1.2 dev \"l1\" onlink weight 3";
+    net.configure(a, &format!("{} protocol static {{ ipv4; route 198.51.100.1/32 {ways}; }}", usual()));
+    net.configure(b, &format!("{} protocol static {{ ipv4; route 198.51.100.1/32 via \"lo\"; }}", usual()));
+    net.run_until("the path", secs(60), |net| net.lab(a).routes("lsp4").len() == 2);
+    net.run(secs(5));
+    let text = net.cli(a, "show route table lsp4 all 198.51.100.1/32");
+    assert!(text.contains("via 10.0.0.2 on l0 weight 2\n"), "{text}");
+    assert!(text.contains("via 10.0.1.2 on l1 onlink weight 3\n"), "{text}");
+    assert!(!text.contains("igp_metric"), "{text}");
+}
+
 /// `show mpls path` asks the protocol for the reason of a missing path.
 #[test]
 fn reasons() {
@@ -679,7 +770,8 @@ fn reasons() {
 /// An interface gets another address, and loses all of them.
 #[test]
 fn addresses_of_a_link() {
-    let mut c = Chain::new(2, &usual());
+    // OSPF needs some time for a way over the new address.
+    let mut c = Chain::new(2, &ldp("table lsp4;", "keepalive time 60;"));
     let flags = c.net.lab(0).core.if_find_by_name("l0").unwrap().flags.get();
     let set = |c: &mut Chain, addrs: &[&str]| {
         c.net.lab_mut(0).iface_flags("l0", 2, flags, addrs);
