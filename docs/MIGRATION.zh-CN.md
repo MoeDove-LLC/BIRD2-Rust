@@ -31,11 +31,30 @@ BIRD 2 和 `main`（BIRD Rust 2.20）有些地方不符合 RFC，`bird5`（BIRD 
 掩码更短的路由（如果有）。重点看这几种情况：
 
 - 路由反射器、路由收集器没跑 IGP，不知道下一跳怎么走：这些路由一条都不会发出去；
-- 黑洞路由的下一跳指向一条 `unreachable` 静态路由：改成 `blackhole` 即可，各版本都适用；
+- **黑洞路由的下一跳指向一条 `unreachable` 静态路由：黑洞会失效**，见下文；
 - 用过滤器设置了 `gw` 或 `ifname` 的路由：对应接口不存在或没有链路时，路由不生效。
 
 检查：`birdc 'show route where source = RTS_BGP && dest = RTD_UNREACHABLE'`。退回：`allow unresolved next hop;`，但对最后一种情况
 不起作用：在该协议里写 `check link off;` 可以不管链路状态，接口不存在时则没有办法。
+
+**用来抵御攻击的黑洞，切换之前要先改配置**，如果是这样做的：由一台路由器通告被攻击的地址，下一跳写成 192.0.2.254 之类的
+专用地址，其他路由器都在 `static` 协议里配了 `route 192.0.2.254/32 unreachable;`。BIRD 2 会丢弃这些流量；`bird5` 不把这种路由
+当成可达的下一跳，黑洞路由不生效，攻击流量会按掩码更短的路由继续送到被攻击的地址。日志里没有报错，只有 `show route` 会写出
+这条路由为什么没有使用，`show protocols all` 会统计这类路由的数量。改用 `blackhole`：
+
+```bird
+protocol static {
+        ipv4;
+        route 192.0.2.254/32 blackhole;         # 原来是 unreachable
+}
+```
+
+BIRD 2 和 `main` 遇到这种写法同样会丢弃流量，所以可以提前逐台修改。改了之后，发送方不再收到 ICMP 消息；想保留的话可以用
+`prohibit`，同样有效。\
+检查：上面的命令只能找到当前正在生效的黑洞。下面这条会列出主表里所有的 `unreachable` 静态路由，请看其中有没有黑洞的下一跳；
+BGP 另外配了 `igp table` 的，加上 `table 表名` 逐张表再查一遍：
+
+    birdc 'show route where source = RTS_STATIC && dest = RTD_UNREACHABLE'
 
 **3. 内核拒收的路由，BGP 不再通告**，例如 `krt_prefsrc` 不是本机地址。如果只是别的程序已经装了同样的路由（日志里是
 `File exists`），不算拒收。\

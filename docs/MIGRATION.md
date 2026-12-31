@@ -36,11 +36,31 @@ Find: `birdc show interfaces`, those with `AdminUp LinkDown`. Back: `check link 
 neighbors. Now neighbors do not get them, and packets take a less specific route when there is one. Look at
 
 - route reflectors and collectors without an IGP, which do not know the way to next hops: they would announce none of these routes;
-- black holes whose next hop has a static route `unreachable`. Change it to `blackhole`, which works in all versions;
+- **black holes whose next hop has a static route `unreachable`: they stop working**, see below;
 - routes whose `gw` or `ifname` is set by a filter: they are not used while that interface is missing or has no link.
 
 Find: `birdc 'show route where source = RTS_BGP && dest = RTD_UNREACHABLE'`. Back: `allow unresolved next hop;`, but not for the last
 of these cases. There, `check link off;` in the protocol ignores the link, and nothing ignores a missing interface.
+
+**Black holes against attacks need a change before you change over**, when they are made like this: a router announces the attacked
+address with a next hop such as 192.0.2.254, for which all others have `route 192.0.2.254/32 unreachable;` in a protocol
+`static`. In BIRD 2, they drop the packets. In `bird5`, this route is no way to a next hop, so the black hole is not used, and
+packets go on to the attacked address by a less specific route. No error is logged. Only `show route` says why the route is
+not used, and `show protocols all` counts such routes. Write `blackhole` instead:
+
+```bird
+protocol static {
+        ipv4;
+        route 192.0.2.254/32 blackhole;         # was: unreachable
+}
+```
+
+BIRD 2 and `main` drop the packets then, too, so this can be done on one router after the other in advance. Senders get no ICMP
+message any more; with `prohibit`, which works as well, they get one.\
+Find: the command above shows only black holes which are active at the moment. This one shows all static routes `unreachable` in the
+main table, so look whether one of them is the next hop of black holes. Repeat it with `table NAME` for each `igp table` of BGP:
+
+    birdc 'show route where source = RTS_STATIC && dest = RTD_UNREACHABLE'
 
 **3. BGP does not announce routes which the kernel has refused**, for example because `krt_prefsrc` is no address of this router.
 A route which another program has installed already (`File exists` in the log) does not count as refused.\
