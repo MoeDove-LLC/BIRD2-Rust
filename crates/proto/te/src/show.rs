@@ -99,31 +99,26 @@ fn show_node(cli: &CliRef, n: &LsNode) {
         cli_msg!(cli, -CODE, "\t\taddress {}", n.te_addr);
     }
     if let Some(sr) = &n.sr {
-        let blocks = |b: &LabelBlocks| {
-            let texts: Vec<_> =
-                b.iter().map(|b| format!("{}-{}", b.start, b.start + (b.length - 1))).collect();
-            if texts.is_empty() {
-                "none".to_string()
-            } else {
-                texts.join(" ")
-            }
-        };
-        let depth = sr.max_depth.map_or(String::new(), |d| format!(", stack limit {d}"));
-        cli_msg!(
-            cli,
-            -CODE,
-            "\t\tglobal labels {}, local labels {}{depth}",
-            blocks(&sr.global),
-            blocks(&sr.local)
-        );
+        cli_msg!(cli, -CODE, "\t\t{}", describe_blocks(sr));
     }
     for p in &n.prefixes {
-        cli_msg!(cli, -CODE, "\t\tprefix {}{}", p.net, prefix_text(p));
+        cli_msg!(cli, -CODE, "\t\tprefix {}", describe_prefix(p));
     }
     n.links.iter().for_each(|l| show_link(cli, l));
 }
-fn prefix_text(p: &LsPrefix) -> String {
-    let mut s = String::new();
+
+/// Labels of a router for segments, such as `global labels 16000-23999, local labels none`.
+pub fn describe_blocks(sr: &SrCaps) -> String {
+    let blocks = |b: &LabelBlocks| {
+        let texts: Vec<_> = b.iter().map(|b| format!("{}-{}", b.start, b.start + (b.length - 1))).collect();
+        if texts.is_empty() { "none".to_string() } else { texts.join(" ") }
+    };
+    let depth = sr.max_depth.map_or(String::new(), |d| format!(", stack limit {d}"));
+    format!("global labels {}, local labels {}{depth}", blocks(&sr.global), blocks(&sr.local))
+}
+/// A prefix with its SIDs and flags, such as `192.0.2.1/32 index 1 node`.
+pub fn describe_prefix(p: &LsPrefix) -> String {
+    let mut s = p.net.to_string();
     for sid in &p.sids {
         let _ = match sid.sid {
             SidValue::Index(i) => write!(s, " index {i}"),
@@ -168,27 +163,33 @@ fn show_link(cli: &CliRef, l: &LsLink) {
     }
     cli_msg!(cli, -CODE, "\t\t{s}");
     if let Some(te) = &l.te {
-        let list = |what: &str, l: &mut dyn Iterator<Item = u32>| {
-            let numbers: String = l.map(|n| format!(" {n}")).collect();
-            (!numbers.is_empty()).then(|| format!("{what}{numbers}"))
-        };
-        let parts = [
-            te.metric.map(|m| format!("te metric {m}")),
-            te.delay.map(|d| format!("delay {d} us")),
-            list("groups", &mut te.groups.iter()),
-            list("srlg", &mut te.srlg.iter().copied()),
-        ];
-        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        let parts = describe_te(te);
         if !parts.is_empty() {
             cli_msg!(cli, -CODE, "\t\t\t{}", parts.join(", "));
         }
-        let b = &te.bandwidth;
-        let (all, most) = (format_rate(b.maximum as f64), format_rate(b.reservable as f64));
-        cli_msg!(cli, -CODE, "\t\t\tbandwidth {all}, reservable {most}, free {}", free_text(&b.unreserved));
+        cli_msg!(cli, -CODE, "\t\t\t{}", describe_bandwidth(&te.bandwidth));
     }
     for sid in &l.sids {
         cli_msg!(cli, -CODE, "\t\t\tadjacency {} label {}", RouterId(sid.neighbor), sid.label);
     }
+}
+/// Attributes of a link except for its bandwidth, such as `te metric 20` and `groups 1 3`.
+pub fn describe_te(te: &TeAttrs) -> Vec<String> {
+    let list = |what: &str, l: &mut dyn Iterator<Item = u32>| {
+        let numbers: String = l.map(|n| format!(" {n}")).collect();
+        (!numbers.is_empty()).then(|| format!("{what}{numbers}"))
+    };
+    let parts = [
+        te.metric.map(|m| format!("te metric {m}")),
+        te.delay.map(|d| format!("delay {d} us")),
+        list("groups", &mut te.groups.iter()),
+        list("srlg", &mut te.srlg.iter().copied()),
+    ];
+    parts.into_iter().flatten().collect()
+}
+pub fn describe_bandwidth(b: &Bandwidth) -> String {
+    let (all, most) = (format_rate(b.maximum as f64), format_rate(b.reservable as f64));
+    format!("bandwidth {all}, reservable {most}, free {}", free_text(&b.unreserved))
 }
 /// Free bandwidth by priorities; those with the same one are together.
 fn free_text(free: &[f32; 8]) -> String {

@@ -265,6 +265,8 @@ fn neighbors() {
     assert_eq!(set(a, &e1, None), ([Some(2), Some(3)], 1));
     assert_eq!(set(other, &e1, None), ([Some(2), None], 1));
     assert_eq!(l.core.ls_neighbor("igp2", &e0, addr), None);
+    let all: Vec<_> = l.core.ls_area(a).unwrap().neighbors().map(|(i, x, r)| (&*i.name, x, r)).collect();
+    assert_eq!(all, [("eth0", addr, 2)]);
 }
 
 fn wish(prefixes: usize) -> Option<Rc<SrWish>> {

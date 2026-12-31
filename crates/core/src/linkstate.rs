@@ -153,6 +153,10 @@ impl Groups {
         }
         self.0[word] |= 1 << (group % 32);
     }
+    /// The bits in the same order as in [`Groups::from_words`], without words behind the last group.
+    pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().copied()
+    }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -212,7 +216,7 @@ pub struct LabelBlocks(SmallVec<[LabelBlock; 1]>);
 
 impl LabelBlocks {
     /// Labels below are reserved.
-    const FIRST: u32 = 16;
+    pub const FIRST: u32 = 16;
     const END: u32 = 1 << 20;
 
     /// When any of the blocks is wrong or two of them overlap, there are none (RFC 8660 2.3).
@@ -353,6 +357,10 @@ impl LsTopology {
     pub fn nodes(&self) -> impl Iterator<Item = &Rc<LsNode>> {
         self.nodes.values()
     }
+    /// Neighbors in no particular order: interface, address and router ID.
+    pub fn neighbors(&self) -> impl Iterator<Item = (&Rc<Iface>, IpAddr, u32)> {
+        self.neighbors.iter().map(|((_, addr), n)| (&n.iface, *addr, n.router))
+    }
 }
 
 /// Records which have changed or are gone. The database has the new state, which may be newer
@@ -374,7 +382,7 @@ fn key_of(i: &Rc<Iface>) -> IfaceKey {
 }
 
 struct Neighbor {
-    _iface: Rc<Iface>,
+    iface: Rc<Iface>,
     router: u32,
 }
 
@@ -457,7 +465,7 @@ impl Core {
         let Some(area) = self.linkstate.areas.get_mut(&a) else { return };
         let key = (key_of(i), addr);
         let old = match router {
-            Some(router) => area.neighbors.insert(key, Neighbor { _iface: i.clone(), router }),
+            Some(router) => area.neighbors.insert(key, Neighbor { iface: i.clone(), router }),
             None => area.neighbors.remove(&key),
         };
         area.are_neighbors_changed |= old.map(|n| n.router) != router;
