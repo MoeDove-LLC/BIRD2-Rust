@@ -112,7 +112,7 @@ impl Core {
     pub fn channel_graceful_restart_lock(&mut self, ch: ChannelId) {
         let locks = match &mut self.pstate.recovery {
             Recovery::Starting { locks } | Recovery::Active { locks, .. } => locks,
-            Recovery::None | Recovery::Done => return,
+            Recovery::None | Recovery::Relabelling { .. } | Recovery::Done => return,
         };
         let c = &mut self.channels[ch];
         if self.protos[c.proto].gr_recovery && !std::mem::replace(&mut c.gr_lock, true) {
