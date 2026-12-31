@@ -267,6 +267,8 @@ pub const EA_MPLS_POLICY: EaCode = ea_code(ProtoClassId::None, 2);
 pub const EA_KRT_MTU: EaCode = ea_code(ProtoClassId::Kernel, 0x22);
 pub const EA_BGP_ORIGIN: EaCode = ea_code(ProtoClassId::Bgp, 1);
 pub const EA_BGP_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 8);
+/// Long-lived stale BGP route (RFC 9494).
+pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
 /// Tables choose receivers of VPN routes by it.
 pub const EA_BGP_EXT_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 16);
 pub const EA_MPLS_CLASS: EaCode = ea_code(ProtoClassId::None, 3);
@@ -480,6 +482,9 @@ impl EaList {
     #[inline]
     pub fn get_data(&self, id: EaCode) -> Option<&Adata> {
         self.find(id).and_then(|a| a.val.adata())
+    }
+    pub fn llgr_stale(&self) -> bool {
+        self.get_data(EA_BGP_COMMUNITY).is_some_and(|list| sets::contains(list, COMM_LLGR_STALE))
     }
     /// Add or replace. A new value of an existing attribute does not change the
     /// information whether the attribute has originated locally.

@@ -35,7 +35,7 @@ fn is_suppressed(r: &Rte) -> bool {
 }
 /// Kept over a long restart of the neighbor, RFC 9494 (`rte_stale`).
 fn is_stale(r: &Rte) -> bool {
-    r.attrs.eattrs.get_data(bgp_ea(BA_COMMUNITY)).is_some_and(|c| sets::contains(c, COMM_LLGR_STALE))
+    r.attrs.eattrs.llgr_stale()
 }
 fn is_resolvable(r: &Rte) -> bool {
     !r.attrs.resolution_failed
@@ -72,14 +72,13 @@ impl<'a> Candidate<'a> {
         const ORIGIN: EaCode = bgp_ea(BA_ORIGIN);
         const MED: EaCode = bgp_ea(BA_MULTI_EXIT_DISC);
         const LOCAL_PREF: EaCode = bgp_ea(BA_LOCAL_PREF);
-        const COMMUNITY: EaCode = bgp_ea(BA_COMMUNITY);
         const ORIGINATOR_ID: EaCode = bgp_ea(BA_ORIGINATOR_ID);
         const CLUSTER_LIST: EaCode = bgp_ea(BA_CLUSTER_LIST);
         let peer = rte.src.info_ref::<SessionInfo>()?;
         let mut c = Candidate {
             rte,
             is_suppressed: is_suppressed(rte),
-            is_stale: false,
+            is_stale: is_stale(rte),
             local_pref: peer.conf.default_local_pref,
             has_aigp: false,
             path: None,
@@ -95,7 +94,6 @@ impl<'a> Candidate<'a> {
                 EA_AS_PATH => c.path = a.val.adata(),
                 MED => c.med = a.val.int(),
                 LOCAL_PREF => c.local_pref = a.val.int(),
-                COMMUNITY => c.is_stale = sets::contains(a.val.data(), COMM_LLGR_STALE),
                 ORIGINATOR_ID => c.router_id = a.val.int(),
                 CLUSTER_LIST => c.cluster_list_length = a.val.data().len(),
                 EA_AIGP => c.has_aigp = true,

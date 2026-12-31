@@ -149,6 +149,84 @@ fn deterministic_med() {
     }
     assert!(changes > 200, "{changes}");
 }
+/// A lower MED can suppress another peer's next hop without replacing the global
+/// best or contributing a next hop itself. Observe what a comparing exporter gets.
+#[test]
+fn deterministic_med_merged_exports() {
+    use bird_core::{proto::Wants, table::RaMode};
+
+    #[derive(Debug)]
+    struct Export {
+        id: ProtoId,
+        last: Vec<u8>,
+    }
+    impl Proto for Export {
+        proto_common!();
+        fn rt_notify(
+            &mut self,
+            _: &mut Core,
+            _: ChannelId,
+            _: &NetAddr,
+            new: Option<&Rte>,
+            old: Option<&Rte>,
+        ) {
+            let hops = |r: Option<&Rte>| {
+                let mut ids: Vec<_> =
+                    r.into_iter().flat_map(|r| &r.attrs.nh).map(|h| h.gw.to_ip4().0 as u8).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(hops(old), self.last, "previously exported next hops");
+            self.last = hops(new);
+        }
+    }
+    static MERGED: ProtoClass = ProtoClass {
+        postconfig: |_, cf| {
+            let channel = Rc::make_mut(&mut cf.channels[0]);
+            channel.ra_mode = RaMode::Merged;
+            channel.merge_limit = 4;
+            Ok(())
+        },
+        init: |core, id, cf| {
+            core.protos[id].wants |= Wants::ROUTES;
+            let ch = core.proto_add_channel(id, &cf.channels[0]);
+            core.channels[ch].compares = true;
+            Box::new(Export { id, last: vec![] })
+        },
+        ..bird_testkit::DUMMY
+    };
+
+    for cost in [30, 20] {
+        let mut config = "protocol dummy all_hops { ipv4 { export all; }; }
+            protocol dummy filtered { ipv4 { export where bgp_med != 1; }; }"
+            .to_string();
+        let peers = [(2, 65003, 20, 0), (3, 65002, 20, 2), (4, 65002, cost, 1)];
+        for (i, asn, metric, _) in peers {
+            config += &format!(
+                "protocol bgp b{i} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{i} as {asn};
+                   deterministic med; ipv4 {{ import all; export none; cost {metric}; }}; }}"
+            );
+        }
+        let mut w = Wire::new(&[&MERGED], &config);
+        for (i, asn, _, med) in peers {
+            let path = attrs(&[asn], i, &format!("800404{med:08x}"));
+            w.receive(&format!("b{i}"), &update("", &path, "180a0102")).unwrap();
+        }
+        let check = |w: &mut Wire, name: &str, hops: &[u8]| {
+            let pid = w.lab.core.find_proto(name).unwrap();
+            w.lab
+                .run(|core| core.with_proto(pid, |e: &mut Export, _| assert_eq!(e.last, hops, "{name}")))
+                .unwrap();
+        };
+        check(&mut w, "all_hops", if cost == 20 { &[2, 4] } else { &[2] });
+        check(&mut w, "filtered", &[2]);
+        w.receive("b4", &update("180a0102", "", "")).unwrap();
+        for name in ["all_hops", "filtered"] {
+            check(&mut w, name, &[2, 3]);
+        }
+    }
+}
+
 /// The same when next hops come and go, those of several routes at once.
 #[test]
 fn deterministic_med_and_next_hops() {
@@ -492,6 +570,33 @@ fn time_of_many_paths() {
         let (usual, deterministic) = (time(""), time("deterministic med;"));
         assert!(deterministic < 10 * usual, "{order}: {deterministic:?} instead of {usual:?}");
     }
+}
+
+/// RFC 9494 section 4.4 applies before configured preference and protocol rank.
+#[test]
+fn stale_preference() {
+    let mut w = Wire::new(
+        &[&STATIC],
+        "protocol static localnet { ipv4 { preference 110; };
+            route 10.1.2.0/24 via 10.0.0.9 { bgp_community.add((65535,6)); }; }
+         protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 { preference 150; import all; export none; }; }
+         protocol bgp b3 { local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 { preference 100; import all; export none; }; }",
+    );
+    let route = |marked| {
+        let community = if marked { "c00804ffff0006" } else { "" };
+        update("", &attrs(&[65002], 2, community), "180a0102")
+    };
+    w.receive("b2", &route(true)).unwrap();
+    w.receive("b3", &update("", &attrs(&[65003], 3, ""), "180a0102")).unwrap();
+    assert_eq!(order(&w)[0], "[localnet]");
+    w.lab.command("disable localnet");
+    assert_eq!(order(&w)[0], "[b3]");
+    w.receive("b2", &route(false)).unwrap();
+    assert_eq!(order(&w)[0], "[b2]");
+    w.receive("b2", &route(true)).unwrap();
+    assert_eq!(order(&w)[0], "[b3]");
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494

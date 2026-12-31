@@ -77,7 +77,10 @@ pub static BGP: ProtoClass = ProtoClass {
     rte: RteHooks {
         better: Some(compare::better),
         mergable: Some(compare::mergable),
-        recalculate: Some(Recalculate { is_needed: compare::is_group_needed, select: compare::recalculate }),
+        recalculate: Some(Recalculate::Groups(GroupSelection {
+            is_needed: compare::is_group_needed,
+            select: compare::recalculate,
+        })),
         modify: Some(compare::modify),
         igp_metric: Some(compare::igp_metric),
         route_info: Some(compare::route_info),

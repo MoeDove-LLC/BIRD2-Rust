@@ -30,6 +30,13 @@ pub(crate) struct Change<'a> {
     pub(crate) before: Option<&'a Routes>,
 }
 impl<'a> Change<'a> {
+    /// A change to one path can reverse the order of two other paths.
+    fn may_reorder(&self) -> bool {
+        self.before.is_some()
+            || self.new.is_some_and(super::update::orders_set)
+            || self.old.is_some_and(super::update::orders_set)
+    }
+
     /// Without invalid routes, about which nobody has to know.
     #[inline]
     pub(super) fn valid(&self) -> Change<'a> {
@@ -425,7 +432,7 @@ impl Core {
         let (new, old) = match mode {
             RaMode::Optimal => (c.new_best, c.old_best),
             RaMode::Any => (c.new, c.old),
-            RaMode::Accepted if c.before.is_none() => (c.new, c.old),
+            RaMode::Accepted if !c.may_reorder() => (c.new, c.old),
             _ => return false,
         };
         let is_foreign = |r: &&Rte| r.sender_proto(self) != pid;
@@ -613,7 +620,7 @@ impl Core {
         match (mode, routes) {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
             (RaMode::Any, _) => self.rt_notify_any(to, c.new, c.old),
-            (RaMode::Accepted, _) => self.rt_notify_accepted(to, routes, c.before, c.new, c.old),
+            (RaMode::Accepted, _) => self.rt_notify_accepted(to, routes, c),
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
                 let affects = |best: Option<&Rte>, r: Option<&Rte>| {
@@ -687,22 +694,14 @@ impl Core {
     /// - it is before the changed one: nothing happens
     /// - it is after the changed one: replace it if the filter accepts the new one
     ///
-    /// This relies on the order of other routes, which does not change in sorted
-    /// tables. When more of them have changed, from what was `before`, and during a
-    /// feed we always select again.
+    /// If other routes can trade places, check everything ahead of the
+    /// unchanged export. A bulk change or feed checks all routes.
     ///
     /// Without a copy of routes, those in the table are used.
-    fn rt_notify_accepted(
-        &mut self,
-        to: &mut Notification<'_>,
-        copy: Option<&Routes>,
-        before: Option<&Routes>,
-        new_changed: Option<&Rte>,
-        old_changed: Option<&Rte>,
-    ) {
+    fn rt_notify_accepted(&mut self, to: &mut Notification<'_>, copy: Option<&Routes>, change: &Change<'_>) {
         let ch = to.ch;
-        let old_changed = old_changed.filter(|r| self.is_exported(ch, r));
-        let is_repeated = before.is_some() || old_changed.is_some();
+        let old_changed = change.old.filter(|r| self.is_exported(ch, r));
+        let is_repeated = change.before.is_some() || old_changed.is_some();
         let (has_routes, old_best, places) = {
             let mut routes = self.present_routes(ch, to.net, copy);
             let has_routes = routes.clone().next().is_some();
@@ -710,17 +709,20 @@ impl Core {
                 l.enumerate().find(|(_, r)| self.is_exported(ch, r)).map(|(i, r)| (i, r.clone()))
             };
             // At most one route is exported, so nobody searches it when it is the changed one.
-            let exported = match (old_changed, before) {
+            let exported = match (old_changed, change.before) {
                 (Some(r), _) => Some((0, r.clone())),
                 (None, Some(l)) => find_exported(&mut l.iter()),
                 (None, None) => find_exported(&mut routes.clone()),
             };
             // Places of routes which may replace the exported one
+            let end = exported.as_ref().map_or(usize::MAX, |(i, _)| *i);
             let places = if is_repeated {
                 0..usize::MAX
+            } else if change.may_reorder() {
+                0..end
             } else {
-                let mut better = routes.by_ref().take(exported.as_ref().map_or(usize::MAX, |(i, _)| *i));
-                new_changed.and_then(|new| better.position(|r| r.id == new.id)).map_or(0..0, |i| i..i + 1)
+                let mut better = routes.by_ref().take(end);
+                change.new.and_then(|new| better.position(|r| r.id == new.id)).map_or(0..0, |i| i..i + 1)
             };
             (has_routes, exported.map(|(_, r)| r), places)
         };
@@ -999,7 +1001,10 @@ impl Core {
                 match mode {
                     RaMode::Undef | RaMode::Flood | RaMode::Any => {}
                     RaMode::Optimal => core.rt_notify_basic(&mut to, Some(best), None),
-                    RaMode::Accepted => core.rt_notify_accepted(&mut to, Some(routes), Some(routes), None, None),
+                    RaMode::Accepted => {
+                        let feed = Change { before: Some(routes), ..Change::default() };
+                        core.rt_notify_accepted(&mut to, Some(routes), &feed);
+                    }
                     RaMode::Merged => core.rt_notify_merged(&mut to, routes, &Change::default()),
                 }
             }
@@ -1154,7 +1159,10 @@ impl Core {
                 }
                 return routes.len();
             }
-            RaMode::Accepted => self.rt_notify_accepted(&mut to, Some(&routes), Some(&routes), None, None),
+            RaMode::Accepted => {
+                let feed = Change { before: Some(&routes), ..Change::default() };
+                self.rt_notify_accepted(&mut to, Some(&routes), &feed);
+            }
             RaMode::Merged => {
                 self.rt_notify_merged(&mut to, &routes, &Change { old_best: best, ..Change::default() })
             }

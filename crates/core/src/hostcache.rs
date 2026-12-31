@@ -8,7 +8,7 @@
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::{IfFlags, Iface};
-use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
+use crate::proto::{rte_better, rte_preference, D_EVENTS, D_ROUTES};
 use crate::table::{
     groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
     NETS_PER_RUN,
@@ -564,7 +564,9 @@ impl Core {
         // preference could become the best ones.
         let has_recursive = |net: &Net, best: &Rte| {
             let mut used = net.routes.iter().filter(|r| r.is_valid() || r.is_unresolved());
-            used.any(|r| r.attrs.pref >= best.attrs.pref && is_recursive(&r))
+            // Compare potential preference after resolution. A stale path
+            // cannot displace a fresh anchor, even with a higher preference.
+            used.any(|r| is_recursive(&r) && rte_preference(r) >= rte_preference(best))
         };
         let may_change = looped.is_some() || has_outdated;
         let found = match found {
@@ -695,6 +697,11 @@ impl Core {
         } else {
             self.elect_best(&n, &mut routes);
         }
+        Self::order_candidates(
+            &mut routes,
+            self.tables[t].sorted,
+            updates.iter().flat_map(|(_, old, new)| [old, new]),
+        );
         if let Some(first) = routes.first_mut() {
             first.set_net_flags(net_flags);
         }

@@ -364,10 +364,19 @@ pub struct RteHooks {
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }
+/// Protocol-specific selection when a pairwise comparison is insufficient.
+#[derive(Clone, Copy)]
+pub enum Recalculate {
+    Groups(GroupSelection),
+    /// Order the valid routes of a class and preference as a set. The first
+    /// slot must hold the winner. Sorted tables also require the full order.
+    Order(fn(&mut [&mut Rte], bool)),
+}
+
 /// Selection of the best route in two levels: among routes of one group and then among the
 /// best ones of groups, as for deterministic MED.
 #[derive(Clone, Copy)]
-pub struct Recalculate {
+pub struct GroupSelection {
     /// Are groups needed after a change of one route? Otherwise its comparison with the best
     /// one is enough, as for others. Gets routes of the network before the change, the index
     /// of the old version and the new one. It is called for every change, except for
@@ -568,13 +577,32 @@ impl Core {
     }
 }
 
+/// A path marked LLGR_STALE loses to every fresh alternative for this
+/// prefix (RFC 9494 section 4.4). A local static route may set communities
+/// just for export. A pipe preserves the source of a learned path.
+pub(crate) fn rte_preference(r: &Rte) -> (bool, u16) {
+    let stale = matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn)
+        && r.attrs.eattrs.llgr_stale();
+    (!stale, r.attrs.pref)
+}
+
 /// Is `new` better than `old`? (`rte_better`)
 pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> bool {
     let Some(old) = old.filter(|r| r.is_valid()) else { return new.is_valid() };
     if !new.is_valid() {
         return false;
     }
-    match new.attrs.pref.cmp(&old.attrs.pref) {
+    // Equal-preference BGP paths already compare these criteria in the
+    // protocol hook, which reads all the relevant attributes in one pass.
+    if new.src.class.id == ProtoClassId::Bgp && old.src.class.id == ProtoClassId::Bgp
+        && new.attrs.pref == old.attrs.pref
+    {
+        return new.src.class.rte.better.is_some_and(|f| f(core, n, new, old));
+    }
+    let failed = |r: &Rte| {
+        matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn) && r.attrs.resolution_failed
+    };
+    match failed(old).cmp(&failed(new)).then_with(|| rte_preference(new).cmp(&rte_preference(old))) {
         Ordering::Greater => return true,
         Ordering::Less => return false,
         Ordering::Equal => {}

@@ -245,10 +245,11 @@ impl RaMode {
 
 /// Change of a table waiting for processing by its channels.
 ///
-/// Either one route has changed and `new_best` and `old_best` tell its effect, or
-/// several routes of the network have changed at once (`before`). In the latter
-/// case each of them is announced separately with `ty` of `Any` and without best
-/// routes, and finally the best routes are announced without `new` and `old`.
+/// For one changed route, `new_best` and `old_best` tell its effect. Group selection
+/// may also change which other routes can be merged, so `before` can hold the
+/// previous candidates. For a change of several routes at once, each is announced
+/// separately with `ty` of `Any` and without best routes, and finally the best
+/// routes are announced with `before` but without `new` and `old`.
 ///
 /// Only valid routes are here; others are the same as none. Changes of unresolved routes are
 /// announced separately to channels which want them.

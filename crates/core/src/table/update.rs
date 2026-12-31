@@ -7,7 +7,8 @@ use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{
-    rte_better, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS, D_ROUTES,
+    rte_better, GroupSelection, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS,
+    D_ROUTES,
 };
 use crate::table::RaMode;
 use crate::{log_trace, Core};
@@ -465,7 +466,12 @@ impl Core {
         let tab = &self.tables[t];
         let routes = &tab.fib.slot(slot)?.routes;
         let old = old_place.map(|i| &routes[i]);
-        if tab.sorted || old_place == Some(0) || select.is_some() || !old.is_none_or(Rte::is_valid) {
+        if tab.sorted
+            || old_place == Some(0)
+            || select.is_some()
+            || orders_set(new)
+            || !old.is_none_or(Rte::is_valid)
+        {
             return None;
         }
         let best = routes.first().filter(|r| r.is_valid())?;
@@ -494,7 +500,7 @@ impl Core {
             }
         };
         let new_best = (!is_better).then(|| best.clone());
-        Some(Selection { new: changed.take(), old, new_best, old_best: Some(best) })
+        Some(Selection { new: changed.take(), old, new_best, old_best: Some(best), before: None })
     }
     /// Change one of several routes of a network and select the best one.
     fn select_best(
@@ -507,6 +513,13 @@ impl Core {
         select: Option<SelectInGroups>,
     ) -> Selection {
         let mut routes = self.take_routes(t, &slot);
+        // Group selection can suppress or restore a third route even when neither
+        // the best nor the changed route contributes a different next hop. A merged
+        // export must see both sets of candidates with their original eligibility.
+        let before = (select.is_some()
+            && routes.len() > 1
+            && self.rt_listeners(t).items.iter().any(|l| l.mode == RaMode::Merged))
+        .then(|| Box::new(routes.clone()));
         let is_sorted = self.tables[t].sorted;
         let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
         let net_flags = routes.first().map_or(0, |r| r.pflags);
@@ -539,14 +552,42 @@ impl Core {
                 invalid
             }
         };
+        Self::order_candidates(&mut routes, is_sorted, new.iter().chain(&old));
         if let Some(first) = routes.first_mut().filter(|_| select.is_none()) {
             first.set_net_flags(net_flags);
         }
         let is_new = |r: &Rte| new.as_ref().is_some_and(|new| new.id == r.id);
         let new_best = routes.first().filter(|r| !is_new(r)).cloned();
         self.store_routes(t, slot, n, routes);
-        Selection { new, old, new_best, old_best }
+        Selection { new, old, new_best, old_best, before }
     }
+
+    /// The core has ranked classes and preferences. Within a class, removing
+    /// even a non-winning route can change which of the others wins.
+    pub(crate) fn order_candidates<'a>(
+        routes: &mut Routes,
+        sorted: bool,
+        changed: impl Iterator<Item = &'a Rte>,
+    ) {
+        let mut seen = SmallVec::<[_; 2]>::new();
+        for r in changed {
+            let Some(Recalculate::Order(order)) = r.src.class.rte.recalculate else { continue };
+            let key = (r.src.class.id, r.attrs.pref);
+            if !r.is_valid() || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let mut slots: SmallVec<[_; 8]> = routes
+                .iter_mut()
+                .take_while(|r| r.is_valid())
+                .filter(|r| (r.src.class.id, r.attrs.pref) == key)
+                .collect();
+            if slots.len() > 1 {
+                order(&mut slots, sorted);
+            }
+        }
+    }
+
     #[cold]
     fn report_collision(&mut self, t: TableId, ch: ChannelId, n: &NetAddr) {
         let tab = &mut self.tables[t];
@@ -804,8 +845,18 @@ impl Core {
         old: Option<&'a Rte>,
     ) -> Option<&'a Rte> {
         let others = routes.iter().filter(|r| new.is_none_or(|new| new.id != r.id));
-        let best = others.fold(old, |best, r| if rte_better(self, n, r, best) { Some(r) } else { best });
-        best.filter(|r| r.is_valid())
+        let best =
+            others.clone().fold(old, |best, r| if rte_better(self, n, r, best) { Some(r) } else { best });
+        let best = best.filter(|r| r.is_valid())?;
+        let Some(Recalculate::Order(order)) = best.src.class.rte.recalculate else { return Some(best) };
+        // Recreate the previous winning group without changing live routes.
+        let mut group = others.chain(old).filter(|r| {
+            r.is_valid() && r.src.class.id == best.src.class.id && r.attrs.pref == best.attrs.pref
+        });
+        let mut copies: SmallVec<[_; 4]> = group.clone().cloned().collect();
+        let mut slots: SmallVec<[_; 4]> = copies.iter_mut().collect();
+        order(&mut slots, false);
+        group.find(|r| r.id == slots[0].id)
     }
 
     /// Find the best route and move it to the first place.
@@ -1189,18 +1240,26 @@ pub(super) struct Selection {
     /// These are copies, as the table may change during the announcement.
     pub(super) new_best: Option<Rte>,
     pub(super) old_best: Option<Rte>,
+    before: Option<Box<Routes>>,
 }
 impl Selection {
     pub(super) fn change(&self) -> Change<'_> {
         let (new, old) = (self.new.as_ref(), self.old.as_ref());
         let (new_best, old_best) = (self.new_best.as_ref().or(new), self.old_best.as_ref().or(old));
-        Change { new, old, new_best, old_best, before: None }
+        Change { new, old, new_best, old_best, before: self.before.as_deref() }
     }
 }
 
 /// How to select the best route when some are chosen from groups.
-pub(crate) fn groups_of(r: &Rte) -> Option<Recalculate> {
-    r.src.class.rte.recalculate
+pub(crate) fn groups_of(r: &Rte) -> Option<GroupSelection> {
+    match r.src.class.rte.recalculate? {
+        Recalculate::Groups(groups) => Some(groups),
+        Recalculate::Order(_) => None,
+    }
+}
+
+pub(super) fn orders_set(r: &Rte) -> bool {
+    matches!(r.src.class.rte.recalculate, Some(Recalculate::Order(_)))
 }
 
 /// Where and among what a changed route has been.

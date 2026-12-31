@@ -57,7 +57,7 @@ pub const ORIGIN_INCOMPLETE: u32 = 2;
 pub const COMM_NO_EXPORT: u32 = 0xffff_ff01;
 pub const COMM_NO_ADVERTISE: u32 = 0xffff_ff02;
 pub const COMM_NO_EXPORT_SUBCONFED: u32 = 0xffff_ff03;
-pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
+pub use bird_core::attrs::COMM_LLGR_STALE;
 pub const COMM_NO_LLGR: u32 = 0xffff_0007;
 
 /// Code of an attribute of BGP in routes.

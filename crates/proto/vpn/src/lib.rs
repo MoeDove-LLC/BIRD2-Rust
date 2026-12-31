@@ -27,7 +27,7 @@ pub const EA_BGP_PMSI_TUNNEL: EaCode = ea_code(ProtoClassId::Bgp, 22);
 pub const EA_BGP_MPLS_LABEL_STACK: EaCode = EA_BGP_LABEL_STACK;
 
 /// Community of routes of a neighbor which restarts for a long time, RFC 9494.
-pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
+pub use bird_core::attrs::COMM_LLGR_STALE;
 
 /// Flags of BGP attributes.
 pub const BAF_OPTIONAL: u8 = 0x80;

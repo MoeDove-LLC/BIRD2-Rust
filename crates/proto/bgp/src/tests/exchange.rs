@@ -40,6 +40,57 @@ const CH: &str = "ipv4 { import all; export all; }";
 /// Attributes with AS_PATH `65003`, next hop 10.0.0.3, MED 7
 const FROM_3: &str = "40010100 40020602010000fdeb 4003040a000003 80040400000007";
 
+/// The best exit D is always rejected. A is also rejected, but its lower
+/// MED puts B behind C in the table even though B has the lower IGP metric.
+#[test]
+fn secondary_after_vpn_reordering() {
+    let mut w = Wire::new(
+        &[&STATIC, &L3VPN],
+        "ipv4 table vr sorted; ipv4 table received; vpn4 table vpn; mpls table mt; mpls domain md;
+         protocol l3vpn l {
+           ipv4 { table vr; }; vpn4 { table vpn; }; mpls { table mt; domain md; };
+           rd 5:6; import target (rt,1,1); export target none;
+         }
+         protocol static fixed {
+           vpn4 { table vpn; };
+           route 65000:2 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65001); bgp_med = 2; igp_metric = 10; };
+           route 65000:3 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65002); bgp_med = 0; igp_metric = 20; };
+           route 65000:4 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65003); bgp_med = 0; igp_metric = 1; };
+         }
+         protocol static extra {
+           disabled; vpn4 { table vpn; };
+           route 65000:1 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65001); bgp_med = 1; igp_metric = 30; };
+         }
+         protocol static spare {
+           disabled; vpn4 { table vpn; };
+           route 65000:5 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65004); igp_metric = 50; };
+         }
+         protocol bgp b1 { local 10.0.0.1 as 65101; neighbor 10.0.0.2 as 65102; direct;
+           ipv4 { table vr; import none; secondary; export where igp_metric ~ [10, 20]; }; }
+         protocol bgp b2 { local 10.0.0.2 as 65102; neighbor 10.0.0.1 as 65101; router id 10.0.0.2;
+           multihop; ipv4 { table received; import all; export none; }; }",
+    );
+    for (change, asn) in [(None, 65001), (Some("enable extra"), 65002), (Some("disable extra"), 65001)] {
+        if let Some(cmd) = change {
+            w.lab.command(cmd);
+        }
+        assert_eq!(w.pass("b1", "b2"), 1, "{change:?}");
+        assert!(attrs(&mut w, "received").contains(&format!("as_path: 65101 {asn}")), "{change:?}");
+    }
+    // A route behind the exported one must not cause a duplicate UPDATE.
+    for cmd in ["enable spare", "disable spare"] {
+        w.lab.command(cmd);
+        assert_eq!(w.pass("b1", "b2"), 0, "{cmd}");
+    }
+    w.lab.command("reload out b1");
+    assert_eq!(w.pass("b1", "b2"), 1);
+}
+
 #[test]
 fn external_neighbors() {
     let (a, log) = forwarded(&format!("as 65003; {CH}"), &format!("as 65002; {CH}"), FROM_3);
