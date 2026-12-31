@@ -10,7 +10,7 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | Crate | Content | Origin in BIRD |
 |---|---|---|
 | `crates/lib` (`bird-lib`) | addresses, networks, time, checksums, MACs | `lib/` |
-| `crates/sys` (`bird-sys`) | wrappers of system calls, all `unsafe` code for the OS | `sysdep/` |
+| `crates/sys` (`bird-sys`) | system call wrappers and low-level OS interfaces | `sysdep/` |
 | `crates/core` (`bird-core`) | event loop, configuration, filters, tables, channels, CLI | `nest/`, `conf/`, `filter/`, `sysdep/unix/{io,log}.c` |
 | `crates/proto/*` | one crate for each protocol, and libraries used by several of them (`vpn`, `te`) | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
@@ -251,7 +251,9 @@ hook. `Core::resolve_hostname` is built on it. Threads with their own sockets us
   comparison. `tools/upstream.py check` uses these names.
 - Received data are parsed only through bounds-checked readers. A malformed
   packet must never panic.
-- `unsafe` is allowed in `bird-sys` and for the few libc calls in `bird-lib`.
+- The daemon, clients, core, testkit and protocol crates forbid `unsafe` code.
+  `bird-sys` uses `unsafe` for OS interfaces. `bird-lib` uses it for list storage,
+  packed values, x86-64 prefetching and libc time functions.
 - Differences from the original are recorded in `docs/DIFFERENCES.md`.
 
 ## Known gaps which stay as in C

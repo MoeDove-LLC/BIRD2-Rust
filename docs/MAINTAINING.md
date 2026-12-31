@@ -13,7 +13,7 @@ Python anyway, and nothing has to be compiled first.
 | `tools/upstream.py check` | everything in the base version is found in our sources or explained |
 | `tools/upstream.py ledger` | what became of later commits |
 | `tools/upstream.py fixes RANGE` | fixes of a branch, such as 3.x, in code which we have too |
-| `tools/original.py build VERSION` | build the original |
+| `tools/original.py build VERSION` | build the original at a Git revision in the upstream repository, e.g. `v2.20.1` |
 | `tools/original.py record BIRD` | write its behaviour to the data of our tests |
 | `tools/original.py verify BIRD` | run everything which compares us with it |
 | `tools/bird5.py news` | commits of `main` to merge, and what they could break here |
@@ -34,6 +34,19 @@ The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET
 which it needs from an unusual place are given by `--libs DIR`. Building the
 original needs autoconf, m4, flex, bison, make, a C compiler and headers of
 libssh, readline and ncurses.
+
+If the compiler enables `_FORTIFY_SOURCE` by default, as on Ubuntu, the `Completeness`
+tests in `tools/test_upstream.py` report inline wrappers of libc as missing functions.
+A separate build helps (after `tools/upstream.py fetch`):
+
+    (
+        set -eu
+        d=$(mktemp -d)
+        BIRD_GIT="$PWD/target/upstream/bird.git" CARGO_TARGET_DIR="$d" \
+            CFLAGS='-g -O2 -U_FORTIFY_SOURCE' tools/original.py build v2.20.1
+        test -x "$d/upstream/v2.20.1/bird"
+        BIRD_BUILD="$d/upstream/v2.20.1" python3 tools/test_upstream.py Completeness
+    )
 
 ## The branches main and bird5
 

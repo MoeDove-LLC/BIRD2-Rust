@@ -181,8 +181,8 @@ impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
         &self.addr
     }
-    fn prefetch(&self, deeper: bool) {
-        self.routes.prefetch(deeper)
+    fn prefetch(&self, step: u32) {
+        self.routes.prefetch(step)
     }
 }
 

@@ -10,7 +10,7 @@ use super::{
 use crate::arena::ShortId;
 use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
-use crate::fib::FibCursor;
+use crate::fib::{Depth, FibCursor};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
@@ -1033,6 +1033,8 @@ impl Core {
             false => FibCursor::default(),
         });
         self.channels[ch].feed_active = Some(cursor);
+        let is_bgp = self.protos[self.channels[ch].proto].class.id == ProtoClassId::Bgp;
+        let depth = if is_bgp { Depth::Attributes } else { Depth::Routes };
         let (mut count, mut unwanted) = (0, Unwanted::default());
         loop {
             // The channel has to know about previous changes of a network before it
@@ -1049,7 +1051,7 @@ impl Core {
             if count >= ROUTES_PER_RUN && self.tables[t].fib.next(&mut { cursor }).is_some() {
                 return false;
             }
-            let batch = self.tables[t].fib.next_batch(&mut cursor);
+            let batch = self.tables[t].fib.next_batch(&mut cursor, depth);
             if batch.is_empty() {
                 self.channels[ch].feed_active = None;
                 return true;

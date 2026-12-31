@@ -9,7 +9,7 @@ mod options;
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
 use bird_core::lib::{text, Btime};
 use bird_core::sys::{errno_of, proc, signal, strerror, unix};
-use bird_core::{die, log, log_info, Core, Params};
+use bird_core::{die, log, log_info, log_warn, Core, Params};
 use classes::CLASSES;
 use options::{Exit, Options};
 use std::os::unix::ffi::OsStrExt;
@@ -22,6 +22,7 @@ static ALLOCATOR: bird_sys::alloc::MiMalloc = bird_sys::alloc::MiMalloc;
 bird_sys::program!(start);
 
 fn start() -> i32 {
+    let huge_pages = proc::disable_huge_pages();
     #[cfg(feature = "mimalloc")]
     bird_sys::alloc::return_memory_early();
     log::abort_on_panic();
@@ -42,6 +43,9 @@ fn start() -> i32 {
     }
     // The terminal is used until the configuration is read.
     log::log_switch(true, &[], None).unwrap_or_else(|e| die!("{e}"));
+    if let Err(e) = huge_pages {
+        log_warn!("Cannot disable transparent huge pages: {e}");
+    }
     run(opts);
     0
 }

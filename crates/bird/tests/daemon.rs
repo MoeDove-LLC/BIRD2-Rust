@@ -103,7 +103,7 @@ impl Client {
         let s = UnixStream::connect(path).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut c = Client(BufReader::new(s));
-        assert_eq!(c.line(), format!("0001 BIRD {} ready.\n", bird_core::VERSION));
+        assert_eq!(c.line(), format!("0001 BIRD Rust {} ready.\n", bird_core::VERSION));
         c
     }
     fn line(&mut self) -> String {
@@ -282,6 +282,16 @@ bird_core::sys::netns_tests! {
         }
         d.signal("-TERM");
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
+    }
+
+    fn huge_pages_are_disabled() {
+        let mut d = Daemon::new("huge-pages");
+        d.start(&[]);
+        let status = std::fs::read_to_string(format!("/proc/{}/status", d.read("pid").trim())).unwrap();
+        // Older kernels do not have the line.
+        if let Some(value) = status.lines().find_map(|l| l.strip_prefix("THP_enabled:")) {
+            assert_eq!(value.trim(), "0");
+        }
     }
 
     fn lack_of_memory_is_logged() {

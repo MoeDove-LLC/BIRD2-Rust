@@ -561,6 +561,7 @@ impl Core {
     }
 
     fn cmd_show_status(&mut self, cli: &CliRef) {
+        // Programs such as birdwatcher expect a number behind the name.
         cli_msg!(cli, -1000, "BIRD {}", crate::VERSION);
         if let Some(cf) = &self.config {
             let time = |t| self.cli_time(cli, |c| &c.tf_base, t);

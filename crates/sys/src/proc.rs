@@ -23,6 +23,14 @@ fn call(name: &'static str, r: libc::c_int) -> Result<(), CallError> {
     check(r).map(drop).map_err(|err| CallError { call: name, err })
 }
 
+/// Disable transparent huge pages (`resource_sys_init`). Call it before memory is allocated.
+pub fn disable_huge_pages() -> Result<(), CallError> {
+    let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    // SAFETY: the call accesses no memory.
+    let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, unused, unused, unused) };
+    call("prctl(PR_SET_THP_DISABLE) failed", r)
+}
+
 /// Identity of a user.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct User {

@@ -452,6 +452,14 @@ impl EaList {
         v.reserve_exact(count);
         EaList(v)
     }
+    #[inline]
+    pub(crate) fn prefetch(&self) {
+        self.0.prefetch();
+    }
+    #[inline]
+    pub(crate) fn prefetch_values(&self) {
+        self.iter().filter_map(|a| a.val.adata()).for_each(|d| d.prefetch());
+    }
     /// Defined attribute (`ea_find`).
     #[inline]
     pub fn find(&self, id: EaCode) -> Option<&Eattr> {
