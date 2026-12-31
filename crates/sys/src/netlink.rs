@@ -18,7 +18,9 @@ pub mod sock;
 pub use bridge::{Fdb, FdbKind, PortVlans, VlanInfo, VlanTunnel};
 pub use link::{Address, Link, LinkKind, VxlanInfo};
 pub use msg::{Msg, ParseError, Request};
-pub use route::{Family, Metric, NexthopObject, Route, RouteError, RouteNexthop, RouteNexthops, RouteOp};
+pub use route::{
+    Family, Metric, Nexthop, NexthopObject, Route, RouteError, RouteNexthop, RouteNexthops, RouteOp,
+};
 pub use sock::{Batch, DumpError, EventSocket, Events, NlError, NlSocket};
 
 /// Any message understood by this module.
@@ -91,8 +93,9 @@ impl Event {
             libc::RTM_NEWROUTE | libc::RTM_DELROUTE => {
                 Route::parse(m)?.map(|route| Event::Route { new: m.ty == libc::RTM_NEWROUTE, route })
             }
-            route::RTM_NEWNEXTHOP | route::RTM_DELNEXTHOP => NexthopObject::parse(m.data)?
-                .map(|(id, obj)| Event::Nexthop { id, obj: (m.ty == route::RTM_NEWNEXTHOP).then_some(obj) }),
+            route::RTM_NEWNEXTHOP | route::RTM_DELNEXTHOP => Nexthop::parse(m.data)?.map(|n| {
+                Event::Nexthop { id: n.id, obj: (m.ty == route::RTM_NEWNEXTHOP).then_some(n.object) }
+            }),
             libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => {
                 Fdb::parse(m.data)?.map(|fdb| Event::Fdb { new: m.ty == libc::RTM_NEWNEIGH, fdb })
             }

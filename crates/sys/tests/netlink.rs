@@ -3,7 +3,9 @@
 use bird_lib::{IpAddr, NetAddr};
 use bird_sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, FdbOp, VlanState};
 use bird_sys::netlink::link::{dump_addrs, dump_links};
-use bird_sys::netlink::route::{dump_routes, get_nexthop, RTAX_MTU, RTPROT_BIRD};
+use bird_sys::netlink::route::{
+    delete_nexthop, dump_nexthops, dump_routes, get_nexthop, RTAX_MTU, RTPROT_BIRD,
+};
 use bird_sys::netlink::*;
 use bird_sys::netns_tests;
 use bird_sys::testns::{cmd, try_cmd};
@@ -414,6 +416,51 @@ fn routes_with_nexthop_objects() {
     assert_eq!((r.nh_id, r.net), (Some(10), net("192.0.2.0/24")));
     cmd("ip nexthop del id 1");
     wait_for(&mut events, |e| *e == Event::Nexthop { id: 1, obj: None });
+}
+
+/// Objects made by requests of ours, and routes which refer to them
+fn own_nexthop_objects() {
+    cmd("ip link set lo up");
+    if !try_cmd("ip nexthop add id 1 dev lo").0 {
+        eprintln!("the kernel does not support next hop objects");
+        return;
+    }
+    let mut s = socket();
+    let mut events = Listener::new(&[libc::RTNLGRP_NEXTHOP]);
+    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    let lo = RouteNexthop { ifindex: index("lo"), ..RouteNexthop::default() };
+    let object = |id, family, object| Nexthop { id, family, protocol: RTPROT_BIRD, object };
+    let single = |id, family| object(id, Some(family), NexthopObject::Single(lo.clone()));
+    let group = object(1001, None, NexthopObject::Group(vec![(1, 4), (1000, 0)]));
+    let ours = [single(1000, Family::Ip4), group, single(1002, Family::Ip6)];
+    for n in &ours {
+        s.request(n.create_request()).unwrap();
+        assert_eq!(s.request(n.create_request()).unwrap_err().errno, libc::EEXIST);
+    }
+    let mut list = vec![];
+    s.dump(dump_nexthops(), |m| list.extend(Nexthop::parse(m.data).unwrap())).unwrap();
+    assert_eq!(list.iter().filter(|n| n.protocol == RTPROT_BIRD).cloned().collect::<Vec<_>>(), ours);
+    assert!(list.len() == 4 && list[0].id == 1, "{list:?}");
+
+    // One request replaces a route by another object, and the kernel shows the number in both modes.
+    for (n, family, ids) in [("192.0.2.0/24", Family::Ip4, [1000, 1001]), ("2001:db8::/32", Family::Ip6, [1002, 1002])] {
+        for (mode, id) in ids.into_iter().enumerate() {
+            std::fs::write("/proc/sys/net/ipv4/nexthop_compat_mode", mode.to_string()).unwrap();
+            let r = Route { nh_id: Some(id), ..route(n, 254, 32, vec![]) };
+            s.request(r.install_request(if mode == 0 { RouteOp::Add } else { RouteOp::Replace })).unwrap();
+            let got: Vec<_> = routes(&mut s, family, 254).into_iter().filter(|g| g.net == r.net).collect();
+            assert!(got.len() == 1 && got[0].same_dest(&r) && got[0].nh_id == Some(id), "{got:?}");
+        }
+    }
+    // The kernel removes the routes together with the object.
+    for n in ours.iter().rev() {
+        s.request(delete_nexthop(n.id)).unwrap();
+        assert_eq!(s.request(delete_nexthop(n.id)).unwrap_err().errno, libc::ENOENT);
+    }
+    assert!(routes(&mut s, Family::Ip4, 254).is_empty());
+    // Only changes of others are reported.
+    cmd("ip nexthop del id 1");
+    assert_eq!(wait_for(&mut events, |_| true), Event::Nexthop { id: 1, obj: None });
 }
 
 fn bridges() {

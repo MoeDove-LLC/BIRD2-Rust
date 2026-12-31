@@ -11,6 +11,8 @@ const ROUTE_HEADER: usize = 12;
 const NEXTHOP_HEADER: usize = 8;
 /// Size of `struct nhmsg`.
 const NHMSG_HEADER: usize = 8;
+/// Size of `struct nexthop_grp`.
+const GROUP_MEMBER: usize = 8;
 
 const RTA_NH_ID: u16 = 30;
 pub(super) const RTM_NEWNEXTHOP: u16 = 104;
@@ -142,6 +144,8 @@ pub struct Route {
     /// Empty for types other than unicast and possibly for routes which refer
     /// to a next hop object. The order is that of the kernel.
     pub nexthops: RouteNexthops,
+    /// Number of the next hop object. A request to install the route has just this one and no
+    /// next hops.
     pub nh_id: Option<u32>,
     /// The notification replaces a route with the same metric.
     pub replace: bool,
@@ -328,6 +332,11 @@ impl Route {
         if self.ty != libc::RTN_UNICAST {
             return;
         }
+        // The kernel takes the next hops from the object.
+        if let Some(id) = self.nh_id {
+            r.attr_u32(RTA_NH_ID, id);
+            return;
+        }
         let family = self.family().unwrap_or(Family::Ip4);
         match &self.nexthops[..] {
             [] => {}
@@ -454,8 +463,11 @@ impl Route {
         self
     }
     /// Do both routes send packets to the same place (`krt_same_dest`)? The order
-    /// of next hops does not matter.
+    /// of next hops does not matter. The kernel need not tell the content of an object.
     pub fn same_dest(&self, o: &Route) -> bool {
+        if let Some((a, b)) = self.nh_id.zip(o.nh_id) {
+            return self.ty == o.ty && a == b;
+        }
         fn same((a, b): (&RouteNexthop, &RouteNexthop)) -> bool {
             a.gw == b.gw
                 && a.ifindex == b.ifindex
@@ -686,13 +698,72 @@ pub fn get_nexthop(id: u32) -> Request {
     r.attr_u32(NHA_ID, id);
     r
 }
+/// Request to list all of them
+pub fn dump_nexthops() -> Request {
+    Request::new(RTM_GETNEXTHOP, libc::NLM_F_DUMP, &[0; NHMSG_HEADER])
+}
+pub fn delete_nexthop(id: u32) -> Request {
+    let mut r = Request::new(RTM_DELNEXTHOP, libc::NLM_F_ACK, &[0; NHMSG_HEADER]);
+    r.attr_u32(NHA_ID, id);
+    r
+}
 
-impl NexthopObject {
-    /// Translate a message about an object to its identifier and content.
-    pub fn parse(data: &[u8]) -> ParseResult<Option<(u32, NexthopObject)>> {
+/// Next hop object with what identifies it and tells who has created it
+#[derive(Clone, PartialEq, Debug)]
+pub struct Nexthop {
+    pub id: u32,
+    /// Routes of which family may use it. `None` for a group, which has members of its own.
+    pub family: Option<Family>,
+    /// `RTPROT_*`
+    pub protocol: u8,
+    pub object: NexthopObject,
+}
+
+impl Nexthop {
+    /// Request to create the object. Its number must be free.
+    pub fn create_request(&self) -> Request {
+        let mut h = [0; NHMSG_HEADER];
+        (h[0], h[2]) = (self.family.map_or(0, Family::code), self.protocol);
+        if matches!(&self.object, NexthopObject::Single(n) if n.onlink) {
+            h[4..8].copy_from_slice(&u32::from(RTNH_F_ONLINK).to_ne_bytes());
+        }
+        let flags = libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK;
+        let mut r = Request::new(RTM_NEWNEXTHOP, flags, &h);
+        r.attr_u32(NHA_ID, self.id);
+        match &self.object {
+            NexthopObject::Single(n) => {
+                r.attr_u32(NHA_OIF, n.ifindex);
+                if !n.gw.is_zero() {
+                    r.attr_ip(NHA_GATEWAY, n.gw);
+                }
+                if !n.labels.is_empty() {
+                    r.attr_u16(NHA_ENCAP_TYPE, LWTUNNEL_ENCAP_MPLS);
+                    // Unlike for routes, the kernel wants the flag here.
+                    r.nest(NHA_ENCAP | libc::NLA_F_NESTED as u16, |r| {
+                        r.attr_mpls(MPLS_IPTUNNEL_DST, &n.labels);
+                    });
+                }
+            }
+            NexthopObject::Group(members) => {
+                let member = |(id, weight): &(u32, u8)| {
+                    let mut m = [0; GROUP_MEMBER];
+                    m[..4].copy_from_slice(&id.to_ne_bytes());
+                    m[4] = *weight;
+                    m
+                };
+                r.attr(NHA_GROUP, &members.iter().flat_map(member).collect::<Vec<_>>());
+            }
+            NexthopObject::Blackhole => _ = r.attr(NHA_BLACKHOLE, &[]),
+            NexthopObject::Other => {}
+        }
+        r
+    }
+
+    /// Translate a message about an object. `None` when it has no number.
+    pub fn parse(data: &[u8]) -> ParseResult<Option<Nexthop>> {
         let (h, attrs) = split_header(data, NHMSG_HEADER)?;
         let flags = get_u32(h, 4).unwrap_or(0) as u8;
-        let family = Family::from_code(h[0]).unwrap_or(Family::Ip4);
+        let family = Family::from_code(h[0]);
         let (mut id, mut oif, mut obj) = (None, 0, None);
         let mut hop = NexthopAttrs::default();
         for a in attrs {
@@ -709,16 +780,17 @@ impl NexthopObject {
                 _ => {}
             }
         }
-        let single = hop.nexthop(family, oif, flags);
+        let single = hop.nexthop(family.unwrap_or(Family::Ip4), oif, flags);
         if hop.bad_stack {
             return Err(ParseError::Malformed);
         }
-        Ok(id.map(|id| (id, obj.unwrap_or(NexthopObject::Single(single)))))
+        let object = obj.unwrap_or(NexthopObject::Single(single));
+        Ok(id.map(|id| Nexthop { id, family, protocol: h[2], object }))
     }
 }
 /// Array of `struct nexthop_grp`.
 fn parse_group(data: &[u8]) -> Vec<(u32, u8)> {
-    data.as_chunks::<8>().0.iter().filter_map(|c| Some((get_u32(c, 0)?, c[4]))).collect()
+    data.as_chunks::<GROUP_MEMBER>().0.iter().filter_map(|c| Some((get_u32(c, 0)?, c[4]))).collect()
 }
 
 #[cfg(test)]
@@ -1008,7 +1080,8 @@ mod tests {
             r.attr_mpls(MPLS_IPTUNNEL_DST, &[55]);
         });
         let want = RouteNexthop { onlink: true, labels: vec![55], ..hop("fe80::1", 3) };
-        let get = |r: &mut Request| NexthopObject::parse(&r.finish(0).unwrap()[16..]).unwrap().unwrap();
+        let parse = |r: &mut Request| Nexthop::parse(&r.finish(0).unwrap()[16..]).unwrap().unwrap();
+        let get = |r: &mut Request| (parse(r).id, parse(r).object);
         assert_eq!(get(&mut r), (7, NexthopObject::Single(want)));
         let mut r = Request::new(RTM_NEWNEXTHOP, 0, &h);
         r.attr_u32(NHA_ID, 8).attr(NHA_GROUP, &[1, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
@@ -1016,5 +1089,34 @@ mod tests {
         let mut r = Request::new(RTM_NEWNEXTHOP, 0, &h);
         r.attr_u32(NHA_ID, 9).attr(NHA_BLACKHOLE, &[]);
         assert_eq!(get(&mut r), (9, NexthopObject::Blackhole));
+
+        // What is sent is also what is understood.
+        let labelled = |gw: &str, labels: &[u32]| RouteNexthop { labels: labels.to_vec(), ..hop(gw, 1) };
+        let single = |family, n| (Some(family), NexthopObject::Single(n));
+        for (family, object) in [
+            single(Family::Ip4, RouteNexthop { gw: IpAddr::NONE, ..labelled("::", &[100007, 300]) }),
+            single(Family::Ip6, RouteNexthop { onlink: true, ..labelled("fe80::1", &[16]) }),
+            (None, NexthopObject::Group(vec![(1, 0), (7, 255)])),
+            (Some(Family::Ip6), NexthopObject::Blackhole),
+        ] {
+            let n = Nexthop { id: 0x4200_0001, family, protocol: RTPROT_BIRD, object };
+            assert_eq!(parse(&mut n.create_request()), n);
+        }
+    }
+
+    /// A route which refers to an object is compared by its number. The kernel shows its content only
+    /// with the setting `nexthop_compat_mode`.
+    #[test]
+    fn routes_by_objects() {
+        let mut r = Route::new(net4("10.0.0.0", 8), 254);
+        r.nexthops = vec![RouteNexthop { labels: vec![100], ..hop("::", 1) }].into();
+        r.nh_id = Some(7);
+        for op in [RouteOp::Add, RouteOp::Replace] {
+            let sent = parse(&mut r.install_request(op)).unwrap().unwrap();
+            assert_eq!((sent.nh_id, sent.nexthops.len()), (Some(7), 0));
+            assert!(sent.same_dest(&r));
+        }
+        let other = |nh_id| Route { nh_id, ..r.clone() };
+        assert!(!r.same_dest(&other(Some(8))) && r.same_dest(&other(None)));
     }
 }
