@@ -7,7 +7,7 @@ use crate::options::{Action, ConnId, Options, Report};
 use crate::routes::{has_address, OwnAddresses};
 use crate::session::Cause;
 use crate::show;
-use crate::sockets::{Connection, Link};
+use crate::sockets::{Connection, Ignored, Link};
 use crate::speaker::Speaker;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
@@ -82,8 +82,9 @@ pub(crate) struct Ldp {
     has_waited: bool,
 
     pub own: OwnAddresses,
-    /// Something may be new about interfaces and their addresses.
-    ifaces_changed: bool,
+    /// Something may be new about interfaces and their addresses, or about routes to neighbors.
+    pub ifaces_changed: bool,
+    pub routes_changed: bool,
     /// Interfaces with Hellos by their indices.
     pub links: BTreeMap<u32, Link>,
     /// Socket for Hellos to single addresses.
@@ -100,6 +101,8 @@ pub(crate) struct Ldp {
     /// By router ID
     pub peers: BTreeMap<u32, Peer>,
     pub adjacencies: BTreeMap<(Place, u32), Adjacent>,
+    /// By address
+    pub ignored: BTreeMap<IpAddr, Ignored>,
     /// Adjacencies, sessions or options have changed since the last [`Ldp::update_bfd`].
     bfd_changed: bool,
 
@@ -117,11 +120,13 @@ pub(crate) struct Ldp {
 #[derive(Default)]
 pub(crate) struct Peer {
     pub transport: IpAddr,
+    /// The route to this address when it was looked at the last time
+    pub way: Option<Nexthops>,
     /// The beginning of the present session
     pub up_since: Option<Btime>,
     /// Connections which we have opened since the last session.
     pub attempts: usize,
-    /// Why the connection was lost.
+    /// Why the last connection was lost, in words of the system.
     pub trouble: Option<String>,
     /// The last reason why there is no session which was logged.
     pub logged: Option<String>,
@@ -156,6 +161,7 @@ impl Ldp {
             has_waited: false,
             own: OwnAddresses::default(),
             ifaces_changed: false,
+            routes_changed: false,
             links: BTreeMap::new(),
             targeted: None,
             is_listening: false,
@@ -165,6 +171,7 @@ impl Ldp {
             writers: vec![],
             peers: BTreeMap::new(),
             adjacencies: BTreeMap::new(),
+            ignored: BTreeMap::new(),
             bfd_changed: false,
             tables_changed: false,
             labels_changed: false,
@@ -195,6 +202,7 @@ impl Ldp {
         if std::mem::take(&mut self.ifaces_changed) && !self.update_ifaces(core) {
             return;
         }
+        self.update_ways(core);
         loop {
             if !self.take_actions(core) {
                 return self.wake(core);
@@ -353,9 +361,11 @@ impl Ldp {
             (Cause::Lost, Some(trouble)) => trouble,
             _ => cause.to_string(),
         };
+        if cause == Cause::Lost {
+            p.trouble = Some(why.clone());
+        }
         // An attempt which we have ended ourselves is no news.
         let is_known = !was_up && (cause == Cause::Stopped || p.logged.as_ref() == Some(&why));
-        p.trouble = Some(why.clone());
         if is_known {
             return;
         }
@@ -475,6 +485,7 @@ impl Proto for Ldp {
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();
+        self.ignored.clear();
         self.writers.clear();
         self.sockets_retry = None;
         self.is_short = false;
@@ -500,6 +511,7 @@ impl Proto for Ldp {
         trace!(core, id, D_EVENTS, "Reconfiguring");
         let old = std::mem::replace(&mut self.cf, new.clone());
         let old = old.spec::<LdpConfig>();
+        self.ignored.clear();
         self.update_keys(core);
         self.update_ttl_security(core, old);
         self.open_sockets(core);
@@ -546,6 +558,7 @@ impl Proto for Ldp {
     }
     fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, _: Option<&Rte>, _: Option<&Rte>) {
         self.update_route(core, n);
+        self.routes_changed = true;
         self.wake(core);
     }
     fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {

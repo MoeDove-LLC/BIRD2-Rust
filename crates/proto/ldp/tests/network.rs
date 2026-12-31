@@ -391,8 +391,10 @@ fn chosen_networks() {
     };
     assert!(bindings(&mut c, "198.51.100.1").contains("198.51.100.1/32: label "));
     let refused = "the export filter refuses its routes in master4";
-    assert_eq!(bindings(&mut c, "198.51.100.0/24"), format!("198.51.100.0/24: {refused}"));
-    assert_eq!(bindings(&mut c, "198.51.100.2"), format!("198.51.100.2/32: {refused}"));
+    let no_host = "198.51.100.0/24: only hosts have one without the option 'export'";
+    assert_eq!(bindings(&mut c, "198.51.100.0/24"), no_host);
+    let foreign = "198.51.100.2/32: only routes of BGP or with labels of others are in master4";
+    assert_eq!(bindings(&mut c, "198.51.100.2"), foreign);
     // A network of ours has a null label, and so has an address of ours, whatever others say. One which drops packets
     // has none.
     assert_eq!(bindings(&mut c, "198.51.100.4"), "198.51.100.4/32: implicit null");

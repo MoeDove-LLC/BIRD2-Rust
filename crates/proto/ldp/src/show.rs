@@ -3,9 +3,10 @@
 use crate::discovery::Place;
 use crate::packet::INFINITE_HOLD;
 use crate::proto::Ldp;
-use crate::session::State;
+use crate::session::{Cause, State};
 use crate::speaker::{ClassView, HopState, NeighborView};
 use bird_core::lib::ip::RouterId;
+use bird_core::paths::path_preexport;
 use bird_core::prelude::*;
 use std::fmt::Write;
 
@@ -101,8 +102,12 @@ impl Ldp {
     fn neighbor_details(&self, core: &Core, n: &NeighborView) -> String {
         let mut parts = vec![];
         if n.state != Some(State::Operational) {
-            let trouble = self.peers.get(&n.router).and_then(|p| p.trouble.clone());
-            parts.extend(trouble.or(n.last_end.map(|c| c.to_string())));
+            let has_way = n.state.is_some() || self.has_way(core, n.transport);
+            match n.last_end {
+                _ if !has_way => parts.push(no_route(n.transport)),
+                Some(Cause::Lost) => parts.extend(self.peers.get(&n.router).and_then(|p| p.trouble.clone())),
+                other => parts.extend(other.map(|c| c.to_string())),
+            }
             if let Some(t) = n.connect_at {
                 parts.push(format!("next attempt in {:.0} s", (t - core.now()).max(Btime::ZERO)));
             } else if n.state.is_none() && !n.is_active {
@@ -133,6 +138,9 @@ impl Ldp {
         }
         for (a, t) in &self.conf().targets {
             row(&a.to_string(), t.times.interval, t.times.hold, "no");
+            if !self.has_way(core, (*a).into()) {
+                cli_msg!(cli, -CODE_IFACE, "\t{}", no_route((*a).into()));
+            }
             self.show_adjacencies(core, cli, |p| p == Place::Target((*a).into()));
         }
         if !self.conf().accept_targeted.is_empty() {
@@ -141,6 +149,13 @@ impl Ldp {
                 Place::Target(a) => !self.conf().targets.contains_key(&a.to_ip4()),
                 Place::Link(_) => false,
             });
+        }
+        let ignored: Vec<_> = self.ignored.iter().filter(|(_, i)| i.is_present(core.now())).collect();
+        if !ignored.is_empty() {
+            cli_msg!(cli, -CODE_IFACE, "Ignored Hellos:");
+        }
+        for (from, i) in ignored {
+            cli_msg!(cli, -CODE_IFACE, "\tfrom {from}: {}", i.why);
         }
     }
     fn show_adjacencies(&self, core: &Core, cli: &CliRef, is_wanted: impl Fn(Place) -> bool) {
@@ -162,7 +177,7 @@ impl Ldp {
         let own = match c.label {
             Some(l) => label_text(l),
             None if c.next_hops.is_empty() => format!("no label, {}", self.why_no_class(core, &c.net)),
-            None => "no label".into(),
+            None => "no label, there is no free one".into(),
         };
         cli_msg!(cli, -CODE_BINDING, "{}: {own}", c.net);
         for (router, label) in &c.labels {
@@ -220,14 +235,21 @@ impl Ldp {
     }
     /// Why a network has no label of ours.
     fn why_no_class(&self, core: &Core, n: &NetAddr) -> String {
-        let table = &core.tables[core.channels[self.channels.igp].table];
+        let ch = &core.channels[self.channels.igp];
+        let table = &core.tables[ch.table];
+        if matches!(ch.out_filter, FilterRef::Undef) && n.pxlen() < n.prefix().max_pxlen() {
+            return "only hosts have one without the option 'export'".into();
+        }
         let is_foreign = |r: &Rte| r.sender_proto(core) != self.id;
-        let why = match table.fib.find(n).is_some_and(|n| n.valid().any(is_foreign)) {
-            false => "no route in",
-            true if core.rt_best_exported(self.channels.igp, n).is_some() => {
-                "packets are dropped by the route in"
-            }
-            true => "the export filter refuses its routes in",
+        let routes = || table.fib.find(n).into_iter().flat_map(|n| n.valid()).filter(|r| is_foreign(r));
+        let why = if routes().next().is_none() {
+            "no route in"
+        } else if core.rt_best_exported(self.channels.igp, n).is_some() {
+            "packets are dropped by the route in"
+        } else if routes().all(|r| path_preexport(r) == PreExport::Reject) {
+            "only routes of BGP or with labels of others are in"
+        } else {
+            "the export filter refuses its routes in"
         };
         format!("{why} {}", table.name)
     }
@@ -253,6 +275,10 @@ impl Ldp {
     }
 }
 
+/// Said by the log and by commands
+pub(crate) fn no_route(to: IpAddr) -> String {
+    format!("no route to {to}")
+}
 fn label_text(label: u32) -> String {
     use crate::packet::{EXPLICIT_NULL, IMPLICIT_NULL};
     match label {

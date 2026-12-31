@@ -93,11 +93,11 @@ pub struct Discovery {
 pub fn read_hello(data: &[u8], own: u32) -> Result<(u32, Hello), &'static str> {
     let Ok(Some((mut pdu, _))) = first_pdu(data, MAX_PDU.into()) else { return Err("malformed PDU") };
     if pdu.sender.space != 0 {
-        return Err("label space of an interface");
+        return Err("it has label spaces of interfaces");
     }
     let router = pdu.sender.router;
     if router == 0 || router == own {
-        return Err("the router ID is zero or ours");
+        return Err("its router ID is zero or ours");
     }
     match pdu.next() {
         Some(Ok(m)) => match m.body {
@@ -154,20 +154,22 @@ impl Discovery {
     ) -> Result<Heard, &'static str> {
         if hello.targeted == arrival.is_multicast {
             // Hellos to our address would come from outside of the link (RFC 5036 5.1).
-            return Err("sent to a wrong kind of address");
+            return Err("they were sent to a wrong kind of address");
         }
         let transport = hello.transport.map_or(arrival.from, IpAddr::from);
         if !transport.is_ip4() || !transport.host_scope().is_some_and(|s| s > Scope::Host) {
-            return Err("wrong transport address");
+            return Err("its transport address is wrong");
         }
         let place = if hello.targeted { Place::Target(arrival.from) } else { Place::Link(arrival.iface) };
         let is_new = !self.adjacencies.contains_key(&(place, router));
         if is_new && self.is_full(place) {
-            return Err("too many neighbors");
+            return Err("there are too many neighbors");
         }
         let times = match self.senders.get(&place) {
             Some(s) => s.times,
-            None => accepted.filter(|_| hello.targeted).ok_or("not configured here")?,
+            None => {
+                accepted.filter(|_| hello.targeted).ok_or("no 'accept targeted' or 'targeted' is for it")?
+            }
         };
         match self.senders.get(&place) {
             None if hello.request => {

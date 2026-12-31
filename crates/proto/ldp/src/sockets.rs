@@ -11,6 +11,7 @@ use crate::options::ConnId;
 use crate::packet::LDP_PORT;
 use crate::proto::{Ldp, Peer};
 use crate::routes::is_in_vrf;
+use crate::show::no_route;
 use crate::trace;
 use bird_core::conf::TcpAuth;
 use bird_core::log::Level;
@@ -31,6 +32,21 @@ const MIN_TTL: u8 = 254;
 const RETRY: Btime = Btime::secs(10);
 /// The last words of a session wait so long for a neighbor which does not read.
 const LINGER: Btime = Btime::secs(5);
+
+/// So many senders of Hellos which are ignored are remembered, each for a minute after its last one.
+const MAX_IGNORED: usize = 64;
+const IGNORED_TIME: Btime = Btime::secs(60);
+
+/// Why Hellos from an address are ignored.
+pub(crate) struct Ignored {
+    pub why: &'static str,
+    last: Btime,
+}
+impl Ignored {
+    pub fn is_present(&self, now: Btime) -> bool {
+        self.last + IGNORED_TIME > now
+    }
+}
 
 /// An interface with Hellos.
 pub(crate) struct Link {
@@ -178,17 +194,39 @@ impl Ldp {
             core.sk_send_to(sk, data, addr, LDP_PORT);
         }
     }
-    fn receive_hello(&mut self, core: &mut Core, data: &[u8], info: &RxInfo) {
+    /// An error says why the Hello is ignored, for [`Self::ignore_hello`] when no other instance wants it.
+    fn receive_hello(
+        &mut self,
+        core: &mut Core,
+        data: &[u8],
+        info: &RxInfo,
+    ) -> Option<Result<(), &'static str>> {
         if core.protos[self.id].state != PState::Up || info.truncated {
-            return;
+            return None;
         }
         let is_multicast = info.laddr.is_multicast();
         let arrival = Arrival { iface: info.lifindex, from: info.faddr, is_multicast };
         trace::pdus(core, self.id, "Received from", info.faddr, data);
-        if let Err(why) = self.speaker.receive_hello(core.now(), &arrival, data) {
-            trace!(core, self.id, D_PACKETS, "Hello from {} is ignored: {why}", info.faddr);
-        }
+        let result = self.speaker.receive_hello(core.now(), &arrival, data);
         self.wake(core);
+        if result.is_ok() {
+            self.ignored.remove(&info.faddr);
+        }
+        Some(result)
+    }
+    /// Somebody looks for the reason why there is no neighbor, and it is not there to be asked. Once is enough for
+    /// the log, commands show it as long as Hellos come.
+    fn ignore_hello(&mut self, core: &Core, from: IpAddr, why: &'static str) {
+        trace!(core, self.id, D_PACKETS, "Hello from {from} is ignored: {why}");
+        let last = core.now();
+        self.ignored.retain(|_, i| i.is_present(last));
+        if self.ignored.len() >= MAX_IGNORED && !self.ignored.contains_key(&from) {
+            return;
+        }
+        let old = self.ignored.insert(from, Ignored { why, last });
+        if old.is_none_or(|old| old.why != why) {
+            self.log_limited(core, Level::Remote, format_args!("Hellos from {from} are ignored: {why}"));
+        }
     }
     fn socket_error(&mut self, core: &Core, errno: i32) {
         self.log_limited(core, Level::Err, format_args!("Error on socket for Hellos: {}", strerror(errno)));
@@ -196,10 +234,27 @@ impl Ldp {
     /// Is there a route to the address in the table of the IGP, or a common link? Otherwise packets would
     /// go to a default gateway which has nothing to do with this network.
     pub(crate) fn has_way(&self, core: &Core, a: IpAddr) -> bool {
+        self.way(core, a).is_some() || core.neigh_lookup(self.id, a, None, NeighFlags::empty()).is_some()
+    }
+    fn way<'a>(&self, core: &'a Core, a: IpAddr) -> Option<&'a Nexthops> {
         let table = &core.tables[core.channels[self.channels.igp].table];
-        let route = table.route(&NetAddr::host(a)).and_then(|n| n.best());
-        route.is_some_and(|r| r.attrs.is_reachable())
-            || core.neigh_lookup(self.id, a, None, NeighFlags::empty()).is_some()
+        let route = table.route(&NetAddr::host(a))?.best()?;
+        route.attrs.is_reachable().then_some(&route.attrs.nh)
+    }
+    /// After changes of routes, tell the speaker which neighbors are concerned. A session should come up as soon as
+    /// the IGP sends packets to a neighbor, as those of VPNs are lost until then.
+    pub(crate) fn update_ways(&mut self, core: &Core) {
+        if !std::mem::take(&mut self.routes_changed) {
+            return;
+        }
+        let is_new = |p: &Peer| self.way(core, p.transport) != p.way.as_ref();
+        for router in self.peers.iter().filter(|(_, p)| is_new(p)).map(|(r, _)| *r).collect::<Vec<_>>() {
+            let way = self.peers.get(&router).and_then(|p| self.way(core, p.transport)).cloned();
+            if let Some(p) = self.peers.get_mut(&router) {
+                p.way = way;
+            }
+            self.speaker.way_changed(core.now(), router);
+        }
     }
 }
 
@@ -217,8 +272,17 @@ fn hello_socket(core: &mut Core, pid: ProtoId, mut par: SockParams) -> SkResult<
                 // Which socket gets a packet for one address does not say whose it is.
                 (false, _) => instances(core),
             };
-            for p in targets {
-                core.with_proto(p, |p: &mut Ldp, core| p.receive_hello(core, data, info));
+            let mut refusals = vec![];
+            let mut is_accepted = false;
+            for pid in targets {
+                match core.with_proto(pid, |p: &mut Ldp, core| p.receive_hello(core, data, info)).flatten() {
+                    Some(Ok(())) => is_accepted = true,
+                    Some(Err(why)) => refusals.push((pid, why)),
+                    None => {}
+                }
+            }
+            for (pid, why) in refusals.into_iter().filter(|_| !is_accepted) {
+                core.with_proto(pid, |p: &mut Ldp, core| p.ignore_hello(core, info.faddr, why));
             }
             data.len()
         })),
@@ -372,7 +436,7 @@ impl Ldp {
 
     pub(crate) fn connect(&mut self, core: &mut Core, conn: ConnId, router: u32, to: IpAddr) {
         if !self.has_way(core, to) {
-            return self.lost(core, conn, format!("no route to {to}"));
+            return self.lost(core, conn, no_route(to));
         }
         let mut par = control_socket(SkType::TcpActive, self.transport);
         (par.daddr, par.dport) = (to, LDP_PORT);

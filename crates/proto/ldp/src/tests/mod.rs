@@ -209,6 +209,7 @@ impl Lab {
                 Action::Close { conn, last } => {
                     self.note(conn, &last);
                     self.closed.push(conn);
+                    self.connects.retain(|(c, _)| *c != conn);
                 }
                 other => panic!("{other:?}"),
             }

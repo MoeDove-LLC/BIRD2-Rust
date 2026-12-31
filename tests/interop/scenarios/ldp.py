@@ -195,9 +195,60 @@ def test_password(lab, a, b):
     # A neighbor without one is ignored when it is required.
     n.reconfigure(config(THEIRS[0], options="password required;"))
     lab.wait(lambda: THEIRS[0] not in n.show("show ldp neighbors"), 10, "the end of the neighbor")
+    why = "it has no password in the configuration, and 'password required' is set"
+    lab.wait(lambda: f"from 10.0.0.2: {why}" in n.show("show ldp interfaces"), 5, "the reason")
+    time.sleep(1.5)
+    check(n.log().count(f"Hellos from 10.0.0.2 are ignored: {why}") == 1, n.log()[-2000:])
     n.reconfigure(config(THEIRS[0], options="password required; " + neighbor("secret")))
     sp.session(OURS)
+    check("gnored" not in n.show("show ldp interfaces"), n.show("show ldp interfaces"))
     end(n, sp)
+
+
+def test_no_answer(lab, a, b):
+    """The neighbor drops our segments, as with a wrong password or a firewall. Everybody can see that, also when there
+    was another reason before."""
+    n, s = nodes(lab, THEIRS[1])
+    n.start(a, config("198.51.100.1"))
+    sp = speaker(s, THEIRS[1], password="secret")
+    details = lambda: next((line for line in n.show("show ldp neighbors").splitlines() if line.startswith(THEIRS[1])), "")
+    lab.wait(lambda: f"no route to {THEIRS[1]}" in details(), 10, "the first reason")
+    n.reconfigure(config(THEIRS[1]))
+    silence = "no answer from TCP port 646"
+    lab.wait(lambda: silence in details(), 2, "the second reason")
+    # The log should not have what is usual while routers start.
+    check(silence not in n.log(), "a message at once")
+    lab.wait(lambda: f"Session with {THEIRS[1]} was not established: {silence}" in n.log(), 15, "a message")
+    time.sleep(5)
+    check(n.log().count(silence) == 1, "the same message again and again")
+    n.reconfigure(config(THEIRS[1], options=f'neighbor {THEIRS[1]} {{ password "secret"; }};'))
+    sp.session(OURS)
+    check(silence not in details(), details())
+    end(n, sp)
+
+
+def test_late_route(lab, a, b):
+    """When both have a route to each other, they connect at once: packets of VPNs are lost until then."""
+    n, s = nodes(lab, THEIRS[1])
+    s.ip("route", "del", f"{OURS}/32")
+    n.start(a, config(THEIRS[1]))
+    s.start(a, config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    is_up = lambda: all(" Up " in x.show("show ldp neighbors") for x in (n, s))
+    lab.wait(is_up, 10, "a session")
+    for late in (n, s):
+        times = []
+        for i in range(7):
+            late.show("restart l")
+            late.show("disable static1")
+            # Not in step with anything that is repeated each second
+            time.sleep(2 + 0.13 * i)
+            check(not is_up(), "a session without a route")
+            began = time.monotonic()
+            late.show("enable static1")
+            lab.wait(is_up, 5, "a session")
+            times.append(time.monotonic() - began)
+        # The usual one, as others use this computer, too. Without help, it takes half a second.
+        check(sorted(times)[3] < 0.3, f"{late.name}: sessions after {[round(t, 2) for t in times]} s")
 
 
 def hello_socket(node, source="10.0.0.2"):
@@ -317,11 +368,16 @@ def test_targeted(lab, a, b):
     sp = ldp.Speaker(THEIRS[0], s, [], targets=[OURS], hold=3, pause=0.2, retry=0.2)
     time.sleep(2)
     check(THEIRS[0] not in n.show("show ldp neighbors") and not sp.adjacencies, "an answer to somebody who is not allowed")
+    # Another one is allowed, so Hellos are received.
+    n.reconfigure(text("accept targeted 192.0.2.77/32;"))
+    why = f"from {THEIRS[0]}: no 'accept targeted' or 'targeted' is for it"
+    lab.wait(lambda: why in n.show("show ldp interfaces"), 5, "the reason why it is ignored")
     n.reconfigure(text("accept targeted 192.0.2.8/30;"))
     sp.session(OURS)
     check("Others which have sent targeted Hellos" in n.show("show ldp interfaces"), n.show("show ldp interfaces"))
     # Hellos to a router without a route to it do not fill the log.
     n.reconfigure(text(f'targeted {THEIRS[0]} {{ hello 1; hold 3; password "x"; }}; targeted 198.51.100.9 {{ hello 1; hold 3; }};'))
+    check("no route to 198.51.100.9" in n.show("show ldp interfaces"), n.show("show ldp interfaces"))
     sp.password = "x"
     with sp.lock:
         sp.set_password(sp.listener, OURS)

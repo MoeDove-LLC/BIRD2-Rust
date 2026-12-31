@@ -28,6 +28,11 @@ struct Neighbor {
     connect_at: Option<Btime>,
     /// Sessions which one of us has refused, one after another.
     refusals: u32,
+    /// Attempts to connect without an answer, one after another, and the beginning of the last one.
+    unanswered: u32,
+    tried_at: Btime,
+    /// A Hello has caused a new attempt already, see [`Speaker::follow_hello`].
+    is_hurried: bool,
     /// The present session is up since then, or there is none since then.
     since: Btime,
     /// Why the last session or attempt has ended.
@@ -91,6 +96,9 @@ impl Neighbor {
             is_up: false,
             connect_at: None,
             refusals: 0,
+            unanswered: 0,
+            tried_at: now,
+            is_hurried: false,
             since: now,
             last_end: None,
             links: vec![],
@@ -327,7 +335,7 @@ impl Speaker {
             self.send_hello(place, hold, is_configured);
         }
         for (place, router) in self.discovery.expire(now) {
-            self.adjacency_lost(now, place, router, Status::HOLD_EXPIRED);
+            self.adjacency_lost(now, place, router, Cause::Sent(Status::HOLD_EXPIRED));
         }
         let due = |c: &Conn| c.session.next_time() <= now;
         for id in self.conns.iter().filter(|(_, c)| due(c)).map(|(id, _)| *id).collect::<Vec<_>>() {

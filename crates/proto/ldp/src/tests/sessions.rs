@@ -548,9 +548,10 @@ fn backoff_with_new_adjacency() {
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
     // The same while the connection is being opened: it had the old password.
     refuse_after(&mut lab, 15);
-    lab.connects.clear();
+    let (old, _) = lab.connects[0];
     lab.speaker.restart_session(lab.now, id(1));
-    lab.pass_with_hellos(1, &[1]);
+    lab.settle();
+    assert_ne!(lab.connects[0].0, old);
     assert_eq!((lab.connects.len(), view(&lab, 1).last_end), (1, Some(Cause::Stopped)));
 }
 fn refuse_after(lab: &mut Lab, seconds: i64) {
@@ -582,15 +583,71 @@ fn connection_fails() {
         lab.pass_with_hellos(1, &[1]);
         assert!(!lab.hellos.is_empty());
     }
-    // There is no answer at all.
-    lab.pass_with_hellos(29, &[1]);
-    assert!(lab.closed.is_empty());
-    lab.pass_with_hellos(2, &[1]);
-    assert_eq!((lab.closed.len(), lab.connects.len()), (1, 2));
+    // There is no answer at all: one attempt follows another, and they become longer up to 2 s.
+    let began = lab.now;
+    let mut ends = vec![];
+    while lab.now < began + Btime::millis(9750) {
+        lab.pass(Btime::millis(50));
+        if !std::mem::take(&mut lab.closed).is_empty() {
+            assert_eq!((lab.connects.len(), view(&lab, 1).last_end), (1, Some(Cause::NoAnswer)));
+            ends.push((lab.now - began).to_ms());
+        }
+    }
+    assert_eq!(ends, [250, 750, 1750, 3750, 5750, 7750, 9750]);
+    // Only the last two are worth a message.
+    let is_silence = |r: &&Report| matches!(r, Report::Down { cause: Cause::NoAnswer, .. });
+    assert_eq!(lab.outside.reports.iter().filter(is_silence).count(), 2);
     // It closes the connection without a word, which is like a refusal.
     let (conn, _) = lab.connects.pop().unwrap();
     lab.speaker.connected(lab.now, conn);
     lab.speaker.closed(lab.now, conn);
+    assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
+}
+
+/// One of two routers learns the way to the other one later than the other. The session comes up then, and not
+/// with the next attempt.
+#[test]
+fn new_way() {
+    let ms = Btime::millis;
+    let mut lab = Lab::new();
+    lab.hello(1);
+    lab.pass(ms(4000));
+    let attempt = |lab: &Lab| lab.connects.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+    let changed = |lab: &mut Lab, k: u32| {
+        lab.hellos.clear();
+        lab.speaker.way_changed(lab.now, id(k));
+        lab.pass(Btime(0));
+    };
+    // Our own way
+    let before = attempt(&lab);
+    changed(&mut lab, 1);
+    assert!(attempt(&lab).len() == 1 && attempt(&lab) != before);
+    assert_eq!(lab.hellos.len(), 1);
+    // That of the neighbor, which sends a Hello then. It is just one, also when more of them come.
+    let before = attempt(&lab);
+    lab.hello(1);
+    assert_eq!(attempt(&lab), before);
+    lab.pass(ms(250));
+    let before = attempt(&lab);
+    lab.pass(ms(250));
+    lab.hello(1);
+    let hurried = attempt(&lab);
+    assert_ne!(hurried, before);
+    lab.pass(ms(300));
+    lab.hello(1);
+    assert_eq!(attempt(&lab), hurried);
+    // The passive side sends the Hello.
+    lab.hello(9);
+    lab.pass(ms(100));
+    changed(&mut lab, 9);
+    assert_eq!((lab.hellos.len(), attempt(&lab)), (1, hurried));
+    // Nothing happens to a connection, nor after a refusal.
+    let (conn, _) = lab.connects.pop().unwrap();
+    lab.speaker.connected(lab.now, conn);
+    changed(&mut lab, 1);
+    assert!(lab.connects.is_empty() && lab.state(1) == Some(State::OpenSent));
+    lab.send(conn, 1, notification(Status::BAD_MAX_PDU));
+    changed(&mut lab, 1);
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
 }
 
@@ -740,6 +797,8 @@ fn several_adjacencies() {
     lab.settle();
     assert_eq!(lab.last_status(), Some(Status::SHUTDOWN));
     assert_eq!(lab.speaker.neighbors().count(), 0);
+    let why = |r: &Report| matches!(r, Report::Down { cause: Cause::NoLink, was_up: true, .. });
+    assert!(lab.outside.reports.iter().any(why), "{:?}", lab.outside.reports);
     // There is nobody to say it to when the connection is not open yet.
     let mut lab = Lab::new();
     lab.hello(1);
