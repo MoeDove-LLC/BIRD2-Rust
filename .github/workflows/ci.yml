@@ -32,10 +32,10 @@ jobs:
         # The comparison with the original takes an hour: every month, and when started by hand.
         step: ${{ fromJSON(github.event_name == 'schedule' && '["original"]' || github.event_name == 'workflow_dispatch' && '["build tests", "lint", "upstream", "original"]' || '["build tests", "lint", "upstream"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -47,8 +47,24 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Tools for building the original
         if: matrix.step == 'original'
-        run: sudo apt-get update && sudo apt-get install -y autoconf bison flex m4 libssh-dev libreadline-dev libncurses-dev
+        run: sudo apt-get update && sudo apt-get install -y autoconf bison flex m4 libssh-dev libreadline-dev libncurses-dev tcpdump
+      - name: MPLS for tests
+        if: matrix.step == 'original'
+        run: sudo modprobe -a mpls_router mpls_iptunnel
       - run: tools/ci.sh ${{ matrix.step }}
+
+  miri:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MIRI_TOOLCHAIN: nightly-2026-12-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - run: tools/ci.sh miri
 
   # New versions of the original. The work list is in the summary of the run, and in an issue
   # when there is a new release.
@@ -60,10 +76,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: target/upstream/bird.git
           key: news-${{ github.run_id }}
@@ -81,7 +97,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           # The version comes from tags.
@@ -92,7 +108,7 @@ jobs:
         if: github.ref_type == 'tag'
         run: test -e "target/dist/bird2-rust_${GITHUB_REF_NAME#v}_amd64.deb"
       - run: sudo tests/package.sh target/dist/bird2-rust_*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: target/dist
@@ -106,11 +122,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: packages
           path: dist

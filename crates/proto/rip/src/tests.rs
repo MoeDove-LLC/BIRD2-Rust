@@ -3,9 +3,10 @@
 
 use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
+use crate::neighbor::MAX_NEIGHBORS;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::receive::REORDERING_TIME;
-use crate::send::{Changed, Destination};
+use crate::send::{Changed, Destination, MAX_LOST_ASKED};
 use crate::table::Validity;
 use crate::{Rip, EA_METRIC, EA_TAG, RIP};
 use bird_core::prelude::*;
@@ -731,6 +732,65 @@ fn requests_on_demand_circuits() {
     assert_eq!(missing(&mut r), (true, vec![ip("10.0.1.3")]));
     r.response(1, "10.0.1.3", update(true, 1), &[]);
     assert_eq!(missing(&mut r), (false, vec![]));
+}
+
+#[test]
+fn many_lost_neighbors() {
+    let mut r = Router::with_config(
+        "protocol rip ng r { debug { packets }; ipv6 { export all; }; interface \"eth*\" { demand circuit; }; }",
+    );
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let down = bird_core::bfd::BfdStatus { down: true, ..Default::default() };
+    let addr = |i: usize| format!("fe80::5:{i:x}");
+    let lose = |r: &mut Router, numbers: std::ops::Range<usize>| {
+        for i in numbers {
+            r.response(1, &addr(i), Some(UpdateHeader { flush: true, seq: 1 }), &[]);
+            r.with(|p, core| {
+                let n = p.find_neighbor(id, ip(&addr(i))).unwrap();
+                p.bfd_notify(core, n, down);
+            });
+        }
+    };
+    let ask = |r: &mut Router| r.with(|p, _| p.neighbors_to_ask(id));
+    let is_lost = |r: &mut Router, i| r.with(|p, _| p.ifaces[id].lost.contains(&ip(&addr(i))));
+    // With no neighbor left, a single packet would ask everybody.
+    r.response(1, "fe80::2", Some(UpdateHeader { flush: true, seq: 1 }), &[]);
+    lose(&mut r, 0..MAX_LOST_ASKED);
+    for _ in 0..2 {
+        assert_eq!(ask(&mut r).len(), MAX_LOST_ASKED);
+    }
+    lose(&mut r, MAX_LOST_ASKED..3 * MAX_LOST_ASKED);
+    let mut asked = vec![];
+    for _ in 0..3 {
+        let list = ask(&mut r);
+        assert_eq!(list.len(), MAX_LOST_ASKED);
+        asked.extend(list);
+    }
+    asked.sort();
+    asked.dedup();
+    assert_eq!(asked.len(), 3 * MAX_LOST_ASKED);
+
+    r.response(1, "fe80::3", Some(UpdateHeader { flush: false, seq: 1 }), &[]);
+    for _ in 0..2 {
+        r.with(|p, _| p.ifaces[id].request.as_mut().unwrap().at = Btime::ZERO);
+        r.lab.log();
+        r.with(|p, core| p.retry_timer(core, id));
+        let sent = r.lab.log().iter().filter(|l| l.contains("Sending request via eth1")).count();
+        assert_eq!(sent, 1 + MAX_LOST_ASKED);
+    }
+    r.response(1, "fe80::3", Some(UpdateHeader { flush: true, seq: 2 }), &[]);
+
+    lose(&mut r, 3 * MAX_LOST_ASKED..MAX_NEIGHBORS);
+    let last = ask(&mut r).pop().unwrap();
+    lose(&mut r, MAX_NEIGHBORS..MAX_NEIGHBORS + 1);
+    r.with(|p, _| assert_eq!((p.ifaces[id].lost.len(), p.ifaces[id].lost.contains(&last)), (MAX_NEIGHBORS, false)));
+    assert_eq!(ask(&mut r)[0], ip(&addr(MAX_NEIGHBORS)));
+    r.response(1, &addr(MAX_NEIGHBORS), Some(UpdateHeader { flush: true, seq: 2 }), &[]);
+    assert!(!is_lost(&mut r, MAX_NEIGHBORS));
+    lose(&mut r, MAX_NEIGHBORS + 1..MAX_NEIGHBORS + 2);
+    assert!(is_lost(&mut r, MAX_NEIGHBORS + 1));
+    r.with(|p, _| assert_eq!(p.ifaces[id].lost.len(), MAX_NEIGHBORS));
 }
 
 /// Somebody may have been here before this router was restarted. It has old routes, and all of

@@ -107,12 +107,16 @@ versions every month and opens an issue for them. The procedure is in [docs/MAIN
 ## Tests
 
     cargo test --workspace                # unit tests, configurations, filters
-    tools/original.py build 2.20.1        # the original, for comparisons
+    tools/original.py build v2.20.1       # the original, for comparisons
     tests/interop/run.py --new target/release/bird --ref PATH/TO/ORIGINAL/bird
     tools/ci.sh                           # what continuous integration runs
 
 The interoperability tests connect both implementations in network namespaces and
 compare routes, messages and output. They need `unshare` for users and no root.
+
+The scenarios `ao_real` (TCP-AO) and `mpls_real` (MPLS) need support in the kernel,
+iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is shown in
+the result line, but counted as passed in the summary.
 
 ## Performance
 
@@ -180,8 +184,6 @@ of the original. The others are:
 ## Limits
 
 - Other systems than Linux are not supported.
-- TCP-AO and MPLS routes in the kernel are implemented, but could be tested only up to
-  the system calls, as the kernel used for the development does not have them.
 - Not included, as in the original: IS-IS, LDP, segment routing, BGP-LS, BGPsec.
 
 ## Licence
