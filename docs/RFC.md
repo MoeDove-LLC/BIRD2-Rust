@@ -608,10 +608,10 @@ protocol ospf v2 {
 }
 ```
 
-- **RFC 1583 compatibility is on by default** (RFC 2328 C.1)
-  - Before: `rfc1583compat` was off by default.
-  - Now: It is on by default in OSPFv2. OSPFv3 has no such parameter and works as if it was off (RFC 5340 4.8.5), so nothing changes there.
-  - Old behaviour: `rfc1583compat no`
+- **RFC 1583 compatibility defaults to on in OSPFv2 and is disabled in OSPFv3** (RFC 2328 C.1, RFC 5340 4.8.5)
+  - Before: `rfc1583compat` defaulted to off. Both versions accepted explicit activation.
+  - Now: OSPFv2 enables compatibility by default. Keep this setting consistent across the domain. OSPFv3 always calculates external routes with compatibility disabled and rejects both `rfc1583compat yes` and the bare option.
+  - Old behaviour: Use `rfc1583compat no` to preserve the old OSPFv2 default. Remove the option in OSPFv3 or set it to `no`.
 - **Default route of an NSSA with summaries** (RFC 3101 2.4, 2.7)
   - Before: With `summary yes`, a border router announced no default route to an NSSA unless `default nssa yes` was given.
   - Now: It announces a type 7 default route without the P-bit; `default nssa` is on whenever summaries are imported. With `summary no`, the default route is a type 3 LSA as before.

@@ -81,7 +81,7 @@ class Model:
         ecmp = rnd.choice(("ecmp no;", "ecmp no;", "ecmp yes;", "ecmp yes limit 2;"))
         merge = rnd.choice(("", "merge external yes;")) if self.has_merging else ""
         maybe = lambda text: text if rnd.random() < 0.25 else ""
-        return f"{ecmp} {merge} {self.rfc1583} {maybe('stub router yes;')} {maybe('graceful restart yes;')}"
+        return f"{ecmp} {merge} {maybe('stub router yes;')} {maybe('graceful restart yes;')}"
 
     def new_area_options(self, area):
         rnd = self.rnd
@@ -148,7 +148,7 @@ class Model:
         areas = "\n".join(lines) + "\n"
         is_stub = areas.count("area ") == 1 and "stub;" in areas.split("\n")[0]
         exports = "" if is_stub else self.exports[i]
-        text = protocols(areas, exports, self.options[i])
+        text = protocols(areas, exports, self.options[i], v2_options=self.rfc1583)
         if "area 0 {" not in areas and "\narea" not in areas:
             text = re.sub(r"virtual link [^{]*\{[^}]*\};", "", text)
         return HEAD.format(i=i) + text

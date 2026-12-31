@@ -252,7 +252,7 @@ class Family:
 FAMILIES = {"o2": Family(False, False), "o3": Family(True, True), "o34": Family(False, True)}
 
 
-def protocols(areas, routes="", options="", export="all"):
+def protocols(areas, routes="", options="", export="all", *, v2_options=""):
     """The same configuration for all three protocols."""
     text = ""
     for name, family in FAMILIES.items():
@@ -267,6 +267,8 @@ def protocols(areas, routes="", options="", export="all"):
         if routes:
             text += f"protocol static s{name} {{ check link off; {channel} {{ {table}}};\n{family(routes)}\n}}\n"
         text += f"protocol ospf {version} {name} {{\n"
+        if name == "o2" and v2_options:
+            text += f"  {v2_options}\n"
         text += f"  {channel} {{ {table}import all; export {family(export) if routes else 'none'}; }};\n"
         text += f"  {options}\n{family(own)}\n}}\n"
     return text
@@ -424,7 +426,7 @@ def test_types(lab, a, b):
         protocols(
             f'area 0 {{ interface "l1" {nbma(2, 5)}; interface "d5", "d6"; }};',
             "route <x1> blackhole { ospf_metric2 = 10; }; route <x2> blackhole { ospf_metric2 = 10; };",
-            "rfc1583compat yes; tick 2;",
+            "tick 2;",
         ),
         protocols(
             f'area 0 {{ interface "l1" {nbma(1, 1)}; interface "l2" {ptmp(3, 4)}; }};',

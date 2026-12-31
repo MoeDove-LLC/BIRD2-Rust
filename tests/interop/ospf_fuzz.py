@@ -659,7 +659,11 @@ class Fuzz:
         elif k == "nroutes":
             c["nroutes"] = r.randrange(6)
         elif k == "opts":
-            c["opts"] = r.choice(["", "stub router yes;", "ecmp yes limit 4;", "merge external yes;", "graceful restart no;", "graceful restart yes;", "rfc1583compat yes;", "tick 2;", "instance id 3;"])
+            compat = "rfc1583compat yes;" if self.ver == 2 else "rfc1583compat no;"
+            c["opts"] = r.choice([
+                "", "stub router yes;", "ecmp yes limit 4;", "merge external yes;",
+                "graceful restart no;", "graceful restart yes;", compat, "tick 2;", "instance id 3;",
+            ])
         elif k == "type0":
             if r.random() < 0.3:
                 c["type0"] = r.choice(["broadcast", "ptp", "nbma", "ptmp"])

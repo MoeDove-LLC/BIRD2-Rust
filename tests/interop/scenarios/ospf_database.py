@@ -113,7 +113,7 @@ class Model:
         # The peer of the virtual link is reached through a network of the area 1.
         self.has_vlink = self.kinds.get(1) == "" and len(self.areas) > 1 and rnd.random() < 0.6
         self.pe = rnd.random() < 0.2
-        self.rfc1583 = rnd.choice(("yes", "no"))
+        self.rfc1583 = "yes" if rnd.choice((True, False)) and type(self) is Model else "no"
         # Some prefix-LSAs refer to LSAs of other routers. The original does not show the
         # rest of the router then.
         self.has_wrong_refs = rnd.random() < 0.4

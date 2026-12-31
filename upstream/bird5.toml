@@ -797,13 +797,13 @@ files = ["crates/proto/ospf/src/rt.rs", "crates/proto/ospf/src/rt/inter_area.rs"
 tests = ["discard_routes_of_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
 
 [["Protocol ospf: database and routes"]]
-title = "RFC 1583 compatibility is on by default"
-rfc = "RFC 2328 C.1"
-before = "`rfc1583compat` was off by default."
-now = "It is on by default in OSPFv2. OSPFv3 has no such parameter and works as if it was off (RFC 5340 4.8.5), so nothing changes there."
-option = "`rfc1583compat no`"
-files = ["crates/proto/ospf/src/config.rs"]
-tests = ["rfc1583_compatibility_by_default", "rfc1583compat and wait as before"]
+title = "RFC 1583 compatibility defaults to on in OSPFv2 and is disabled in OSPFv3"
+rfc = "RFC 2328 C.1, RFC 5340 4.8.5"
+before = "`rfc1583compat` defaulted to off. Both versions accepted explicit activation."
+now = "OSPFv2 enables compatibility by default. Keep this setting consistent across the domain. OSPFv3 always calculates external routes with compatibility disabled and rejects both `rfc1583compat yes` and the bare option."
+option = "Use `rfc1583compat no` to preserve the old OSPFv2 default. Remove the option in OSPFv3 or set it to `no`."
+files = ["crates/proto/ospf/src/config.rs", "crates/proto/ospf/src/config/grammar.rs"]
+tests = ["rfc1583_compatibility_by_default", "rfc1583compat and wait as before", "ospfv3 rfc1583compat enabled", "ospfv3 rfc1583compat implicit yes"]
 
 [["Protocol ospf: database and routes"]]
 title = "Default route of an NSSA with summaries"

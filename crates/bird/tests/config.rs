@@ -39,6 +39,9 @@ const REFUSED: &[(&str, &str)] = &[
     ("evpn.txt", "collision with the greatest tag"),
     // Without the original paths validation cannot track authorization changes.
     ("rfc_bgp_routes.txt", "explicit import table off with inbound validation"),
+    // OSPFv3 always computes external routes with compatibility disabled (RFC 5340 §4.8.5).
+    ("rfc_ospf.txt", "ospfv3 rfc1583compat enabled"),
+    ("rfc_ospf.txt", "ospfv3 rfc1583compat implicit yes"),
 ];
 
 #[derive(Default, Clone, Debug)]

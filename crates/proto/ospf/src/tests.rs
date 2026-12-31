@@ -402,8 +402,8 @@ fn send_strange_lsas(seed: u32, rounds: usize) {
             let more = "area 5 { stubnet 10.55.0.0/16; }; area 6 { nssa; stubnet 10.66.0.0/16; };";
             let more = if ospf2 { more.to_owned() } else { more.replace("10.55.0.0/16", "2001:db8:55::/48").replace("10.66.0.0/16", "2001:db8:66::/48") };
             let backbone = if area.is_empty() { "" } else { "area 0 { };" };
-            let te = if ospf2 { "traffic engineering; router information;" } else { "" };
-            let text = config(version, 2, &format!("rfc1583compat; {te} {backbone} {more}"), "type ptp;")
+            let options = if ospf2 { "rfc1583compat; traffic engineering; router information;" } else { "" };
+            let text = config(version, 2, &format!("{options} {backbone} {more}"), "type ptp;")
                 .replace("area 0 { stubnet", &format!("area {id} {{ {area} stubnet"));
             net.lab.configure(&text);
             net.converge();

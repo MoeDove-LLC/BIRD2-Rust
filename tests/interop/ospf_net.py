@@ -139,7 +139,7 @@ class Sim:
         self.lab, self.verbose = lab, verbose
         self.clock = frozen.Clock(lab)
         self.ver = r.choice([2, 2, 3])
-        self.rfc1583 = "yes" if seed % 2 else "no"
+        self.rfc1583 = "yes" if self.ver == 2 and seed % 2 else "no"
         self.auth = r.choice(AUTHS)
         self.area1 = r.choice(["", "", "nssa;", "stub;"])
         self.vauth = self.auth if self.ver == 2 else ""

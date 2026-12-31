@@ -104,7 +104,8 @@ class Sim:
         if "nssa" in self.types[1] and r.random() < 0.5:
             self.ranges += f"external {{ {r.choice(['172.16.0.0/16', '172.16.0.0/21', '172.16.3.0/24'])}{hidden()}; }}; "
         self.translators = {x.n for x in border if r.random() < 0.2}
-        self.options = f"rfc1583compat {r.choice(['yes', 'no'])}; ecmp {r.choice(['yes', 'no'])};"
+        compat = "yes" if r.choice([True, False]) and self.is_v2 else "no"
+        self.options = f"rfc1583compat {compat}; ecmp {r.choice(['yes', 'no'])};"
         for x in self.routers.values():
             areas = sorted({k["area"] for k in self.links.values() if x.n in k["cost"]})
             x.areas = areas

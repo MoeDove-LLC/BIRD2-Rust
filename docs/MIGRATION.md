@@ -430,7 +430,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | External LSAs with a forwarding address in a stub area or an NSSA | 3101 2.5 (3) |  |
 | Border router without its backbone | 2328 12.4.1, 16.2 | `count inactive areas yes` |
 | Discard routes for address ranges | 2328 11.1 | `discard routes no` |
-| RFC 1583 compatibility is on by default | 2328 C.1 | `rfc1583compat no` |
+| RFC 1583 compatibility defaults to on in OSPFv2 and is disabled in OSPFv3 | 2328 C.1, 5340 4.8.5 | `rfc1583compat no` |
 | Default route of an NSSA with summaries | 3101 2.4, 2.7 | `default nssa no` |
 | Default route from inside of an NSSA | 3101 2.5 (3) | `default nssa no` |
 | Summaries are imported into an NSSA | 3101 2.7 | `summary no` |

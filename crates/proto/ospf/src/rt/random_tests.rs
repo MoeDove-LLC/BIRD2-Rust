@@ -143,12 +143,13 @@ impl Model {
         let kinds = [Kind::Normal, Kind::Stub, Kind::Nssa];
         let mut list = vec![Kind::Normal];
         (0..rnd.below(4)).for_each(|_| list.push(kinds[rnd.below(3)]));
+        let is_v2 = rnd.chance(50);
         let mut m = Model {
-            is_v2: rnd.chance(50),
+            is_v2,
             costs: vec![],
             weights: vec![],
             has_summaries: false,
-            rfc1583: rnd.chance(30),
+            rfc1583: rnd.chance(30) && is_v2,
             ecmp: false,
             merge_external: false,
             discard_routes: false,

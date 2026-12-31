@@ -42,8 +42,21 @@ fn rfc1583_compatibility_by_default() {
         n.converge();
         assert_eq!(n.route("172.16.0.0/16"), expected, "{options}");
     }
-    assert!(!TestNet::v3("area 0 { };").proto().rfc1583);
-    assert!(TestNet::v3("rfc1583compat yes; area 0 { };").proto().rfc1583);
+    for options in ["", "rfc1583compat no;"] {
+        let mut n = TestNet::v3(&border_config(options, "", ""));
+        for i in [1, 2] {
+            let eth = n.iface(i, Ptp);
+            n.neighbor(eth, r(i + 1), &format!("fe80::{}", i + 1), 1);
+        }
+        n.rt_lsa(0, r(2), OPT_RT_E, &[ptp3(r(1), 1, 1, 10)]);
+        n.rt_lsa(1, r(3), 0, &[ptp3(r(1), 1, 2, 10), ptp3(r(4), 2, 1, 7)]);
+        n.rt_lsa(1, r(4), OPT_RT_E, &[ptp3(r(3), 1, 2, 1)]);
+        let net = "2001:db8:4::/48";
+        n.ext(r(2), ext2(net, 5));
+        n.ext(r(4), ext2(net, 5));
+        n.converge();
+        assert_eq!(n.route(net), "Ext2 17/5 via fe80::3%eth2", "{options}");
+    }
 }
 
 /// RFC 2328 9: the wait timer is RouterDeadInterval, whatever says that.
