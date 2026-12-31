@@ -232,6 +232,8 @@ pub struct AreaRt {
     pub ext_nets: Aggregates,
     /// Transit capability: some virtual link uses the area.
     pub is_transit: bool,
+    /// The last calculation has not found the way to a neighbor in our router-LSA.
+    pub has_lost_hops: bool,
     pub translation: Translation,
     translator_timer: Option<TimerId>,
     /// Interfaces of links in the own router-LSA and of prefixes in its prefix-LSA.
@@ -270,6 +272,10 @@ impl Positions {
         let mut list: Vec<_> = old.collect();
         list.push((new, owners));
         Positions(list)
+    }
+    /// Are these owners known for an LSA?
+    pub fn has(&self, body: &LsaBody, owners: &[Option<IfaceId>]) -> bool {
+        self.0.iter().any(|(b, o)| b == body && o == owners)
     }
     fn owner(&self, body: &LsaBody, pos: usize) -> Option<IfaceId> {
         let (_, owners) = self.0.iter().find(|(b, _)| b == body)?;
@@ -311,6 +317,7 @@ impl OspfProto {
         for (_, area) in self.areas.iter_mut() {
             area.rt.routers.clear();
             area.rt.is_transit = false;
+            area.rt.has_lost_hops = false;
             area.rt.nets.reset();
             area.rt.ext_nets.reset();
         }
