@@ -230,7 +230,7 @@ def test_no_answer(lab, a, b):
 def test_short_failure(lab, a, b):
     """The link has no carrier or no address for a moment, and the neighbor does not know that. The session goes on, as its
     end could not be told to the neighbor, which would wait for us until TCP finds a way again."""
-    n, sp = pair(lab, a, routes="route 198.51.100.7/32 via 10.0.0.2;")
+    n, sp = pair(lab, a, {"hold": 15}, iface="hold 15;", routes="route 198.51.100.7/32 via 10.0.0.2;")
     s = sp.session(OURS)
     for down, up in (("down", "up"), ("del", "add")):
         interrupt(lab, n, s, down, up, THEIRS[0])
@@ -248,8 +248,8 @@ def test_short_failure_when_active(lab, a, b):
     """The same where we connect. The neighbor may have noticed the lost carrier and ended the session, as ldpd does, and
     then it waits for us. So there is a new one. It cannot have noticed a lost address."""
     n, s = nodes(lab, THEIRS[1])
-    n.start(a, config(THEIRS[1], routes="route 198.51.100.7/32 via 10.0.0.2;"))
-    sp = speaker(s, THEIRS[1])
+    n.start(a, config(THEIRS[1], iface="hold 15;", routes="route 198.51.100.7/32 via 10.0.0.2;"))
+    sp = speaker(s, THEIRS[1], hold=15)
     first = sp.session(OURS)
     interrupt(lab, n, first, "del", "add", THEIRS[1])
     check(len(sp.sessions) == 1, "another session after the address was gone")
