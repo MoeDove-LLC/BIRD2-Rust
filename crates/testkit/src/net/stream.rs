@@ -254,6 +254,8 @@ impl Net {
             ttl,
             // Of link-local addresses
             iface: own.addr.scope,
+            next_hop: None,
+            has_alert: false,
             labels: vec![],
             body: Body::Segment(Segment { connection: c, end, kind }),
         };

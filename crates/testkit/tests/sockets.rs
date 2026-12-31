@@ -3,7 +3,7 @@
 
 use bird_core::evloop::Owner;
 use bird_core::lib::{Btime, IpAddr};
-use bird_core::sock::{SkFlags, SkResult, SkType, SockHooks, SockId, SockParams};
+use bird_core::sock::{Af, SkFlags, SkResult, SkType, SockHooks, SockId, SockParams};
 use bird_testkit::net::{Net, NodeId, Quality};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -301,4 +301,42 @@ fn addresses_of_sockets() {
     let mut lab = bird_testkit::Lab::new(&[]);
     let real = lab.core.sk_open(Owner::Core, udp(0, SockHooks::default())).unwrap();
     assert_ne!(lab.core.sk_local_addr(real).1, 0);
+}
+
+/// Packets with headers of their own go to the chosen neighbor. A router looks at those with the option router
+/// alert where a socket wants that, and passes others on.
+#[test]
+fn packets_with_headers() {
+    let (mut net, [a, b, c]) = line();
+    let log = Log::default();
+    let raw = |hooks, flags| SockParams {
+        dport: 46,
+        af: Some(Af::Ip4),
+        flags: SkFlags::LADDR_RX | SkFlags::TTL_RX | flags,
+        hooks,
+        ..SockParams::new(SkType::Ip)
+    };
+    let iface = net.lab(b).core.if_find_by_name(&net.iface(0));
+    let on_link = SockParams { iface, ..raw(log.datagrams("b"), SkFlags::ROUTER_ALERT) };
+    let router = open(&mut net, b, on_link).unwrap();
+    open(&mut net, c, raw(log.datagrams("c"), SkFlags::empty())).unwrap();
+    let iface = net.lab(a).core.if_find_by_name("l0");
+    let whole = SockParams { iface, ..raw(SockHooks::default(), SkFlags::HDRINCL) };
+    let sk = open(&mut net, a, whole).unwrap();
+    let (to, next) = (net.addr_on(c, 1), net.addr_on(b, 0));
+    let send = |net: &mut Net, option: u8, to: IpAddr, text: &str| {
+        let mut p = vec![0x46, 0, 0, 0, 0, 0, 0, 0, 9, 46, 0, 0, 192, 0, 2, 77];
+        p.extend(to.to_ip4().octets());
+        p.extend([option, 4, 0, 0]);
+        p.extend(text.as_bytes());
+        net.lab_mut(a).run(|core| core.sk_send_to(sk, &p, next, 0));
+        net.run(Btime::millis(50));
+        log.take()
+    };
+    assert_eq!(send(&mut net, 148, to, "look"), ["b: look from 192.0.2.77:0 to 10.0.1.3 on 2 ttl 9"]);
+    assert_eq!(send(&mut net, 1, to, "pass"), ["c: pass from 192.0.2.77:0 to 10.0.1.3 on 3 ttl 8"]);
+    // As in Linux, a router without a route drops the packet before it looks at the option.
+    assert_eq!(send(&mut net, 148, ip("198.51.100.1"), "lost"), Vec::<String>::new());
+    net.lab_mut(b).run(|core| core.sk_close(router));
+    assert_eq!(send(&mut net, 148, to, "again"), ["c: again from 192.0.2.77:0 to 10.0.1.3 on 3 ttl 8"]);
 }

@@ -384,7 +384,8 @@ impl Net {
             if p.from.is_zero2() {
                 p.from = self.source_on(n, l, p.to);
             }
-            return self.transmit(n, l, None, p);
+            let Ok(next) = p.next_hop.map(|a| self.neighbor(l, a)).transpose() else { return };
+            return self.transmit(n, l, next, p);
         }
         if self.has_addr(n, p.to) {
             let arrives = self.now() + TICK;
@@ -457,6 +458,12 @@ impl Net {
         let is_own = packet.to.is_multicast() || self.has_addr(n, packet.to);
         if packet.labels.is_empty() && is_own {
             return self.receive(n, link.map_or(LOOPBACK, index_of), packet);
+        }
+        // Linux looks for a route first.
+        let is_seen =
+            packet.has_alert && packet.labels.is_empty() && self.next_hops(n, &[], packet.to, None).is_ok();
+        if is_seen && self.sockets.deliver_alert(n, link.map_or(LOOPBACK, index_of), &packet) {
+            return;
         }
         if packet.ttl <= 1 || packet.to.is_link_local() {
             return;
