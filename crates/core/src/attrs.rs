@@ -281,6 +281,7 @@ pub const EA_BGP_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 8);
 pub const EA_BGP_INPUT: EaCode = ea_code(ProtoClassId::Aggregator, 1);
 pub const EA_AGG_INPUTS: EaCode = ea_code(ProtoClassId::Aggregator, 2);
 pub const EA_AGG_REFLECTION: EaCode = ea_code(ProtoClassId::Aggregator, 3);
+const EA_RECEIVED_MED: EaCode = ea_code(ProtoClassId::Aggregator, 4);
 /// The two low bits of the input flags carry the received ORIGIN.
 pub const INPUT_ORIGIN: u8 = 3;
 pub const INPUT_INTERNAL: u8 = 4;
@@ -634,11 +635,14 @@ impl Rta {
         self.resolution_failed = false;
         self.requires_transport = false;
     }
-    /// Has the route come from a BGP neighbor? Its attributes stay with it on the way through another
-    /// protocol such as `l3vpn`. Those which a user has given to an own route are marked as originated.
+    /// Session and aggregate input records survive L3VPN conversion even
+    /// when policy removes the received ORIGIN and communities.
     pub fn is_from_bgp_neighbor(&self) -> bool {
-        let is_received = |id| self.eattrs.find(id).is_some_and(|a| !a.originated);
-        is_received(EA_BGP_ORIGIN) || is_received(EA_BGP_COMMUNITY) || self.eattrs.find(EA_AGG_INPUTS).is_some()
+        self.eattrs.iter().filter(|a| !a.undef).any(|a| match a.id {
+            EA_BGP_INPUT | EA_AGG_INPUTS => true,
+            EA_BGP_ORIGIN | EA_BGP_COMMUNITY => !a.originated,
+            _ => false,
+        })
     }
     /// Route which only says that packets have to be dropped when there is no more specific
     /// one, see [`Rta::is_discard`].
@@ -927,6 +931,12 @@ impl RteSrc {
     pub fn bgp_family(&self) -> Option<(u16, u8)> {
         let afi = (self.private_id >> 48) as u16;
         (self.class.id == ProtoClassId::Bgp && afi != 0).then_some((afi, (self.private_id >> 32) as u8))
+    }
+
+    /// IP tables can contain labelled and multicast paths as well. Only
+    /// unicast BGP inputs and routes with no known SAFI use OTC here.
+    pub fn uses_unicast_otc(&self) -> bool {
+        self.bgp_family().is_none_or(|(afi, safi)| matches!(afi, 1 | 2) && safi == 1)
     }
 
     /// Identifier carried by a received NLRI, including an explicit zero.
@@ -1272,8 +1282,17 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
     let others = |e: &&Eattr| {
         !matches!(
             e.id,
-            EA_BGP_LABEL_STACK | EA_FLOW_FIRST_AS | EA_FLOW_LOCAL | EA_FLOW_ORIGINATOR
-                | EA_PROPAGATION | EA_RECEIVED_OTC | EA_OTC_CONFED | EA_BGP_INPUT | EA_AGG_INPUTS | EA_AGG_REFLECTION
+            EA_BGP_LABEL_STACK
+                | EA_FLOW_FIRST_AS
+                | EA_FLOW_LOCAL
+                | EA_FLOW_ORIGINATOR
+                | EA_PROPAGATION
+                | EA_RECEIVED_OTC
+                | EA_OTC_CONFED
+                | EA_RECEIVED_MED
+                | EA_BGP_INPUT
+                | EA_AGG_INPUTS
+                | EA_AGG_REFLECTION
         )
     };
     let first = list.iter().filter(others).filter(move |e| e.id <= split);

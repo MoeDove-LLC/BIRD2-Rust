@@ -16,6 +16,7 @@ mod config;
 mod group;
 mod input;
 mod networks;
+mod policy;
 mod store;
 
 use bird_core::aspath;
@@ -28,7 +29,8 @@ use bird_core::prelude::*;
 use bird_core::sets;
 use config::{AggregatorConfig, DESTINATION, SOURCE};
 use group::{Key, Routes};
-use hashbrown::{DefaultHashBuilder, HashTable};
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
+use policy::{Groups, Policy};
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::num::NonZeroU64;
@@ -104,6 +106,8 @@ struct Aggregator {
     /// Buckets with hashes of their keys, which are then not read when the table grows.
     by_key: HashTable<(u32, u32)>,
     hasher: DefaultHashBuilder,
+    /// Siblings which could advertise the same prefix.
+    prefixes: HashMap<NetAddr, Groups>,
     /// Exported routes by their identifiers in the source table.
     routes: Blocks<Place>,
     /// Number of the last added route.
@@ -192,6 +196,7 @@ impl Aggregator {
             buckets: Store::new(),
             by_key: HashTable::new(),
             hasher: DefaultHashBuilder::default(),
+            prefixes: HashMap::new(),
             routes: Blocks::new(),
             last_number: NonZeroU64::MIN,
             last_ticket: NonZeroU64::MIN,
@@ -241,8 +246,8 @@ impl Aggregator {
     }
 
     /// Put a route into its bucket.
-    fn insert(&mut self, core: &mut Core, n: &NetAddr, r: Rte) -> Place {
-        let key = Key { net: self.config().networks.find(n), values: self.values(core, n, &r) };
+    fn insert(&mut self, core: &mut Core, n: &NetAddr, net: NetAddr, r: Rte) -> Place {
+        let key = Key { net, values: self.values(core, n, &r) };
         let hash = self.hash(&key);
         let known = self.by_key.find(spread(hash), |e| e.0 == hash && self.buckets[e.1].key == key);
         let bucket = match known {
@@ -256,6 +261,12 @@ impl Aggregator {
                 let src = core.rt_get_source(self.id, self.last_number.get());
                 let new = Bucket { key, routes: Routes::default(), src, announced: false, pending: None };
                 let id = self.buckets.insert(new);
+                if self.config().keys.len() > 1 {
+                    self.prefixes
+                        .entry(self.buckets[id].key.net.clone())
+                        .and_modify(|p| p.add(id, &self.buckets))
+                        .or_insert(Groups::One(id));
+                }
                 self.by_key.insert_unique(spread(hash), (hash, id), |e| spread(e.0));
                 id
             }
@@ -319,6 +330,12 @@ impl Aggregator {
     /// Removing the bucket also invalidates its pending merge.
     fn withdraw(&mut self, core: &mut Core, id: u32) {
         let b = self.buckets.remove(id).expect("the bucket exists");
+        if self.prefixes.get_mut(&b.key.net).is_some_and(|p| p.remove_last(id)) {
+            self.prefixes.remove(&b.key.net);
+            if self.prefixes.capacity() > 4 * self.prefixes.len() + 1024 {
+                self.prefixes.shrink_to(2 * self.prefixes.len());
+            }
+        }
         let hash = self.hash(&b.key);
         if let Ok(e) = self.by_key.find_entry(spread(hash), |e| e.1 == id) {
             e.remove();
@@ -347,12 +364,17 @@ impl Aggregator {
 
     fn make_route(&self, core: &Core, n: &NetAddr, routes: &Routes, src: &Rc<RteSrc>) -> Option<Rte> {
         let c = self.config();
+        let policy = match self.prefixes.get(n) {
+            Some(Groups::Shared(prefix)) => prefix.policy()?,
+            _ => Policy::single(routes, n.net_type().is_ip())?,
+        };
         let no_dest = if n.net_type().is_in(NetMask::DEST) { Rtd::Unreachable } else { Rtd::None };
         let mut a = Rta::new(Rts::Aggregated, Scope::Universe, no_dest);
         if c.has_preference {
             a.pref = core.channels[self.destination].preference;
         }
         copy_common(&c.keys, routes.iter(), &mut a);
+        policy.seed(&mut a.eattrs);
         let is_aggregate = routes.are_aggregated(n);
         if is_aggregate {
             // It tells who has made a component.
@@ -365,6 +387,7 @@ impl Aggregator {
         if core.f_run_args(merge, n, &mut new, &args, false) != FilterResult::Accept {
             return None;
         }
+        policy.finish(&mut new.attrs_mut().eattrs)?;
         // The destination was chosen without a next hop, or the other way round.
         let has_nexthop = new.attrs.nexthop().is_some_and(|nh| nh.iface.is_some());
         if new.attrs.dest == Rtd::Unicast && !has_nexthop {
@@ -377,6 +400,9 @@ impl Aggregator {
             complete_aggregate(&mut new, routes);
         }
         input::inherit(&mut new, routes);
+        // Merge output is input to a separate import filter. Its writes
+        // must not look fresh there, or that filter could erase restrictions.
+        new.attrs_mut().eattrs.normalize();
         Some(new)
     }
 }
@@ -397,6 +423,7 @@ impl Proto for Aggregator {
     fn shutdown(&mut self, _: &mut Core) -> PState {
         self.buckets = Store::new();
         self.by_key = HashTable::new();
+        self.prefixes = HashMap::new();
         self.routes = Blocks::new();
         self.waiting.clear();
         self.delayed.clear();
@@ -478,21 +505,42 @@ impl Proto for Aggregator {
         }) {
             return;
         }
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        let net = self.config().networks.find(n);
         if new.as_ref().is_none_or(|r| r.id != old_id) {
             self.routes.take(old_id);
         }
         let new = new.map(|r| {
             let id = r.id;
-            let place = self.insert(core, n, r);
+            let place = self.insert(core, n, net.clone(), r);
             self.routes.set(id, place);
             place
         });
+        // Insertion can turn a single group into a shared prefix. Account
+        // for the replacement together, while both members are accessible.
+        let member = |p: Place| self.buckets[p.bucket].routes.get(p.number.get());
+        let siblings = match self.prefixes.get_mut(&net) {
+            Some(Groups::Shared(prefix)) => prefix
+                .replace(net.net_type().is_ip(), old.and_then(member), new.and_then(member))
+                .then(|| prefix.groups.iter().copied().collect::<Vec<_>>()),
+            _ => None,
+        };
         if let Some(p) = old {
             self.buckets[p.bucket].routes.remove(p.number.get());
-            self.changed(core, p.bucket);
         }
-        if let Some(p) = new.filter(|p| old.is_none_or(|o| o.bucket != p.bucket)) {
-            self.changed(core, p.bucket);
+        if let Some(siblings) = siblings {
+            for id in siblings {
+                self.changed(core, id);
+            }
+        } else {
+            if let Some(p) = old {
+                self.changed(core, p.bucket);
+            }
+            if let Some(p) = new.filter(|p| old.is_none_or(|o| o.bucket != p.bucket)) {
+                self.changed(core, p.bucket);
+            }
         }
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {

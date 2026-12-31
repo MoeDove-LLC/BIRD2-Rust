@@ -12,10 +12,11 @@ use crate::nlri::{ERR_MALFORMED, ERR_OPTIONAL_ATTR};
 use crate::prefix_sid;
 use crate::proto::SessionInfo;
 use bird_core::aspath;
+use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
+use bird_core::attrs::EA_AGG_INPUTS;
 use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
-use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sets::{self, Lc};
@@ -694,26 +695,21 @@ pub fn split_as4_attrs(attrs: &mut EaList) {
 
 // Export
 
-/// Mark attributes which nobody here knows. This is for routes which another protocol such as
-/// `l3vpn` has got from a session, see [`normalize_exported`] for others (RFC 4271 5).
-pub fn mark_unknown(attrs: &mut EaList) {
-    let is_unknown = |a: &&mut Eattr| a.id >> 8 == bgp_ea(0) >> 8 && attr_desc(ea_id(a.id)).is_none();
-    attrs.iter_mut().filter(is_unknown).for_each(|a| a.flags |= BAF_PARTIAL);
-}
-
 /// Restrict the list to attributes which are sent to the neighbor, and make them
 /// valid and normalized (`bgp_export_attrs`). An error means that the route cannot
 /// be announced.
 ///
-/// `aigp` tells whether the channel uses AIGP, `from` is the session from which the
-/// route was received.
+/// `from` identifies a direct session. A route can still have `learned` BGP
+/// attributes after VPN conversion or aggregation without such a session.
 pub fn normalize_exported(
     s: &SessionInfo,
     attrs: &mut EaList,
     aigp: bool,
     from: Option<&SessionInfo>,
+    learned: bool,
 ) -> Result<(), String> {
-    let from_bgp = from.is_some();
+    // We originate a new aggregate, but forward a VPN-converted route.
+    let forwarded = learned && (from.is_some() || attrs.find(EA_AGG_INPUTS).is_none());
     // Between clients of a route server, attributes are not removed when they are not
     // transitive, RFC 7947 2.2.
     let is_transparent = s.transparent_to(from);
@@ -732,7 +728,7 @@ pub fn normalize_exported(
                 a.flags = a.flags & BAF_PARTIAL | d.flags;
                 // An optional transitive attribute was attached to a route which is
                 // not local.
-                if from_bgp && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
+                if forwarded && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
                     a.flags |= BAF_PARTIAL;
                 }
                 match normalize_known(s, d, a, aigp, is_transparent) {
@@ -745,7 +741,7 @@ pub fn normalize_exported(
             None => {
                 let is_transitive = a.flags & BAF_TRANSITIVE != 0;
                 a.undef = !(is_transitive || is_transparent);
-                if from_bgp && is_transitive {
+                if learned && is_transitive {
                     a.flags |= BAF_PARTIAL;
                 }
             }

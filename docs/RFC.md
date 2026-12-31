@@ -161,7 +161,7 @@ protocol rip {
   - Old behaviour: `interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure
 - **Unknown attributes of converted routes** (RFC 4271 5)
   - Before: Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial.
-  - Now: They get the flag as in other forwarded routes. Attributes which a user has given to an own route do not get it.
+  - Now: Unknown transitive attributes get Partial as on other forwarded routes. A new optional transitive attribute attached to a learned route after VPN conversion also gets Partial. Locally originated routes keep their own attributes complete.
 - **Invalid EVPN IP prefix routes** (RFC 9136 3.1, 3.2)
   - Before: EVPN routes of type 5 were accepted and passed on with any combination of fields.
   - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.

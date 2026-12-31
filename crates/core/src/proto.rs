@@ -621,7 +621,7 @@ impl Core {
 /// prefix (RFC 9494 section 4.4). A local static route may set communities
 /// just for export. A pipe preserves the source of a learned path.
 pub(crate) fn rte_preference(r: &Rte) -> (bool, u16) {
-    let stale = matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn)
+    let stale = matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn | ProtoClassId::Aggregator)
         && r.attrs.eattrs.llgr_stale();
     (!stale, r.attrs.pref)
 }

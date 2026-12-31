@@ -5,9 +5,11 @@ use super::*;
 pub const COMM_NO_EXPORT: u32 = 0xffff_ff01;
 pub const COMM_NO_ADVERTISE: u32 = 0xffff_ff02;
 pub const COMM_NO_EXPORT_SUBCONFED: u32 = 0xffff_ff03;
+pub const EA_BGP_MED: EaCode = ea_code(ProtoClassId::Bgp, 4);
 pub const EA_BGP_OTC: EaCode = ea_code(ProtoClassId::Bgp, 35);
 
-const LIMITS: [u32; 4] = [COMM_NO_EXPORT, COMM_NO_ADVERTISE, COMM_NO_EXPORT_SUBCONFED, COMM_LLGR_STALE];
+pub const PROPAGATION_LIMITS: [u32; 4] =
+    [COMM_NO_EXPORT, COMM_NO_ADVERTISE, COMM_NO_EXPORT_SUBCONFED, COMM_LLGR_STALE];
 
 /// Union of restrictions on a route or its contributors. Other communities
 /// remain ordinary policy data.
@@ -36,7 +38,7 @@ impl Propagation {
     }
 
     pub fn communities(self) -> impl Iterator<Item = u32> {
-        LIMITS.into_iter().filter(move |&c| self.contains(c))
+        PROPAGATION_LIMITS.into_iter().filter(move |&c| self.contains(c))
     }
 
     pub fn merge(&mut self, attrs: &EaList) {
@@ -66,9 +68,29 @@ impl EaList {
         Propagation(self.get_int(EA_PROPAGATION, 0) | self.community_restrictions().0)
     }
 
+    /// Carry inherited restrictions to the next hop even if the filter
+    /// removed the visible communities. LLGR_STALE is always mandatory.
+    pub fn restore_propagation(&mut self, ordinary: bool) {
+        let Some(frozen) = self.find(EA_PROPAGATION) else { return };
+        let mut limits = Propagation(frozen.val.int());
+        if !ordinary {
+            limits.0 &= Propagation::bit(COMM_LLGR_STALE);
+        }
+        limits.save(self);
+    }
+
     pub fn llgr_stale(&self) -> bool {
         Propagation(self.get_int(EA_PROPAGATION, 0)).contains(COMM_LLGR_STALE)
             || self.get_data(EA_BGP_COMMUNITY).is_some_and(|list| sets::contains(list, COMM_LLGR_STALE))
+    }
+
+    /// A policy can supply an output MED but cannot turn differing
+    /// learned values into agreement among aggregate inputs.
+    pub fn received_med(&self) -> Option<u32> {
+        match self.find(EA_RECEIVED_MED) {
+            Some(a) => (a.flags != 0).then(|| a.val.int()),
+            None => self.find(EA_BGP_MED).map(|a| a.val.int()),
+        }
     }
 
     pub fn bgp_otc(&self) -> Option<u32> {
@@ -102,6 +124,10 @@ impl EaList {
         const ORIGINATOR: EaCode = ea_code(ProtoClassId::Bgp, 9);
         const CLUSTERS: EaCode = ea_code(ProtoClassId::Bgp, 10);
         match code {
+            EA_BGP_MED if self.find(EA_BGP_INPUT).is_some() && self.find(EA_RECEIVED_MED).is_none() => {
+                let med = self.received_med();
+                self.set_int(EA_RECEIVED_MED, u8::from(med.is_some()), EaType::Int, med.unwrap_or(0));
+            }
             ORIGINATOR | CLUSTERS => {
                 // A policy-edited reflection path is no proof that the
                 // contributors shared the same originator and clusters.

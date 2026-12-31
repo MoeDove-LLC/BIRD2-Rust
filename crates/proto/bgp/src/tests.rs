@@ -241,14 +241,23 @@ fn update(withdrawn: &str, attrs: &str, announced: &str) -> Vec<u8> {
     [&(w.len() as u16).to_be_bytes()[..], &w, &(a.len() as u16).to_be_bytes(), &a, &n].concat()
 }
 
-/// Read a whole path attribute from an UPDATE body, independently of the
-/// production decoder. Both short and extended lengths can occur.
+/// Split the three sections independently of the production decoder.
+fn update_sections(body: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let (withdrawn, rest) = body[2..].split_at(field_length(body));
+    let (attrs, announced) = rest[2..].split_at(field_length(rest));
+    (withdrawn, attrs, announced)
+}
+
+fn field_length(buf: &[u8]) -> usize {
+    usize::from(u16::from_be_bytes([buf[0], buf[1]]))
+}
+
+/// Read a whole path attribute, including its short or extended header.
 fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
-    let size = |buf: &[u8]| usize::from(u16::from_be_bytes([buf[0], buf[1]]));
-    let after_withdrawn = &body[2 + size(body)..];
-    let mut attrs = &after_withdrawn[2..2 + size(after_withdrawn)];
+    let (_, mut attrs, _) = update_sections(body);
     while !attrs.is_empty() {
-        let len = if attrs[0] & 0x10 != 0 { 4 + size(&attrs[2..]) } else { 3 + usize::from(attrs[2]) };
+        let len =
+            if attrs[0] & 0x10 != 0 { 4 + field_length(&attrs[2..]) } else { 3 + usize::from(attrs[2]) };
         let (attr, rest) = attrs.split_at(len);
         if attr[1] == code {
             return Some(attr.to_vec());

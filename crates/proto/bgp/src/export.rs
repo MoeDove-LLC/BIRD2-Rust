@@ -139,6 +139,12 @@ pub(crate) enum Prepared {
     New(EaList, Option<Source>),
 }
 
+/// Only these protocols prove local origination. VPN conversion or
+/// aggregation may have replaced a learned source.
+fn first_hop(r: &Rte) -> bool {
+    matches!(r.src.class.id, ProtoClassId::Static | ProtoClassId::Direct)
+}
+
 impl BgpProto {
     /// Refuse routes which must not be sent to the neighbor (`bgp_preexport`).
     pub(crate) fn preexport_route(
@@ -182,12 +188,23 @@ impl BgpProto {
                 return false;
             }
         }
-        // Only these protocols prove that this is our own first announcement.
-        // VPN conversion and aggregation may have replaced a learned source.
-        let local = matches!(r.src.class.id, ProtoClassId::Static | ProtoClassId::Direct);
         let limits = attrs.propagation();
-        self.is_allowed_by_communities(src.as_deref(), limits, local)
+        self.is_allowed_by_communities(src.as_deref(), limits, first_hop(r))
             && self.is_allowed_by_otc(channel, attrs)
+    }
+
+    fn supports_llgr(&self) -> bool {
+        // RFC 9494 sections 4.1 and 4.3. Capability awareness suffices for
+        // receiving the mark, even without retention for this particular AF.
+        self.established().is_some_and(|c| c.remote_caps.gr_aware && c.remote_caps.llgr_aware)
+    }
+
+    fn interprets_communities(&self, src: Option<&SessionInfo>) -> bool {
+        match self.conf.interprets() {
+            Interpret::None => false,
+            Interpret::Stale => !self.info.transparent_to(src),
+            Interpret::All => true,
+        }
     }
 
     fn is_allowed_by_communities(
@@ -196,20 +213,11 @@ impl BgpProto {
         limits: Propagation,
         first_hop: bool,
     ) -> bool {
-        // RFC 9494 sections 4.1 and 4.3. Capability awareness suffices for
-        // receiving the mark, even without retention for this particular AF.
-        if limits.contains(COMM_LLGR_STALE)
-            && !self.established().is_some_and(|c| c.remote_caps.gr_aware && c.remote_caps.llgr_aware)
-        {
+        if limits.contains(COMM_LLGR_STALE) && !self.supports_llgr() {
             return false;
         }
-        let interpret = match self.conf.interprets() {
-            Interpret::None => false,
-            Interpret::Stale => !self.info.transparent_to(src),
-            Interpret::All => true,
-        };
         first_hop
-            || !interpret
+            || !self.interprets_communities(src)
             || (!limits.contains(COMM_NO_ADVERTISE)
                 && (self.is_internal || !limits.contains(COMM_NO_EXPORT_SUBCONFED))
                 && (self.is_interior || !limits.contains(COMM_NO_EXPORT)))
@@ -238,9 +246,8 @@ impl BgpProto {
     /// LLGR and OTC restrictions still apply to the final announcement.
     fn check_export_restrictions(&self, channel: usize, r: &Rte, attrs: &EaList) -> Result<(), String> {
         let policy = &r.attrs.eattrs;
-        if (policy.llgr_stale() && !attrs.llgr_stale())
-            || !self.is_allowed_by_communities(None, attrs.propagation(), true)
-        {
+        let stale = attrs.llgr_stale();
+        if (stale && !self.supports_llgr()) || (!stale && policy.llgr_stale()) {
             return Err("Cannot advertise LLGR_STALE route".into());
         }
         if self.channels[channel].afi.is_role_applicable() {
@@ -359,10 +366,14 @@ impl BgpProto {
         let src = r.src.info_ref();
         let src = src.as_deref();
         let mut attrs = r.attrs.eattrs.clone();
+        let ordinary =
+            r.attrs.source == Rts::Aggregated || (!first_hop(r) && self.interprets_communities(src));
+        attrs.restore_propagation(ordinary);
         self.export_aggregate(&mut attrs)?;
 
+        let learned = src.is_some() || r.attrs.is_from_bgp_neighbor();
         if attrs.find(bgp_ea(BA_ORIGIN)).is_none() {
-            let origin = if src.is_some() { ORIGIN_INCOMPLETE } else { ORIGIN_IGP };
+            let origin = if learned { ORIGIN_INCOMPLETE } else { ORIGIN_IGP };
             set_int(&mut attrs, BA_ORIGIN, 0, origin);
         }
         self.export_path(r, src, &mut attrs);
@@ -383,9 +394,6 @@ impl BgpProto {
         }
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
             reflect(s, src.remote_id, src.rr_cluster_id, &mut attrs);
-        }
-        if src.is_none() && r.attrs.is_from_bgp_neighbor() {
-            mark_unknown(&mut attrs);
         }
         // Routes merged here, not those merged elsewhere, RFC 4271 5.1.7. A filter may refuse it.
         let is_own_aggregate = r.attrs.source == Rts::Aggregated
@@ -414,7 +422,7 @@ impl BgpProto {
                 return Err(format!("Too many MPLS labels for the neighbor ({labels})"));
             }
         }
-        normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
+        normalize_exported(s, &mut attrs, c.conf.aigp, src, learned)?;
         self.check_export_restrictions(channel, r, &attrs)?;
         if !self.fits(channel, n, &attrs) {
             // RFC 8654 §4. Only an optional learned AGGREGATOR and its

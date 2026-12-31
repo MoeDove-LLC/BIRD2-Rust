@@ -152,10 +152,11 @@ pub(super) fn run(
                 // An IP table can receive multicast and labelled paths too.
                 if n.net_type().is_ip()
                     && route.attrs.eattrs.otc_changed()
-                    && route.src.bgp_family().is_none_or(|(afi, safi)| matches!(afi, 1 | 2) && safi == 1)
-                    && !core.channels.get(core.rt.export_to.get()).is_some_and(|ch| {
-                        core.protos[ch.proto].class.id == ProtoClassId::Bgp
-                    })
+                    && route.src.uses_unicast_otc()
+                    && !core
+                        .channels
+                        .get(core.rt.export_to.get())
+                        .is_some_and(|ch| core.protos[ch.proto].class.id == ProtoClassId::Bgp)
                 {
                     if !silent {
                         log_error(format_args!("filters, line {at}: cannot change or remove OTC"));

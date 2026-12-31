@@ -155,7 +155,7 @@ tests = ["converted_routes", "converted_routes_and_filters"]
 title = "Unknown attributes of converted routes"
 rfc = "RFC 4271 5"
 before = "Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial."
-now = "They get the flag as in other forwarded routes. Attributes which a user has given to an own route do not get it."
+now = "Unknown transitive attributes get Partial as on other forwarded routes. A new optional transitive attribute attached to a learned route after VPN conversion also gets Partial. Locally originated routes keep their own attributes complete."
 files = ["crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/attrs.rs"]
 tests = ["unknown_attributes_of_converted_routes"]
 

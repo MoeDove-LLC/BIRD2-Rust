@@ -132,9 +132,12 @@ fn attributes_of_own_routes() {
            ipv4;
            route 10.5.0.0/16 blackhole { bgp_med = 5; };
            route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((65535,65282)); };
-           route 10.7.0.0/16 blackhole { bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; };
+           route 10.7.0.0/16 blackhole {
+             bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; bgp_community.add((65535,65282));
+           };
          }
-         protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import none; export all; }; }
+         protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 { import none; export filter { if net = 10.7.0.0/16 then unset(bgp_community); accept; }; }; }
          protocol bgp b2 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; router id 10.0.0.2;
            multihop; ipv4 { table t2; import all; export none; }; }",
     );
@@ -145,6 +148,8 @@ fn attributes_of_own_routes() {
     };
     assert_eq!(of("10.5.0.0/16", "med: ").as_deref(), Some("5"));
     assert_eq!(of("10.6.0.0/16", "med: ").as_deref(), Some("6"));
+    assert_eq!(of("10.6.0.0/16", "community: ").as_deref(), Some("(65535,65282)"));
+    assert_eq!(of("10.7.0.0/16", "community: "), None);
     assert_eq!(of("10.5.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.1"));
     assert_eq!(of("10.7.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.77"));
 }
@@ -267,7 +272,8 @@ fn llgr_forwarding_requires_awareness_but_not_retention() {
     use crate::af::Afi;
     use crate::caps::Caps;
     let config = format!(
-        "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {CH}; }}
+        "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 {{ import filter {{ unset(bgp_community); accept; }}; export none; }}; }}
          protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; interpret communities off; {CH}; }}"
     );
     for (gr, family) in [(false, None), (true, None), (true, Some(Afi::IPV6)), (true, Some(Afi::IPV4))] {
@@ -297,8 +303,14 @@ fn restrictions_survive_policy() {
         let incoming = format!("{FROM_3} c00804{c}");
         assert!(forwarded(import, &plain, &incoming).0.is_empty(), "{c}");
     }
-    // A first-hop instruction, in contrast to a restriction carried by the input.
-    let add = |pair| format!("as 65002; ipv4 {{ import none; export filter {{ bgp_community.add({pair}); accept; }}; }}");
+    // Even a permitted internal hop must carry the restriction onward.
+    let inside = format!("as 65001; {CH}");
+    let a = forwarded(import, &inside, &format!("{FROM_3} c00804ffffff01")).0;
+    assert!(a.iter().any(|l| l == "community: (65535,65281)"), "{a:?}");
+    // Policy may add a first-hop instruction to the outgoing announcement.
+    let add = |pair| {
+        format!("as 65002; ipv4 {{ import none; export filter {{ bgp_community.add({pair}); accept; }}; }}")
+    };
     let src = format!("as 65003; {CH}");
     let tagged = add("(65535,65282)");
     assert!(!forwarded(&src, &tagged, FROM_3).0.is_empty());
@@ -311,7 +323,8 @@ fn restrictions_survive_policy() {
 #[test]
 fn otc_survives_unicast_policy() {
     let options = |direction, action| {
-        let ch = CH.replace(&format!("{direction} all"), &format!("{direction} filter {{ {action}; accept; }}"));
+        let ch =
+            CH.replace(&format!("{direction} all"), &format!("{direction} filter {{ {action}; accept; }}"));
         format!("as {}; {ch}", if direction == "import" { 65003 } else { 65002 })
     };
     let with = format!("{FROM_3} c0230400000007");
@@ -419,6 +432,11 @@ fn converted_routes_and_filters() {
         // It was taken into our routes with the community, as without the VPN.
         assert!(!run(way, &import(no_export), "c00804fde80001"), "{way}");
     }
+    let stripped = merge(&format!(
+        "{to_8}; merge by {{ {all} accept; }}; import filter {{ unset(bgp_community); accept; }}"
+    ));
+    assert!(run(&stripped, "all", "c00804fde80001"));
+    assert!(!run(&stripped, "all", "c00804ffffff01"));
     // A merge script is not the final BGP export filter.
     for keys in ["", ", bgp_origin", ", bgp_path", ", bgp_community", ", bgp_origin, bgp_community"] {
         let way = merge(&format!("{to_8}{keys}; merge by {{ {no_export} accept; }}"));
@@ -535,29 +553,39 @@ fn origin_of_aggregates() {
     }
 }
 
-/// Attributes which nobody here knows get the flag Partial, whatever the way of the route was
-/// (RFC 4271 5).
+/// VPN conversion preserves the distinction between learned and local
+/// attributes even if the import filter removed ORIGIN (RFC 4271 §5).
 #[test]
 fn unknown_attributes_of_converted_routes() {
+    use super::{find_attr, hex};
+    use crate::attrs::{BA_COMMUNITY, BA_ORIGIN};
+
     let (unknown, partial) = ("c0fa0401020304", "e0fa0401020304");
-    let sent = |way: &str, import: &str, more: &str, own: &str| {
+    let way = vpns();
+    let sent = |import: &str, more: &str, own: &str, code| {
         let config = format!(
             "{way} attribute bgp 0xfb bytestring known; protocol static {{ ipv4 {{ table t1; }}; {own} }}
              protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import {import}; export none; }}; }}
-             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none; export all; }}; }}"
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none;
+               export filter {{ bgp_community.add((1,2)); accept; }}; }}; }}"
         );
         let mut w = Wire::new(&[&STATIC, &L3VPN], &config);
         if own.is_empty() {
             w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
         }
         w.lab.settle();
-        w.sent("b1").concat().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        let messages = w.sent("b1");
+        let attr = |code| messages.iter().find_map(|msg| find_attr(msg, code)).unwrap();
+        (attr(BA_ORIGIN), attr(code), attr(BA_COMMUNITY))
     };
-    assert!(sent(&vpns(), "all", unknown, "").contains(partial));
-    assert!(sent(&vpns(), "all", partial, "").contains(partial));
-    // Of a new route
+    let strip = "filter { unset(bgp_origin); accept; }";
+    for input in [unknown, partial] {
+        assert_eq!(sent("all", input, "", 0xfa), (hex("40010100"), hex(partial), hex("e0080400010002")));
+    }
+    assert_eq!(sent(strip, unknown, "", 0xfa), (hex("40010102"), hex(partial), hex("e0080400010002")));
+    // A locally originated attribute on a new route stays complete.
     let own = "route 10.1.2.0/24 blackhole { known = hex:01020304; };";
-    assert!(sent(&vpns(), "all", "", own).contains("c0fb0401020304"));
+    assert_eq!(sent("all", "", own, 0xfb), (hex("40010100"), hex("c0fb0401020304"), hex("c0080400010002")));
 }
 
 /// Next hops of VPN routes: the router with the site for its own ones, RFC 4364 4.3.2, and what other
