@@ -164,11 +164,13 @@ protocol radv {
 }
 
 template bgp ibgp {
+    /* as original */
     local 198.51.100.1 as LOCAL_AS;
     multihop; bfd; graceful restart; connect delay time 1; connect retry time 2; error wait time 1, 4;
     ipv4 { import all; export where source ~ [ RTS_BGP, RTS_STATIC ] && ! is_default(); next hop self ebgp; gateway recursive; igp table master4; };
 }
 template bgp ibgp6 {
+    /* as original */
     local 2001:db8:100::1 as LOCAL_AS;
     multihop; connect delay time 1; connect retry time 2; error wait time 1, 4; hold time 60; keepalive time 20;
     ipv6 { import all; export where source ~ [ RTS_BGP, RTS_STATIC ] && ! is_default(); next hop self ebgp; };
@@ -181,6 +183,7 @@ include "ebgp.conf";
 
 EBGP = """
 protocol bgp %(name)s {
+    /* as original */
     description "%(kind)s AS%(asn)d";
     local %(local)s as LOCAL_AS;
     neighbor %(remote)s as %(asn)d;
@@ -354,6 +357,7 @@ def network(lab, x, impl):
 
     os.makedirs(core.path("exports"))
     text, exports = ebgp()
+    core.impl = impl
     core.write("lib.conf", LIB)
     core.write("ebgp.conf", text)
     core.write("exports/all.conf", exports)

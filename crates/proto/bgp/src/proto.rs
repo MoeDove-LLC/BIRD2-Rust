@@ -112,6 +112,7 @@ pub struct BgpConn {
     pub(crate) timers: ConnTimers,
 }
 impl BgpConn {
+    /// Longest message to be sent.
     pub fn max_message_length(&self) -> usize {
         if self.ext_messages {
             MAX_EXT_MESSAGE_LENGTH
@@ -169,6 +170,24 @@ pub enum StartState {
 impl StartState {
     pub(crate) fn is_preparing(self) -> bool {
         self == StartState::Prepare
+    }
+}
+
+/// Attempts to connect to a neighbor which has refused the session. They become rare and end at
+/// last (RFC 4486 4). The neighbor may connect at any time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Refusal {
+    /// Their number, beginning with one. Zero for others, one more when the end was logged.
+    pub attempts: u32,
+    /// Delay of the last one in seconds. A session does not change it.
+    pub delay: u32,
+}
+impl Refusal {
+    /// With default options, it takes three days.
+    pub const MAX_ATTEMPTS: u32 = 1000;
+
+    pub fn is_final(self) -> bool {
+        self.attempts >= Refusal::MAX_ATTEMPTS
     }
 }
 
@@ -240,6 +259,8 @@ pub struct BgpChannel {
     pub(crate) stale_timer: TimerId,
     /// Limit of the time without End-of-RIB or EoRR.
     pub(crate) refresh_timer: TimerId,
+    /// That time has passed before the neighbor has announced everything again.
+    pub(crate) is_overdue: bool,
     /// Tables are locked and flowspec routes linked.
     pub(crate) is_prepared: bool,
 }
@@ -276,6 +297,7 @@ impl BgpChannel {
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,
+            is_overdue: false,
             is_prepared: false,
         }
     }
@@ -429,6 +451,8 @@ pub struct BgpProto {
     pub(crate) last_proto_error: Option<Btime>,
     /// When the neighbor has refused capabilities, so they are not used.
     pub(crate) no_caps_since: Option<Btime>,
+    /// The neighbor does not want a session. It survives restarts too.
+    pub(crate) refusal: Refusal,
     /// Time for the neighbor to come back after its restart.
     pub(crate) gr_timer: TimerId,
     /// Others know about the established session.
@@ -515,6 +539,7 @@ impl BgpProto {
             startup_delay: 0,
             last_proto_error: None,
             no_caps_since: None,
+            refusal: Refusal::default(),
             gr_timer: TimerId::NONE,
             is_announced: false,
             update_traces: [RateLimit::log_default(), RateLimit::log_default()],

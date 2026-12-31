@@ -159,7 +159,10 @@ impl Core {
             }
         } else if !p.active {
             trace!(self, pid, D_STATES, "Starting");
-            self.protos[pid].gr_recovery = self.pstate.recovery.is_starting();
+            // A spawned protocol takes part in the recovery of the one which has spawned it.
+            let parent = self.protos[pid].cf.parent.as_ref().and_then(|p| self.protos.get(p.proto.get()));
+            let is_recovering = self.pstate.recovery.is_starting() || parent.is_some_and(|p| p.gr_recovery);
+            self.protos[pid].gr_recovery = is_recovering;
             if let Some(state) = self.with_inst(pid, |p, core| p.start(core)) {
                 self.proto_notify_state(pid, state);
             }

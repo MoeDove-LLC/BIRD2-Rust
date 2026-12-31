@@ -617,7 +617,7 @@ def general(text):
 def test_output(lab, a, b):
     """Everything about a session in all its states."""
     opts = (
-        "graceful restart on; long lived graceful restart on; enable extended messages; advertise hostname; "
+        "/* as original */ graceful restart on; long lived graceful restart on; enable extended messages; advertise hostname; "
         "local role peer; require roles yes; hold time 30; description \"a session\"; start delay time 1; "
     )
     copts = "add paths tx; extended next hop; import table; receive limit 100 action warn; import limit 50 action block; export limit 70;"

@@ -261,7 +261,7 @@ fn session() {
         "Source address:   127.0.0.1",
         "/90\n",
         "/30\n",
-        "/180\n",
+        "/480\n",
         "BGP Next hop:   127.0.0.1",
         "AF announced: ipv4",
     ] {
@@ -349,8 +349,8 @@ fn wrong_open() {
     // The first of two errors is reported.
     assert_eq!(error("", &params(&[5, 1, 1, 9, 2, 1])), (2, 4, vec![1, 1, 9]));
     // Required capabilities; the neighbor has no IPv6 and no family in common.
-    assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![]));
-    assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, vec![]));
+    assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![73, 2, 0, 0]));
+    assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, hex("0104 0001 0001")));
     // Roles
     let role = |r: &str| open_with(&format!("0901 {r}"));
     assert_eq!(error("local role customer;", &role("03")), (2, 11, vec![]));
@@ -360,16 +360,17 @@ fn wrong_open() {
 #[test]
 fn unexpected_messages() {
     let open = message(OPEN, &standard_open());
-    assert_eq!(error_of("", &message(KEEPALIVE, &[])), (5, 1, vec![]));
-    assert_eq!(error_of("", &message(UPDATE, &[0; 4])), (5, 1, vec![]));
-    assert_eq!(error_of("", &message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 1, vec![]));
+    assert_eq!(error_of("", &message(KEEPALIVE, &[])), (5, 1, vec![KEEPALIVE]));
+    assert_eq!(error_of("", &message(UPDATE, &[0; 4])), (5, 1, vec![UPDATE]));
+    assert_eq!(error_of("", &message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 1, vec![ROUTE_REFRESH]));
     let after = |m: Vec<u8>| error_of("", &[open.clone(), m].concat());
-    assert_eq!(after(open.clone()), (5, 2, vec![]));
-    assert_eq!(after(message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 2, vec![]));
+    assert_eq!(after(open.clone()), (5, 2, vec![OPEN]));
+    assert_eq!(after(message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 2, vec![ROUTE_REFRESH]));
     let established = |m: Vec<u8>| after([message(KEEPALIVE, &[]), m].concat());
-    assert_eq!(established(open.clone()), (5, 3, vec![]));
-    // Workaround for implementations which begin with UPDATE.
-    let mut net = Net::passive("", "");
+    assert_eq!(established(open.clone()), (5, 3, vec![OPEN]));
+    // RFC 6608 4, with a workaround for implementations which begin with UPDATE.
+    assert_eq!(after(message(UPDATE, &[0; 4])), (5, 2, vec![UPDATE]));
+    let mut net = Net::passive("allow missing keepalive;", "");
     let mut p = net.connect();
     p.send(OPEN, &standard_open());
     p.announce();
@@ -1380,3 +1381,6 @@ fn import_filter_of_neighbors() {
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
 }
+
+/// Where the RFC asks for something else than BIRD does.
+mod rfc;

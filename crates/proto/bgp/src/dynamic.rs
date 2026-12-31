@@ -75,7 +75,7 @@ impl BgpProto {
                     p.postponed = Some(sk);
                 });
             }
-            None => core.sk_close(sk),
+            None => crate::conn::reject(core, sk),
         }
     }
 

@@ -22,6 +22,9 @@ pub const ERR_CEASE: u8 = 6;
 pub const ERR_ROUTE_REFRESH: u8 = 7;
 pub const ERR_SEND_HOLD_TIMER: u8 = 8;
 
+/// Subcode of errors in OPEN: a required capability is missing, RFC 5492.
+pub const OPEN_CAPABILITY: u8 = 7;
+
 /// Subcodes of Cease, RFC 4486 and later ones.
 pub const CEASE_PREFIX_LIMIT: u8 = 1;
 pub const CEASE_SHUTDOWN: u8 = 2;
@@ -30,6 +33,7 @@ pub const CEASE_RESET: u8 = 4;
 pub const CEASE_REJECTED: u8 = 5;
 pub const CEASE_CONFIG_CHANGE: u8 = 6;
 pub const CEASE_COLLISION: u8 = 7;
+pub const CEASE_RESOURCES: u8 = 8;
 pub const CEASE_HARD_RESET: u8 = 9;
 pub const CEASE_BFD_DOWN: u8 = 10;
 

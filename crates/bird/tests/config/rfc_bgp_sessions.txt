@@ -1,0 +1,35 @@
+Sessions of BGP: options of this implementation for behaviour asked for by an RFC, or for the
+way back to that of the original.
+== long lived restart of some channels
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  ipv4 { import all; export all; long lived graceful restart aware; };
+  ipv6 { import all; export all; long lived graceful restart off; };
+}
+protocol bgp {
+  local as 65000; neighbor 10.0.0.3 as 65001; require long lived graceful restart;
+  ipv4 { import all; export all; long lived graceful restart aware; };
+}
+<< t.conf:3:62 syntax error, unexpected AWARE
+>>
+== long lived restart required without being configured
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; require long lived graceful restart; ipv4 { import all; export all; }; }
+>> t.conf:1:131: Long-lived graceful restart required but not enabled
+== long lived restart without the regular one
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; graceful restart off; ipv4 { import all; export all; long lived graceful restart; }; }
+== twice the hold time
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; send hold time double; ipv4 { import all; export all; }; }
+<< t.conf:1:75 syntax error, unexpected DOUBLE, expecting NUM or CF_SYM_KNOWN or '('
+>>
+== neighbors which refuse sessions
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; refusal damping; refusal damping off; ipv4 { import all; export all; }; }
+<< t.conf:1:60 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== neighbors which do not begin with a keepalive
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; allow missing keepalive; ipv4 { import all; export all; }; }
+<< t.conf:1:66 syntax error, unexpected MISSING, expecting AS or LOCAL or BGP_LOCAL_PREF or BGP_MED
+>>
+== expired hold timer with the long lived restart
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; long lived graceful restart; hold timer graceful; ipv4 { import all; export all; }; }
+<< t.conf:1:94 syntax error, unexpected TIMER, expecting TIME
+>>

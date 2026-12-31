@@ -119,6 +119,10 @@ impl BgpProto {
     fn leave_established(&mut self, core: &mut Core, reason: BgpDownReason) {
         self.end_session(core, reason);
         trace!(core, self.id, D_EVENTS, "BGP session closed");
+        // After a short one, delays go on growing (RFC 4271 8.1.1, oscillation damping).
+        if core.now() - self.last_established >= Btime::secs(self.conf.error_amnesia_time.into()) {
+            self.refusal.delay = 0;
+        }
         self.last_established = core.now();
         self.conn = None;
         self.start_idle_timer(core);
@@ -129,10 +133,38 @@ impl BgpProto {
 
     /// Wait before an outgoing connection (`bgp_active`).
     fn activate(&mut self, core: &mut Core) {
-        let delay = self.conf.connect_delay_time.max(1);
+        let mut delay = self.conf.connect_delay_time.max(1);
+        if self.refusal.is_final() {
+            if self.refusal.attempts == Refusal::MAX_ATTEMPTS {
+                self.refusal.attempts += 1;
+                log_info!("{}: Not connecting any more, waiting for the neighbor", core.protos[self.id].name);
+            }
+            return;
+        }
+        if self.refusal.attempts > 0 {
+            // The first one comes as usual, as the neighbor may just restart.
+            delay = self.refusal.delay.saturating_mul(2).min(self.conf.error_delay_time_max).max(delay);
+            self.refusal.delay = delay;
+            self.refusal.attempts += 1;
+        }
         trace!(core, self.id, D_EVENTS, "Connect delayed by {delay} seconds");
         self.set_state(core, Side::Out, ConnState::Active);
         start_jittered(core, self.conns.out.timers.connect, delay);
+    }
+    /// One of the sides does not want the session, so another attempt would fail, too. After a
+    /// Cease, there are some at growing intervals (RFC 4486 4). When a required capability is
+    /// missing, somebody has to change the configuration first (RFC 5492 3).
+    pub(crate) fn refused(&mut self, side: Side, code: u8, subcode: u8) {
+        let attempts = match (code, subcode) {
+            (ERR_CEASE, CEASE_SHUTDOWN | CEASE_DECONFIGURED | CEASE_REJECTED | CEASE_RESOURCES) => 1,
+            (ERR_OPEN, OPEN_CAPABILITY) => Refusal::MAX_ATTEMPTS,
+            _ => return,
+        };
+        // Another connection beside the session does not matter.
+        let is_ours = self.conn.is_none_or(|c| c == side);
+        if self.conf.refusal_damping && is_ours && self.refusal.attempts < attempts {
+            self.refusal.attempts = attempts;
+        }
     }
     /// It is time to connect, or the last attempt takes too long.
     fn connect_timeout(&mut self, core: &mut Core) {
@@ -185,10 +217,13 @@ impl BgpProto {
             self.enter_idle(core, side);
         } else if c.sk.is_some_and(|sk| core.sk_rx_ready(sk)) {
             start_exact(core, c.timers.hold, CONGESTED_HOLD_TIME);
-        } else if self.conn == Some(side)
+        } else if self.conf.hold_timer_graceful
+            && self.conn == Some(side)
             && self.llgr_ready
             && !self.is_notification_graceful(side, ERR_HOLD_TIMER, 0)
         {
+            // Without RFC 8538, a notification (RFC 4271 6.5) means that routes are removed
+            // (RFC 4724 4), so there is just one of them: the notification or the routes.
             trace!(core, self.id, D_EVENTS, "Hold timer expired");
             self.restart_session(core, FSM_HOLD_TIMER_EXPIRES);
         } else {
@@ -239,6 +274,9 @@ impl BgpProto {
         self.log_error(core, "Error", &e, false);
         let (code, subcode) = (e.code, e.subcode);
         self.store_error(core, Some(side), LastError::Sent(code, subcode));
+        if code != ERR_CEASE {
+            self.refused(side, code, subcode);
+        }
         let data = if e.is_local { vec![] } else { e.data };
         let reason = BgpDownReason::Sent(BgpNotification { code, subcode, data: data.as_slice().into() });
         let is_graceful = code != ERR_CEASE && self.is_notification_graceful(side, code, subcode);
@@ -266,14 +304,10 @@ impl BgpProto {
         }
         let (code, subcode, data) = (e.code, e.subcode, &e.data[..]);
         let mut text = describe(code, subcode);
-        // Hard Reset contains the real reason, RFC 8538.
-        let (code, subcode, data) = match (code, subcode, data) {
-            (ERR_CEASE, CEASE_HARD_RESET, [code, subcode, data @ ..]) => {
-                text += &format!(" ({})", describe(*code, *subcode));
-                (*code, *subcode, data)
-            }
-            x => x,
-        };
+        let (code, subcode, data) = real_reason(code, subcode, data);
+        if (code, subcode) != (e.code, e.subcode) {
+            text += &format!(" ({})", describe(code, subcode));
+        }
         let message = match (code, subcode) {
             (ERR_CEASE, CEASE_SHUTDOWN | CEASE_RESET) => {
                 core.proto_set_message(self.id, None);
@@ -313,7 +347,8 @@ impl BgpProto {
         }
         self.last_proto_error = Some(now);
         if cf.disable_after_error {
-            self.startup_delay = 0;
+            // Whoever enables it again wants a session.
+            (self.startup_delay, self.refusal) = (0, Refusal::default());
             core.protos[self.id].disabled = true;
             return;
         }
@@ -331,7 +366,7 @@ impl BgpProto {
         };
         self.conn == Some(side) && self.gr_ready && self.has_notification_restart(side) && !is_off
     }
-    fn has_notification_restart(&self, side: Side) -> bool {
+    pub(crate) fn has_notification_restart(&self, side: Side) -> bool {
         let c = &self.conns[side];
         c.local_caps.gr_flags & c.remote_caps.gr_flags & crate::caps::GRF_NOTIFICATION != 0
     }
@@ -341,6 +376,14 @@ impl BgpProto {
 /// although we have dropped its ones, RFC 8538. It contains the real reason.
 fn hard_reset(code: u8, subcode: u8, data: &[u8]) -> Notification {
     Notification { code: ERR_CEASE, subcode: CEASE_HARD_RESET, data: [&[code, subcode], data].concat() }
+}
+
+/// Hard Reset contains the real reason, RFC 8538.
+pub(crate) fn real_reason(code: u8, subcode: u8, data: &[u8]) -> (u8, u8, &[u8]) {
+    match (code, subcode, data) {
+        (ERR_CEASE, CEASE_HARD_RESET, [code, subcode, data @ ..]) => (*code, *subcode, data),
+        _ => (code, subcode, data),
+    }
 }
 
 /// Text from the data of a shutdown notification, RFC 9003. `None` for a wrong
@@ -357,7 +400,16 @@ fn describe_data(code: u8, subcode: u8, data: &[u8]) -> String {
         (ERR_OPEN, 2 | 6, &[a, b]) => format!(": {}", u16::from_be_bytes([a, b])),
         (ERR_OPEN, 2 | 6, &[a, b, c, d]) => format!(": {}", u32::from_be_bytes([a, b, c, d])),
         (ERR_OPEN, 11, &[role]) => format!(" ({})", crate::show::role_name(role)),
+        // Type of the message, RFC 6608.
+        (ERR_FSM, 1..=3, &[ty @ 1..=5]) => {
+            let names = ["OPEN", "UPDATE", "NOTIFICATION", "KEEPALIVE", "ROUTE-REFRESH"];
+            format!(" ({})", names[usize::from(ty) - 1])
+        }
         _ => {
+            let is_list = (code, subcode) == (ERR_OPEN, OPEN_CAPABILITY);
+            if let Some(names) = is_list.then(|| crate::caps::describe(data)).flatten() {
+                return format!(": {names}");
+            }
             let hex = data.iter().take(128).map(|b| format!("{b:02x}"));
             format!(": {}", hex.collect::<String>())
         }
@@ -422,6 +474,12 @@ impl BgpProto {
         core.proto_setup_mpls_map(self.id, Rts::Bgp);
         if core.protos[self.id].gr_recovery && cf.gr_mode.is_on() {
             self.channels.iter().for_each(|c| core.channel_graceful_restart_lock(c.id));
+            if self.is_dynamic() {
+                // RFC 4724 4.1: routes of all neighbors have to be received before ours are
+                // announced. We do not know who will come, but who has not come in this time
+                // does not keep our routes any more.
+                core.timer_start(self.gr_timer, Btime::secs(cf.gr_time.into()));
+            }
         }
         let announce = proto_hook(self.id, |p: &mut BgpProto, core| p.announce_session(core, false));
         core.bus_attach(self.id, TOPIC_BGP, announce);
@@ -648,6 +706,7 @@ impl BgpProto {
         } else {
             self.store_error(core, None, LastError::ManDown);
             self.startup_delay = 0;
+            self.refusal = Refusal::default();
         }
         self.stop(core, cease);
         core.protos[self.id].state
@@ -778,6 +837,8 @@ mod tests {
         assert_eq!(describe_data(2, 2, &[0, 1, 0, 0]), ": 65536");
         assert_eq!(describe_data(2, 6, &[0, 2]), ": 2");
         assert_eq!(describe_data(2, 11, &[3]), " (customer)");
+        assert_eq!(describe_data(5, 2, &[2]), " (UPDATE)");
+        assert_eq!(describe_data(5, 2, &[6]), ": 06");
         assert_eq!(describe_data(3, 1, &[0xab, 1]), ": ab01");
         assert_eq!(describe_data(3, 1, &[0; 200]).len(), 2 + 256);
         assert_eq!(describe_data(3, 1, &[]), "");

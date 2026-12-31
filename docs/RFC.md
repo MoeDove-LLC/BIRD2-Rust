@@ -151,3 +151,112 @@ protocol rip {
   - Before: A route merged by `aggregate to` was announced with the origin IGP, whatever its components had.
   - Now: It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP.
   - Old behaviour: `bgp_origin = ORIGIN_IGP;` in `merge by`
+
+## BGP: sessions
+
+- **Forwarding continues when only the session has ended** (RFC 8538 4, RFC 4724 4.2)
+  - Before: The forwarding flag in the capabilities for graceful and long-lived restarts was set only after a start with `-R`. When just the session had ended, the neighbor removed our routes as soon as the session came back.
+  - Now: The flag is set in every session which has been up before since the start of the daemon, also when the protocol was replaced by a reconfiguration or spawned again. The first session after a start without `-R` still has no flag.
+- **Dynamic neighbors wait for the end of a planned restart** (RFC 4724 4.1)
+  - Before: Protocols spawned after a start with `-R` announced routes and End-of-RIB at once, so neighbors removed routes which we had not learned again yet. The protocol with the range kept the recovery of the whole daemon open for the whole `graceful restart wait`.
+  - Now: Spawned protocols take part in the recovery like others. The protocol with the range waits for `graceful restart time`: who comes later has removed our routes anyway.
+- **Stale routes stay when the neighbor restarts again** (RFC 9494 4.2, RFC 8538 4.1)
+  - Before: A second end of the session before End-of-RIB removed all routes which the neighbor had not announced again.
+  - Now: They stay when long-lived graceful restarts are used for the address family, or when both sides support RFC 8538. When only RFC 4724 is used, they are removed as it asks. When the long-lived time ends during the transfer and the session ends before End-of-RIB, all routes are removed.
+- **Address families with the long-lived restart only** (RFC 9494 4.2)
+  - Before: Address families which the neighbor had listed only in the capability for long-lived graceful restarts waited for the regular restart time first.
+  - Now: The regular time is zero for them, so their routes are long-lived stale at once. A long-lived time of zero, by the neighbor or by `max long lived stale time 0`, means that only the regular restart is used.
+- **Missing capabilities are named and end attempts to connect** (RFC 5492 3, 5)
+  - Before: The notification 2.7 had no data. A neighbor which had sent it was asked again at once without any capabilities, and a neighbor to which we had sent it after the delay for errors.
+  - Now: The notification lists the missing capabilities as in OPEN, and both sides log their names. No side connects any more until the neighbor does, a command is given or the configuration changes. Only 2.4 leads to an attempt without capabilities.
+  - Old behaviour: `refusal damping off` for connecting again after `error wait time`, `capabilities off` for an OPEN without capabilities
+- **Long-lived graceful restarts are off by default** (RFC 9494 5)
+  - Before: Routes of any neighbor which asked for it were kept for the long-lived time which the neighbor wanted.
+  - Now: This is done only where `long lived graceful restart` is configured, in the protocol for all address families or in a channel for one. `aware` is new in channels. `require long lived graceful restart` alone gives a warning.
+  - Old behaviour: `long lived graceful restart aware`
+
+```bird
+protocol bgp a5 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.6 as 65006;
+        ipv4 {
+                import all;
+                export none;
+                long lived graceful restart aware;      # for this address family only
+        };
+}
+```
+
+- **Limit for End-of-RIB of a restarted neighbor** (RFC 8538 4.1, 9)
+  - Before: Without `graceful restart stale time`, routes of a neighbor which had come back but never sent End-of-RIB stayed for ever.
+  - Now: The limit is 180 seconds after the return of the neighbor, or 360 seconds when it says that it has restarted itself. More restarts do not extend it. With long-lived graceful restarts, routes become long-lived stale then; when the option is set, they are removed also in this case. `show protocols all` shows the timer. Route refreshes have a limit only when the option is set.
+  - Old behaviour: `graceful restart stale time 0`
+- **Send hold time of at least 8 minutes** (RFC 9687 6)
+  - Before: The default of `send hold time` was twice the negotiated hold time.
+  - Now: The default is the greater of 8 minutes and twice the negotiated hold time.
+  - Old behaviour: `send hold time double`
+
+```bird
+protocol bgp a1 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.2 as 65002;
+        send hold time double;                  # twice the hold time, as in BIRD
+        ipv4 { import all; export none; };
+}
+```
+
+- **Send hold time is greater than the hold time** (RFC 9687 4.4)
+  - Before: `send hold time` could be equal to the hold time, either as configured or after both were reduced to the hold time of the neighbor.
+  - Now: It is at least one second longer.
+- **Attempts to connect after a Cease** (RFC 4486 4, RFC 4271 8.1.1)
+  - Before: After a Cease because of a shutdown, removal, rejection or missing resources, we connected again every `connect delay time` (5 s) for ever.
+  - Now: The first attempt comes at the usual time, then the delay is doubled up to the second value of `error wait time` (300 s), also when sessions come up but last less than `error forget time` (300 s). After 1000 attempts, about three days, we wait for the neighbor. It may connect at any time, and `restart` resets all this.
+  - Old behaviour: `refusal damping off`
+
+```bird
+protocol bgp a2 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.3 as 65003;
+        refusal damping off;                    # keep connecting at the usual pace
+        ipv4 { import all; export none; };
+}
+```
+
+- **Unwanted connections are answered** (RFC 4486 4)
+  - Before: Connections from unknown addresses, to a disabled protocol or above `dynamic limit` were just closed.
+  - Now: They get the notification 6.5 (Connection Rejected) before they are closed.
+- **UPDATE before the first KEEPALIVE is an error** (RFC 6608 4)
+  - Before: An UPDATE in the state OpenConfirm established the session.
+  - Now: It is answered by the notification 5.2 and the session is closed.
+  - Old behaviour: `allow missing keepalive`
+
+```bird
+protocol bgp a3 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.4 as 65004;
+        allow missing keepalive;                # old devices, which send UPDATE after OPEN
+        ipv4 { import all; export none; };
+}
+```
+
+- **Type of an unexpected message in the notification** (RFC 6608 4)
+  - Before: Notifications about messages which are not expected in a state (5.1 to 5.3) had no data.
+  - Now: The data is the type of the message, and its name is logged on both sides.
+- **Long messages from a neighbor without the capability** (RFC 8654 4, 5, 6)
+  - Before: With `enable extended messages`, a message over 4096 octets was refused unless the neighbor had announced the capability, too.
+  - Now: Our own capability is enough. OPEN and KEEPALIVE are still limited to 4096 octets, and so is a notification for a neighbor without the capability.
+- **Notification for a silent neighbor with long-lived restarts** (RFC 4271 6.5, RFC 4724 4, RFC 8538 4)
+  - Before: When the hold timer expired and long-lived graceful restarts were negotiated, the connection was closed without a notification and routes were kept.
+  - Now: The notification 4.0 is sent and routes are removed. When both sides announce RFC 8538 (`graceful restart notification` here), it is sent and routes stay, as before.
+  - Old behaviour: `hold timer graceful`
+
+```bird
+protocol bgp a4 {
+        local 192.0.2.1 as 65001;
+        neighbor 192.0.2.5 as 65005;
+        long lived graceful restart aware;
+        hold timer graceful;                    # no notification, routes stay
+        ipv4 { import all; export none; };
+}
+```
+

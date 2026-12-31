@@ -22,7 +22,12 @@ impl BgpProto {
         let new = bound.as_ref().unwrap_or(new);
         let conf = new.spec::<Rc<BgpConfig>>().clone();
         let old = self.conf.clone();
+        // The option of the session or that of a channel
+        let same_llgr = |c: &BgpChannelConfig| {
+            self.channel_index(c.afi).is_none_or(|i| self.channels[i].conf.llgr_aware == c.llgr_aware)
+        };
         let is_same = !old.needs_restart(&conf)
+            && bgp_channels(new).all(|(_, c)| same_llgr(c))
             && BgpProto::iface_wants(&old) == BgpProto::iface_wants(&conf)
             && self.has_allowed_ifaces(core, &conf)
             && self.reconfigure_keys(core, &conf);
@@ -45,6 +50,11 @@ impl BgpProto {
         }
         self.listen_reload(core, &old);
         self.reconfigure_timers(core, &old);
+        if self.refusal.is_final() {
+            // Another option may help.
+            self.refusal = Refusal::default();
+            core.event_schedule(self.event);
+        }
         self.publish_info(core);
         self.ask_missed_neighbors(core);
         true

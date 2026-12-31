@@ -78,6 +78,7 @@ protocol bmp bmp1 {
 }
 protocol mrt dumps { table "*4"; filter { if net.type = NET_IP4 && net.len > 24 then reject; accept; }; filename "%(dir)s/dump-%%N.mrt"; period 2; always add path on; }
 protocol bgp rr {
+    /* as original */
     local 10.0.0.1 as 65000; neighbor 10.0.0.2 as 65000; multihop; mrtdump { states, messages }; connect delay time 1; connect retry time 2; error wait time 1, 4;
     ipv4 { table bab4; import table; import filter { gw = 10.0.12.2; accept; }; export where source = RTS_STATIC; };
     vpn4 mpls { table vpn_4; import all; export all; next hop self; }; vpn6 mpls { table vpn_6; import all; export all; next hop self; extended next hop; };
@@ -226,6 +227,7 @@ def network(lab, x, impl):
     r1.ip("route", "add", "10.0.0.2/32", "via", "10.0.12.2")
     r2.ip("route", "add", "10.0.0.1/32", "via", "10.0.12.1")
     c4.collector = tool(c4, "bmp_collector.py", c4.path("bmp"))
+    r1.impl = impl
     for name, text in {**PARTS, "vpn": fill(VPN, 1)}.items():
         r1.write(f"part-{name}.conf", text % {"dir": r1.dir} if name == "monitor" else text)
     r1.start(impl, fill(MAIN, 1))

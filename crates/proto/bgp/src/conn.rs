@@ -3,7 +3,7 @@
 
 use crate::af::Afi;
 use crate::config::AuthType;
-use crate::error::{BgpError, ERR_CEASE, ERR_FSM, ERR_HEADER, ERR_ROUTE_REFRESH};
+use crate::error::{BgpError, CEASE_REJECTED, ERR_CEASE, ERR_FSM, ERR_HEADER, ERR_ROUTE_REFRESH};
 use crate::fsm::start_jittered;
 use crate::listen::scope_text;
 use crate::proto::*;
@@ -49,6 +49,15 @@ struct TxBuffer(Vec<u8>);
 fn put_header(buf: &mut Vec<u8>, ty: u8) {
     buf.extend([0xff; 16]);
     buf.extend([0, 0, ty]);
+}
+/// Close a connection which was accepted, but nobody wants it. RFC 4486 4 asks to say so.
+pub(crate) fn reject(core: &mut Core, sk: SockId) {
+    let mut buf = vec![];
+    put_header(&mut buf, MSG_NOTIFICATION);
+    buf.extend([ERR_CEASE, CEASE_REJECTED]);
+    finish_message(&mut buf, 0);
+    core.sk_send(sk, &buf);
+    core.sk_close(sk);
 }
 fn finish_message(buf: &mut [u8], start: usize) {
     let len = (buf.len() - start) as u16;
@@ -222,7 +231,11 @@ impl BgpProto {
                 self.error(core, side, BgpError::new(ERR_HEADER, 1));
                 return data.len();
             }
-            if len < HEADER_LENGTH || len > self.conns[side].max_message_length() {
+            // RFC 8654 6: our capability alone says that we can receive long messages. OPEN and
+            // KEEPALIVE are always short.
+            let is_long_allowed =
+                self.conns[side].local_caps.ext_messages && !matches!(rest[18], MSG_OPEN | MSG_KEEPALIVE);
+            if len < HEADER_LENGTH || len > MAX_MESSAGE_LENGTH && !is_long_allowed {
                 self.error(core, side, BgpError::with(ERR_HEADER, 2, &rest[16..18]));
                 return data.len();
             }
@@ -296,10 +309,10 @@ impl BgpProto {
         self.last_rx_update = core.now();
         self.stats.rx_updates += 1;
         // Some implementations skip the first KEEPALIVE.
-        if self.conns[side].state == ConnState::OpenConfirm {
+        if self.conns[side].state == ConnState::OpenConfirm && self.conf.allow_missing_keepalive {
             self.enter_established(core, side);
         }
-        self.check_established(side)?;
+        self.check_established(side, MSG_UPDATE)?;
         self.restart_hold(core, side);
         self.rx_update(core, pkt)
     }
@@ -313,17 +326,17 @@ impl BgpProto {
             self.enter_established(core, side);
             return Ok(());
         }
-        self.check_established(side)
+        self.check_established(side, MSG_KEEPALIVE)
     }
     fn restart_hold(&self, core: &mut Core, side: Side) {
         let c = &self.conns[side];
         crate::fsm::start_exact(core, c.timers.hold, c.hold_time);
     }
     /// Error for messages which are allowed only in an established session.
-    pub(crate) fn check_established(&self, side: Side) -> Result<(), BgpError> {
+    fn check_established(&self, side: Side, ty: u8) -> Result<(), BgpError> {
         match self.conns[side].state {
             ConnState::Established => Ok(()),
-            state => Err(state_error(state)),
+            state => Err(state_error(state, ty)),
         }
     }
 
@@ -335,6 +348,9 @@ impl BgpProto {
         self.log_error(core, "Received", &e, true);
         self.store_error(core, Some(side), crate::error::LastError::Received(code, subcode));
         let reason = BgpDownReason::Received(BgpNotification { code, subcode, data: data.into() });
+
+        let (real_code, real_subcode, _) = crate::fsm::real_reason(code, subcode, data);
+        self.refused(side, real_code, real_subcode);
 
         // RFC 8538: the neighbor keeps our routes and expects the same.
         let is_graceful = self.is_notification_graceful(side, code, subcode);
@@ -353,7 +369,7 @@ impl BgpProto {
             self.stop(core, crate::fsm::Cease::PLAIN);
         } else if self.conf.disable_after_cease.has_subcode(subcode) {
             log_info!("{}: Disabled after Cease notification", core.protos[self.id].name);
-            self.startup_delay = 0;
+            (self.startup_delay, self.refusal) = (0, Refusal::default());
             core.protos[self.id].disabled = true;
             // In another state than Established, nothing would stop the protocol.
             self.stop(core, crate::fsm::Cease::PLAIN);
@@ -362,7 +378,7 @@ impl BgpProto {
     }
 
     fn rx_route_refresh(&mut self, core: &mut Core, side: Side, pkt: &[u8]) -> Result<(), BgpError> {
-        self.check_established(side)?;
+        self.check_established(side, MSG_ROUTE_REFRESH)?;
         if !self.conns[side].local_caps.route_refresh {
             return Err(BgpError::with(ERR_HEADER, 3, &pkt[18..19]));
         }
@@ -408,15 +424,15 @@ fn is_demarcation(pkt: &[u8]) -> bool {
     pkt[HEADER_LENGTH - 1] == MSG_ROUTE_REFRESH && pkt.get(SUBTYPE).is_some_and(|s| *s != RR_REQUEST)
 }
 
-/// Error for a message which must not come in the given state, RFC 6608.
-pub(crate) fn state_error(state: ConnState) -> BgpError {
+/// Error for a message of a type which must not come in the given state, RFC 6608.
+pub(crate) fn state_error(state: ConnState, ty: u8) -> BgpError {
     let subcode = match state {
         ConnState::OpenSent => 1,
         ConnState::OpenConfirm => 2,
         ConnState::Established => 3,
         _ => 0,
     };
-    BgpError::new(ERR_FSM, subcode)
+    BgpError::with(ERR_FSM, subcode, &[ty])
 }
 
 /// Transmission.
@@ -526,7 +542,9 @@ impl BgpProto {
             trace!(core, self.id, D_PACKETS, "Sending NOTIFICATION(code={}.{})", n.code, n.subcode);
             put_header(buf, MSG_NOTIFICATION);
             buf.extend([n.code, n.subcode]);
-            buf.extend(&n.data);
+            // Not every neighbor can receive all of it, RFC 8654 5.
+            let max = self.conns[side].max_message_length() - HEADER_LENGTH - 2;
+            buf.extend(&n.data[..n.data.len().min(max)]);
             Fired::Message(MSG_NOTIFICATION)
         } else if pending.contains(ConnPending::OPEN) {
             self.conns[side].pending -= ConnPending::OPEN;
@@ -642,7 +660,7 @@ mod tests {
 
     #[test]
     fn errors_of_the_state_machine() {
-        let subcode = |s| state_error(s).subcode;
+        let subcode = |s| state_error(s, MSG_UPDATE).subcode;
         assert_eq!(subcode(ConnState::Active), 0);
         assert_eq!(subcode(ConnState::OpenSent), 1);
         assert_eq!(subcode(ConnState::OpenConfirm), 2);

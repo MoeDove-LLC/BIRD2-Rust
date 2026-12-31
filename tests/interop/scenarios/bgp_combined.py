@@ -127,7 +127,7 @@ def test_restart_at_a_limit(lab, a, b):
 
 def test_long_lived_by_a_timeout(lab, a, b):
     """The neighbor stops responding, its routes become long-lived stale. Commands during that."""
-    opts = "hold time 3; graceful restart on; graceful restart time 1; long lived graceful restart on; long lived stale time 60;"
+    opts = "/* as original */ hold time 3; graceful restart on; graceful restart time 1; long lived graceful restart on; long lived stale time 60;"
     n1, n2, c1, c2 = start(lab, a, b, opts1=opts, opts2=opts)
     route = lambda: "\n".join(n1.routes("protocol b1 all").get("10.2.0.0/16", []))
     is_stale = lambda: "(65535,6)" in route()
@@ -238,7 +238,9 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
     a planned restart, otherwise its last advertisement expires. Its routes are kept anyway."""
     n1, n2 = lab.node("n1"), lab.node("n2")
     lab.link(n1, n2, ("fe80::1/64", "fe80::2/64"))
-    conf = edited(UNNUMBERED, ("hold time 9;", "hold time 9; " + GR))
+    # Routes of all neighbors have to be known before they are announced, but nobody knows how
+    # many neighbors will come. The original announces them at once.
+    conf = "graceful restart wait 5;\n" + edited(UNNUMBERED, ("hold time 9;", "hold time 9; " + GR))
     n1.start(a, conf.format(n=1))
     n2.start(b, conf.format(n=2))
     nets = {"10.2.0.0/16", "2001:db8:2::/48"}
@@ -247,6 +249,7 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
         up(lab, n1, proto="auto_01")
         up(lab, n2, proto="auto_01")
         lab.wait(has, 10, "routes")
+        lab.wait(lambda: not is_restarting(n1, "auto_01"), 15, "end of the restart")
         if is_planned:
             n2.cli("graceful restart")
             n2.proc.wait(10)
@@ -267,7 +270,8 @@ def test_restart_with_spawned_protocols(lab, a, b):
     """The restarted router has a dynamic BGP. Its neighbor keeps the routes until they come
     again."""
     n1, n2, _, c2 = bgp.pair(lab, a, b, start=False)
-    c1 = bgp.DYNAMIC.format(opts=GR)
+    # Who does not come in the restart time is not waited for.
+    c1 = bgp.DYNAMIC.format(opts=GR.replace("time 60", "time 3"))
     c2 = edited(c2, ("hold time 9;", "hold time 9; debug { routes, events }; " + GR))
     n1.start(a, c1)
     n2.start(b, c2)

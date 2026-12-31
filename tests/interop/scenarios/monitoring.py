@@ -21,6 +21,7 @@ protocol static s4 { ipv4;
 }
 protocol static s6 { ipv6; route 2001:db8:1::/48 blackhole; route 2001:db8:2::/48 blackhole { bgp_ext_community.add((rt,1,2)); }; }
 protocol bgp b1 {
+  /* as original */
   local 192.0.2.2 as 65002; neighbor 192.0.2.1 as 65001;
   hold time 60; connect delay time 0; connect retry time 1; error wait time 1, 1;
   ipv4 { import all; export where source = RTS_STATIC; %s };
@@ -31,6 +32,7 @@ ROUTER = """
 router id 1.1.1.1;
 protocol device {}
 protocol bgp b1 {
+  /* as original */
   local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002;
   hold time 60; error wait time 1, 1; passive;
   ipv4 { export all; import table; import filter { if net = 10.1.0.0/16 then reject; bgp_med = 5; accept; }; %s };

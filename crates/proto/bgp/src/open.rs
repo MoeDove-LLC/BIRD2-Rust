@@ -1,8 +1,8 @@
 //! OPEN messages: capabilities announced to the neighbor, checks of what it has
 //! sent, and resolution of collisions.
 
-use crate::caps::{CapError, Caps, GRF_FORWARDING, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
-use crate::config::{BgpConfig, CapMode};
+use crate::caps::{AfCaps, CapError, Caps, GRF_FORWARDING, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
+use crate::config::{AddPath, BgpConfig, CapMode};
 use crate::error::*;
 use crate::proto::*;
 use bird_core::prelude::*;
@@ -89,14 +89,8 @@ fn put_capabilities(buf: &mut Vec<u8>, caps: &Caps) {
 }
 
 impl BgpProto {
-    /// Do we come back after a planned restart? Spawned instances start later than their parent,
-    /// which knows that.
-    fn is_recovering(&self, core: &Core) -> bool {
-        let parent = self.cf.parent.as_ref().map(|p| p.proto.get());
-        [Some(self.id), parent].iter().flatten().any(|id| core.protos.get(*id).is_some_and(|p| p.gr_recovery))
-    }
     /// Capabilities to be announced (`bgp_prepare_capabilities`).
-    pub(crate) fn prepare_caps(&mut self, core: &Core) -> Caps {
+    pub(crate) fn prepare_caps(&mut self, core: &mut Core) -> Caps {
         let cf = &self.conf;
         let amnesia = Btime::secs(cf.error_amnesia_time.into());
         if self.no_caps_since.is_some_and(|t| core.now() - t >= amnesia) {
@@ -105,7 +99,7 @@ impl BgpProto {
         if !cf.capabilities.is_on() || self.no_caps_since.is_some() {
             return Caps::default();
         }
-        let is_recovery = self.is_recovering(core);
+        let is_recovery = core.protos[self.id].gr_recovery;
         let mut caps = Caps {
             announced: true,
             as4: cf.enable_as4.then_some(self.public_as),
@@ -126,7 +120,9 @@ impl BgpProto {
             caps.hostname = Some(self.hostname.clone());
             caps.domain = cf.domain.as_deref().map(String::from);
         }
-        let forwarding = if is_recovery { GRF_FORWARDING } else { 0 };
+        // RFC 8538 4: also when just the session has ended.
+        let is_kept = is_recovery || self.is_known_neighbor(core);
+        let forwarding = if is_kept { GRF_FORWARDING } else { 0 };
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
             f.ready = true;
@@ -166,7 +162,7 @@ impl BgpProto {
     /// `bgp_rx_open`
     pub(crate) fn rx_open(&mut self, core: &mut Core, side: Side, pkt: &[u8]) -> Result<(), BgpError> {
         if self.conns[side].state != ConnState::OpenSent {
-            return Err(crate::conn::state_error(self.conns[side].state));
+            return Err(crate::conn::state_error(self.conns[side].state, crate::conn::MSG_OPEN));
         }
         if pkt.len() < OPEN_LENGTH {
             return Err(BgpError::with(ERR_HEADER, 2, &pkt[16..18]));
@@ -186,8 +182,11 @@ impl BgpProto {
         if id == 0 || (self.is_internal && id == self.local_id) {
             return Err(BgpError::local(ERR_OPEN, 3, &pkt[24..28]));
         }
-        if self.conns[side].local_caps.announced && !self.check_capabilities(side) {
-            return Err(BgpError::new(ERR_OPEN, 7));
+        let missing = self.missing_capabilities(side).filter(|_| self.conns[side].local_caps.announced);
+        if let Some(missing) = missing {
+            let mut data = vec![];
+            missing.encode(&mut data);
+            return Err(BgpError::with(ERR_OPEN, OPEN_CAPABILITY, &data));
         }
         let received_as = self.check_as(core, side, asn)?;
         self.check_role(side)?;
@@ -241,33 +240,56 @@ impl BgpProto {
     /// Does the neighbor support everything that is required
     /// (`bgp_check_capabilities`)?
     pub(crate) fn check_capabilities(&self, side: Side) -> bool {
+        self.missing_capabilities(side).is_none()
+    }
+    /// Capabilities which are required, but the neighbor does not have them, as we would
+    /// announce them (RFC 5492 5).
+    fn missing_capabilities(&self, side: Side) -> Option<Caps> {
         let (cf, conn) = (&self.conf, &self.conns[side]);
         let (local, remote) = (&conn.local_caps, &conn.remote_caps);
-        let missing = (cf.require_refresh && !remote.route_refresh)
-            || (cf.require_enhanced_refresh && !remote.enhanced_refresh)
-            || (cf.require_as4 && remote.as4.is_none())
-            || (cf.require_extended_messages && !remote.ext_messages)
-            || (cf.require_hostname && remote.hostname.is_none())
-            || (cf.require_gr && !remote.gr_aware)
-            || (cf.require_llgr && !remote.llgr_aware);
+        let mut missing = Caps {
+            route_refresh: cf.require_refresh && !remote.route_refresh,
+            enhanced_refresh: cf.require_enhanced_refresh && !remote.enhanced_refresh,
+            as4: (cf.require_as4 && remote.as4.is_none()).then_some(self.public_as),
+            ext_messages: cf.require_extended_messages && !remote.ext_messages,
+            gr_aware: cf.require_gr && !remote.gr_aware,
+            llgr_aware: cf.require_llgr && !remote.llgr_aware,
+            ..Caps::default()
+        };
+        if cf.require_hostname && remote.hostname.is_none() {
+            missing.hostname = Some(local.hostname.clone().unwrap_or_default());
+            missing.domain = local.domain.clone();
+        }
+        if missing.gr_aware {
+            (missing.gr_flags, missing.gr_time) = (local.gr_flags, local.gr_time);
+        }
+        let mut is_missing = missing != Caps::default();
         // Roles have an error code of their own.
         let mut active = 0;
         for c in &self.channels {
             let (loc, rem) = (local.family(c.afi), remote.family(c.afi));
-            if !(loc.ready && rem.ready) {
-                if c.conf.mandatory {
-                    return false;
-                }
-                continue;
-            }
+            let is_active = loc.ready && rem.ready;
             let has_paths =
                 (rem.add_path.tx || !loc.add_path.rx) && (rem.add_path.rx || !loc.add_path.tx);
-            if (c.conf.require_ext_next_hop && !rem.ext_next_hop) || (c.conf.require_add_path && !has_paths) {
-                return false;
-            }
-            active += 1;
+            let lacks_next_hop = is_active && c.conf.require_ext_next_hop && !rem.ext_next_hop;
+            let lacks_paths = is_active && c.conf.require_add_path && !has_paths;
+            let family = AfCaps {
+                ready: !is_active && c.conf.mandatory,
+                ext_next_hop: lacks_next_hop,
+                add_path: if lacks_paths { loc.add_path } else { AddPath::NONE },
+                gr_able: missing.gr_aware && loc.gr_able,
+                llgr_able: missing.llgr_aware && loc.llgr_able,
+                ..loc
+            };
+            missing.families.push(family);
+            is_missing |= family.ready || lacks_next_hop || lacks_paths;
+            active += usize::from(is_active);
         }
-        !missing && active > 0
+        if active == 0 {
+            // Any of them would be enough.
+            missing.families.iter_mut().for_each(|f| f.ready = true);
+        }
+        (is_missing || active == 0).then_some(missing)
     }
     /// AS number of the neighbor.
     fn check_as(&self, core: &Core, side: Side, short: u16) -> Result<u32, BgpError> {
@@ -344,7 +366,8 @@ impl BgpProto {
             self.no_caps_since = None;
             return false;
         }
-        let is_refusal = code == ERR_OPEN && matches!(subcode, 4 | 7);
+        // 2.7 means that the neighbor misses some of them, RFC 5492 3.
+        let is_refusal = (code, subcode) == (ERR_OPEN, 4);
         if !is_refusal || cf.capabilities != CapMode::Auto || !self.can_work_without_caps() {
             return false;
         }
@@ -396,6 +419,11 @@ mod tests {
         let set = cf(240, 60, SendHold::Time(480));
         assert_eq!(t(&set, 120), (120, 30, 240));
         assert_eq!(t(&set, 3), (3, 1, 6));
+        // Always greater than the hold time, RFC 9687 4.4
+        assert_eq!(t(&cf(240, 0, SendHold::Time(241)), 90), (90, 30, 91));
+        assert_eq!(t(&cf(90, 0, SendHold::Time(90)), 90), (90, 30, 91));
+        assert_eq!(t(&cf(240, 0, SendHold::Time(480)), 0), (0, 0, 0));
+        assert_eq!(t(&cf(240, 0, SendHold::Time(0)), 90), (90, 30, 0));
         assert_eq!(t(&cf(0, 0, SendHold::Double), 90), (0, 0, 0));
         // At least 8 minutes, RFC 9687
         let standard = cf(600, 0, SendHold::Standard);

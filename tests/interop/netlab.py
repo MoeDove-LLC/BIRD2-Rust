@@ -23,6 +23,12 @@ SYSCTLS = {
     "net.ipv6.conf.default.accept_ra": 0,
 }
 
+# This mark in a session of BGP is replaced by options for the behaviour of the original, but only for
+# the new implementation, which follows the RFC by default. For scenarios which compare other things.
+AS_ORIGINAL = "/* as original */"
+BGP_AS_ORIGINAL = """long lived graceful restart aware; graceful restart stale time 0; send hold time double;
+  refusal damping off; allow missing keepalive; hold timer graceful;"""
+
 
 class Failure(Exception):
     """A check of a scenario did not hold."""
@@ -75,6 +81,8 @@ class Node:
         return os.path.join(self.dir, name)
 
     def write(self, name, text):
+        if self.impl == "new":
+            text = text.replace(AS_ORIGINAL, BGP_AS_ORIGINAL)
         with open(self.path(name), "w") as f:
             f.write(text)
         return self.path(name)

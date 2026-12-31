@@ -20,7 +20,7 @@ pub(crate) fn role_name(role: u8) -> &'static str {
         _ => "?",
     }
 }
-fn family_name(afi: Afi) -> String {
+pub(crate) fn family_name(afi: Afi) -> String {
     afi.desc().map_or_else(|| format!("<{}/{}>", afi.afi(), afi.safi()), |d| d.name.into())
 }
 /// Rest of the time of a timer and its period.
@@ -29,13 +29,17 @@ fn remains(core: &Core, timer: TimerId, period: impl std::fmt::Display) -> Strin
 }
 
 impl BgpProto {
+    /// The neighbor has to connect.
+    fn is_waiting(&self) -> bool {
+        self.passive || self.refusal.is_final()
+    }
     /// `bgp_state_dsc`
     fn state_text(&self, core: &Core) -> &'static str {
         if core.protos[self.id].state == PState::Down {
             return "Down";
         }
         match self.conns.out.state.max(self.conns.inc.state) {
-            ConnState::Idle if self.start_state == StartState::Connect && self.passive => "Passive",
+            ConnState::Idle if self.start_state == StartState::Connect && self.is_waiting() => "Passive",
             ConnState::Idle => "Idle",
             ConnState::Connect => "Connect",
             ConnState::Active => "Active",
@@ -95,7 +99,11 @@ impl BgpProto {
             cli_msg!(cli, -1006, "    Error wait:       {time}");
         }
         if self.conns.out.state == ConnState::Active && core.timer_active(connect) {
-            let time = remains(core, connect, self.conf.connect_delay_time);
+            let delay = match self.refusal.attempts {
+                0 => self.conf.connect_delay_time,
+                _ => self.refusal.delay,
+            };
+            let time = remains(core, connect, delay);
             cli_msg!(cli, -1006, "    Connect delay:    {time}");
         }
         if is_restarting && core.timer_active(self.gr_timer) {
@@ -152,6 +160,9 @@ impl BgpProto {
         }
         if core.timer_active(c.stale_timer) {
             cli_msg!(cli, -1006, "    LL stale timer: {}", remains(core, c.stale_timer, "-"));
+        }
+        if c.gr_active != GrActive::None && core.timer_active(c.refresh_timer) {
+            cli_msg!(cli, -1006, "    Stale timer:    {}", remains(core, c.refresh_timer, "-"));
         }
         let state = core.channels[c.id].state;
         if state == ChState::Up {

@@ -29,6 +29,7 @@ const FLAGS: &[Flag] = &[
     (&["prefer", "older"], |c| &mut c.prefer_older),
     (&["deterministic", "med"], |c| &mut c.deterministic_med),
     (&["disable", "after", "error"], |c| &mut c.disable_after_error),
+    (&["refusal", "damping"], |c| &mut c.refusal_damping),
     (&["enable", "route", "refresh"], |c| &mut c.enable_refresh),
     (&["enable", "enhanced", "route", "refresh"], |c| &mut c.enable_enhanced_refresh),
     (&["enable", "as4"], |c| &mut c.enable_as4),
@@ -48,7 +49,9 @@ const FLAGS: &[Flag] = &[
     (&["allow", "bgp_local_pref"], |c| &mut c.allow_local_pref),
     (&["allow", "bgp_med"], |c| &mut c.allow_med),
     (&["allow", "as", "sets"], |c| &mut c.allow_as_sets),
+    (&["allow", "missing", "keepalive"], |c| &mut c.allow_missing_keepalive),
     (&["graceful", "restart", "notification"], |c| &mut c.gr_notification),
+    (&["hold", "timer", "graceful"], |c| &mut c.hold_timer_graceful),
     (&["ttl", "security"], |c| &mut c.ttl_security),
     (&["enforce", "first", "as"], |c| &mut c.enforce_first_as),
     (&["dynamic", "release"], |c| &mut c.dynamic_release),
@@ -64,7 +67,6 @@ const NUMBERS: &[Number] = &[
     (&["connect", "retry", "time"], |c| &mut c.connect_retry_time),
     (&["min", "keepalive", "time"], |c| &mut c.min_keepalive_time),
     (&["error", "forget", "time"], |c| &mut c.error_amnesia_time),
-    (&["graceful", "restart", "stale", "time"], |c| &mut c.stale_time),
     (&["dynamic", "limit"], |c| &mut c.dynamic_limit),
     (&["dynamic", "idle", "time"], |c| &mut c.dynamic_idle_time),
 ];
@@ -307,10 +309,11 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
         }
         c.hold_time = t;
     } else if p.eat_kws(&["send", "hold", "time"])? {
-        c.send_hold_time = match p.eat_kw("standard")? {
-            true => SendHold::Standard,
+        c.send_hold_time = match p.one_of(&["standard", "double"])? {
+            Some(0) => SendHold::Standard,
+            Some(_) => SendHold::Double,
             // The original stores it as a signed number.
-            false => i32::try_from(p.expr()?).map_or(SendHold::Double, |t| SendHold::Time(t as u32)),
+            None => i32::try_from(p.expr()?).map_or(SendHold::Double, |t| SendHold::Time(t as u32)),
         };
     } else if p.eat_kw("direct")? {
         (c.multihop, c.multihop_is_set) = (None, true);
@@ -397,6 +400,8 @@ fn restart_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
         c.gr_mode = restart_mode(p)?;
     } else if p.eat_kws(long_lived)? {
         (c.llgr_mode, c.llgr_mode_is_set) = (restart_mode(p)?, true);
+    } else if p.eat_kws(&["graceful", "restart", "stale", "time"])? {
+        c.stale_time = Some(p.expr()?);
     } else {
         return Ok(false);
     }
@@ -574,7 +579,8 @@ fn restart_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResul
     if p.eat_kws(&["graceful", "restart"])? {
         g.gr_able = Some(p.bool()?);
     } else if p.eat_kws(&["long", "lived", "graceful", "restart"])? {
-        g.llgr_able = Some(p.bool()?);
+        let mode = restart_mode(p)?;
+        (g.llgr_able, g.llgr_aware) = (Some(mode == GrMode::Able), mode.is_on());
     } else if p.eat_kws(&["long", "lived", "stale", "time"])? {
         g.llgr_time = Some(p.expr_range(0, LLGR_TIME_MAX, "Long-lived stale time must be less than 2^24")?);
     } else if p.eat_kws(&["min", "long", "lived", "stale", "time"])? {
