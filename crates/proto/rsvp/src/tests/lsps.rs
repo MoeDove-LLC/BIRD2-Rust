@@ -568,8 +568,8 @@ fn shared_reservations() {
     assert_eq!(get!(Resv, &sent[1].1).filters[0].flow, &*flow(1000.0));
 }
 
-/// The previous hop has two logical interfaces on this link. A message has one handle, so it is for LSPs of one of
-/// them (RFC 2205 3.3).
+/// The previous hop has two logical interfaces on this link. A message has one handle, so it is for LSPs of
+/// one of them (RFC 2205 3.3).
 #[test]
 fn shared_by_two_interfaces() {
     let mut lab = Lab::new();
@@ -807,8 +807,8 @@ fn passing_resv_err() {
     lab.pass(secs(60));
     assert!(lab.log().iter().any(|m| m.contains("2=101")));
 
-    // The flowspec of all was refused, but the error names just the small one. It goes without the large one, and
-    // the same error once more changes nothing.
+    // The flowspec of all was refused, but the error names just the small one. It goes without the large
+    // one, and the same error once more changes nothing.
     let mut lab = transit();
     lab.receive(X, &TestPath { rate: 5000.0, ..TestPath::new(2) }.from(X));
     lab.receive(A, &TestResv { rate: 5000.0, ..TestResv::new(&[(2, 501)]) }.from(A));

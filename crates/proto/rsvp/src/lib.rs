@@ -81,7 +81,9 @@
 //!   egress. [`Packet::Message`] is an ordinary datagram from [`Datagram::source`] with [`Datagram::ttl`].
 //! - The metric of a path, and `mpls_label`. [`Action::Path`] has all tunnels to one egress router.
 //! - Names of tunnels. Their numbers should stay the same when a configuration changes.
-//! - Reports are not limited. A neighbor can cause many of them ([`Report::Malformed`]).
+//! - Reports are not limited. A neighbor can cause many of them ([`Report::Malformed`], [`Report::TooMany`]).
+//! - Requests to the kernel have to be finished before each call of [`Speaker::transmit`], not just at
+//!   [`Action::Write`], which is not repeated while messages still wait.
 //! - [`Speaker::timeout`] should not be called before received data were processed, as states would expire
 //!   because of our own delay.
 //! - Commands use [`Speaker::neighbors`], [`Speaker::lsps`] and [`Speaker::tunnels`].
@@ -96,6 +98,9 @@
 //! - When the next router or the link to it fails, the LSP ends at once with PathErr and ResvTear. The
 //!   ingress has other paths and hears it sooner than the IGP knows a new way.
 //! - An LSP may come from another previous hop. Both get the same label until one of them ends.
+//! - An explicit route may lead through us twice, with a label for each visit. Both visits can have the same
+//!   next router only when the rest of the route is the same, as that router has one state for the LSP.
+//!   Otherwise the second one is refused as a loop.
 //! - Tunnels get a new LSP beside the old one, whatever has changed.
 //!
 //! # Inside

@@ -187,8 +187,8 @@ struct Network {
     messages: (i64, usize),
     log: Vec<String>,
 }
-/// All routers together send less than half as many messages in a second. With more of them, some routers answer each
-/// other for ever.
+/// All routers together send less than half as many messages in a second. With more of them, some routers
+/// answer each other for ever.
 const STORM: usize = 600;
 
 impl Network {

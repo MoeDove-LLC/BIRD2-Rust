@@ -1,5 +1,5 @@
-//! For tests: do all parts of a speaker say the same? Mistakes here show themselves much later, as a state which
-//! is never repeated, or as memory which nobody returns.
+//! For tests: do all parts of a speaker say the same? Mistakes here show themselves much later, as a state
+//! which is never repeated, or as memory which nobody returns.
 
 use super::*;
 

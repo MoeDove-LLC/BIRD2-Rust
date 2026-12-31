@@ -186,8 +186,8 @@ fn twice_to_the_same_router() {
     assert_eq!(lab.log(), ["a: Path 1"]);
 }
 
-/// The same when the IGP leads one of them there. It stays where it is while it works there. Otherwise it ends, as
-/// both would get the same label and packets would go round.
+/// The same when the IGP leads one of them there. It stays where it is while it works there. Otherwise it
+/// ends, as both would get the same label and packets would go round.
 #[test]
 fn route_to_the_same_router() {
     let steps = |all: &[Step]| Some(route(all));
@@ -305,8 +305,8 @@ fn another_way() {
     assert!(!lab.speaker.lsps()[0].is_moving);
 }
 
-/// The route changes again and again, and the LSP uses its first way until one of the others is ready. When there is
-/// no route at last, it stays there.
+/// The route changes again and again, and the LSP uses its first way until one of the others is ready. When
+/// there is no route at last, it stays there.
 #[test]
 fn many_ways() {
     let other = NextHop { address: ip4("10.0.1.3"), ..A };

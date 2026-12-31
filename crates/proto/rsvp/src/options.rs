@@ -28,7 +28,8 @@ pub struct Options {
     /// Wait after a change of a route, so that routing can settle (W in RFC 2205 3.6).
     pub reroute_delay: Btime,
     /// A changed state is sent again after this time, after twice this time and so on until the usual time
-    /// between messages is reached. So a lost message is repaired soon (RFC 2205 3.7).
+    /// between messages is reached. So a lost message is repaired soon (RFC 2205 3.7). Zero: not before the
+    /// usual time.
     pub first_refresh: Btime,
     /// A reservation which was refused for its size is tried again after so many times the usual time between
     /// messages (Kb in RFC 2205 3.5).
@@ -37,7 +38,7 @@ pub struct Options {
     pub label_rest: Btime,
     /// An LSP which begins here has to be complete after this time.
     pub setup_time: Btime,
-    /// First and longest time between attempts for a tunnel.
+    /// First and longest time between attempts for a tunnel, more than zero.
     pub retry: (Btime, Btime),
 }
 impl Options {
