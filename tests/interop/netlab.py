@@ -102,9 +102,15 @@ class Node:
         if impl == "ref" and self.lab.ref_libs:
             env["LD_LIBRARY_PATH"] = self.lab.ref_libs
         self.proc = self.popen(binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
-        self.lab.wait(lambda: os.path.exists(self.path("ctl")) or self.proc.poll() is not None, 10, f"{self.name} to start")
+        self.lab.wait(lambda: self.proc.poll() is not None or self.is_listening(), 10, f"{self.name} to start")
         if self.proc.poll() is not None:
             raise Failure(f"{self.name} ({impl}) exited at start:\n" + open(self.path("stderr")).read()[-2000:])
+
+    def is_listening(self):
+        """Clients can connect. The file of the socket is there a moment before that."""
+        with open(f"/proc/{self.proc.pid}/net/unix") as f:
+            sockets = [line.split() for line in f]
+        return any(s[3] == "00010000" and s[-1] == self.path("ctl") for s in sockets)
 
     def stop(self, sig=signal.SIGTERM, timeout=15):
         if self.proc and self.proc.poll() is None:
