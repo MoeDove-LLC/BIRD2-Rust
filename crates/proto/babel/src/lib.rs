@@ -267,8 +267,12 @@ impl Proto for Babel {
         if !ok {
             return false;
         }
+        let was_smoothed = !self.conf().smoothing.is_zero();
         self.cf = new.clone();
         self.reconfigure_ifaces(core);
+        if was_smoothed && self.conf().smoothing.is_zero() {
+            self.select_waiting_routes(core);
+        }
         self.trigger_update(core);
         self.check_at(core, core.now() + KICK);
         true

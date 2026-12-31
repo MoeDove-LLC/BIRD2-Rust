@@ -526,6 +526,13 @@ impl Babel {
         self.announce(core, id);
     }
 
+    /// Metrics are not smoothed any more. Nothing else would tell routes which wait for that.
+    pub(crate) fn select_waiting_routes(&mut self, core: &mut Core) {
+        for id in self.tables.sorted_ids(Entry::has_candidate) {
+            self.select_route(core, id, None);
+        }
+    }
+
     /// Announce all routes of a channel again.
     pub(crate) fn reannounce(&mut self, core: &mut Core, ch: ChannelId) {
         let mut cursor = TablesCursor::default();

@@ -366,6 +366,30 @@ fn received_seqno_requests() {
     assert_eq!(r.sent_updates(), (vec![], vec![]));
     r.receive(N2, &[request(9, 9)]);
     assert_eq!(r.sent_updates(), (vec![], vec![(Some(ip(N3)), request(9, 8))]));
+
+    // Another route with the same metric comes from another router, which cannot give a new number.
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N3, &[update("10.1.0.0/16", 6, 7, 20)]);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.receive(N3, &[update("10.1.0.0/16", 6, 7, 10)]);
+    r.triggered_updates();
+    r.receive("fe80::4", &[hello(1), request(8, 9)]);
+    assert!(r.sent_updates().1.contains(&(Some(ip(N2)), request(8, 8))));
+}
+
+/// Routes which wait are used when metrics are not smoothed any more.
+#[test]
+fn smoothing_is_switched_off() {
+    let net4 = "10.1.0.0/16";
+    let mut r = Router::new("", &format!("{CHANNELS} metric smoothing 1000 s;"));
+    r.neighbor(N2, &[update(net4, 5, 1, 200)]);
+    r.neighbor(N3, &[update(net4, 6, 1, 100)]);
+    let metric =
+        |r: &mut Router| r.with(|p, _| p.tables.iter().next().unwrap().selected_route().map(|r| r.metric));
+    assert_eq!(metric(&mut r), Some(296));
+    r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\"; }}"));
+    r.lab.wait(Btime::millis(500));
+    assert_eq!(metric(&mut r), Some(196));
 }
 
 /// Changes which neighbors have to know are repeated until they confirm them.

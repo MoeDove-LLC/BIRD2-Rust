@@ -622,7 +622,9 @@ Others:
   - Advertised distances are remembered as long as neighbors may use our routes, which is
     more than 300 s, the only value of C, when `update interval` is more than 75 s.
 - A request for a newer route is not forwarded to a neighbor which has retracted the
-  route. In C it is, even when another one has it.
+  route. In C it is, even when another one has it. It goes to a neighbor with a route from the
+  wanted router ID, if there is one. C takes the one with the lowest metric, whose route may come
+  from another router, so the answer is of no use and the asking router keeps a worse route.
 - Router IDs taken from IPv4 prefixes (flag R of an update) are ignored by C.
 - Host bits of a received prefix are cleared; C logs "Ignoring bogus prefix" for each
   such update.
