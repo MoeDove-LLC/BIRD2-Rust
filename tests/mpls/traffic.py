@@ -197,13 +197,25 @@ class Stream(threading.Thread):
                 if flow == i:
                     self.came[i].add(number)
 
-    def stop(self):
-        """All datagrams must have come. Returns their number."""
+    def finish(self):
+        """Send no more, and wait for the last ones. Returns numbers of lost ones for each flow."""
         self.is_running = False
         self.join()
         time.sleep(0.2)
         self.receive()
-        lost = [sorted(set(range(self.sent)) - came) for came in self.came]
+        for sender, receiver, _ in self.pairs:
+            sender.close()
+            receiver.close()
+        return [sorted(set(range(self.sent)) - came) for came in self.came]
+
+    def end(self):
+        """How many datagrams were sent, and how many of them were lost."""
+        lost = sum(map(len, self.finish()))
+        return self.sent * len(self.pairs), lost
+
+    def stop(self):
+        """All datagrams must have come. Returns their number."""
+        lost = self.finish()
         text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if x)
         check(not text, f"lost of {self.sent}: {text} {dict(self.errors)}")
         return self.sent * len(self.pairs)

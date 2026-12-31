@@ -951,18 +951,19 @@ fn graceful_restart() {
     };
     let before = known(&mut c);
     c.net.restart_gracefully(1);
-    let mut steps = 0;
+    let mut steps_with_paths = 0;
     for i in 0..2000 {
         assert_eq!(known(&mut c), before, "{i}");
         c.net.run(Btime::millis(20));
+        let has_paths = c.routes(1, "lsp4").len() == 2;
         if c.cli(1, "show status").contains("Graceful restart recovery in progress") {
-            steps += 1;
+            steps_with_paths += usize::from(has_paths);
         } else {
             // Services find their paths before everything unknown is removed from the kernel.
-            assert_eq!(c.routes(1, "lsp4").len(), 2, "{i}");
+            assert!(has_paths, "{i}");
         }
     }
-    assert!((1..1000).contains(&steps), "{steps}");
+    assert!((40..200).contains(&steps_with_paths), "{steps_with_paths}");
     c.check_paths();
 }
 

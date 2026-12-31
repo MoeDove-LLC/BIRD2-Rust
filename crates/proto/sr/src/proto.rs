@@ -36,7 +36,8 @@ pub static SR: ProtoClass = ProtoClass {
 
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
-/// How often we look whether the IGP has recovered. Usually something else wakes us before.
+/// How often we look whether the IGP has recovered, and the time in which services find their new paths after
+/// that.
 const RECOVERY_CHECK: Btime = Btime::secs(1);
 
 pub(crate) struct Sr {
@@ -57,6 +58,8 @@ pub(crate) struct Sr {
     /// Some entries are missing, as their labels are not in our ranges. That can happen after two changes of a
     /// block, for the labels before the first one.
     pub lacks_labels: bool,
+    /// When services have found our paths after a graceful restart
+    recovered: Option<Btime>,
     /// Channels which have not told all of their routes yet. Neighbors must not hear of our blocks before, as
     /// entries would be missing.
     unfed: BTreeSet<ChannelId>,
@@ -110,6 +113,7 @@ impl Sr {
             event: EventId::NONE,
             waits_for: None,
             lacks_labels: false,
+            recovered: None,
             unfed: BTreeSet::new(),
             own: OwnAddresses::default(),
             ifaces_changed: false,
@@ -255,10 +259,14 @@ impl Sr {
         self.ifaces_changed = true;
         self.wake(core);
     }
-    /// Services find their paths again before the recovery of the whole daemon ends.
+    /// The recovery of the daemon ends when services have paths again. Otherwise protocol `kernel` would remove their
+    /// routes for a moment.
     fn finish_recovery(&mut self, core: &mut Core) {
-        if core.channels[self.channels.paths].gr_lock && !self.igp_recovers(core) {
-            self.tables.finish(core);
+        if !core.channels[self.channels.paths].gr_lock || self.igp_recovers(core) {
+            return;
+        }
+        let now = core.now();
+        if *self.recovered.get_or_insert(now + RECOVERY_CHECK) <= now {
             core.channel_graceful_restart_unlock(self.channels.paths);
         }
     }
@@ -328,6 +336,7 @@ impl Proto for Sr {
         self.ranges = Ranges::new(self.mpls);
         self.waits_for = None;
         self.lacks_labels = false;
+        self.recovered = None;
         self.own = OwnAddresses::default();
         self.loopback = None;
         self.labelled_ifaces.clear();
