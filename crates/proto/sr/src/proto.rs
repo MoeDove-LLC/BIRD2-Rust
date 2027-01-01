@@ -11,7 +11,9 @@ use crate::speaker::Speaker;
 use bird_core::linkstate::LabelBlocks;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
-use bird_core::paths::{path_preexport, OwnAddresses, PathChannels, PathTables, PATH_HOOKS};
+use bird_core::paths::{
+    path_preexport, OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS,
+};
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{command, LABEL_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,9 +43,6 @@ const FIRST_RECORDS: Btime = Btime::secs(1);
 pub(crate) const OWN_SIDS_CHECK: Btime = Btime::secs(15);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
-/// How often we look whether the IGP has recovered, and the time in which services find their new paths after
-/// that.
-const RECOVERY_CHECK: Btime = Btime::secs(1);
 
 pub(crate) struct Sr {
     pub id: ProtoId,
@@ -63,12 +62,8 @@ pub(crate) struct Sr {
     /// Some entries are missing, as their labels are not in our ranges. That can happen after two changes of a
     /// block, for the labels before the first one.
     pub lacks_labels: bool,
-    /// The daemon was restarted, and services do not notice that. This is the time when they have found our new paths,
-    /// `INFINITY` before the IGP has its routes.
-    pub recovery: Option<Btime>,
-    /// Networks whose routes have changed before the IGP has recovered. What it finds until then may be wrong, as some
-    /// neighbors are missing, while the kernel still has entries which are right (RFC 3623 2.1).
-    pub held: BTreeSet<NetAddr>,
+    /// The daemon was restarted, and services do not notice that.
+    pub recovery: PathRecovery,
     /// Channels which have not told all of their routes yet. Neighbors must not hear of our blocks before, as
     /// entries would be missing.
     unfed: BTreeSet<ChannelId>,
@@ -121,8 +116,7 @@ impl Sr {
             event: EventId::NONE,
             waits_for: None,
             lacks_labels: false,
-            recovery: None,
-            held: BTreeSet::new(),
+            recovery: PathRecovery::default(),
             unfed: BTreeSet::new(),
             records_due: None,
             check_due: None,
@@ -207,8 +201,8 @@ impl Sr {
 
     fn set_timer(&mut self, core: &mut Core) {
         let links = self.links.values().filter_map(|l| l.until);
-        let recovery = self.recovery.map(|_| core.now() + RECOVERY_CHECK);
-        let times = links.chain(self.ranges.retry).chain(recovery).chain(self.check_due);
+        let recovery = self.recovery.next_time(core.now());
+        let times = links.chain(self.ranges.retry).chain([recovery]).chain(self.check_due);
         match times.fold(self.speaker.next_time(), Btime::min) {
             Btime::INFINITY => core.timer_stop(self.timer),
             time => core.timer_set(self.timer, time),
@@ -272,13 +266,13 @@ impl Sr {
         }
         self.ranges.update_dynamic(core);
         let options = self.options(core, self.conf());
-        if core.protos[self.id].gr_recovery {
+        let recovery = PathRecovery::begin(core, self.channels);
+        if !recovery.is_over() {
             // Neighbors still use our labels, which the kernel has from the previous daemon. When the recovery of
             // the IGP ends, it withdraws what nobody wants.
             self.announce(core, Some(options.announcement()));
-            core.channel_graceful_restart_lock(self.channels.paths);
-            self.recovery = Some(Btime::INFINITY);
         }
+        self.recovery = recovery;
         self.speaker = Speaker::new(core.now(), options);
         self.subscribe(core);
         self.ifaces_changed = true;
@@ -295,20 +289,14 @@ impl Sr {
         }
         is_there
     }
-    /// The recovery of the daemon ends when services have paths again. Otherwise protocol `kernel` would remove their
-    /// routes for a moment.
     fn finish_recovery(&mut self, core: &mut Core) {
-        let Some(end) = self.recovery.filter(|_| !self.igp_recovers(core)) else { return };
-        let now = core.now();
-        if end == Btime::INFINITY {
-            self.recovery = Some(now + RECOVERY_CHECK);
-            std::mem::take(&mut self.held).iter().for_each(|n| self.update_route(core, n));
-            return self.wake(core);
-        }
-        self.recovery = Some(end).filter(|end| *end > now);
-        if self.recovery.is_none() {
-            core.channel_graceful_restart_unlock(self.channels.paths);
-            self.announce(core, Some(self.speaker.announcement()));
+        match self.recovery.proceed(core, self.channels) {
+            RecoveryStep::Nothing => {}
+            RecoveryStep::Routes(nets) => {
+                nets.iter().for_each(|n| self.update_route(core, n));
+                self.wake(core);
+            }
+            RecoveryStep::End => self.announce(core, Some(self.speaker.announcement())),
         }
     }
     /// The kernel may have lost its module, or takes labels at last.
@@ -383,8 +371,7 @@ impl Proto for Sr {
         self.ranges = Ranges::new(self.mpls);
         self.waits_for = None;
         self.lacks_labels = false;
-        self.recovery = None;
-        self.held.clear();
+        self.recovery = PathRecovery::default();
         self.own = OwnAddresses::default();
         self.loopback = None;
         self.labelled_ifaces.clear();

@@ -146,6 +146,14 @@ def test_upgrade_below_ldp(lab):
     return f"seconds without packets: {upgrade(lab, segments_and_ldp(''), 2)}"
 
 
+def test_upgrade_with_ldp_at_the_edge(lab):
+    """The daemon of a router with customers is upgraded, with LDP alone. Its own packets go on by routes in the kernel until there are
+    new paths, and others have none to it for some seconds."""
+    lost = upgrade(lab, lambda i: config(i, restart=GR, has_sr=False, more=LDP + (vpns(i, 5 - i) if i in (1, 4) else "")), 1)
+    check(lost["from r1"] == 0, f"seconds without packets: {lost}")
+    return f"seconds without packets: {lost}"
+
+
 def tunnels_only(i):
     far = {1: 4, 4: 1}.get(i)
     text = config(i, restart=GR, has_sr=False, more=MORE.format(tunnels=tunnel("far", far) if far else "") + (vpns(i, far) if far else ""))

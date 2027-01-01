@@ -967,6 +967,49 @@ fn shortage_of_labels() {
     assert_eq!(c.net.check_paths("lsp4"), 2);
 }
 
+/// The daemon is upgraded, and one neighbor is slower than the others. OSPF finds other ways until it is back, whose routers
+/// still send packets this way. Nobody hears of labels for such ways, and there is no path (RFC 3623 2.1).
+#[test]
+fn slow_neighbor_in_a_recovery() {
+    let text = usual().replace("ospf v2 o {", "ospf v2 o { graceful restart;");
+    let mut net = Net::new(5);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(&[LDP, OSPF])).collect();
+    let links: Vec<_> = (0..4).map(|i| net.link(&[nodes[i], nodes[(i + 1) % 4]])).collect();
+    nodes.iter().for_each(|n| net.configure(*n, &text));
+    wait_for_all(&mut net, &nodes);
+    net.run(secs(20));
+    // The way to router 2 has one link, or three around the ring.
+    let paths = |net: &Net| net.lab(1).routes("lsp4");
+    let before = paths(&net);
+    assert!(before.contains(&"192.0.2.3/32 unicast 10.0.1.3%l1 [l]".to_string()), "{before:?}");
+
+    net.restart_gracefully(1);
+    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
+    let recovers =
+        |net: &mut Net| net.cli(1, "show status").contains("Graceful restart recovery in progress");
+    let mut steps = 0;
+    while recovers(&mut net) {
+        steps += 1;
+        assert!(steps < 1000, "the recovery does not end");
+        if steps == 60 {
+            let text = net.cli(1, "show route table master4");
+            assert!(text.contains("192.0.2.3/32") && sessions(&net, 1).starts_with("1 of"), "{text}");
+            net.set_quality(links[1], Quality::default());
+        }
+        net.run(Btime::millis(100));
+        for (net, way) in paths(&net).iter().map(|r| r.split_once(" unicast ").unwrap()) {
+            let usual = before.iter().find(|r| r.starts_with(net)).unwrap();
+            assert_eq!(way.split(' ').next(), usual.split(' ').nth(2), "{net} after {steps} steps");
+        }
+    }
+    assert!(steps > 60, "{steps}");
+    // Services have their paths before unknown routes are removed from the kernel.
+    assert_eq!(paths(&net).len(), 3);
+    net.run(secs(5));
+    wait_for_all(&mut net, &nodes);
+    check_all(&mut net, &nodes);
+}
+
 /// Nothing is left of a protocol which is disabled, and its labels are the last ones to be used again.
 #[test]
 fn end_and_beginning() {

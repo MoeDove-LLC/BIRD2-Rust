@@ -275,6 +275,11 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
   ones, not those of other programs.
 - When a range has no other labels, the old ones are used again, with a warning. Refused routes would
   not be tried again after the recovery.
+- `ldp` and `sr` do not follow routes of the IGP before that one has recovered (`PathRecovery`): some neighbors are missing, so
+  entries made from them would lead to others who send the packets back, while those of the previous daemon are right (RFC 3623
+  2.1). `ldp` has its sessions already, so paths are there at once then. The recovery of the daemon ends a second later:
+  services look for their paths meanwhile, and protocol `kernel` would remove their routes. `rsvp` does not wait, as Path finds no
+  way in circles.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
   a function for that: at least 60 s before the end of the recovery, then what is left of them.
 
@@ -543,9 +548,7 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
 - The first announcement comes when all routes and records which exist are known, otherwise neighbors send labels without an entry.
   After a graceful restart of the daemon, the previous announcement is repeated already in the hook `start`, since the kernel still
   has its entries. All configured SIDs stay in it until the end, as OSPF tells which networks are ours only when it has
-  recovered. Until then its routes are not followed either: some neighbors are missing, so entries made from them would lead to
-  others who send the packets back, while those of the previous daemon are right (RFC 3623 2.1). The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
-  protocol `kernel` would remove their routes.
+  recovered.
 - Labels are accepted from interfaces with neighbors in the IGP, and for 30 s after the last one was lost.
 
 Measured by `cargo run --release -p bird-proto-sr --example sr_load` with 5000 routers, 20000 SIDs and 4 equal next hops, on
@@ -824,6 +827,9 @@ pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // f
 // behind each of them is found once. Objects by numbers and by keys, and numbers of those which have to be looked at
 pub struct Gateways<W> { .. }                                               // hop, leave, drop_unused, get, route_hop, resolve
 pub struct Slab<T> { .. }  pub struct KeyIndex { .. }  pub struct WorkList { .. }
+
+// crates/core/src/paths/recovery.rs: routes of the IGP after a start with -R
+pub struct PathRecovery { .. }                                              // begin, holds, proceed, next_time, is_over
 
 // crates/core/src/paths/tables.rs: tables and labels while the protocol is up
 pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }

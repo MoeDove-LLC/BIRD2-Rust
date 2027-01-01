@@ -572,3 +572,41 @@ def test_middle_without_sr(lab):
     do(net, "r2: ldp again", lambda: net.set(2, ldp=True), 15)
     f = net.finish()
     end(net)
+
+
+def restart_beside_slow_links(lab, **protocols):
+    """r5 is upgraded. Hellos of OSPF on its links are rare, as they are by default, except for that to r7, so the first thing which it
+    knows again is a way over r7. Others still send packets to r5, so they would go in circles if it used that way."""
+    net = Union(lab)
+    for i in net.routers:
+        if i != 8:
+            net.state[i].update(**protocols)
+    for i in (1, 3, 4, 6):
+        net.state[i]["slow"] = (5,)
+    net.state[5]["slow"] = (1, 3, 4, 6)
+    net.start_all()
+    net.wait_for_all(90)
+    time.sleep(10)
+    net.begin()
+    do(net, "quiet", lambda: None)
+    for k in range(3):
+        do(net, f"r5: graceful {k}", lambda: start_again(net, 5, "graceful"), 60)
+        time.sleep(12)
+    f = net.finish()
+    end(net, others=(5,))
+    check(not f.loops(5), "packets went in circles")
+
+
+@kept
+def test_recovery_ldp(lab):
+    restart_beside_slow_links(lab, sr=False)
+
+
+@kept
+def test_recovery_both(lab):
+    restart_beside_slow_links(lab)
+
+
+@kept
+def test_recovery_sr(lab):
+    restart_beside_slow_links(lab, ldp=False)

@@ -39,13 +39,10 @@ impl Sr {
 
     /// Tell the speaker about the present route to a network.
     pub(crate) fn update_route(&mut self, core: &Core, n: &NetAddr) {
-        let route = if self.is_own_address(n) {
-            Some(Route::Local)
-        } else if self.recovery == Some(Btime::INFINITY) {
-            self.held.insert(n.clone());
-            return;
-        } else {
-            self.route_of(core, n)
+        let route = match self.is_own_address(n) {
+            true => Some(Route::Local),
+            false if self.recovery.holds(n) => return,
+            false => self.route_of(core, n),
         };
         self.speaker.set_route(n, route.as_ref());
     }

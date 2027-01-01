@@ -12,7 +12,9 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
-use bird_core::paths::{path_preexport, OwnAddresses, PathChannels, PathTables, PATH_HOOKS};
+use bird_core::paths::{
+    path_preexport, OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS,
+};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Arguments, Write};
@@ -65,6 +67,8 @@ pub(crate) struct Ldp {
     has_waited: bool,
 
     pub own: OwnAddresses,
+    /// The daemon was restarted, and the IGP has not found all neighbors yet.
+    pub recovery: PathRecovery,
     /// Something may be new about interfaces and their addresses, or about routes to neighbors.
     pub ifaces_changed: bool,
     pub routes_changed: bool,
@@ -134,6 +138,7 @@ impl Ldp {
             event: EventId::NONE,
             has_waited: false,
             own: OwnAddresses::default(),
+            recovery: PathRecovery::default(),
             ifaces_changed: false,
             routes_changed: false,
             links: BTreeMap::new(),
@@ -178,6 +183,9 @@ impl Ldp {
         }
         if std::mem::take(&mut self.ifaces_changed) && !self.update_ifaces(core) {
             return;
+        }
+        if let RecoveryStep::Routes(nets) = self.recovery.proceed(core, self.channels) {
+            nets.iter().for_each(|n| self.update_route(core, n));
         }
         self.update_ways(core);
         loop {
@@ -236,7 +244,8 @@ impl Ldp {
     }
 
     fn set_timer(&mut self, core: &mut Core) {
-        self.next_event = self.speaker.next_time().min(self.sockets_retry.unwrap_or(Btime::INFINITY));
+        let others = [self.sockets_retry.unwrap_or(Btime::INFINITY), self.recovery.next_time(core.now())];
+        self.next_event = others.into_iter().fold(self.speaker.next_time(), Btime::min);
         if self.next_event == Btime::INFINITY {
             core.timer_stop(self.timer);
         } else {
@@ -284,6 +293,7 @@ impl Ldp {
         }
         self.tables.warn_without_kernel(core);
         self.tables.begin(core);
+        self.recovery = PathRecovery::begin(core, self.channels);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
         self.update_addresses(core);
         self.open_sockets(core);
@@ -488,6 +498,7 @@ impl Proto for Ldp {
         self.transport = Ip4::default();
         self.obstacle = None;
         self.own = OwnAddresses::default();
+        self.recovery = PathRecovery::default();
         self.links.clear();
         self.adjacencies.clear();
         self.ignored.clear();

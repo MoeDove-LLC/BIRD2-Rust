@@ -116,7 +116,7 @@ impl Sr {
     /// Neighbors may use our labels from now on, so all entries have to be in the kernel.
     pub(crate) fn announce(&mut self, core: &mut Core, mut a: Option<Announcement>) {
         self.tables.finish(core);
-        if let Some(a) = a.as_mut().filter(|_| self.recovery.is_some()) {
+        if let Some(a) = a.as_mut().filter(|_| !self.recovery.is_over()) {
             // The IGP has no routes to our networks yet, but the kernel still has the entries of all.
             a.prefixes = self.speaker.options().announcement().prefixes;
         }
@@ -140,7 +140,7 @@ impl Sr {
 
     /// Tell the administrator about SIDs of the configuration which others never hear of, just once for all.
     pub(crate) fn check_own_sids(&mut self, core: &Core) {
-        if self.recovery.is_some() || self.area(core).is_none() {
+        if !self.recovery.is_over() || self.area(core).is_none() {
             // The IGP does not announce anything yet.
             self.check_due = Some(core.now() + OWN_SIDS_CHECK);
             return;
@@ -168,11 +168,5 @@ impl Sr {
     }
     pub(crate) fn not_announced(&self) -> String {
         format!("the network is not in the area of {}", self.igp_name())
-    }
-
-    /// Does the IGP still recover from a restart of the daemon?
-    pub(crate) fn igp_recovers(&self, core: &Core) -> bool {
-        let igp = core.protos.get(self.conf().igp.get().proto.get());
-        igp.is_some_and(|p| p.channels.iter().any(|ch| core.channels[*ch].gr_lock))
     }
 }

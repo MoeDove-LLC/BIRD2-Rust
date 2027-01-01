@@ -323,8 +323,8 @@ another way meanwhile if there is one. When the daemon is not back within `dead`
 
 Start the new daemon with `-R` nevertheless, and use `graceful restart` in OSPF, BGP and the protocols `kernel`:
 
-- Routes of VPNs stay in the kernel, so packets which begin at this router go on. A pause of up to half a second is possible
-  when BGP has recovered before LDP.
+- Routes of VPNs stay in the kernel until there are new paths, so packets which begin at this router go on.
+- LDP uses routes of OSPF only when that has found all neighbors again. Before, they could lead packets in circles.
 - Labels of the previous daemon stay in the kernel until 60 s after the recovery, and nobody else gets them before. So a
   packet with an old label never comes to a wrong VPN. For this, a range should have twice as many labels as are used.
 - Settings of the kernel stay, too, and are not taken back later.
