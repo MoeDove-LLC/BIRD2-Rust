@@ -474,6 +474,6 @@ without an option has no way back, mostly because the old behaviour was a defect
 | **[OSPF and RIP: exported routes](RFC.md#ospf-and-rip-exported-routes)**, 1 | | |
 | Gateways which get labels are not announced by OSPF and RIP | 2328 A.4.5, 2453 4.4 |  |
 | **[Protocol kernel](RFC.md#protocol-kernel)**, 1 | | |
-| A start with -R without routes of a previous daemon | 4724 4.1 |  |
+| A start with -R without routes of a previous daemon | 4724 4.1, 3623 2.1 |  |
 
 <!-- End of the table -->

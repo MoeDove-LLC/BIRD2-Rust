@@ -89,6 +89,11 @@ impl OspfProto {
             log_info!("{}: Graceful restart ended - grace period expired", self.name);
             return self.stop_gr_recovery(core);
         }
+        // RFC 3623 2.1: others count on what the kernel does without us. After a start of the computer, that is nothing.
+        if !core.graceful_restart_has_kept() {
+            log_info!("{}: Graceful restart ended - the kernel has no routes from before", self.name);
+            return self.stop_gr_recovery(core);
+        }
         // Routes may be there when an area is given up.
         let awaits_areas = self.awaits_areas(core.now());
         if std::mem::replace(&mut self.gr_awaits_areas, awaits_areas) && !awaits_areas {

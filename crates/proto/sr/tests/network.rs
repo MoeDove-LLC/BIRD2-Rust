@@ -1689,6 +1689,30 @@ fn lost_neighbor_in_a_recovery() {
     }
 }
 
+/// The computer of router 1 starts again, and its link to router 0 is broken then. The kernel has nothing from before, so OSPF does not wait for
+/// the neighbor: the way around is there as soon as router 2 knows that the link is gone.
+#[test]
+fn lost_neighbor_after_a_start_of_the_computer() {
+    let mut net = Net::new(5);
+    let nodes: Vec<_> = (0..3).map(|_| net.node(CLASSES)).collect();
+    [[0, 1], [1, 2], [2, 0]].iter().for_each(|link| _ = net.link(link));
+    for n in &nodes {
+        let o = Options { ospf: "graceful restart;".into(), ..Options::new(&net, *n) };
+        net.configure(*n, &o.text());
+    }
+    wait_for_all(&mut net, &nodes);
+    net.run(secs(20));
+    net.restart_gracefully(1);
+    net.set_quality(0, Quality { loss: 100, delay: 10..11 });
+    // What protocol `kernel` says at its start
+    net.lab_mut(1).core.params.is_new_start = true;
+    net.lab_mut(1).run(|core| core.graceful_restart_note_kept(false));
+    let has_way = |net: &Net| has_path(net, 1, 0) && has_path(net, 0, 1);
+    let time = net.run_until("the way over router 2", secs(200), has_way);
+    assert!(time < secs(30), "{time}");
+    check_all(&mut net, &nodes);
+}
+
 /// The same with LDP, which has labels for the table of paths. Its routes are read before we begin, also in a recovery.
 #[test]
 fn graceful_restart_beside_ldp() {

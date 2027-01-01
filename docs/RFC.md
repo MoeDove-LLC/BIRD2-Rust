@@ -821,6 +821,6 @@ protocol babel {
 
 ## Protocol kernel
 
-- **A start with -R without routes of a previous daemon** (RFC 4724 4.1)
+- **A start with -R without routes of a previous daemon** (RFC 4724 4.1, RFC 3623 2.1)
   - Before: Protocol `kernel` with `graceful restart` installed nothing until the end of the recovery. When the kernel has no routes, as after a start of the computer, BGP between loopbacks could not connect, since the routes of OSPF were not installed, and the recovery waited for BGP: 240 s without any routes. BGP told its neighbors that routes were kept, so they used their old ones over this router, also those which it did not have any more.
-  - Now: When there are no routes of BIRD in a table of the kernel at the start, new ones are installed there at once. When there are none in any table, and the computer was started less than 10 minutes before, BGP does not set the forwarding state bit, and neighbors drop their old routes as after a start without `-R`. So `-R` can be used for every start. Protocols `kernel` with `export none` do not count: a route reflector has nothing to lose.
+  - Now: When there are no routes of BIRD in a table of the kernel at the start, new ones are installed there at once. When there are none in any table, and the computer was started less than 10 minutes before, BGP does not set the forwarding state bit, and neighbors drop their old routes as after a start without `-R`. OSPF ends its own graceful restart at once then, so it does not wait for neighbors which do not come back (RFC 3623 2.1). So `-R` can be used for every start. Protocols `kernel` with `export none` do not count: a route reflector has nothing to lose.

@@ -310,7 +310,7 @@ def test_restart(lab):
 
 def test_start_without_a_neighbor(lab):
     """The computer of the router in the middle starts again, with -R, and one of its neighbors does not come back. The kernel has no
-    entries then, so those for the others must not wait for the end of the recovery."""
+    entries then, so nobody waits for this neighbor."""
     net = Network(lab, 4, [(1, 2), (2, 3), (2, 4)])
     r1, r2, r3, r4 = net.routers.values()
     configs = {i: config(i, restart="graceful restart;") for i in net.routers}
@@ -327,7 +327,7 @@ def test_start_without_a_neighbor(lab):
     lab.wait(lambda: {first_label(2) + 1, first_label(2) + 3} <= label_routes(r2).keys(), 10, "entries for r1 and r3")
     came = send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)
     check(len(came) == COUNT, f"{len(came)} packets of {COUNT} came")
-    check("Graceful restart recovery in progress" in r2.show("show status"), "r2 does not wait for r4")
+    lab.wait(lambda: "recovery in progress" not in r2.show("show status"), 10, "the end of the recovery")
     check(first_label(2) + 4 not in label_routes(r2), "there is an entry for r4")
     r4.proc.send_signal(signal.SIGCONT)
 
