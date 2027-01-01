@@ -313,7 +313,8 @@ def test_neighbors_restart(lab):
                 return False
 
         lab.wait(is_right, 90, f"packets after the restart of r{i}")
-    net.stop()
+    # Who begins after a crash does not know which settings were changed before it.
+    net.stop(others=(net.routers[1], net.routers[2]))
 
 
 def test_changes_under_traffic(lab):
@@ -429,8 +430,9 @@ def test_freertr_in_a_vpn(lab):
         return "skipped, freeRtr is not there"
     net = Network(lab, 4, [(1, 3), (3, 4)])
     r1, r4, f = net.routers[1], net.routers[4], net.routers[2]
-    link(lab, r1, f, ("10.0.8.1/24", "10.0.8.2/24"))
-    link(lab, r4, f, ("10.0.9.4/24", "10.0.9.2/24"))
+    # BIRD sees to it that labels are accepted there.
+    lab.link(r1, f, ("10.0.8.1/24", "10.0.8.2/24"), names=("to-r2", "to-r1"))
+    lab.link(r4, f, ("10.0.9.4/24", "10.0.9.2/24"), names=("to-r2", "to-r4"))
     # Programs see packets before a driver would fill in their checksums.
     for n in (r1, r4):
         fill_in_checksums(n, "to-r2")
