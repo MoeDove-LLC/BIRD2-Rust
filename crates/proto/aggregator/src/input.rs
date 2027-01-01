@@ -2,8 +2,8 @@
 
 use crate::group::Routes;
 use bird_core::attrs::{
-    ea_code, EA_AGG_INPUTS, EA_AGG_REFLECTION, EA_BGP_INPUT, EA_BGP_ORIGIN, EA_OTC_MEMBERS, INPUT_INTERNAL,
-    INPUT_ORIGIN, INPUT_RR_CHANGED, INPUT_RR_CLIENT,
+    ea_code, BGP_PEER_SIZE, EA_AGG_INPUTS, EA_AGG_REFLECTION, EA_BGP_INPUT, EA_BGP_ORIGIN, EA_OTC_MEMBERS,
+    INPUT_INTERNAL, INPUT_ORIGIN, INPUT_RR_CHANGED, INPUT_RR_CLIENT,
 };
 use bird_core::prelude::*;
 use bird_core::sets;
@@ -11,6 +11,11 @@ use bird_core::sets;
 const ORIGINATOR: EaCode = ea_code(ProtoClassId::Bgp, 9);
 const CLUSTERS: EaCode = ea_code(ProtoClassId::Bgp, 10);
 const INCOMPLETE: u32 = 2;
+
+fn speaker(attrs: &EaList) -> Option<(u8, &[u8])> {
+    let peer = attrs.find(EA_BGP_INPUT)?;
+    Some((peer.flags, peer.val.data().get(..BGP_PEER_SIZE)?))
+}
 
 pub(super) fn inherit(new: &mut Rte, routes: &Routes) {
     let mut speakers = Vec::new();
@@ -24,7 +29,7 @@ pub(super) fn inherit(new: &mut Rte, routes: &Routes) {
         if let Some(data) = attrs.get_data(EA_OTC_MEMBERS) {
             members.extend(sets::iter::<u64>(data));
         }
-        let Some(peer) = attrs.find(EA_BGP_INPUT) else {
+        let Some((flags, key)) = speaker(attrs) else {
             if r.src.class.id == ProtoClassId::Bgp || r.attrs.is_from_bgp_neighbor() {
                 unknown = true;
                 origin = INCOMPLETE;
@@ -32,17 +37,12 @@ pub(super) fn inherit(new: &mut Rte, routes: &Routes) {
             continue;
         };
         // A policy may make the origin less certain, never more certain.
-        origin = origin.max(u32::from(peer.flags & INPUT_ORIGIN));
+        origin = origin.max(u32::from(flags & INPUT_ORIGIN));
         origin = origin.max(attrs.get_int(EA_BGP_ORIGIN, INCOMPLETE));
-        speakers.push(peer.val.data());
-        if peer.flags & INPUT_INTERNAL != 0 {
-            ambiguous |= peer.flags & INPUT_RR_CHANGED != 0;
-            let path = (
-                peer.val.data(),
-                peer.flags & INPUT_RR_CLIENT,
-                attrs.get_int(ORIGINATOR, 0),
-                attrs.get_data(CLUSTERS),
-            );
+        speakers.push(key);
+        if flags & INPUT_INTERNAL != 0 {
+            ambiguous |= flags & INPUT_RR_CHANGED != 0;
+            let path = (key, flags & INPUT_RR_CLIENT, attrs.get_int(ORIGINATOR, 0), attrs.get_data(CLUSTERS));
             ambiguous |= internal.replace(path).is_some_and(|old| old != path);
         }
     }

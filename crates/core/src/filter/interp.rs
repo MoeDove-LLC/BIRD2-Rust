@@ -5,12 +5,12 @@ use super::methods::Call;
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Line, Ty, Val};
 use crate::aspath::Origin;
-use crate::attrs::Adata;
+use crate::attrs::{Adata, BgpInput, BgpRole};
 use crate::conf::Report;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
 use crate::sets::SetItem;
-use crate::table::{Rte, TableConfig};
+use crate::table::{Aspa, Rte, Table, TableConfig};
 use crate::{aspath, Core};
 use bird_lib::{NetAddr, NetType};
 use smallvec::SmallVec;
@@ -22,7 +22,7 @@ use std::rc::Rc;
 /// them, so this only stops endless recursion.
 const MAX_CALLS: usize = 4096;
 
-/// `BA_AS_PATH`, needed by `roa_check` with one argument.
+/// `BA_AS_PATH` for origin and session validation.
 const EA_BGP_PATH: u16 = crate::attrs::ea_code(ProtoClassId::Bgp, 0x02);
 
 /// Receiver of results of `bt_assert`: the result, text and line.
@@ -60,8 +60,22 @@ struct Frame<'a> {
 /// Route which a filter works with.
 pub(super) enum RouteArg<'a, 'r> {
     Own(&'a mut Rte),
+    Import(&'a mut Rte, &'a Received),
     /// It is copied before the first change.
     Shared(&'a mut Cow<'r, Rte>),
+}
+
+/// One snapshot for this invocation and all its callees. Keep just a
+/// shared path handle so a subsequent policy write can replace the path.
+pub(super) struct Received {
+    session: BgpInput,
+    path: Option<Adata>,
+}
+
+impl Received {
+    pub(super) fn new(r: &Rte) -> Option<Self> {
+        Some(Self { session: r.bgp_input()?, path: r.attrs.eattrs.get_data(EA_BGP_PATH).cloned() })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -228,14 +242,14 @@ impl<'a> Run<'a, '_> {
     /// Current route.
     fn route(&self) -> Result<(&NetAddr, &Rte), Stop> {
         match &self.rte {
-            Some((n, RouteArg::Own(r))) => Ok((n, r)),
+            Some((n, RouteArg::Own(r) | RouteArg::Import(r, _))) => Ok((n, r)),
             Some((n, RouteArg::Shared(r))) => Ok((n, r)),
             None => Err("No route to access".into()),
         }
     }
     fn route_mut(&mut self) -> Result<&mut Rte, Stop> {
         match &mut self.rte {
-            Some((_, RouteArg::Own(r))) => Ok(r),
+            Some((_, RouteArg::Own(r) | RouteArg::Import(r, _))) => Ok(r),
             Some((_, RouteArg::Shared(r))) => Ok(r.to_mut()),
             None => Err("No route to access".into()),
         }
@@ -566,15 +580,16 @@ impl<'a> Run<'a, '_> {
                     let (path, upstream) = (&slot!(inst.to), arg!(inst.arg, attr));
                     check_type(1, &inst.op, Ty::Path, path)?;
                     check_type(2, &inst.op, Ty::Bool, upstream)?;
-                    if table.addr_type != NetType::Aspa {
-                        return Err("Table type must be ASPA".into());
-                    }
-                    let t = self.core.tables.get(table.table.get()).ok_or("Missing ASPA table")?;
+                    let t = self.aspa_table(table)?;
                     let res = match (path, upstream) {
                         (Val::Path(p), Val::Bool(up)) => t.aspa_check(p, *up) as u32,
                         _ => 0,
                     };
                     put(&mut slot!(inst.to), Val::Enum(Ty::EnumAspa, res));
+                }
+                Op::AspaSession(table) => {
+                    let res = self.aspa_session(table)?;
+                    put(&mut slot!(inst.to), Val::Enum(Ty::EnumAspa, res as u32));
                 }
 
                 Op::Assert(text) => {
@@ -592,6 +607,42 @@ impl<'a> Run<'a, '_> {
                 }
             }
         }
+    }
+
+    fn aspa_table(&self, table: &TableConfig) -> Result<&Table, Stop> {
+        if table.addr_type != NetType::Aspa {
+            return Err("Table type must be ASPA".into());
+        }
+        self.core.tables.get(table.table.get()).ok_or_else(|| "Missing ASPA table".into())
+    }
+
+    fn aspa_session(&self, table: &TableConfig) -> Result<Aspa, Stop> {
+        let Some((n, RouteArg::Import(_, received))) = &self.rte else {
+            return Err("Missing receiving BGP session for aspa_check_session".into());
+        };
+        let input = &received.session;
+        if input.is_interior {
+            return Err("aspa_check_session requires eBGP outside the confederation".into());
+        }
+        if input.remote_as == 0 {
+            return Err("Missing neighbor AS for aspa_check_session".into());
+        }
+        if !matches!((input.afi, input.safi, n.net_type()), (1, 1, NetType::Ip4) | (2, 1, NetType::Ip6)) {
+            return Err("aspa_check_session requires IPv4 or IPv6 unicast".into());
+        }
+        // Use the effective local role even if the neighbor advertised no role.
+        let role = input.local_role.ok_or("Missing local BGP role for aspa_check_session")?;
+        let path = received.path.as_deref().ok_or("Missing received AS_PATH for aspa_check_session")?;
+        let t = self.aspa_table(table)?;
+        // A transparent route server does not prepend its own AS.
+        if role != BgpRole::RsClient && aspath::first(path) != Some(input.remote_as) {
+            return Ok(Aspa::Invalid);
+        }
+        let upstream = match role {
+            BgpRole::Customer => false,
+            BgpRole::Provider | BgpRole::Peer | BgpRole::RsServer | BgpRole::RsClient => true,
+        };
+        Ok(t.aspa_check(path, upstream))
     }
 
     fn implicit_roa_check(&mut self, table: &TableConfig) -> Result<u32, Stop> {

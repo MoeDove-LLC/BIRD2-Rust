@@ -296,10 +296,14 @@ fn check_missing_input(
     ip: bool,
     timed: bool,
 ) -> Result<bool, String> {
-    let old = ch.in_filter.roa_tables();
-    let next = cf.in_filter.roa_tables();
-    let added = || next.iter().any(|n| !old.iter().any(|o| same_table(core, o, n)));
-    let removed = || old.iter().any(|o| !next.iter().any(|n| same_table(core, o, n)));
+    let old = ch.in_filter.rpki_sources();
+    let next = cf.in_filter.rpki_sources();
+    let added = || {
+        next.iter().any(|(n, need)| !old.iter().any(|(o, had)| same_table(core, o, n) && had.contains(*need)))
+    };
+    let removed = || {
+        old.iter().any(|(o, had)| !next.iter().any(|(n, need)| same_table(core, o, n) && need.contains(*had)))
+    };
     if !next.is_empty()
         && (ch.in_table.is_none() || old.is_empty() || ip && ((!ch.rpki_reload && cf.rpki_reload) || added()))
     {

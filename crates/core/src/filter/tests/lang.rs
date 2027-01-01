@@ -208,6 +208,7 @@ fn additions() {
         ("nothing(2)", "= (void); # <INFO> two"),
         ("17 % 5 * 2", "= 4"),
         ("5 % 0", "= filter preevaluation, line 1: Mother told me not to divide by 0"),
+        ("aspa_check_session(master4)", "= Table type must be ASPA"),
         ("COMMUNITIES ~ [(rt, 1.2.3.4, *)]", "= TRUE"),
         ("COMMUNITIES ~ [(rt, 1.2.3.4, 6..7)]", "= FALSE"),
         ("COMMUNITIES ~ [(rt, 1.2.3.5, *)]", "= FALSE"),
@@ -376,6 +377,8 @@ const BODIES: &[&str] = &[
     "return aspa_check(a1, bgp_path, true);",
     "return aspa_check(a1, bgp_path, false);",
     "return aspa_check(a2, bgp_path, true);",
+    "return aspa_check_session(a1);",
+    "return aspa_check_session(a2);",
     "bt_assert(x = 1);",
     "bt_assert(x  =  y);",
 ];

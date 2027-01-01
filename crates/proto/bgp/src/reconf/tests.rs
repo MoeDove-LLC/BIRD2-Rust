@@ -62,18 +62,189 @@ fn config(table: &str, policy: &str) -> String {
     )
 }
 
-fn start(policy: &str) -> Lab {
+fn configured(text: &str) -> Lab {
     let mut lab = Lab::new(&[&LOCAL]);
-    assert_eq!(lab.configure(&config("work", policy)), Done);
+    assert_eq!(lab.configure(text), Done, "{text}");
+    lab
+}
+
+fn start(policy: &str) -> Lab {
+    let lab = configured(&config("work", policy));
     assert_eq!(lab.channel("ib").input_state, InputState::Complete);
     lab
 }
 
-fn submit(lab: &mut Lab, text: &str, mode: Reconfig, timeout: Btime) -> CommitResult {
+fn received(p: &BgpProto, core: &mut Core, af: Afi, path: Option<u32>) -> Rte {
+    let src = core.rt_get_source(p.id, RteSrc::bgp_source_key(af.afi(), af.safi(), path));
+    let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Blackhole);
+    p.record_input(&mut a.eattrs);
+    Rte::new(core.rta_intern(a), &src)
+}
+
+#[test]
+fn input_session_survives_publication_and_local_replay() {
+    let text =
+        config("work", "import table; import all;").replace("local 192", "local role provider; local 192");
+    let mut lab = configured(&text);
+    let pid = lab.proto("ib").id;
+    let ch = lab.proto("ib").channels[0];
+    let a = NetAddr::ip4(Ip4(0x0a000100), 24);
+    let b = NetAddr::ip4(Ip4(0x0a000200), 24);
+    let original = lab
+        .core
+        .with_proto::<BgpProto, _>(pid, |p, core| {
+            p.conn = Some(Side::Out);
+            p.conns[Side::Out].local_caps.role = Some(BgpRole::Provider as u8);
+            p.stats.established_transitions = 1;
+            p.publish_session(core, [].into());
+            let first = received(p, core, Afi::IPV4, Some(0));
+            let input = first.bgp_input().unwrap();
+            assert_eq!((input.proto, input.session, input.remote_as), (pid, 1, 65002));
+            assert_eq!(input.local_role, Some(BgpRole::Provider));
+            assert!(!input.roles_negotiated && !input.is_interior);
+            assert_eq!((input.afi, input.safi, input.path_id), (1, 1, Some(0)));
+            assert!(first.attrs.eattrs.get_data(EA_BGP_INPUT).unwrap().ptr_eq(&p.input_peer));
+            core.rte_update(ch, &a, Some(first.clone()), &first.src);
+            core.rte_update(ch, &b, Some(first.clone()), &first.src);
+
+            p.publish_session(core, [30].into());
+            assert_eq!(&*SessionInfo::of(&first.src).unwrap().clusters, &[30]);
+            let same = received(p, core, Afi::IPV4, Some(0));
+            assert!(Rc::ptr_eq(&same.attrs, &first.attrs));
+            assert_eq!(same.bgp_input(), Some(input));
+
+            p.stats.established_transitions += 1;
+            p.conns[Side::Out].remote_caps.role = Some(BgpRole::Customer as u8);
+            p.publish_session(core, [].into());
+            let second = received(p, core, Afi::IPV4, Some(0));
+            assert!(Rc::ptr_eq(&first.src, &second.src));
+            assert!(!Rc::ptr_eq(&first.attrs, &second.attrs));
+            assert!(second.bgp_input().unwrap().roles_negotiated);
+            core.rte_update(ch, &b, Some(second.clone()), &second.src);
+            input
+        })
+        .unwrap();
+    let count = lab.core.channels[ch].stats.imp_updates_received;
+    lab.core.channel_schedule_reload(ch);
+    lab.settle();
+    assert_eq!(lab.core.channels[ch].stats.imp_updates_received, count + 2);
+    let channel = &lab.core.channels[ch];
+    for table in [channel.in_table.unwrap(), channel.table] {
+        let net = |n| lab.core.tables[table].fib.find(n).unwrap().best().unwrap().bgp_input().unwrap();
+        assert_eq!(net(&a), original);
+        assert_eq!(net(&b).session, 2);
+        assert!(net(&b).roles_negotiated);
+    }
+}
+
+#[test]
+fn input_family_path_and_local_role() {
+    for (relation, role, interior) in [
+        ("as 65002; rs client;", None, false),
+        ("as 65002; local role rs_client;", Some(BgpRole::RsClient), false),
+        ("as 65002; local role rs_server;", Some(BgpRole::RsServer), false),
+        ("as 65002; local role customer;", Some(BgpRole::Customer), false),
+        ("as 65002; local role peer;", Some(BgpRole::Peer), false),
+        ("as 65001;", None, true),
+        ("as 65002; confederation 65000; confederation member;", None, true),
+    ] {
+        let text = config("work", "import all;").replace("as 65002;", relation);
+        let mut lab = configured(&text);
+        let pid = lab.proto("ib").id;
+        lab.core
+            .with_proto::<BgpProto, _>(pid, |p, core| {
+                p.stats.established_transitions = 1;
+                p.publish_session(core, [].into());
+                let plain = received(p, core, Afi::IPV4, None);
+                assert_eq!(plain.bgp_input().unwrap().path_id, None);
+                for (af, path) in [(Afi::IPV6, Some(0)), (Afi::IPV4_MC, Some(7))] {
+                    let r = received(p, core, af, path);
+                    assert!(Rc::ptr_eq(&plain.attrs, &r.attrs));
+                    assert!(!Rc::ptr_eq(&plain.src, &r.src));
+                    let input = r.bgp_input().unwrap();
+                    assert_eq!((input.local_role, input.is_interior), (role, interior));
+                    assert_eq!((input.afi, input.safi, input.path_id), (af.afi(), af.safi(), path));
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn input_belongs_to_the_receiving_instance() {
+    let first = config("work", "import all;");
+    let second = "protocol bgp other from ib { local 192.0.2.1 port 180 as 65001; }";
+    let mut lab = configured(&format!("{first} {second}"));
+    let mut route = |name| {
+        let pid = lab.proto(name).id;
+        lab.core
+            .with_proto::<BgpProto, _>(pid, |p, core| {
+                p.publish_session(core, [].into());
+                assert!(received(p, core, Afi::IPV4, None).bgp_input().is_none());
+                p.stats.established_transitions = 1;
+                p.publish_session(core, [].into());
+                received(p, core, Afi::IPV4, None)
+            })
+            .unwrap()
+    };
+    let a = route("ib");
+    let b = route("other");
+    assert_ne!(a.bgp_input().unwrap().proto, b.bgp_input().unwrap().proto);
+    assert!(!Rc::ptr_eq(&a.attrs, &b.attrs));
+    assert!(Rte::new(a.attrs, &b.src).bgp_input().is_none());
+}
+
+#[test]
+fn input_sessions_of_one_reflection_client_share_the_aggregate_key() {
+    use bird_proto_aggregator::AGGREGATOR;
+
+    let mut lab = Lab::new(&[&LOCAL, &AGGREGATOR]);
+    let mut text = config("work", "import all;").replace("as 65002;", "as 65001; rr client;");
+    text.push_str(
+        "protocol bgp other from ib { local 192.0.2.1 port 180 as 65001; }
+         protocol aggregator summary {
+           table work; peer table spare; export all;
+           aggregate to 10.0.0.0/8; aggregate on net; merge by { accept; };
+         }",
+    );
+    assert_eq!(lab.configure(&text), Done);
+    let mut contribute = |name: &str, session, prefix| {
+        let pid = lab.proto(name).id;
+        let ch = lab.proto(name).channels[0];
+        lab.core
+            .with_proto::<BgpProto, _>(pid, |p, core| {
+                p.remote_id = 7;
+                p.stats.established_transitions = session;
+                p.publish_session(core, [].into());
+                let r = received(p, core, Afi::IPV4, None);
+                core.rte_update(ch, &NetAddr::ip4(Ip4(prefix), 24), Some(r.clone()), &r.src);
+            })
+            .unwrap();
+        lab.settle();
+        let aggregate = lab.table("spare").fib.iter().next().unwrap().best().unwrap();
+        assert!(aggregate.bgp_input().is_none());
+        let attrs = &aggregate.attrs.eattrs;
+        let speakers = attrs.get_data(EA_AGG_INPUTS).unwrap().clone();
+        let reflection = attrs.find(EA_AGG_REFLECTION).map(|a| a.flags);
+        (speakers, reflection)
+    };
+    let first = contribute("ib", 1, 0x0a000100);
+    assert!(!first.0.is_empty());
+    assert_eq!(first.1, Some(INPUT_RR_CLIENT));
+    assert_eq!(contribute("ib", 2, 0x0a000200), first);
+
+    // The same address and router ID on a different instance are ambiguous.
+    let (both, reflection) = contribute("other", 1, 0x0a000300);
+    assert!(!both.is_empty());
+    assert_ne!(both, first.0);
+    assert_eq!(reflection, None);
+}
+
+fn timed(lab: &mut Lab, text: &str, mode: Reconfig) -> CommitResult {
     lab.run(|core| {
         let text = format!("router id 10.0.0.1; {text}");
         let cf = core.config_parse_str("test.conf", &text).unwrap();
-        core.config_commit(cf, mode, timeout)
+        core.config_commit(cf, mode, TIMEOUT)
     })
 }
 
@@ -98,7 +269,7 @@ fn timed_soft_keeps_the_previous_input_and_undo_on_rejection() {
             "restart without an import table",
         ),
     ] {
-        assert_eq!(submit(&mut lab, &text, Soft, TIMEOUT), Rejected, "{text}");
+        assert_eq!(timed(&mut lab, &text, Soft), Rejected, "{text}");
         let errors = lab.log_level(Level::Err);
         assert!(
             errors.iter().any(|e| e.contains("ib.ipv4:")
@@ -131,7 +302,7 @@ fn permitted_timed_changes_return_to_the_previous_policy() {
         let mut lab = start(VALIDATE);
         let old = lab.core.config.clone().unwrap();
         let input = lab.channel("ib").in_table;
-        let result = submit(&mut lab, &config(table, policy), mode, TIMEOUT);
+        let result = timed(&mut lab, &config(table, policy), mode);
         assert!(matches!(result, Done | Progress), "{mode:?} {table} {policy}: {:?}", lab.log());
         lab.settle();
         if table == "work" {
@@ -151,9 +322,9 @@ fn a_closed_export_filter_can_still_have_retained_exports() {
     let ch = lab.proto("ib").channels[0];
     let limited = config("work", "import all; export limit 1 action restart;");
     lab.core.channels[ch].stats.exp_routes = 2;
-    assert_eq!(submit(&mut lab, &limited, Soft, TIMEOUT), Rejected);
+    assert_eq!(timed(&mut lab, &limited, Soft), Rejected);
     lab.core.channels[ch].stats.exp_routes = 1;
-    assert_eq!(submit(&mut lab, &limited, Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &limited, Soft), Done);
     assert_eq!(lab.run(Core::config_undo), Done);
 }
 
@@ -161,7 +332,7 @@ fn a_closed_export_filter_can_still_have_retained_exports() {
 fn untimed_soft_makes_no_undo_promise() {
     let mut lab = start(VALIDATE);
     let moved = config("spare", "import all;");
-    assert_eq!(submit(&mut lab, &moved, Soft, Btime::ZERO), Progress);
+    assert_eq!(lab.commit(&moved, Soft), Progress);
     lab.settle();
     assert!(lab.channel("ib").in_table.is_none());
     assert_eq!(lab.run(Core::config_undo), Rejected);
@@ -170,7 +341,7 @@ fn untimed_soft_makes_no_undo_promise() {
 #[test]
 fn actual_undo_checks_only_its_target() {
     let mut lab = start("import all; import table; receive limit 1 action block;");
-    assert_eq!(submit(&mut lab, &config("work", VALIDATE), Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &config("work", VALIDATE), Soft), Done);
     // Returning to the limited policy would fail a second reverse check.
     assert_eq!(lab.run(Core::config_undo), Done);
     assert_eq!(lab.channel("ib").rx_limit.config.limit, 1);
@@ -183,15 +354,15 @@ fn existing_validation_does_not_cover_an_added_source_during_a_gap() {
     let changed = config("work", &VALIDATE.replace("red", "blue"));
     for state in [InputState::Gap, InputState::Limited] {
         lab.core.channels[id].input_state = state;
-        assert_eq!(submit(&mut lab, &changed, Soft, Btime::ZERO), Rejected);
-        assert_eq!(submit(&mut lab, &config("work", VALIDATE), Soft, Btime::ZERO), Done);
-        assert_eq!(submit(&mut lab, &config("work", VALIDATE), Soft, TIMEOUT), Done);
+        assert_eq!(lab.commit(&changed, Soft), Rejected);
+        assert_eq!(lab.commit(&config("work", VALIDATE), Soft), Done);
+        assert_eq!(timed(&mut lab, &config("work", VALIDATE), Soft), Done);
         assert_eq!(lab.run(Core::config_undo), Done);
         assert_eq!(lab.channel("ib").input_state, state);
-        assert_eq!(submit(&mut lab, &config("work", "import all;"), Soft, TIMEOUT), Rejected);
+        assert_eq!(timed(&mut lab, &config("work", "import all;"), Soft), Rejected);
     }
     lab.core.channels[id].input_state = InputState::Complete;
-    assert_eq!(submit(&mut lab, &changed, Soft, Btime::ZERO), Done);
+    assert_eq!(lab.commit(&changed, Soft), Done);
 }
 
 #[test]
@@ -206,7 +377,7 @@ fn a_refresh_keeps_a_known_gap_until_completion() {
         input.begin_refresh();
         assert!(input.has_gap());
         assert!(!lab.core.channel_lacks_routes(id));
-        assert_eq!(submit(&mut lab, &changed, Soft, Btime::ZERO), Rejected);
+        assert_eq!(lab.commit(&changed, Soft), Rejected);
         let input = &mut lab.core.channels[id].input_state;
         input.finish_fill(false);
         assert!(input.has_gap());
@@ -219,7 +390,82 @@ fn a_refresh_keeps_a_known_gap_until_completion() {
         assert_eq!(*input, InputState::Complete);
     }
     lab.core.channels[id].input_state.begin_refresh();
-    assert_eq!(submit(&mut lab, &changed, Soft, Btime::ZERO), Done);
+    assert_eq!(lab.commit(&changed, Soft), Done);
+}
+
+fn aspa_policy(predicate: &str) -> String {
+    format!(
+        "aspa table auth;
+         function allowed() -> bool {{ return {predicate}; }}
+         protocol bgp ib {{
+             local 192.0.2.1 as 65001; local role provider; neighbor 192.0.2.2 as 65002;
+             ipv4 {{ import where allowed(); rpki reload interval 60; export none; }};
+         }}"
+    )
+}
+
+const QUERY: &str = "aspa_check_downstream(auth) = ASPA_VALID";
+const SESSION: &str = "aspa_check_session(auth) = ASPA_VALID";
+
+#[test]
+fn soft_switch_to_session_validation_and_back_replays_saved_input() {
+    use crate::attrs::{set_data, BA_AS_PATH};
+    use bird_core::aspath::{prepend, AS_PATH_SEQUENCE};
+
+    // With no attestations this path is Valid downstream, Unknown upstream.
+    let mut lab = configured(&aspa_policy(QUERY));
+    let pid = lab.proto("ib").id;
+    let ch = lab.proto("ib").channels[0];
+    let net = NetAddr::ip4(Ip4(0x0a000100), 24);
+    lab.core
+        .with_proto::<BgpProto, _>(pid, |p, core| {
+            p.stats.established_transitions = 1;
+            p.publish_session(core, [].into());
+            let mut r = received(p, core, Afi::IPV4, None);
+            let path = prepend(&prepend(&[], AS_PATH_SEQUENCE, 65003), AS_PATH_SEQUENCE, 65002);
+            set_data(&mut r.attrs_mut().eattrs, BA_AS_PATH, 0, path);
+            core.rte_update(ch, &net, Some(r.clone()), &r.src);
+        })
+        .unwrap();
+    lab.settle();
+    assert_eq!(lab.routes("master4").len(), 1);
+    let input = lab.channel("ib").in_table;
+    let session = aspa_policy(SESSION);
+    assert_eq!(timed(&mut lab, &session, Soft), Done);
+    lab.settle();
+    assert!(lab.routes("master4").is_empty());
+    assert!(lab.log_level(Level::Err).is_empty());
+    assert_eq!(lab.run(Core::config_undo), Done);
+    lab.settle();
+    assert_eq!(lab.routes("master4").len(), 1);
+    assert_eq!(lab.channel("ib").in_table, input);
+
+    // The original decision survives a query edit and manual mode.
+    // Restoring automatic session validation must recheck it.
+    let changed = aspa_policy(&QUERY.replace("downstream", "upstream"));
+    let manual = session.replace("rpki reload interval 60", "rpki reload off");
+    for (policy, routes) in [(changed, 1), (manual, 1), (session, 0)] {
+        assert_eq!(lab.commit(&policy, Soft), Done);
+        lab.settle();
+        assert_eq!(lab.routes("master4").len(), routes, "{policy}");
+        assert!(lab.log_level(Level::Err).is_empty());
+    }
+}
+
+#[test]
+fn soft_session_dependency_checks_gaps_in_both_directions() {
+    let query = aspa_policy(QUERY);
+    let both = aspa_policy(&format!("{QUERY} && {SESSION}"));
+    let mut lab = configured(&query);
+    let ch = lab.proto("ib").channels[0];
+    lab.core.channels[ch].input_state = InputState::Gap;
+    assert_eq!(lab.commit(&both, Soft), Rejected);
+    lab.core.channels[ch].input_state = InputState::Complete;
+    assert_eq!(lab.commit(&both, Soft), Done);
+    lab.core.channels[ch].input_state = InputState::Gap;
+    assert_eq!(timed(&mut lab, &query, Soft), Rejected);
+    assert_eq!(lab.commit(&query, Soft), Done);
+    assert_eq!(lab.run(Core::config_undo), Rejected);
 }
 
 #[test]
@@ -231,18 +477,17 @@ fn manual_revalidation_still_needs_the_inherited_input() {
             ipv4 { table work; import where permitted(); rpki reload off; export none; };
         }
         protocol bgp ib from base {}";
-    let mut lab = Lab::new(&[&LOCAL]);
-    assert_eq!(lab.configure(text), Done);
+    let mut lab = configured(text);
     assert!(lab.channel("ib").in_table.is_some());
     assert!(!lab.channel("ib").rpki_reload);
     let moved = config("spare", "import all;");
-    assert_eq!(submit(&mut lab, &moved, Soft, TIMEOUT), Rejected);
+    assert_eq!(timed(&mut lab, &moved, Soft), Rejected);
     let auto = text.replace("rpki reload off;", "rpki reload interval 60;");
     let id = lab.proto("ib").channels[0];
     lab.core.channels[id].input_state = InputState::Gap;
-    assert_eq!(submit(&mut lab, &auto, Soft, Btime::ZERO), Rejected);
+    assert_eq!(lab.commit(&auto, Soft), Rejected);
     lab.core.channels[id].input_state = InputState::Complete;
-    assert_eq!(submit(&mut lab, &auto, Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &auto, Soft), Done);
     assert_eq!(lab.run(Core::config_undo), Done);
 }
 
@@ -260,22 +505,21 @@ fn restart_of_a_sibling_channel_affects_the_whole_session() {
             }}"
         )
     };
-    let mut lab = Lab::new(&[&LOCAL]);
-    assert_eq!(lab.configure(&both(VALIDATE, "master6", false)), Done);
+    let mut lab = configured(&both(VALIDATE, "master6", false));
     for reverse in [false, true] {
         let moved = both("import all;", "spare6", reverse);
-        assert_eq!(submit(&mut lab, &moved, Soft, TIMEOUT), Rejected);
+        assert_eq!(timed(&mut lab, &moved, Soft), Rejected);
     }
     let same = both("import all;", "master6", true);
-    assert_eq!(submit(&mut lab, &same, Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &same, Soft), Done);
     assert_eq!(lab.run(Core::config_undo), Done);
 
     // A changed preference needs a refresh even on the sibling without validation.
     // This instance cannot refresh, so the untimed change replaces it.
     let id = lab.proto("ib").id;
     let changed = same.replace("table master6;", "table master6; preference 120;");
-    assert_eq!(submit(&mut lab, &changed, Soft, TIMEOUT), Rejected);
-    assert_eq!(submit(&mut lab, &changed, Soft, Btime::ZERO), Progress);
+    assert_eq!(timed(&mut lab, &changed, Soft), Rejected);
+    assert_eq!(lab.commit(&changed, Soft), Progress);
     lab.settle();
     assert_ne!(lab.proto("ib").id, id);
 }
@@ -285,7 +529,7 @@ fn adding_a_channel_restarts_the_unicast_input() {
     let mut lab = start(VALIDATE);
     let text = config("work", "import all;").replace("protocol bgp ib {",
         "flow4 table rules; protocol bgp ib { flow4 { table rules; validate off; import none; export none; };");
-    assert_eq!(submit(&mut lab, &text, Soft, TIMEOUT), Rejected);
+    assert_eq!(timed(&mut lab, &text, Soft), Rejected);
 }
 
 #[test]
@@ -304,20 +548,19 @@ fn candidate_uses_cached_requirements_only() {
         })
         .unwrap();
     let text = config("work", "import all;").replace("local 192", "require route refresh; local 192");
-    assert_eq!(submit(&mut lab, &text, Soft, TIMEOUT), Rejected);
+    assert_eq!(timed(&mut lab, &text, Soft), Rejected);
     lab.core
         .with_proto::<BgpProto, _>(id, |p, _| {
             p.conns[Side::Out].remote_caps.route_refresh = true;
         })
         .unwrap();
-    assert_eq!(submit(&mut lab, &text, Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &text, Soft), Done);
 }
 
 #[test]
 fn only_clusters_of_this_reflector_change_the_input() {
     let internal = |policy| config("work", policy).replace("as 65002", "as 65001");
-    let mut lab = Lab::new(&[&LOCAL]);
-    assert_eq!(lab.configure(&internal(VALIDATE)), Done);
+    let mut lab = configured(&internal(VALIDATE));
     let id = lab.proto("ib").id;
     lab.core.with_proto::<BgpProto, _>(id, |p, _| p.conn = Some(Side::Out)).unwrap();
     let candidate = format!(
@@ -327,21 +570,20 @@ fn only_clusters_of_this_reflector_change_the_input() {
     }}",
         internal("import all;")
     );
-    assert_eq!(submit(&mut lab, &candidate, Soft, TIMEOUT), Rejected);
+    assert_eq!(timed(&mut lab, &candidate, Soft), Rejected);
     let other = candidate.replace("rr client;", "rr client; router id 10.0.0.2;");
-    assert_eq!(submit(&mut lab, &other, Soft, TIMEOUT), Done);
+    assert_eq!(timed(&mut lab, &other, Soft), Done);
 }
 
 #[test]
 fn retiring_input_is_not_the_undo_target() {
     for (a, b, expected) in [(VALIDATE, "import all;", Queued), ("import all;", VALIDATE, Rejected)] {
-        let mut lab = Lab::new(&[&LOCAL]);
-        assert_eq!(lab.configure(&config("work", a)), Done);
+        let mut lab = configured(&config("work", a));
         let id = lab.proto("ib").id;
-        assert_eq!(submit(&mut lab, &config("spare", b), Hard, Btime::ZERO), Progress);
+        assert_eq!(lab.commit(&config("spare", b), Hard), Progress);
         assert!(lab.core.protos[id].reconfiguring);
         let c = config("work", "import all;");
-        assert_eq!(submit(&mut lab, &c, Soft, TIMEOUT), expected);
+        assert_eq!(timed(&mut lab, &c, Soft), expected);
         lab.settle();
         assert_eq!(lab.core.config_generation(), if expected == Queued { 3 } else { 2 });
     }
@@ -364,8 +606,8 @@ fn published_class_supplies_the_check_while_the_old_class_stops() {
     let id = lab.proto("ib").id;
     assert_eq!(lab.configure(&config("work", VALIDATE)), Progress);
     assert_eq!(lab.core.protos[id].state, PState::Stop);
-    assert_eq!(submit(&mut lab, &config("spare", "import all;"), Soft, TIMEOUT), Rejected);
-    assert_eq!(submit(&mut lab, &config("work", "import all;"), Soft, TIMEOUT), Queued);
+    assert_eq!(timed(&mut lab, &config("spare", "import all;"), Soft), Rejected);
+    assert_eq!(timed(&mut lab, &config("work", "import all;"), Soft), Queued);
     lab.run(|core| core.proto_notify_state(id, PState::Down));
     lab.settle();
     assert_eq!(lab.core.config_generation(), 3);
@@ -374,13 +616,12 @@ fn published_class_supplies_the_check_while_the_old_class_stops() {
 
 #[test]
 fn queued_undo_rechecks_the_restored_validation_source() {
-    let mut lab = Lab::new(&[&LOCAL]);
     let before = config("work", VALIDATE);
-    assert_eq!(lab.configure(&format!("ipv4 table hold; {before}")), Done);
+    let mut lab = configured(&format!("ipv4 table hold; {before}"));
     let hold = lab.table("hold").config.table.get();
     lab.core.rt_lock_table(hold);
     let changed = config("work", &VALIDATE.replace("red", "blue"));
-    assert_eq!(submit(&mut lab, &changed, Soft, TIMEOUT), Progress);
+    assert_eq!(timed(&mut lab, &changed, Soft), Progress);
     lab.advance(TIMEOUT);
     assert_eq!(lab.core.config_status(), (Queued, None));
     let ch = lab.proto("ib").channels[0];
@@ -429,10 +670,10 @@ fn waiting_rechecks_both_directions_on_the_same_instance() {
         if retain_input {
             policy.push_str(" import table;");
         }
-        assert_eq!(submit(&mut lab, &bound("work", &policy), Soft, TIMEOUT), Queued);
+        assert_eq!(timed(&mut lab, &bound("work", &policy), Soft), Queued);
         let queued = lab.core.config_queue_id().unwrap();
         // A rejected request must not replace the already accepted candidate.
-        assert_eq!(submit(&mut lab, &bound("spare", "import all;"), Soft, TIMEOUT), Rejected);
+        assert_eq!(timed(&mut lab, &bound("spare", "import all;"), Soft), Rejected);
         assert_eq!(lab.core.config_queue_id(), Some(queued));
         assert_eq!(lab.core.config_status(), (Queued, None));
         match action {

@@ -2,8 +2,10 @@
 //! route sources (`nest/rt-attr.c`).
 
 mod index;
+mod input;
 mod propagation;
 
+pub use input::*;
 pub use propagation::*;
 
 use crate::dump::Dump;

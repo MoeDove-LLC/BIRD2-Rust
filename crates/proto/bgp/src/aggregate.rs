@@ -4,16 +4,15 @@
 use crate::attrs::*;
 use crate::export::reflect;
 use crate::proto::BgpProto;
-use bird_core::attrs::{EA_AGG_INPUTS, EA_AGG_REFLECTION, EA_BGP_INPUT, INPUT_INTERNAL, INPUT_RR_CLIENT};
+use bird_core::attrs::{
+    bgp_input_data, BGP_PEER_SIZE as SIZE, EA_AGG_INPUTS, EA_AGG_REFLECTION, EA_BGP_INPUT, INPUT_INTERNAL,
+    INPUT_RR_CLIENT,
+};
 use bird_core::prelude::*;
 use bird_core::sets;
 
-const SIZE: usize = 40;
-
 impl BgpProto {
-    /// Frozen once per publication. RteSrc::info can change before routes
-    /// retained from the previous connection are replaced or withdrawn.
-    pub(crate) fn peer_identity(&self) -> [u8; SIZE] {
+    fn peer_identity(&self) -> [u8; SIZE] {
         let mut key = [0; SIZE];
         key[..8].copy_from_slice(&self.id.identity().to_be_bytes());
         key[8..12].copy_from_slice(&self.remote_as.to_be_bytes());
@@ -24,6 +23,21 @@ impl BgpProto {
             key[36..].copy_from_slice(&self.rr_cluster_id.to_be_bytes());
         }
         key
+    }
+
+    pub(crate) fn input_identity(&self) -> Adata {
+        let role = self.conf.local_role;
+        let negotiated = role.zip(self.established()).is_some_and(|(local, conn)| {
+            conn.local_caps.role == Some(local as u8)
+                && conn.remote_caps.role.is_some_and(|r| local.matches(r))
+        });
+        bgp_input_data(
+            &self.peer_identity(),
+            self.stats.established_transitions,
+            role,
+            negotiated,
+            self.is_interior,
+        )
     }
 
     pub(crate) fn record_input(&self, attrs: &mut EaList) {

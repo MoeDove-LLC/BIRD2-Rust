@@ -557,6 +557,14 @@ files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates
 tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops", "gateway_recovery_releases_an_import_slot"]
 
 [["Filters"]]
+title = "ASPA validation on the receiving session"
+rfc = ""
+before = "`aspa_check_upstream` and `aspa_check_downstream` used the current `bgp_path`, including any filter edits."
+now = "[`aspa_check_session(table)`](OPTIONS.md#filters) checks the original AS path on IPv4 and IPv6 unicast eBGP imports outside the local confederation. The two existing functions still use the current path. Revalidation uses the original neighbor AS and local role even if the session name is reused. Missing session information or a missing `local role` is a filter error. The role `customer` selects downstream checking. The roles `provider`, `peer`, `rs_server` and `rs_client` select upstream checking. A first AS different from the neighbor AS gives `ASPA_INVALID`, except for `rs_client`. If enabled, `enforce first as` still runs before the filter. Use separate sessions for different relationships with the same AS."
+files = ["crates/core/src/filter/parse.rs", "crates/core/src/filter/code.rs", "crates/core/src/filter/mod.rs", "crates/core/src/filter/interp.rs", "crates/core/src/table/update.rs"]
+tests = ["aspa_session_direction_and_neighbor", "aspa_session_before_policy_and_on_replay", "aspa_session_requires_import_context", "soft_switch_to_session_validation_and_back_replays_saved_input"]
+
+[["Filters"]]
 title = "Our own AS is the origin of routes whose path does not leave it"
 rfc = "RFC 6811 2, RFC 8481 4, RFC 8893 3, 4"
 before = "`roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error."

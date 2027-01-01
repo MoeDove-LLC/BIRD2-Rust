@@ -5,6 +5,8 @@ use crate::aspath;
 use crate::attrs::{EaType, EA_ASPA_PROVIDERS};
 use bird_lib::{Ip6, Rd};
 
+mod session;
+
 fn ip4(text: &str) -> NetAddr {
     let (a, l) = text.split_once('/').unwrap();
     NetAddr::ip4(Ip4::parse(a).unwrap(), l.parse().unwrap())

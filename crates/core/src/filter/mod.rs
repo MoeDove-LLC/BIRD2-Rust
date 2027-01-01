@@ -26,7 +26,7 @@ use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
 use crate::channel::ChannelId;
 use crate::conf::{Config, SymClass, SymRef};
 use crate::sets::Lc;
-use crate::table::Rte;
+use crate::table::{Rte, TableConfig};
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
@@ -220,6 +220,16 @@ impl FilterId {
     }
 }
 
+bitflags::bitflags! {
+    /// Checks sharing one authorization table. A session check also reads
+    /// the original path and receiving peer, independent of policy edits.
+    #[derive(Clone, Copy)]
+    pub struct RpkiChecks: u8 {
+        const QUERY = 1;
+        const SESSION = 2;
+    }
+}
+
 /// Filter of a channel.
 #[derive(Clone, Debug, Default)]
 pub enum FilterRef {
@@ -252,9 +262,16 @@ impl FilterRef {
         matches!(self, FilterRef::Filter(f) if f.root.uses_rpki())
     }
     /// ROA and ASPA tables used by the filter.
-    pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
+    pub fn roa_tables(&self) -> Vec<Rc<TableConfig>> {
         match self {
             FilterRef::Filter(f) => f.root.roa_tables(),
+            _ => vec![],
+        }
+    }
+    /// One subscription per table, including all kinds of validation using it.
+    pub fn rpki_sources(&self) -> Vec<(Rc<TableConfig>, RpkiChecks)> {
+        match self {
+            FilterRef::Filter(f) => f.root.rpki_sources(),
             _ => vec![],
         }
     }
@@ -284,6 +301,18 @@ pub enum FilterResult {
 }
 
 impl Core {
+    /// Run policy on an input or its local replay. A pipe can carry the same
+    /// attributes but is not the receiving BGP channel.
+    pub(crate) fn f_run_import(&self, ch: ChannelId, f: &Filter, n: &NetAddr, r: &mut Rte) -> FilterResult {
+        if f.root.uses_aspa_session() && self.channels[ch].proto == r.src.proto && r.attrs.source == Rts::Bgp
+        {
+            if let Some(input) = interp::Received::new(r) {
+                return self.f_run_route(f, (n, RouteArg::Import(r, &input)), &[], false);
+            }
+        }
+        self.f_run_args(f, n, r, &[], false)
+    }
+
     /// Run a filter on a route, which it may modify (`f_run`). `silent`
     /// suppresses messages, as for repeated evaluation.
     pub fn f_run(&self, f: &FilterRef, n: &NetAddr, r: &mut Rte, silent: bool) -> FilterResult {

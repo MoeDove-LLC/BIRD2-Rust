@@ -3,6 +3,7 @@
 use super::state::channel_trace;
 use super::*;
 use crate::evloop::{Owner, TimerId};
+use crate::filter::RpkiChecks;
 use crate::log_warn;
 use crate::proto::ProtoClassId;
 use crate::table::SubscriptionId;
@@ -17,6 +18,7 @@ use Direction::{Export, Import};
 struct Subscription {
     table: TableId,
     id: SubscriptionId,
+    checks: RpkiChecks,
     pending: bool,
 }
 
@@ -49,7 +51,7 @@ impl Core {
         }
         let p = &self.protos[c.proto];
         let filter = if dir == Import { &c.in_filter } else { &c.out_filter };
-        let mut tables = filter.roa_tables();
+        let mut tables = filter.rpki_sources();
         let possible = match (p.class.id, dir) {
             (ProtoClassId::Bgp, Import) => c.can_replay(),
             (ProtoClassId::Bgp, Export) => c.out_table.is_some() || c.cf.rpki_interval > Btime::ZERO,
@@ -67,10 +69,19 @@ impl Core {
         self.channel_roa_set(ch, dir, &tables)
     }
 
-    fn channel_roa_set(&mut self, ch: ChannelId, dir: Direction, tables: &[Rc<TableConfig>]) -> bool {
+    fn channel_roa_set(
+        &mut self,
+        ch: ChannelId,
+        dir: Direction,
+        tables: &[(Rc<TableConfig>, RpkiChecks)],
+    ) -> bool {
         let mut subs = std::mem::take(&mut self.channels[ch].rpki[dir as usize]);
-        subs.tables.retain(|s| {
-            if tables.iter().any(|cf| cf.is_bound_to(s.table)) {
+        let mut added = false;
+        subs.tables.retain_mut(|s| {
+            if let Some((_, checks)) = tables.iter().find(|(cf, _)| cf.is_bound_to(s.table)) {
+                // Keep the existing hook and any pending notification.
+                added |= !s.checks.contains(*checks);
+                s.checks = *checks;
                 return true;
             }
             self.rt_unsubscribe(s.table, s.id);
@@ -89,14 +100,14 @@ impl Core {
                 subs.timer = None;
             }
         }
-        let mut added = false;
-        for table in tables.iter().map(|cf| cf.table.get()) {
+        for (cf, checks) in tables {
+            let table = cf.table.get();
             if subs.tables.iter().any(|s| s.table == table) {
                 continue;
             }
             let hook = Rc::new(move |core: &mut Core| core.channel_roa_changed(ch, dir, table));
             let id = self.rt_subscribe(table, Owner::Core, hook);
-            subs.tables.push(Subscription { table, id, pending: false });
+            subs.tables.push(Subscription { table, id, checks: *checks, pending: false });
             added = true;
         }
         self.channels[ch].rpki[dir as usize] = subs;

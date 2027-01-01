@@ -101,29 +101,7 @@ pub enum Interpret {
     All,
 }
 
-/// Role in the relation with the neighbor, RFC 9234.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum Role {
-    Provider = 0,
-    RsServer = 1,
-    RsClient = 2,
-    Customer = 3,
-    Peer = 4,
-}
-impl Role {
-    /// May the neighbor have the given role?
-    pub fn matches(self, neighbor: u8) -> bool {
-        let expected = match self {
-            Role::Provider => Role::Customer,
-            Role::Customer => Role::Provider,
-            Role::RsServer => Role::RsClient,
-            Role::RsClient => Role::RsServer,
-            Role::Peer => Role::Peer,
-        };
-        neighbor == expected as u8
-    }
-}
+pub use bird_core::attrs::BgpRole as Role;
 
 /// Condition for a change of the next hop, given by the origin of the route
 /// (`NH_*`).

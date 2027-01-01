@@ -524,6 +524,9 @@ protocol static services {
 
 ## Filters
 
+- **ASPA validation on the receiving session**
+  - Before: `aspa_check_upstream` and `aspa_check_downstream` used the current `bgp_path`, including any filter edits.
+  - Now: [`aspa_check_session(table)`](OPTIONS.md#filters) checks the original AS path on IPv4 and IPv6 unicast eBGP imports outside the local confederation. The two existing functions still use the current path. Revalidation uses the original neighbor AS and local role even if the session name is reused. Missing session information or a missing `local role` is a filter error. The role `customer` selects downstream checking. The roles `provider`, `peer`, `rs_server` and `rs_client` select upstream checking. A first AS different from the neighbor AS gives `ASPA_INVALID`, except for `rs_client`. If enabled, `enforce first as` still runs before the filter. Use separate sessions for different relationships with the same AS.
 - **Our own AS is the origin of routes whose path does not leave it** (RFC 6811 2, RFC 8481 4, RFC 8893 3, 4)
   - Before: `roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error.
   - Now: For empty paths and paths ending in a confederation segment, `roa_check(table)` uses the local AS of the receiving session or its confederation identifier, including on replay and through a pipe. On BGP export it uses the effective origin of the path to be sent. A later policy edit that changes this origin disqualifies the candidate.
