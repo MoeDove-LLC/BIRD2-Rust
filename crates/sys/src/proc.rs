@@ -2,7 +2,8 @@
 //! `sysdep/linux/syspriv.h`).
 
 use crate::check;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::Metadata;
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -44,9 +45,29 @@ pub fn check_access(path: &Path, access: Access) -> io::Result<()> {
     check(unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) }).map(drop)
 }
 
+/// Directory containing an entry, including `.` for a bare relative name.
+pub fn entry_parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// A final component suitable for creation. `Path::file_name` alone ignores
+/// a trailing slash or `/.`, which require a directory.
+pub fn entry_name(path: &Path) -> Option<&OsStr> {
+    let bytes = path.as_os_str().as_bytes();
+    path.file_name().filter(|_| !bytes.ends_with(b"/") && !bytes.ends_with(b"/."))
+}
+
+/// A name in a particular directory, as replaced by rename.
+pub type EntryKey = ((u64, u64), std::ffi::OsString);
+
+/// The caller may have already pinned the directory with an open descriptor.
+pub fn entry_key(parent: &Metadata, name: &OsStr) -> EntryKey {
+    ((parent.dev(), parent.ino()), name.to_owned())
+}
+
 /// Check an output without opening it. For an existing file the caller may
 /// also need its identity to check for aliases of a configuration input.
-pub fn check_output(path: &Path, access: Access) -> io::Result<Option<std::fs::Metadata>> {
+pub fn check_output(path: &Path, access: Access) -> io::Result<Option<Metadata>> {
     match path.metadata() {
         Ok(m) if m.is_dir() => Err(io::Error::from_raw_os_error(libc::EISDIR)),
         Ok(m) if m.file_type().is_socket() => Err(io::Error::from_raw_os_error(libc::ENXIO)),
@@ -55,16 +76,44 @@ pub fn check_output(path: &Path, access: Access) -> io::Result<Option<std::fs::M
             Ok(Some(m))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
-            let bytes = path.as_os_str().as_bytes();
-            if path.file_name().is_none() || bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            if entry_name(path).is_none() {
                 return Err(e);
             }
-            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            check_access(dir, Access::CreateEntry)?;
+            check_access(entry_parent(path), Access::CreateEntry)?;
             Ok(None)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Links used to look up a path, including links in other links' targets.
+/// Callers check the file separately. A missing suffix needs no further lookups.
+pub fn symlink_entries(path: &Path) -> io::Result<Vec<EntryKey>> {
+    fn collect(mut prefix: std::path::PathBuf, path: &Path, links: &mut Vec<EntryKey>) -> io::Result<()> {
+        for part in path.components() {
+            prefix.push(part);
+            let std::path::Component::Normal(name) = part else { continue };
+            let target = match prefix.read_link() {
+                Ok(target) => target,
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            };
+            // Linux allows 40 links in one lookup, including nested targets.
+            if links.len() == 40 {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let dir = entry_parent(&prefix);
+            links.push(entry_key(&dir.metadata()?, name));
+            // Retain the original prefix so the kernel resolves any following
+            // ".." and paths through /proc/self/fd. An absolute target resets it.
+            collect(dir.to_owned(), &target, links)?;
+        }
+        Ok(())
+    }
+    let mut links = Vec::new();
+    collect(std::path::PathBuf::new(), path, &mut links)?;
+    Ok(links)
 }
 
 /// Disable transparent huge pages (`resource_sys_init`). Call it before memory is allocated.
@@ -367,6 +416,53 @@ pub fn stack_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_file_name_can_be_created() {
+        let dir = std::env::temp_dir().join(format!("bird-output-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let check = |path: &Path| check_output(path, Access::Write);
+        assert!(check(&dir.join("new")).unwrap().is_none());
+        assert_eq!(check(&dir).unwrap_err().raw_os_error(), Some(libc::EISDIR));
+        std::os::unix::fs::symlink("new", dir.join("link")).unwrap();
+        for name in ["new/", "new/.", "new/..", "link"] {
+            assert_eq!(check(&dir.join(name)).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_entries_follow_targets_and_stop_at_missing_names() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let root = tmp.join(format!("bird-links-{}", std::process::id()));
+        let logs = root.join("logs");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(logs.join("sub")).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"log-\xff");
+        symlink("via/../link", root.join("start")).unwrap();
+        symlink("logs/sub", root.join("via")).unwrap();
+        symlink(logs.join(name), logs.join("link")).unwrap();
+        symlink("out", logs.join(name)).unwrap();
+        fs::write(logs.join("out"), []).unwrap();
+
+        let id = |dir: &Path| {
+            let m = dir.metadata().unwrap();
+            (m.dev(), m.ino())
+        };
+        let via: EntryKey = (id(&root), "via".into());
+        assert_eq!(symlink_entries(&root.join("via/new")).unwrap(), std::slice::from_ref(&via));
+        assert_eq!(
+            symlink_entries(&root.join("start")).unwrap(),
+            [(id(&root), "start".into()), via, (id(&logs), "link".into()), (id(&logs), name.to_owned())]
+        );
+        let cycle = root.join("cycle");
+        symlink("cycle", &cycle).unwrap();
+        assert_eq!(symlink_entries(&cycle).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn size_of_stack() {

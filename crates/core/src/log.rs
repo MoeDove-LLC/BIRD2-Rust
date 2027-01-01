@@ -62,6 +62,21 @@ impl Level {
     }
 }
 
+/// Smallest nonempty fixed-size log that can be reopened.
+const MIN_FIXED_LOG_SIZE: u64 = 4096;
+
+/// Check only what is known before opening a fixed-size log. The writer
+/// checks the position marker when it acquires a nonempty file.
+pub fn check_fixed_log(meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    if (1..MIN_FIXED_LOG_SIZE).contains(&meta.len()) {
+        return Err(io::Error::other("Unrecognized fixed-size log"));
+    }
+    Ok(())
+}
+
 /// Destination of one `log` statement.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum LogTarget {
@@ -86,6 +101,16 @@ pub enum LogTarget {
         addr: bird_lib::IpAddr,
         port: u16,
     },
+}
+
+impl LogTarget {
+    /// Only a rotating writer replaces its backup on reaching the limit.
+    pub fn rotation_backup(&self) -> Option<&str> {
+        match self {
+            Self::File { limit, backup, .. } if *limit != 0 => Some(backup),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

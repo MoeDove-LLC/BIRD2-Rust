@@ -211,21 +211,41 @@ fn check_output_paths() {
     let outputs =
         format!(r#"log fixed "{}" 16384 all; mrtdump "{first}"; mrtdump "{last}";"#, ring.display());
     std::fs::write(&part, &outputs).unwrap();
+    // A short nonempty file cannot hold a ring. Checking it must leave its bytes alone.
+    assert!(core.cli_run("configure check").contains("8002"));
+    assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
+    std::fs::write(&ring, []).unwrap();
     assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+    let contents = [b'x'; 4096];
+    std::fs::write(&ring, contents).unwrap();
     let (cf, _) = core.config_parse_sources(&conf).unwrap();
     assert_eq!(cf.outputs[1].target, OutputTarget::Mrt(first.as_str().into()));
     assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
     cf.check_output_files().unwrap();
-    assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&ring).unwrap(), contents);
     assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
     // Reading a candidate also checks every declaration without opening it.
     let cf = core.config_read_file(&conf).unwrap();
     assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
     assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
+
+    // A device is usable for append, but cannot store a fixed-size log.
+    std::fs::write(&part, r#"log "/dev/null" all;"#).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+    std::fs::write(&part, r#"log fixed "/dev/null" 16384 all;"#).unwrap();
+    let reply = core.cli_run("configure check");
+    let err = core.config_parse_file(&conf).unwrap_err();
+    assert!(reply.contains(&format!("8002 {err}")), "{reply} {err}");
+    assert_eq!(err.file, dir.file("part.conf"));
+    core.params.parse_only = true;
+    core.config_parse_file(&conf).unwrap();
+    let (candidate, _) = core.config_parse_sources(&conf).unwrap();
+    assert_eq!(candidate.check_output_files().unwrap_err(), err);
 }
 
 #[test]
 fn output_declarations() {
+    use std::os::fd::AsRawFd;
     use OutputTarget::{Cli, Log, Mrt};
     let dir = Dir::new();
     let main = dir.file("main.conf");
@@ -234,7 +254,9 @@ fn output_declarations() {
     let ring = dir.file("ring");
     let first = dir.file("first");
     let last = dir.file("last");
-    let ctl = dir.file("ctl");
+    // Keep the control path short even with a long TMPDIR.
+    let directory = std::fs::File::open(&dir.0).unwrap();
+    let ctl = format!("/proc/self/fd/{}/ctl", directory.as_raw_fd());
     let text = format!(
         "define dump_path = \"{last}\";\nlog stderr all;\ninclude \"part.conf\";\n\
          mrtdump dump_path;\nprotocol dummy {{}}"
@@ -270,6 +292,22 @@ fn output_declarations() {
     for path in [&plain, &ring, &first, &last, &ctl] {
         assert!(!Path::new(path).exists());
     }
+    // An occupied name can be rejected without opening a listener. Keep
+    // the location of the name in the include, even with a multiline block.
+    std::fs::write(&main, &text).unwrap();
+    core.params.config_name = PathBuf::from(&main);
+    std::fs::write(&ctl, "keep").unwrap();
+    core.config_parse_file(Path::new(&main)).unwrap(); // -p
+    core.params.parse_only = false;
+    let conflict = cf.check_output_files().unwrap_err();
+    assert_eq!((&conflict.file, conflict.line), (&part, 3));
+    assert!(conflict.msg.contains(&ctl));
+    let reply = core.cli_run("configure check");
+    assert!(reply.contains(&format!("8002 {conflict}")), "{reply}");
+    assert_eq!(std::fs::read(&ctl).unwrap(), b"keep");
+    std::fs::remove_file(&ctl).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+
     // While waiting for commit the source changes and a superseded output becomes invalid.
     std::fs::write(&part, "").unwrap();
     std::fs::create_dir(&first).unwrap();
@@ -281,6 +319,34 @@ fn output_declarations() {
     let shutdown = cf.for_shutdown(false);
     shutdown.check_output_files().unwrap();
     assert_eq!(shutdown.output_error(&Log(1), "failed").to_string(), "failed");
+}
+
+#[test]
+fn output_declarations_require_their_targets() {
+    for (statement, error) in [
+        ("log stderr all;", "test.conf:2:5 Missing log target"),
+        (r#"cli "ctl";"#, "test.conf:2:9 Missing CLI target"),
+    ] {
+        let mut core = core();
+        core.params.parse_only = true;
+        let text = format!("router id 1;\n{statement}\nprotocol dummy {{ disabled; }}");
+        let mut cf = core.config_parse_str("test.conf", &text).unwrap();
+        cf.logs.clear();
+        cf.cli.clear();
+        assert_eq!(cf.check_output_files().unwrap_err().to_string(), error);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Rejected);
+        assert_eq!(core.config_generation(), 0);
+    }
+}
+
+#[test]
+fn output_declarations_optional_for_manual_config() {
+    let mut core = Core::new(vec![]);
+    let mut cf = Config::new("manual", core.now(), Scope::root());
+    cf.router_id.set(1);
+    cf.logs.push(LogConfig { target: crate::log::LogTarget::Stderr, mask: !0, terminal: false });
+    cf.cli.push(CliConfig { name: "ctl".into(), restricted: false, uid: 0, gid: 0, mode: 0o660 });
+    assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
 }
 
 #[test]

@@ -303,15 +303,14 @@ impl Parser<'_> {
     }
 
     fn cli_socket(&mut self) -> CfResult {
-        let mut c =
-            CliConfig { name: self.text()?.to_string(), restricted: false, uid: 0, gid: 0, mode: 0o660 };
-        self.declare_output(OutputTarget::Cli(self.cf.cli.len()))?;
+        let name = self.text()?.to_string();
+        let index = self.cf.cli.len();
+        self.cf.cli.push(CliConfig { name, restricted: false, uid: 0, gid: 0, mode: 0o660 });
+        self.declare_output(OutputTarget::Cli(index))?;
         self.opt_block(|p| {
-            c.restricted = true;
+            p.cf.cli[index].restricted = true;
             p.expect_kw("restrict")
-        })?;
-        self.cf.cli.push(c);
-        Ok(())
+        })
     }
 
     // Tables

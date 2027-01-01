@@ -7,7 +7,7 @@ use crate::output::{file_id, FileId};
 use crate::sock::{Af, SkType, SockParams};
 use bird_lib::text;
 use bird_sys::{errno_of, proc, strerror, unix};
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -29,39 +29,48 @@ fn matches_main(cf: &CliConfig, socket: bool, links: u64, uid: u32) -> bool {
     socket && links == 1 && uid == owner
 }
 
+/// Check a control path without probing or claiming it. An existing socket
+/// may belong to the running daemon. Only preparation can decide on reuse.
+pub fn check_listener_path(path: &Path) -> Result<(), String> {
+    Place::name(path).map_err(|_| format!("Invalid control socket path {path:?}"))?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => Ok(()),
+        Ok(_) => Err(format!("Refusing to replace {path:?} with a control socket")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot prepare {path:?}: {e}")),
+    }
+}
+
 /// Different names of a directory (e.g. /var/run and /run) can refer to the
 /// same entry. Keep the original directory open even if it is renamed.
 struct Place {
     dir: File,
-    key: (FileId, OsString),
+    key: proc::EntryKey,
 }
 
 impl Place {
-    fn parent(path: &Path) -> &Path {
-        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    fn name(path: &Path) -> io::Result<&OsStr> {
+        if path.as_os_str().len() > unix::MAX_PATH {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        proc::entry_name(path).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
     }
 
     fn resolve(cf: &CliConfig) -> io::Result<Self> {
         let path = text::path(&cf.name);
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if bytes.len() > unix::MAX_PATH {
-            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
-        }
-        let Some(name) = path.file_name().filter(|_| !bytes.ends_with(b"/") && !bytes.ends_with(b"/."))
-        else {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        };
+        let name = Self::name(&path)?;
         let dir = File::options()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(Self::parent(&path))?;
-        let key = (file_id(&fs::metadata(fd_path(&dir))?), name.to_owned());
+            .open(proc::entry_parent(&path))?;
+        let key = proc::entry_key(&fs::metadata(fd_path(&dir))?, name);
         Ok(Self { dir, key })
     }
 
     fn configured(&self, cf: &CliConfig) -> io::Result<PathBuf> {
         let path = text::path(&cf.name);
-        if path.file_name() != Some(&self.key.1) || file_id(&fs::metadata(Self::parent(&path))?) != self.key.0
+        if path.file_name() != Some(&self.key.1)
+            || file_id(&proc::entry_parent(&path).metadata()?) != self.key.0
         {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
@@ -263,6 +272,12 @@ fn wanted(main: Option<&CliConfig>, extra: &[CliConfig]) -> Result<Vec<Wanted>, 
 pub(crate) struct PreparedCli {
     reuse: Vec<(SockId, CliConfig)>,
     add: Vec<Pending>,
+}
+
+impl CliState {
+    pub(crate) fn listener_configs(&self) -> impl Iterator<Item = &CliConfig> {
+        self.main.iter().chain(self.listeners.iter().map(|l| &l.cf))
+    }
 }
 
 impl Core {

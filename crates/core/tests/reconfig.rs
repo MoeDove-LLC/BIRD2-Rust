@@ -621,26 +621,34 @@ fn check_fixed_log_undo(replacement: usize, request: UndoRequest) {
 
 #[test]
 fn fixed_log_undo_allows_rotation() {
-    for reuse in [false, true] {
+    for reuse in [None, Some("ring"), Some("./ring"), Some("via/ring")] {
         let (mut lab, files) = output_lab();
         let path = files.dir.join("ring");
         let moved = files.dir.join("ring.old");
-        let fixed = |size| format!(r#"log fixed "{}" {size} all; {PLAIN}"#, path.display());
-        assert_eq!(lab.configure(&fixed(16384)), Done);
+        std::os::unix::fs::symlink(&files.dir, files.dir.join("via")).unwrap();
+        let fixed = |name: &str, size| format!("log fixed {:?} {size} all; {PLAIN}", files.dir.join(name));
+        assert_eq!(lab.configure(&fixed("ring", 16384)), Done);
         fs::rename(&path, &moved).unwrap();
         let original = fs::read(&moved).unwrap();
-        if reuse {
-            assert_eq!(lab.configure(&fixed(32768)), Done);
+        if let Some(name) = reuse {
+            let next = fixed(name, 32768);
+            // Only an empty slot permits rotation, even through a parent alias.
+            fs::write(&path, &original).unwrap();
+            assert_eq!(lab.configure(&next), Rejected, "{name}");
+            assert!(lab.log_level(Level::Err).iter().any(|s| s.contains("has been replaced")));
+            assert!(fs::read(&path).unwrap() == original, "modified copy via {name}");
+            fs::remove_file(&path).unwrap();
+            assert_eq!(lab.configure(&next), Done);
             log_info!("live ring");
         } else {
             assert_eq!(lab.configure(&format!("log stderr all; {PLAIN}")), Done);
             assert!(!path.exists());
         }
-        assert_eq!(lab.run(Core::config_undo), Done);
+        assert_eq!(lab.run(Core::config_undo), Done, "{reuse:?}");
         log_info!("after undo");
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.len(), 16384);
-        assert_eq!(text.contains("live ring"), reuse);
+        assert_eq!(text.contains("live ring"), reuse.is_some());
         assert!(text.contains("after undo"));
         assert_eq!(fs::read(&moved).unwrap(), original);
     }

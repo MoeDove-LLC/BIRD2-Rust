@@ -123,6 +123,9 @@ impl Core {
             }
             logs.check_mrt(name, key).map_err(fail)?;
         }
+        for socket in self.cli.listener_configs().chain(&cf.cli) {
+            logs.check_cli(&socket.name).map_err(fail)?;
+        }
         let cli = self.cli_prepare(cf).map_err(|(index, msg)| match index {
             Some(i) => cf.output_error(&OutputTarget::Cli(i), msg).to_string(),
             None => msg,

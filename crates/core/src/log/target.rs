@@ -1,6 +1,6 @@
 //! Files and remote servers messages are written to.
 
-use super::{lock, log_msg, real_time, Level};
+use super::{check_fixed_log, lock, log_msg, real_time, Level, MIN_FIXED_LOG_SIZE};
 use crate::output::file_id;
 use bird_lib::{text, IpAddr};
 use bird_sys::{errno_of, strerror};
@@ -125,15 +125,10 @@ impl RingLog {
     /// pre-created empty file can be initialized once the switch is committed.
     pub fn new(file: File) -> io::Result<RingLog> {
         let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::other("Not a regular file"));
-        }
+        check_fixed_log(&meta)?;
         let mut ring = RingLog { file: Arc::new(file), size: meta.len(), pos: 0, lost: false };
         if ring.size != 0 {
-            ring.pos = ring
-                .find_mark()?
-                .filter(|_| ring.size >= 4096)
-                .ok_or_else(|| io::Error::other("Unrecognized fixed-size log"))?;
+            ring.pos = ring.find_mark()?.ok_or_else(|| io::Error::other("Unrecognized fixed-size log"))?;
         }
         Ok(ring)
     }
@@ -150,7 +145,7 @@ impl RingLog {
     /// Called only on our own new file or after all rejectable checks. Keep
     /// messages and the current write position whenever they still fit.
     pub fn resize(&mut self, limit: u64) -> io::Result<()> {
-        let size = limit.max(4096);
+        let size = limit.max(MIN_FIXED_LOG_SIZE);
         if size == self.size {
             return Ok(());
         }

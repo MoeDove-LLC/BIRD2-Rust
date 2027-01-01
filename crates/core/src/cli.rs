@@ -384,6 +384,7 @@ pub struct CliCommand {
 }
 
 mod listener;
+pub use listener::check_listener_path;
 use listener::Listener;
 pub(crate) use listener::PreparedCli;
 

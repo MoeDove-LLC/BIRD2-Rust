@@ -187,12 +187,18 @@ fn check_start() {
     let d = Daemon::new("check-start");
     d.configure("router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n");
     std::fs::write(d.dir.join("a b.part"), "log \"log\" all; log fixed \"ring\" 16384 all;\n").unwrap();
-    std::fs::write(d.dir.join("ring"), "keep").unwrap();
     let check = || d.command(&["-p", "--check-start", "-D", "debug"]).output().unwrap();
+    // Empty files can be initialized. Checking the mark in an existing ring
+    // requires opening the file, so only startup checks its contents.
+    for len in [0, 4, 4095, 4096] {
+        let contents = "x".repeat(len);
+        std::fs::write(d.dir.join("ring"), &contents).unwrap();
+        assert_eq!(check().status.success(), len == 0 || len >= 4096, "{len}");
+        assert_eq!(d.read("ring"), contents);
+    }
     let first = check();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     assert!(!first.stdout.is_empty());
-    assert_eq!(d.read("ring"), "keep");
     for file in ["debug", "log", "pid", "bird.ctl"] {
         assert!(!d.dir.join(file).exists(), "{file}");
     }
@@ -227,7 +233,7 @@ fn check_start() {
     assert!(d.run(&["-p"]).0);
     assert!(!check().status.success());
 
-    // Startup opens even an MRT destination superseded by another directive.
+    // Startup checks access even for a superseded MRT destination.
     std::fs::write(&second, "mrtdump \"missing/dump\"; mrtdump \"last.mrt\";\n").unwrap();
     assert!(d.run(&["-p"]).0);
     let err = check();
@@ -240,7 +246,89 @@ fn check_start() {
     {
         assert!(!d.dir.join(file).exists(), "{file}");
     }
-    assert_eq!(d.read("ring"), "keep");
+    assert_eq!(d.read("ring"), "x".repeat(4096));
+}
+
+#[test]
+fn check_start_writers() {
+    let d = Daemon::new("writers");
+    let check = |config: &str, expected: bool| {
+        d.configure(&format!("router id 192.0.2.1; protocol device {{}} {config}"));
+        assert!(d.run(&["-p"]).0, "{config}");
+        let (ok, err) = d.run(&["-p", "--check-start", "-D", "debug"]);
+        assert_eq!(ok, expected, "{config}: {err}");
+    };
+    std::os::unix::fs::symlink(".", d.dir.join("via")).unwrap();
+    for config in [
+        r#"log fixed "/dev/null" 16384 all;"#,
+        r#"log fixed "ring" 16384 all; log fixed "via/ring" 16384 all;"#,
+        r#"log fixed "ring" 16384 all; log "./ring" all;"#,
+        r#"log "ring" all; log fixed "ring" 16384 all;"#,
+        r#"log fixed "ring" 16384 all; mrtdump "ring";"#,
+        r#"log "log" all; mrtdump "./log";"#,
+        r#"log "log" 16384 "via/ring" all; log fixed "ring" 16384 all;"#,
+        r#"log "log" 16384 "./log" all;"#,
+        r#"log "log" 16384 "old" { info }; log "via/log" { error };"#,
+        r#"log "log" all; log "log" 16384 "old" all;"#,
+        r#"log "log" 16384 "old" all; log "dump" 16384 "via/old" all;"#,
+        r#"log "log" 16384 "via/old" all; log "dump" 16384 "via" all;"#,
+        r#"log "log" 16384 "via" all; log "via/dump" all;"#,
+        r#"log "log" 16384 "via" all; mrtdump "via/dump";"#,
+        r#"log "log" 16384 "via" all; cli "via/other";"#,
+        r#"log "via/debug" 16384 "old" all;"#,
+        r#"log "log" 16384 "old" all; mrtdump "via/old";"#,
+        r#"log fixed "./debug" 16384 all;"#,
+        r#"log fixed "pid" 16384 all;"#,
+        r#"mrtdump "via/debug";"#,
+        r#"log "./pid" all;"#,
+    ] {
+        check(config, false);
+    }
+    check(r#"log "log" 16384 "via" all;"#, true);
+    assert!(!d.run(&["-p", "--check-start", "-s", "via/bird.ctl"]).0);
+    check(r#"log "debug" all; log "via/debug" all;"#, true);
+    check(r#"log fixed "ring" 16384 all; mrtdump "ring"; mrtdump "dump"; mrtdump "dump";"#, true);
+    for name in ["log", "ring", "pid", "debug", "dump", "old"] {
+        assert!(!d.dir.join(name).exists(), "{name}");
+    }
+    // A directory-only spelling competes with another backup, even before
+    // it exists, but cannot replace a file or create a new include.
+    check("log \"log\" 16384 \"archive/\" all;\ninclude \"arch*\";\n", true);
+    check(r#"log "log" 16384 "archive/." all; log "archive" all;"#, true);
+    let backups = || {
+        check(r#"log "log" 16384 "archive" all;"#, true);
+        for alias in ["./archive", "via/archive/", "archive/."] {
+            check(&format!(r#"log "log" 16384 "archive" all; log "dump" 16384 "{alias}" all;"#), false);
+        }
+    };
+    backups();
+    std::fs::create_dir(d.dir.join("archive")).unwrap();
+    backups();
+    assert!(d.dir.join("archive").is_dir());
+    let ring = d.dir.join("ring");
+    std::fs::write(&ring, []).unwrap();
+    std::fs::hard_link(&ring, d.dir.join("alias")).unwrap();
+    std::os::unix::fs::symlink("ring", d.dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("link", d.dir.join("outer")).unwrap();
+    check(r#"log "alias" all; log fixed "link" 16384 all;"#, false);
+    check(r#"log "alias" 16384 "old" all; log "link" 16384 "dump" all;"#, false);
+    check(r#"log "log" 16384 "alias" all; log "dump" 16384 "ring" all;"#, true);
+    check(r#"log "log" 16384 "alias" all; mrtdump "link";"#, false);
+    check(r#"log "log" 16384 "link" all; mrtdump "outer"; mrtdump "dump";"#, true);
+    check(r#"log "log" 16384 "link" all; mrtdump "dump"; mrtdump "outer";"#, false);
+    std::fs::hard_link(d.dir.join("link"), d.dir.join("separate")).unwrap();
+    check(r#"log "log" 16384 "separate" all; mrtdump "link";"#, true);
+    check(r#"log "log" 16384 "link" all; log fixed "via/link" 16384 all;"#, false);
+    check(r#"log "log" 16384 "link" all; log fixed "ring" 16384 all;"#, true);
+    assert!(!d.run(&["-p", "--check-start", "-P", "/dev/null"]).0);
+    std::fs::hard_link(&ring, d.dir.join("debug")).unwrap();
+    check(r#"log fixed "alias" 16384 all;"#, false);
+    check(r#"log "alias" all;"#, true);
+    std::fs::hard_link(&ring, d.dir.join("pid")).unwrap();
+    check("", false);
+    assert!(d.run(&["-p", "--check-start", "-P", "link"]).0);
+    assert!(d.dir.join("link").is_symlink());
+    assert_eq!(ring.metadata().unwrap().len(), 0);
 }
 
 #[test]
@@ -287,17 +375,12 @@ fn check_unit_inputs() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_owned()
     };
-    let check = |mode: &str, list: &str, args: &[&str]| {
+    let run = |mode: &str, list: &str, args: &[&str]| {
         let input = d.dir.join("outputs");
         std::fs::write(&input, list).unwrap();
-        d.command(&["-p", mode])
-            .args(args)
-            .stdin(std::fs::File::open(input).unwrap())
-            .output()
-            .unwrap()
-            .status
-            .success()
+        d.command(&["-p", mode]).args(args).stdin(std::fs::File::open(input).unwrap()).output().unwrap()
     };
+    let check = |mode: &str, list: &str, args: &[&str]| run(mode, list, args).status.success();
     let accepts = |list: &str, args: &[&str]| check("--check-unit=1", list, args);
     let pre = ["--check-inputs"];
     let main = ["--check-start", "-c", "main.conf", "-P"];
@@ -313,7 +396,8 @@ fn check_unit_inputs() {
         assert!(!accepts(bad, &pre), "{bad:?}");
     }
     let retained = |list: &str| {
-        check("--check-unit=retained:1", list, &["--check-start", "-s", "live.ctl", "-P", "unused"])
+        let mode = format!("--check-unit=retained:{}", list.lines().count());
+        check(&mode, list, &["--check-start", "-s", "live.ctl", "-P", "unused"])
     };
     assert!(retained(&valid));
     for file in ["bird.conf", "alias", "future.part"] {
@@ -324,14 +408,71 @@ fn check_unit_inputs() {
     assert!(!retained(&collect(&main, OsStr::new("main.pid"))));
     std::fs::write(d.dir.join("main.conf"), format!("{CONFIG}cli \"unused\";")).unwrap();
     assert!(retained(&collect(&main, OsStr::new("main.pid"))));
-    let shared = || {
-        let start = collect(&main, OsStr::new("main.pid"));
-        let debug = collect(&["--check-inputs", "-D"], OsStr::new("./log"));
-        check("--check-unit=2", &format!("{start}\n{debug}"), &pre)
+    let debug = collect(&["--check-inputs", "-D"], OsStr::new("unused"));
+    assert!(retained(&format!("{valid}\n{debug}")));
+    let shared = |file: &str| {
+        let args = ["--check-start", "-c", "main.conf", "-u", "0", "-g", "0", "-D", file];
+        let start = collect(&args[..8], OsStr::new(file));
+        let debug = collect(&["--check-inputs", "-D"], OsStr::new("./debug"));
+        check("--check-unit=2", &format!("{start}\n{debug}"), &args)
     };
-    assert!(!shared());
+    // Two -D options use the same service user, as does the log with -u 0.
+    assert!(shared("debug"));
+    assert!(shared("log"));
+    assert!(!d.dir.join("debug").exists());
+    assert!(!d.dir.join("log").exists());
     std::fs::write(d.dir.join("log"), "keep").unwrap();
-    assert!(shared());
+    assert!(shared("log"));
+
+    // Only the main command opens configured outputs. Each ExecStartPre can
+    // already have appended debug messages, even with no change of UID.
+    let first = collect(&["--check-inputs", "-D"], OsStr::new("independent"));
+    let with_debug = |config: &str, file: &str| {
+        std::fs::write(d.dir.join("main.conf"), format!("{CONFIG}{config}")).unwrap();
+        let start = collect(&main, OsStr::new("pid"));
+        let debug = collect(&["--check-inputs", "-D"], OsStr::new(file));
+        let out = run("--check-unit=3", &format!("{start}\n{first}\n{debug}"), &main[..3]);
+        if out.status.success() {
+            assert_eq!(String::from_utf8(out.stdout).unwrap().lines().next().unwrap(), start);
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("Conflicting outputs"), "{err}");
+        }
+        out.status.success()
+    };
+    let fixed = r#"log fixed "ring" 16384 all;"#;
+    assert!(with_debug(fixed, "independent"));
+    assert!(with_debug(fixed, "log"));
+    assert!(with_debug(r#"mrtdump "ring"; mrtdump "last";"#, "ring"));
+    assert!(!with_debug(fixed, "./ring"));
+    assert!(!with_debug(r#"mrtdump "ring";"#, "ring"));
+    assert!(!d.dir.join("ring").exists());
+    std::fs::write(d.dir.join("ring"), []).unwrap();
+    std::fs::hard_link(d.dir.join("ring"), d.dir.join("debug")).unwrap();
+    assert!(!with_debug(fixed, "debug"));
+    assert!(with_debug(r#"log "ring" all;"#, "debug"));
+    assert_eq!(d.dir.join("ring").metadata().unwrap().len(), 0);
+
+    std::os::unix::fs::symlink(".", d.dir.join("via")).unwrap();
+    std::os::unix::fs::symlink(".", d.dir.join("other")).unwrap();
+    d.configure("router id 192.0.2.1; protocol device {}\ninclude \"via/*.part\";\n");
+    let rotating = |backup: &str| {
+        let config = format!("{CONFIG}log \"rotating\" 16384 \"{backup}\" all;");
+        std::fs::write(d.dir.join("main.conf"), config).unwrap();
+        collect(&main, OsStr::new("main.pid"))
+    };
+    let list = rotating("via");
+    let unrelated = rotating("other");
+    assert!(!accepts(&list, &pre) && !retained(&list));
+    assert!(accepts(&unrelated, &pre) && retained(&unrelated));
+
+    // The retained primary listener still depends on its directory. Its hypothetical PID does not.
+    d.configure(CONFIG);
+    let via = |socket: &str, pid: &str| {
+        check("--check-unit=retained:1", &list, &["--check-start", "-s", socket, "-P", pid])
+    };
+    assert!(!via("via/live.ctl", "unused"));
+    assert!(via("live.ctl", "via/unused"));
     assert_eq!(d.read("log"), "keep");
     assert_eq!(d.read("alias"), "# keep\n");
     assert!(!d.dir.join("future.part").exists());
@@ -343,13 +484,14 @@ fn check_start_protects_configuration_inputs() {
     let base = "router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n";
     d.configure(base);
     let include = d.dir.join("one.part");
-    std::fs::write(&include, "# original\n").unwrap();
+    let original = "# original\n".repeat(400);
+    std::fs::write(&include, &original).unwrap();
     std::fs::hard_link(&include, d.dir.join("alias")).unwrap();
     std::os::unix::fs::symlink("one.part", d.dir.join("link")).unwrap();
     let reject = |args: &[&str]| {
         let (ok, err) = d.run(args);
         assert!(!ok && err.contains("also an output"), "{args:?} {err}");
-        assert_eq!(d.read("one.part"), "# original\n");
+        assert_eq!(d.read("one.part"), original);
     };
     reject(&["--check-start", "-P", "bird.conf"]);
     reject(&["--check-start", "-P", "alias"]);

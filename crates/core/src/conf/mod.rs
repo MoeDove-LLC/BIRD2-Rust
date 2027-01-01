@@ -35,7 +35,7 @@ pub use tcpauth::{TcpAuth, TcpAuthOptions};
 use crate::channel::ChannelConfig;
 use crate::cli::{CliAction, CliRef, ConfigReport};
 use crate::iface::IfacePatt;
-use crate::log::{Level, LogConfig, LogTarget};
+use crate::log::{Level, LogConfig};
 use crate::proto::{ProtoClass, ProtoId};
 use crate::table::TableConfig;
 use crate::Core;
@@ -190,7 +190,7 @@ pub enum OutputTarget {
 }
 
 impl OutputDeclaration {
-    pub fn error(&self, msg: impl fmt::Display) -> Box<CfError> {
+    fn error(&self, msg: impl fmt::Display) -> Box<CfError> {
         Box::new(CfError {
             msg: msg.to_string(),
             file: self.file.to_string(),
@@ -200,20 +200,26 @@ impl OutputDeclaration {
     }
 
     fn check_file(&self, cf: &Config, mode: ReadMode) -> CfResult {
-        let (name, what, access) = match &self.target {
-            OutputTarget::Log(index) => match &cf.logs[*index].target {
-                LogTarget::File { name, .. } => (name.as_str(), "log file", Access::Write),
-                LogTarget::FixedSize { name, .. } => (name.as_str(), "log file", Access::ReadWrite),
-                _ => return Ok(()),
-            },
-            OutputTarget::Mrt(name) => (name.as_ref(), "MRTDump file", Access::Write),
-            OutputTarget::Cli(_) => return Ok(()),
-        };
-        let result = match mode {
+        match mode {
             ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
-            ReadMode::Load | ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
-        };
-        result.map_err(|e| self.error(format_args!("Unable to open {what} '{name}': {}", errno_text(&e))))
+            ReadMode::Load | ReadMode::Check => {}
+        }
+        match &self.target {
+            OutputTarget::Log(i) => {
+                let log = cf.logs.get(*i).ok_or_else(|| self.error("Missing log target"))?;
+                crate::log::test_open(&log.target).map_err(|e| self.error(e))
+            }
+            OutputTarget::Mrt(name) => {
+                check_output(&bird_lib::text::path(name), Access::Write).map(drop).map_err(|e| {
+                    self.error(format_args!("Unable to open MRTDump file '{name}': {}", errno_text(&e)))
+                })
+            }
+            OutputTarget::Cli(i) => {
+                let cli = cf.cli.get(*i).ok_or_else(|| self.error("Missing CLI target"))?;
+                let path = bird_lib::text::path(&cli.name);
+                crate::cli::check_listener_path(&path).map_err(|e| self.error(e))
+            }
+        }
     }
 }
 
@@ -244,7 +250,8 @@ pub struct Config {
     pub(crate) vpn_multicast: std::collections::HashSet<String>,
     pub def_tables: Vec<Option<Rc<TableConfig>>>,
     pub mpls_domains: Vec<Rc<crate::mpls::MplsDomainConfig>>,
-    /// In declaration order across all included files.
+    /// In declaration order across all included files. When editing [`Self::logs`]
+    /// or [`Self::cli`], remove obsolete declarations and update shifted indices here.
     pub outputs: Vec<OutputDeclaration>,
     pub logs: Vec<LogConfig>,
     pub syslog_name: Option<String>,
@@ -332,13 +339,13 @@ impl Config {
         }
     }
     /// Recheck a queued candidate without opening any files or rereading the configuration.
-    pub fn check_output_files(&self) -> CfResult {
+    pub(crate) fn check_output_files(&self) -> CfResult {
         self.outputs.iter().try_for_each(|output| output.check_file(self, ReadMode::Check))
     }
 
     /// A preparation error belongs to the effective declaration. Configurations
     /// constructed directly can have outputs without source positions.
-    pub fn output_error(&self, target: &OutputTarget, msg: impl fmt::Display) -> Box<CfError> {
+    pub(crate) fn output_error(&self, target: &OutputTarget, msg: impl fmt::Display) -> Box<CfError> {
         if let Some(output) = self.outputs.iter().rfind(|o| &o.target == target) {
             output.error(msg)
         } else {

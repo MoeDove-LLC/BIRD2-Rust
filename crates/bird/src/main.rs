@@ -101,7 +101,7 @@ fn run(opts: Options) {
     let uid = user.map_or(0, |u| u.uid);
     let gid = group.or(user.filter(|u| u.uid != 0).and_then(|u| u.gid)).unwrap_or(0);
 
-    let outputs = opts.check.map(|_| preflight::before_drop(&opts).unwrap_or_else(|e| die!("{e}")));
+    let outputs = opts.check.map(|_| preflight::before_drop(&opts, uid).unwrap_or_else(|e| die!("{e}")));
     if !opts.parse_only {
         let main = CliConfig {
             name: text::decode(opts.socket.as_os_str().as_bytes()).into_owned(),

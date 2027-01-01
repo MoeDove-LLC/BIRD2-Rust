@@ -83,12 +83,17 @@ fn output_core() -> Core {
     core
 }
 
-#[track_caller]
-fn commit_logs(core: &mut Core, host: &str, logs: Vec<LogConfig>) {
+fn log_config(host: &str, logs: Vec<LogConfig>) -> Config {
     let mut cf = Config::new("test", Btime::ZERO, Scope::root());
     cf.router_id.set(1);
     *cf.hostname.borrow_mut() = Some(host.into());
     cf.logs = logs;
+    cf
+}
+
+#[track_caller]
+fn commit_logs(core: &mut Core, host: &str, logs: Vec<LogConfig>) {
+    let cf = log_config(host, logs);
     assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), Done);
 }
 
@@ -153,17 +158,19 @@ fn backups_preserve_current_and_pending_log_names() {
     with_logger("log-backups", |dir| {
         let (plain, fixed, scratch) = (dir.join("plain"), dir.join("fixed"), dir.join("scratch"));
         let (link, alias, other) = (dir.join("link"), dir.join("alias"), dir.join("other"));
+        let via = dir.join("via");
         fs::write(&fixed, "").unwrap();
-        symlink(&fixed, &link).unwrap();
+        symlink(".", &via).unwrap();
+        symlink("via/fixed", &link).unwrap();
         fs::hard_link(&fixed, &alias).unwrap();
         let list = [file(&plain), ring(&link, 4096)];
-        for backup in [&plain, &link, &alias] {
+        for backup in [&plain, &link, &alias, &via] {
             assert!(stage(&[list[0].clone(), list[1].clone(), rotating(&scratch, backup)], None).is_err());
             assert!(!plain.exists() && !scratch.exists());
             assert!(fs::read(&fixed).unwrap().is_empty());
         }
         log_switch(false, &list, None).unwrap();
-        for backup in [&plain, &link, &alias] {
+        for backup in [&plain, &link, &alias, &via] {
             assert!(stage(&[rotating(&scratch, backup)], None).is_err());
             assert!(!scratch.exists());
         }
@@ -183,21 +190,32 @@ fn backups_preserve_current_and_pending_mrtdump_names() {
         let (path, link, other) = (dir.join("mrt"), dir.join("link"), dir.join("other"));
         let (scratch, via) = (dir.join("scratch"), dir.join("via"));
         fs::write(&path, "keep").unwrap();
-        symlink(&path, &link).unwrap();
-        symlink(&path, &other).unwrap();
+        symlink("middle", &link).unwrap();
+        symlink("mrt", dir.join("middle")).unwrap();
+        // Even another name for the same symlink is an independent rename target.
+        fs::hard_link(&link, &other).unwrap();
         symlink(dir, &via).unwrap();
-        let backup = via.join("link");
-        let rotate = format!("log {scratch:?} 16384 {backup:?} all;");
         let mrt = format!("mrtdump {link:?};");
-        assert!(publish(&mut core, &format!("{rotate} {mrt}")).unwrap_err().contains("MRTDump"));
-        assert!(!scratch.exists());
-        publish(&mut core, &mrt).unwrap();
-        assert!(publish(&mut core, &rotate).unwrap_err().contains("MRTDump"));
-        assert!(!scratch.exists());
+        let backups = [via.join("link"), via.join("middle")];
+        for backup in &backups {
+            let rotate = format!("log {scratch:?} 16384 {backup:?} all;");
+            assert!(publish(&mut core, &format!("{rotate} {mrt}")).unwrap_err().contains("MRTDump"));
+            assert!(!scratch.exists());
+        }
+        let mut active = log_config("active", vec![]);
+        active.mrtdump_file = Some(link.to_str().unwrap().into());
+        assert_eq!(core.config_commit(active, Reconfig::Hard, Btime::ZERO), Done);
+        let generation = core.config_generation();
+        for backup in &backups {
+            let cf = log_config("new", vec![rotating(&scratch, backup)]);
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), Rejected);
+            assert_eq!(core.config_generation(), generation);
+            assert!(!scratch.exists());
+        }
         publish(&mut core, &format!("log {scratch:?} 16384 {other:?} all; {mrt}")).unwrap();
         crate::log_info!("{}", "rotate".repeat(3000));
         assert!(!other.is_symlink() && link.is_symlink());
-        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        assert_eq!(fs::read(&link).unwrap(), b"keep");
     });
 }
 
@@ -211,6 +229,7 @@ fn debug_file_is_protected_but_never_reused() {
         debug_init(link.to_str().unwrap()).unwrap();
         assert!(publish(&mut core, &format!("mrtdump {path:?};")).unwrap_err().contains("MRTDump"));
         assert!(stage(&[ring(&path, 4096)], None).is_err());
+        assert!(stage(&[rotating(&path, &dir.join("backup"))], None).is_err());
         assert!(stage(&[rotating(&dir.join("scratch"), &link)], None).is_err());
         assert!(fs::read(&path).unwrap().is_empty());
         log_switch(false, &[file(&path)], None).unwrap();
@@ -272,6 +291,23 @@ fn fds() -> Vec<i32> {
             _ => panic!("unexpected target"),
         })
         .collect()
+}
+
+#[test]
+fn fixed_log_alias_must_identify_one_writer() {
+    with_logger("log-alias", |dir| {
+        let other = dir.join("other");
+        let via = dir.join("via");
+        fs::create_dir(&other).unwrap();
+        symlink(&other, &via).unwrap();
+        let first = ring(&dir.join("ring"), 4096);
+        install(stage(&[first.clone(), ring(&via.join("ring"), 4096)], None).unwrap());
+        fs::remove_file(&via).unwrap();
+        symlink(".", &via).unwrap();
+        assert!(stage(&[ring(&dir.join("./ring"), 8192)], None).is_err());
+        assert_eq!(fs::metadata(dir.join("ring")).unwrap().len(), 4096);
+        install(stage(&[first], None).unwrap());
+    });
 }
 
 #[test]
@@ -404,6 +440,42 @@ fn precreated_file_must_still_be_empty_and_unshared() {
         crate::log_info!("after undo");
         let content = fs::read_to_string(&a).unwrap();
         assert!(content.contains("before undo") && content.contains("after undo"));
+    });
+}
+
+#[test]
+fn rotation_needs_its_own_writer_and_backup() {
+    with_logger("log-multiple", |dir| {
+        let (path, alias, scratch) = (dir.join("log"), dir.join("alias"), dir.join("scratch"));
+        let (backup, old, via) = (dir.join("backup"), dir.join("old"), dir.join("via"));
+        symlink(dir, &via).unwrap();
+        let rotate = rotating(&path, &backup);
+        log_switch(false, &[file(&path)], None).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        for pair in [
+            [rotate.clone(), file(&path)],
+            [file(&alias), rotate.clone()],
+            [rotate.clone(), rotating(&alias, &old)],
+            [rotate.clone(), rotating(&scratch, &via.join("backup"))],
+            [rotating(&path, &via), rotating(&scratch, &via.join("old"))],
+        ] {
+            assert!(log_switch(false, &pair, None).is_err());
+        }
+        assert!(!scratch.exists() && !backup.exists());
+        crate::log_err!("after rejection");
+        assert!(fs::read_to_string(&path).unwrap().contains("after rejection"));
+
+        fs::write(&backup, "prior").unwrap();
+        fs::hard_link(&backup, &old).unwrap();
+        log_switch(false, &[rotate, rotating(&scratch, &old)], None).unwrap();
+        crate::log_info!("{}", "first".repeat(20));
+        crate::log_info!("{}", "second".repeat(20));
+        for name in [&backup, &old] {
+            assert!(fs::read_to_string(name).unwrap().contains("first"));
+        }
+        for name in [&path, &scratch] {
+            assert!(fs::read_to_string(name).unwrap().contains("second"));
+        }
     });
 }
 

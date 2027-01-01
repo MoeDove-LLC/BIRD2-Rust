@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::output::{file_id, open_output, CreatedFile, FileId};
-use bird_sys::proc::{check_output, Access};
+use bird_sys::proc::{check_output, entry_key, entry_parent, symlink_entries, Access, EntryKey};
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
 
 type Error = (usize, String);
 
@@ -13,15 +15,42 @@ type Error = (usize, String);
 /// undo is consumed or replaced. An unlinked inode number can be recycled.
 pub(crate) type FixedFiles = HashMap<String, Arc<File>>;
 
-fn entry(name: &str) -> Option<FileId> {
-    text::path(name).symlink_metadata().ok().as_ref().map(file_id)
+// Writers follow links. Rotation replaces one name of a link, so compare
+// the links themselves by directory entry, not by inode.
+fn destination(name: &str) -> Option<FileId> {
+    text::path(name).metadata().ok().as_ref().map(file_id)
 }
 
-fn log_entry(target: &LogTarget) -> Option<FileId> {
+// Rotation replaces a directory entry, which may not exist yet. Distinct
+// hard links to an old backup are independent destinations for rename.
+fn log_slot(name: &str) -> Option<EntryKey> {
+    let path = text::path(name);
+    let parent = entry_parent(&path).metadata().ok()?;
+    Some(entry_key(&parent, path.file_name()?))
+}
+
+fn log_paths(target: &LogTarget) -> Option<(&str, Option<&str>)> {
     match target {
-        LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => entry(name),
+        LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
+            Some((name, target.rotation_backup()))
+        }
         _ => None,
     }
+}
+
+// Copy names only when a backup exists. Resolve them outside the logger lock.
+fn active_paths() -> Vec<(String, Option<String>)> {
+    let logger = lock(&LOGGER);
+    let mut paths = vec![];
+    if let DebugOut::File { name, .. } = &logger.debug {
+        paths.push((name.clone(), None));
+    }
+    for t in logger.targets.iter().flatten() {
+        if let Some((name, backup)) = t.cf.as_ref().and_then(log_paths) {
+            paths.push((name.to_owned(), backup.map(str::to_owned)));
+        }
+    }
+    paths
 }
 
 fn open_error(name: &str, e: io::Error) -> String {
@@ -32,8 +61,8 @@ fn open_error(name: &str, e: io::Error) -> String {
 fn probe(name: &str, fixed: bool) -> Result<Option<Metadata>, String> {
     let access = if fixed { Access::ReadWrite } else { Access::Write };
     let meta = check_output(&text::path(name), access).map_err(|e| open_error(name, e))?;
-    if fixed && meta.as_ref().is_some_and(|m| !m.is_file()) {
-        return Err(format!("Fixed-size log '{name}' is not a regular file"));
+    if let Some(m) = meta.as_ref().filter(|_| fixed) {
+        check_fixed_log(m).map_err(|e| open_error(name, e))?;
     }
     Ok(meta)
 }
@@ -62,7 +91,9 @@ impl Output {
 #[derive(Default)]
 struct Active {
     files: HashMap<FileId, (bool, Vec<usize>)>,
+    debug: Option<FileId>,
     rings: FixedFiles,
+    ring_slots: Option<HashMap<EntryKey, Option<Arc<File>>>>,
     udp: HashMap<LogTarget, Vec<usize>>,
 }
 
@@ -73,7 +104,9 @@ impl Active {
         if let DebugOut::File { file, .. } = &logger.debug {
             if let Ok(m) = file.metadata() {
                 // The debug stream keeps its own descriptor across switches.
-                active.files.insert(file_id(&m), (false, vec![]));
+                let key = file_id(&m);
+                active.debug = Some(key);
+                active.files.insert(key, (false, vec![]));
             }
         }
         for (i, t) in logger.targets.as_deref().unwrap_or_default().iter().enumerate() {
@@ -93,6 +126,31 @@ impl Active {
         active
     }
 
+    fn live_ring(&mut self, name: &str) -> Result<Option<&Arc<File>>, String> {
+        if self.rings.is_empty() {
+            return Ok(None);
+        }
+        if let Some(file) = self.rings.get(name) {
+            return Ok(Some(file));
+        }
+        // Resolve parent directories only on a name miss, outside the logger lock.
+        let slot = log_slot(name).ok_or_else(|| format!("Cannot verify fixed-size log '{name}'"))?;
+        let slots = self.ring_slots.get_or_insert_with(|| {
+            let mut slots = HashMap::new();
+            for (path, file) in &self.rings {
+                let Some(slot) = log_slot(path) else { continue };
+                // A directory symlink may now point to another writer's directory.
+                slots.entry(slot).and_modify(|f| *f = None).or_insert_with(|| Some(file.clone()));
+            }
+            slots
+        });
+        match slots.get(&slot) {
+            Some(None) => Err(format!("Fixed-size log '{name}' matches multiple active logs")),
+            Some(file) => Ok(file.as_ref()),
+            None => Ok(None),
+        }
+    }
+
     /// Reuse or prepare the destination (`log_open`).
     fn file(
         &mut self,
@@ -105,9 +163,9 @@ impl Active {
         let expected = probe(name, fixed)?.as_ref().map(file_id);
         if let Some(key) = expected {
             if fixed {
-                // A live writer may already have followed a rotation. When
-                // reopening a retired log, even an exact copy is a different file.
-                if let Some(file) = self.rings.get(name).or_else(|| undo?.get(name)) {
+                // A live writer may have followed a rotation under another
+                // spelling of the same directory entry. Undo retains the original name.
+                if let Some(file) = self.live_ring(name)?.or_else(|| undo?.get(name)) {
                     if file_id(&file.metadata().map_err(|e| open_error(name, e))?) != key {
                         return Err(format!("Fixed-size log '{name}' has been replaced"));
                     }
@@ -168,12 +226,9 @@ struct Pending {
 
 impl Pending {
     fn backup(&self) -> Option<(&str, Metadata)> {
-        let LogTarget::File { limit, backup, .. } = &self.config.target else { return None };
-        if *limit == 0 {
-            return None;
-        }
+        let backup = self.config.target.rotation_backup()?;
         // rename replaces the directory entry itself, including a symlink.
-        text::path(backup).symlink_metadata().ok().map(|m| (backup.as_str(), m))
+        text::path(backup).symlink_metadata().ok().map(|m| (backup, m))
     }
 
     fn validate(&mut self, old: &mut [Target]) -> Result<(), String> {
@@ -232,6 +287,8 @@ static SWITCH: Mutex<()> = Mutex::new(());
 pub(crate) struct Prepared {
     targets: Vec<Pending>,
     active_files: HashSet<FileId>,
+    backups: HashMap<EntryKey, usize>,
+    first_link: Option<usize>,
     created: Vec<CreatedFile>,
     previous: FixedFiles,
     syslog_name: Option<String>,
@@ -255,6 +312,8 @@ impl Prepared {
         let mut prepared = Self {
             targets: Vec::with_capacity(targets.len()),
             active_files: HashSet::new(),
+            backups: HashMap::new(),
+            first_link: None,
             created: vec![],
             previous: FixedFiles::new(),
             syslog_name: syslog_name.map(str::to_owned),
@@ -263,16 +322,28 @@ impl Prepared {
             _switch: guard,
         };
         let mut active = Active::snapshot();
+        // A rotation strands any other writer on the old inode. Only plain
+        // appenders may share, including the debug stream kept across switches.
         let mut files = HashMap::new();
+        if let Some(key) = active.debug {
+            files.insert(key, false);
+        }
+        let backups = &mut prepared.backups;
         for (i, cf) in targets.iter().enumerate() {
             let mut file = None;
             let source = match &cf.target {
                 LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
                     let (source, key) =
                         active.file(&cf.target, name, &mut prepared.created, undo).map_err(|e| (i, e))?;
-                    let fixed = matches!(cf.target, LogTarget::FixedSize { .. });
-                    if files.insert(key, fixed).is_some_and(|other| other || fixed) {
-                        return Err((i, format!("Conflicting writers to fixed-size log '{name}'")));
+                    let backup = cf.target.rotation_backup();
+                    let exclusive = backup.is_some() || matches!(cf.target, LogTarget::FixedSize { .. });
+                    if files.insert(key, exclusive).is_some_and(|other| other || exclusive) {
+                        return Err((i, format!("Conflicting writers to log file '{name}'")));
+                    }
+                    if let Some(backup) = backup {
+                        if log_slot(backup).is_some_and(|slot| backups.insert(slot, i).is_some()) {
+                            return Err((i, format!("Conflicting writers to log backup '{backup}'")));
+                        }
                     }
                     file = Some(key);
                     source
@@ -292,22 +363,31 @@ impl Prepared {
         }
         // Protect both open files and their configured names. Replacing an
         // unrelated symlink to a writer leaves the writer untouched.
-        let entries = std::cell::LazyCell::new(|| {
-            let mut entries: HashSet<_> = targets.iter().filter_map(|t| log_entry(&t.target)).collect();
-            let logger = lock(&LOGGER);
-            if let DebugOut::File { name, .. } = &logger.debug {
-                entries.extend(entry(name));
-            }
-            for t in logger.targets.iter().flatten() {
-                entries.extend(t.cf.as_ref().and_then(log_entry));
-            }
-            entries
-        });
+        let current = LazyCell::new(active_paths);
+        let paths = || {
+            targets
+                .iter()
+                .filter_map(|t| log_paths(&t.target))
+                .chain(current.iter().map(|(name, backup)| (name.as_str(), backup.as_deref())))
+        };
+        let destinations =
+            LazyCell::new(|| paths().filter_map(|(name, _)| destination(name)).collect::<HashSet<_>>());
         for (i, target) in prepared.targets.iter().enumerate() {
             let Some((name, meta)) = target.backup() else { continue };
+            if meta.is_symlink() {
+                prepared.first_link.get_or_insert(i);
+            }
             let key = file_id(&meta);
-            if files.contains_key(&key) || active.files.contains_key(&key) || entries.contains(&key) {
+            if files.contains_key(&key) || active.files.contains_key(&key) || destinations.contains(&key) {
                 return Err((i, format!("Log backup '{name}' conflicts with an output file")));
+            }
+        }
+        if prepared.first_link.is_some() {
+            for (name, backup) in paths() {
+                prepared.check_links(&text::path(name), "an output file")?;
+                if let Some(backup) = backup {
+                    prepared.check_parent(backup, "another log backup")?;
+                }
             }
         }
         prepared.active_files.extend(active.files.into_keys());
@@ -319,8 +399,46 @@ impl Prepared {
         self.active_files.contains(&key)
     }
 
+    fn check_links(&self, path: &Path, output: &str) -> Result<(), Error> {
+        let links = match symlink_entries(path) {
+            Ok(links) => links,
+            // An old output may no longer be reachable under its configured name.
+            Err(_) if path.metadata().is_err() => return Ok(()),
+            Err(e) => {
+                let i = self.first_link.unwrap();
+                let name = self.targets[i].config.target.rotation_backup().unwrap();
+                return Err((i, format!("Unable to verify log backup '{name}' against {path:?}: {e}")));
+            }
+        };
+        for link in links {
+            if let Some(&i) = self.backups.get(&link) {
+                let name = self.targets[i].config.target.rotation_backup().unwrap();
+                return Err((i, format!("Log backup '{name}' conflicts with {output}")));
+            }
+        }
+        Ok(())
+    }
+
+    // Neither rename nor a socket bind follows a link at the final component.
+    fn check_parent(&self, name: &str, output: &str) -> Result<(), Error> {
+        if let Some(parent) = text::path(name).parent() {
+            self.check_links(parent, output)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_cli(&self, name: &str) -> Result<(), Error> {
+        if self.first_link.is_some() {
+            self.check_parent(name, "a control socket")?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_mrt(&self, name: &str, key: Option<FileId>) -> Result<(), Error> {
-        let path = std::cell::LazyCell::new(|| entry(name));
+        if self.first_link.is_some() {
+            self.check_links(&text::path(name), "MRTDump file")?;
+        }
+        let path = LazyCell::new(|| destination(name));
         let backup_conflicts = |(_, m)| {
             let backup = Some(file_id(&m));
             backup == key || backup == *path
