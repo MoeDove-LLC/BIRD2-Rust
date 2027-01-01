@@ -213,6 +213,13 @@ class RouteCount(unittest.TestCase):
                 read(reply, both)
 
     def test_bulk_replies_are_checked_per_command(self):
+        self.replies("0011-changes: enabled\n", "0008-changes: already disabled\n")
+        with self.assertRaises(ValueError):
+            self.meter.commands("changes", "enable changes", "disable changes")
+        self.meter.report.assert_not_called()
+        self.replies("0011-changes: enabled\n", "0009-changes: disabled\n",
+                     "0012-a: restarted\n0012-b: restarted\n", "0009-b1: disabled\n")
+        drain(self.node, "enable changes", "disable changes", "restart all", 'disable "b*"')
         node = self.node
         for cmd, reply in [
             ("show protocols", "8001-error\n0000 \n"),

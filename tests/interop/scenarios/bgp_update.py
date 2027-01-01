@@ -14,6 +14,7 @@ from scenarios import seeded_rounds
 from scenarios import _bgp_dependencies as deps
 from scenarios import _bgp_messages as msgs
 from scenarios import bgp
+from scenarios._damping import NET, check_suppressed, damped_pair, flap
 
 
 class Speaker:
@@ -513,30 +514,20 @@ def test_advertisement_interval(lab, a, b):
 def test_damping_and_refresh(lab, a, b):
     """Routes announced again after requests, or loaded from an import table, are not
     flaps, and suppressed routes stay suppressed."""
-    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
     damp = "import table; import damping { half life 6; reuse 750; suppress 1500; max suppress time 60; withdraw penalty 1000; change penalty 500; };"
-    n1.start(a, c1.replace("ipv4 { import all;", "ipv4 { import all; " + damp))
-    n2.start(b, c2 + "protocol static flappy { ipv4; route 10.77.0.0/16 blackhole; }\n")
-    for n in (n1, n2):
-        lab.wait_up(n, "b1", "Established")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 10, "the flapping route")
+    n1, n2, *_ = damped_pair(lab, a, b, damp)
     for _ in range(5):
-        n1.protocol_command("reload in b1", 15)
-        n2.protocol_command("reload out b1", 15)
+        n1.protocol_command("reload in b1")
+        n2.protocol_command("reload out b1")
     bgp.exchange(lab, n1, n2)
     check(not n1.routes("damped"), "routes were suppressed without flaps")
-    for _ in range(2):
-        n2.cli("disable flappy")
-        lab.wait(lambda: "10.77.0.0/16" not in n1.routes("all") and "10.77.0.0/16" not in n1.routes("damped"), 5, "withdraw")
-        n2.cli("enable flappy")
-        lab.wait(lambda: "10.77.0.0/16" in n1.routes() or "10.77.0.0/16" in n1.routes("damped"), 5, "return")
-    check("10.77.0.0/16" not in n1.routes(), "not suppressed")
+    flap(lab, n1, n2, 2)
+    check_suppressed(n1.routes(), n1.routes("damped"))
     for cmd, n in (("reload in b1", n1), ("reload out b1", n2)):
-        n.protocol_command(cmd, 15)
+        n.protocol_command(cmd)
         lab.wait(lambda: "10.2.0.0/16" in n1.routes("protocol b1"), 5, "stable routes")
-        check("10.77.0.0/16" not in n1.routes(), f"released by `{cmd}`")
-        check("10.77.0.0/16" in "\n".join(n1.routes("import table b1.ipv4")), "not in the import table")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 30, "reuse of the route")
+        check_suppressed(n1.routes(), n1.routes("damped"), n1.routes("import table b1.ipv4"))
+    lab.wait(lambda: NET in n1.routes(), 30, "reuse of the route")
 
 
 for t in (test_evpn_prefix, test_advertisement_interval, test_damping_and_refresh):

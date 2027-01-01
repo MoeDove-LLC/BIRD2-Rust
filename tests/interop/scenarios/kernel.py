@@ -556,7 +556,7 @@ protocol bgp b1 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; connect d
     n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
     # A new session, and the old behaviour
-    n1.protocol_command("restart b1", 12)
+    n1.protocol_command("restart b1")
     lab.wait(lambda: n1.proto_state("b1")[1] == "Established" and heard() == good, 15, "a new session")
     n1.reconfigure(conf("allow uninstalled routes;"))
     lab.wait(lambda: heard() == both, 10, "the refused route with the option")

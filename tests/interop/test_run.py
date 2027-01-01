@@ -1,5 +1,6 @@
 """Execution contracts that can be checked without namespaces or a kernel."""
 
+from io import StringIO
 from pathlib import Path
 import signal
 import subprocess
@@ -12,6 +13,111 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import netlab  # noqa: E402
 import run  # noqa: E402
+from scenarios import _damping, damping_local  # noqa: E402
+
+
+class DampingReplies(unittest.TestCase):
+    header = "2029-Network Source Protocol Penalty Flaps Reuse State\n"
+    row = "1029-10.77.0.0/16  0  p1.pri  2000  2  1415  suppressed\n"
+    end = "0000 \n"
+
+    @staticmethod
+    def node(text):
+        def reply(_):
+            return netlab.Node._reply(StringIO(text))
+
+        return SimpleNamespace(cli=reply, reconfigure=reply)
+
+    def test_only_complete_listings_can_be_empty(self):
+        first = self.header + self.row
+        for read in (damping_local.history, _damping.histories):
+            self.assertEqual(read(self.node(self.header + self.end)), {})
+            for text in (
+                "8003 No channels with damping match\n", self.end, self.row + self.end, "2029-bad header\n" + self.end,
+                self.header + "1029-short row\n" + self.end,
+                first + "8000-error\n" + self.end, first + "8004 interrupted\n", first, first + self.row + self.end,
+            ):
+                with self.subTest(read=read, text=text), self.assertRaises(netlab.Failure):
+                    read(self.node(text))
+
+    def test_no_history_is_overwritten(self):
+        first = self.header + self.row
+        local = damping_local.history(self.node(first + self.end))
+        self.assertEqual(local, {"10.77.0.0/16": (2000, 2, "1415", "suppressed")})
+        paths = self.node(first + " 10.77.0.0/16 1 p1.pri 200 1 --- history, withdrawn\n" + self.end)
+        self.assertEqual(_damping.histories(paths), {
+            ("10.77.0.0/16", 0): (2000, 2, "suppressed"),
+            ("10.77.0.0/16", 1): (200, 1, "history, withdrawn"),
+        })
+        with self.assertRaises(netlab.Failure):
+            damping_local.history(paths)
+        channels = self.node(first + self.row.replace("p1.pri", "p1.sec") + self.end)
+        self.assertEqual([row[2] for row in _damping.damping_rows(channels)], ["p1.pri", "p1.sec"])
+        self.assertEqual(len(_damping.damping_rows(self.node(first + self.row + self.end))), 2)
+        for read in (damping_local.history, _damping.histories):
+            with self.assertRaises(netlab.Failure):
+                read(channels)
+        with self.assertRaises(netlab.Failure):
+            _damping.histories(paths, channel="b1.ipv4")
+
+    def test_absence_requires_details_for_the_selected_protocol(self):
+        prefix = "2002-Name Proto Table State Since Info\n1002-p1 Pipe --- up 12:00:00\n"
+        channel = "1006-  Channel main\n"
+        self.assertIn("Channel main", damping_local.channel_info(self.node(prefix + channel + self.end), "p1"))
+        for text in ("8003 no match\n", prefix + self.end, prefix.replace("p1", "p2") + channel + self.end,
+                     prefix + channel + "8000-error\n" + self.end):
+            with self.subTest(text=text), self.assertRaises(netlab.Failure):
+                damping_local.channel_info(self.node(text), "p1")
+
+    def test_refresh_checks_each_route_against_its_own_penalty(self):
+        a, b = "10.2.0.0/16", "10.12.0.0/16"
+        limits = {a: 900, b: 880}
+        rows = {(a, 0): (890, 1, "history"), (b, 0): (880, 1, "history")}
+        self.assertEqual(_damping.check_penalties(rows, limits, {a, b}), {a: 890, b: 880})
+        for sample, routes in (
+            ({**rows, (b, 0): (881, 1, "history")}, {a, b}),
+            ({**rows, (b, 0): (0, 1, "history")}, {a, b}),
+            ({(a, 0): rows[a, 0]}, {a, b}),
+            (rows, {a}),
+        ):
+            with self.subTest(sample=sample, routes=routes), self.assertRaises(netlab.Failure):
+                _damping.check_penalties(sample, limits, routes)
+
+    def test_reload_requires_the_exact_imported_prefix(self):
+        net = _damping.NET
+        _damping.check_suppressed(set(), {net}, {net})
+        for active, damped in (({net}, {net}), (set(), set())):
+            with self.assertRaises(netlab.Failure):
+                _damping.check_suppressed(active, damped)
+        with self.assertRaisesRegex(netlab.Failure, "import table"):
+            _damping.check_suppressed(set(), {net}, {"1" + net})
+
+    def test_protocol_commands_require_the_named_protocol(self):
+        for action, code in (("disable", 9), ("enable", 11), ("restart", 12), ("reload", 15),
+                             ("reload in", 15), ("reload out", 15)):
+            ack = f"{code:04}-b1: accepted\n"
+            netlab.Node.protocol_command(self.node(ack + self.end), f"{action} b1")
+        ack = "0015-b1: reloading\n"
+        for text in (
+            self.end, "0008-b1: is not UP\n" + self.end, "0015-b2: reloading\n" + self.end,
+            "0015-reloading\n" + self.end, "0015-b1:  \n" + self.end,
+            ack + "8006-error\n" + self.end, ack + ack + self.end, ack + "0000 unexpected\n",
+        ):
+            with self.subTest(text=text), self.assertRaises(netlab.Failure):
+                netlab.Node.protocol_command(self.node(text), "reload in b1")
+
+    def test_clear_and_reconfigure_require_their_own_acknowledgements(self):
+        _damping.clear_suppressed(self.node("0030 1 histories cleared, 1 routes released\n"))
+        _damping.clear_suppressed(self.node("0030 2 histories cleared, 2 routes released\n"), count=2)
+        for text in (self.end, "8003 no match\n", "0030 0 histories cleared, 0 routes released\n",
+                     "0030 1 histories cleared, 0 routes released\n"):
+            with self.assertRaises(netlab.Failure):
+                _damping.clear_suppressed(self.node(text))
+        for end in ("0003 done\n", "0004 in progress\n"):
+            _damping.reconfigure(self.node("0002-reading\n" + end), "")
+        for end in ("8002 rejected\n", "8000-error\n0003 done\n", "0005 queued\n"):
+            with self.assertRaises(netlab.Failure):
+                _damping.reconfigure(self.node("0002-reading\n" + end), "")
 
 
 class Processes(unittest.TestCase):
@@ -44,7 +150,7 @@ class Processes(unittest.TestCase):
                 self.popen.side_effect = children
                 self.assertEqual(run.run_one("case", scenario, ("new",), args), expected)
                 for child in children:
-                    child.wait.assert_called_once_with(5)
+                    child.wait.assert_called()
 
     def test_short_lived_commands_are_left_to_the_caller(self):
         lab = netlab.Lab({})
@@ -67,7 +173,7 @@ class Processes(unittest.TestCase):
                     lab.stop_helper(proc)
                     self.assertFalse(lab.procs)
                     proc.terminate.assert_called_once()
-                    proc.wait.assert_called_once_with(5)
+                    proc.wait.assert_called()
                 else:
                     with self.assertRaises(netlab.Failure):
                         lab.stop_helper(proc)

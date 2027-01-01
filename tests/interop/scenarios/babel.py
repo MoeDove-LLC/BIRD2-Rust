@@ -10,6 +10,7 @@ import time
 
 from netlab import check
 
+from ._damping import histories, reconfigure
 from ._raw import Udp, lan, link_local, no_generated_address, wait_ready
 from .rip import has, lacks, pair, vrf_pair
 
@@ -551,14 +552,14 @@ def test_damping(lab, a, b):
     n1, n2 = pair(lab, a, b, config(1).replace("import all;", "import all; " + damping, 1), config(2, more))
     for k in (1, 2, 3):
         lab.wait(lambda: has(n1, "10.2.2.0/24", "via"), 15, "the route")
-        n2.reconfigure(config(2))
+        reconfigure(n2, config(2))
         # The unreachable phase is short here, as nobody has the route from us (RFC 8966 3.5.4).
         lab.wait(lambda: is_lost(n1, "10.2.2.0/24"), 5, "loss of the route")
         # The second time without its end, unless that was quicker.
         lab.wait(lambda: k == 2 or lacks(n1, "10.2.2.0/24"), 20, "the end")
-        row = column(n1, "show damping bb", "10.2.2.0/24", 4)
-        check(row == str(k), n1.show("show damping bb"))
-        n2.reconfigure(config(2, more))
+        rows = histories(n1, "bb", channel="bb.ipv4")
+        check([r[1] for (net, _), r in rows.items() if net == "10.2.2.0/24"] == [k], f"unexpected histories {rows}")
+        reconfigure(n2, config(2, more))
     lab.wait(lambda: "10.2.2.0/24" in n1.routes("damped"), 15, "a suppressed route")
 
 

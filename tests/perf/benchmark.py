@@ -75,7 +75,8 @@ class MeasuredNode(netlab.Node):
     def read(self, cmd, f, *, discard=False, count_reply=False, networks=None, hops=0):
         try:
             if networks is None:
-                reply = self._reply(f, discard=discard)
+                action = netlab.protocol_action(cmd)
+                reply = self._reply(f, discard=discard and not action)
             else:
                 check_listing(self._rows(f), cmd, networks, hops)
         except (OSError, netlab.Failure) as e:
@@ -84,13 +85,17 @@ class MeasuredNode(netlab.Node):
             raise RuntimeError(f"{self.name} stopped during {cmd}")
         if networks is not None:
             return
-        success = {
-            "configure": (3, 4),
-            "configure undo": (3, 4),
-            "configure check": (20,),
-            "show status": (13,),
-        }.get(cmd, (0, 14) if count_reply else (0,))
-        if reply[-1][0] not in success or any(not 0 < code < 8000 for code, _ in reply[:-1]):
+        if action:
+            valid = netlab.protocol_acknowledged(action, reply)
+        else:
+            success = {
+                "configure": (3, 4),
+                "configure undo": (3, 4),
+                "configure check": (20,),
+                "show status": (13,),
+            }.get(cmd, (0, 14) if count_reply else (0,))
+            valid = reply[-1][0] in success and all(0 < code < 8000 for code, _ in reply[:-1])
+        if not valid:
             raise ValueError(f"{cmd}: invalid reply: {reply[-2:]!r}")
         return reply
 

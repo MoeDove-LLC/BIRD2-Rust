@@ -6,6 +6,7 @@ import signal
 
 from netlab import check
 from scenarios import bgp
+from scenarios._damping import check_penalties, clear_suppressed, histories, reconfigure
 
 UP = "Established"
 
@@ -767,41 +768,45 @@ def test_damping_and_refresh(lab, a, b):
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
 
-    def flap():
-        n2.cli("disable s4")
-        lab.wait(lambda: not {"10.2.0.0/16", "10.12.0.0/16"} & set(n1.routes()), 10, "withdraw")
-        n2.cli("enable s4")
+    nets = {"10.2.0.0/16", "10.12.0.0/16"}
 
-    def penalty():
-        found = re.search(r"10\.2\.0\.0/16.*?\b(\d{3,})\b", n1.show("show damping b1"), re.S)
-        return int(found[1]) if found else 0
+    def flap():
+        n2.protocol_command("disable s4")
+        lab.wait(lambda: nets.isdisjoint(n1.routes()), 10, "withdraw")
+        n2.protocol_command("enable s4")
+
+    def visible(table=""):
+        routes = n1.routes(table)
+        return routes if nets.issubset(routes) else None
+
+    def rows():
+        return histories(n1, "b1", channel="b1.ipv4")
 
     flap()
-    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "return of the route")
-    check(0 < penalty() <= 1000, n1.show("show damping b1"))
+    active = lab.wait(visible, 10, "return of the routes")
+    before = check_penalties(rows(), dict.fromkeys(nets, 1000), active)
     refreshes = lambda: n1.log().count("b1: Got END-OF-RR")
     for i in range(3):
-        n1.cli("reload in b1")
+        n1.protocol_command("reload in b1")
         lab.wait(lambda: refreshes() == 2 * (i + 1), 10, "route refresh of both channels")
-    check(0 < penalty() <= 1000, n1.show("show damping b1"))
-    check("10.2.0.0/16" in n1.routes(), "suppressed by route refreshes")
+    check_penalties(rows(), before, n1.routes())
     # The import table contains suppressed routes too.
-    n1.reconfigure(c1.replace("ipv4 { import all;", "ipv4 { import table; import all;"))
+    reconfigure(n1, c1.replace("ipv4 { import all;", "ipv4 { import table; import all;"))
     lab.wait(lambda: is_down(n1), 10, "restart of the session")
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
     # The restart has cleaned the history.
     flap()
-    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "return of the route")
+    lab.wait(visible, 10, "return of the routes")
     flap()
-    lab.wait(lambda: "10.2.0.0/16" in n1.routes("damped"), 10, "suppressed route")
-    before = penalty()
+    damped = lab.wait(lambda: visible("damped"), 10, "suppressed routes")
+    before = check_penalties(rows(), dict.fromkeys(nets, 2000), damped)
     for _ in range(3):
-        n1.protocol_command("reload in b1", 15)
-    lab.wait(lambda: "10.2.0.0/16" in n1.show("show route import table b1.ipv4"), 10, "route in the import table")
-    check("10.2.0.0/16" in n1.routes("damped") and penalty() <= before, "a reload has changed the penalty")
-    n1.cli("clear damping b1")
-    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "reuse of the route")
+        n1.protocol_command("reload in b1")
+    lab.wait(lambda: visible("import table b1.ipv4"), 10, "routes in the import table")
+    check_penalties(rows(), before, n1.routes("damped"))
+    clear_suppressed(n1, "b1", count=len(nets))
+    lab.wait(visible, 10, "reuse of the routes")
 
 
 def test_rpki_reload(lab, a, b):

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+PROTOCOL_CODES = {"disable": 9, "enable": 11, "restart": 12, "reload": 15, "reload in": 15, "reload out": 15}
 SYSCTLS = {
     "net.ipv4.ip_forward": 1,
     "net.ipv4.conf.all.rp_filter": 0,
@@ -34,6 +35,21 @@ BGP_AS_ORIGINAL = """long lived graceful restart aware; graceful restart stale t
 
 class Failure(Exception):
     """A check of a scenario did not hold."""
+
+
+def protocol_action(cmd):
+    """One named protocol, excluding patterns and commands for all protocols."""
+    action, _, name = cmd.rpartition(" ")
+    if action in PROTOCOL_CODES and name != "all" and name.isidentifier():
+        return PROTOCOL_CODES[action], name
+
+
+def protocol_acknowledged(action, reply):
+    code, target = action
+    if len(reply) != 2 or reply[0][0] != code or reply[1] != (0, ""):
+        return False
+    name, _, message = reply[0][1].partition(":")
+    return name == target and bool(message.strip())
 
 
 def same_binary(new, ref):
@@ -168,10 +184,12 @@ class Node:
         """Raw reply of the daemon as a list of (code, text)."""
         return self.session([cmd])[0]
 
-    def protocol_command(self, cmd, code):
-        """Require one protocol's acknowledgement and the end of the reply."""
+    def protocol_command(self, cmd):
+        """Require an accepted change to a single protocol."""
+        action = protocol_action(cmd)
+        check(action, f"expected a named protocol action: {cmd}")
         reply = self.cli(cmd)
-        check([c for c, _ in reply] == [code, 0], f"{cmd}: {reply}")
+        check(protocol_acknowledged(action, reply), f"{cmd}: {reply}")
 
     def session(self, cmds):
         """Raw replies to commands sent through one connection."""

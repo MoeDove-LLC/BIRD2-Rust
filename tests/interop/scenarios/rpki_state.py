@@ -139,7 +139,7 @@ def test_backup(lab, a):
     n.reconfigure("debug channels all;\n" + CONF % "")
     lab.wait_up(n, "r", "Established")
     lab.wait(lambda: "192.0.2.2" in n.show("show protocols all r"), 10, "the other server")
-    n.protocol_command("reload in r", 15)
+    n.protocol_command("reload in r")
     lab.wait_up(n, "r", "Established")
     check(has(n, 2, 1, 1)(), "wrong data after reload")
     check("removed" not in n.log(), "routes were lost during reconfiguration")
