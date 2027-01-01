@@ -7,6 +7,10 @@
 //! `Any`, which tells about all routes and not just about the best ones. Paths are refused there
 //! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
 //! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
+//!
+//! `ldp` and `sr` beside each other need one thing of their paths: a next hop which has no label of one of them may have one
+//! of the other ([`Core::path_label_of`], RFC 8661 3). It is used in entries only, never in a path, so neither of them
+//! passes on what it has from the other one.
 
 mod gateways;
 mod hop;
@@ -26,13 +30,14 @@ pub use show::label_text;
 pub use tables::{path_attributes, PathTables};
 pub use way::Way;
 
-use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use crate::attrs::{Nexthop, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::channel::{ChannelConfig, ChannelId};
-use crate::conf::{CfResult, Parser, ProtoConfig};
+use crate::conf::{CfResult, Config, Parser, ProtoConfig};
 use crate::filter::FilterRef;
-use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
+use crate::proto::{rte_better, PreExport, Proto, ProtoClassId, ProtoId, RteHooks};
 use crate::table::{RaMode, Rte, TableConfig};
 use crate::Core;
+use bird_lib::ip::MPLS_NULL;
 use bird_lib::{Ip4, NetAddr, NetType, Scope};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -54,6 +59,8 @@ pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> Cf
         return Ok(false);
     }
     let mut paths = p.channel_start(cf, name, ty)?;
+    // Labels of another protocol matter also when its path is not the best one.
+    paths.ra_mode = RaMode::Any;
     let mut igp = match cf.channels.iter().find(|c| c.name == igp_name) {
         Some(c) => ChannelConfig { copy: false, ..(**c).clone() },
         None => {
@@ -155,6 +162,14 @@ pub struct PathChannels {
     pub igp: ChannelId,
 }
 impl PathChannels {
+    /// Refuse what the protocol does not want to hear: paths of others than one partner, whose labels it may need
+    /// ([`Core::path_label_of`]), and routes of the IGP which cannot be followed.
+    pub fn is_unwanted(&self, ch: ChannelId, r: &Rte, partner: Rts) -> bool {
+        match ch == self.igp {
+            true => path_preexport(r) == PreExport::Reject,
+            false => ch != self.paths || r.attrs.source != partner,
+        }
+    }
     /// Both configurations: that of paths, and that which follows the IGP.
     fn configs(cf: &ProtoConfig, ty: NetType) -> Option<[&Rc<ChannelConfig>; 2]> {
         let find = |name: &str| cf.channels.iter().find(|c| c.name == name);
@@ -185,6 +200,35 @@ impl Core {
         let mut channels = [channels.paths, channels.igp].into_iter().zip(configs);
         channels.all(|(ch, c)| self.proto_configure_channel(inst, pid, &mut Some(ch), Some(c)))
             && self.proto_configure_channels(inst, pid, cf)
+    }
+
+    /// Hear of labels of another path protocol, which are in its paths, for next hops without one of our own. They have to
+    /// be in the same table as ours. `false` when there is no such protocol in the configuration. Then we do not want to
+    /// hear about each change of the table, which may be the main one with all routes of BGP.
+    pub fn path_follow_labels(&mut self, channels: PathChannels, partner: ProtoClassId) -> bool {
+        let has_partner = |c: &Rc<Config>| c.protos.iter().any(|p| p.class.id == partner);
+        let is_there = self.config.as_ref().is_some_and(has_partner);
+        if is_there {
+            self.channel_enable_export(channels.paths);
+        }
+        is_there
+    }
+    /// The label which another path protocol has for a next hop of a network, [`MPLS_NULL`] for none on the packet. For
+    /// entries only: the path itself belongs to the other protocol.
+    pub fn path_label_of(
+        &self,
+        channels: PathChannels,
+        partner: Rts,
+        n: &NetAddr,
+        to: &RouteHop,
+    ) -> Option<u32> {
+        let table = &self.tables[self.channels[channels.paths].table];
+        let routes = table.fib.find(n)?.valid().filter(|r| r.attrs.source == partner);
+        let is_it = |nh: &&Nexthop| {
+            nh.gw == to.gateway && nh.iface.as_ref().is_some_and(|i| i.index.get() == to.iface)
+        };
+        let hop = routes.flat_map(|r| &r.attrs.nh).find(is_it)?;
+        Some(hop.labels.first().copied().unwrap_or(MPLS_NULL))
     }
 
     /// The best route of the network among those exported to a channel of the mode `Any`. It is

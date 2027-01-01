@@ -208,7 +208,13 @@ impl Ldp {
                 }
                 HopState::NotNeighbor => "no Hellos from this router".into(),
             };
-            format!("via {} on {iface}: {why}", to.gateway)
+            let other = match state {
+                HopState::Labelled { .. } => None,
+                _ => core.path_label_of(self.channels, Rts::Sr, &c.net, to).map(label_text),
+            };
+            let other =
+                other.map_or(String::new(), |l| format!("{l} of segment routing, for packets with labels; "));
+            format!("via {} on {iface}: {other}{why}", to.gateway)
         };
         c.next_hops.iter().map(text).collect()
     }

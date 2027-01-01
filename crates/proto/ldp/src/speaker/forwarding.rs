@@ -3,7 +3,7 @@
 use super::*;
 use crate::database::Attributes;
 use crate::exchange::{Extra, Learned};
-use crate::options::{Entry, Hop};
+use crate::options::{Entry, Hop, Outside};
 use std::rc::Rc;
 
 /// Longest rest of a label for neighbors which restart. They could ask for weeks.
@@ -15,6 +15,8 @@ struct Ways {
     /// With a label of the neighbor, and these labels.
     labelled: Vec<Hop>,
     learned: Vec<(u32, Learned)>,
+    /// Without one, but with a label of another protocol, which leads to the same network (RFC 8661 3.1.1).
+    others: Vec<Hop>,
     /// Routers without LDP.
     foreign: Vec<Hop>,
     /// There is a neighbor whose label is missing.
@@ -23,7 +25,7 @@ struct Ways {
 impl Ways {
     /// Our labels end here: packets leave as they came to the network of labels.
     fn is_egress(&self) -> bool {
-        self.labelled.is_empty() && !self.is_blocked
+        self.labelled.is_empty() && self.others.is_empty() && !self.is_blocked
     }
 }
 
@@ -48,41 +50,37 @@ impl Speaker {
     }
 
     /// Bring everything about a class up to date after any change.
-    pub(super) fn update_class(&mut self, now: Btime, c: u32, new_label: &mut dyn FnMut() -> Option<u32>) {
+    pub(super) fn update_class(&mut self, now: Btime, c: u32, outside: &mut dyn Outside) {
         if self.db.get(c).is_some_and(|class| class.needs_label()) {
-            self.give_label(now, c, new_label);
+            self.give_label(now, c, outside);
         }
-        let ways = self.ways(c);
+        let ways = self.ways(c, outside);
         self.update_entries(c, &ways);
         self.announce(c, &ways);
         self.request_labels(c);
         self.drop_if_unused(c);
     }
 
-    fn ways(&self, c: u32) -> Ways {
+    fn ways(&self, c: u32, outside: &mut dyn Outside) -> Ways {
         let mut ways = Ways::default();
-        let Some(ClassRoute::Via { hops, .. }) = self.db.get(c).map(|class| &class.route) else {
-            return ways;
-        };
+        let Some(class) = self.db.get(c) else { return ways };
+        let ClassRoute::Via { hops, .. } = &class.route else { return ways };
+        let on_packet = |label| Some(label).filter(|l| *l != IMPLICIT_NULL);
         for h in hops {
-            let to = self.db.gateways.route_hop(h);
-            let neighbor = match self.db.gateways.get(h).way {
-                Way::Foreign => {
-                    ways.foreign.push(Hop { to, label: None });
-                    continue;
-                }
-                Way::Closed => None,
-                Way::Open(n) => {
-                    self.neighbors.get(n).and_then(|neighbor| Some((n, neighbor.labels.learned(c)?)))
-                }
+            let (to, way) = (self.db.gateways.route_hop(h), self.db.gateways.get(h).way);
+            let neighbor = match way {
+                Way::Open(n) => self.neighbors.get(n).and_then(|x| Some((n, x.labels.learned(c)?))),
+                Way::Foreign | Way::Closed => None,
             };
-            match neighbor {
-                Some((n, learned)) => {
-                    let label = Some(learned.label()).filter(|l| *l != IMPLICIT_NULL);
-                    ways.labelled.push(Hop { to, label });
-                    ways.learned.push((n, learned));
-                }
-                None => ways.is_blocked = true,
+            if let Some((n, learned)) = neighbor {
+                ways.labelled.push(Hop { to, label: on_packet(learned.label()) });
+                ways.learned.push((n, learned));
+            } else if let Some(label) = outside.other_label(&class.net, &to) {
+                ways.others.push(Hop { to, label: on_packet(label) });
+            } else if way == Way::Foreign {
+                ways.foreign.push(Hop { to, label: None });
+            } else {
+                ways.is_blocked = true;
             }
         }
         ways
@@ -99,8 +97,11 @@ impl Speaker {
             ClassRoute::None => (None, 0),
             ClassRoute::Local => (Some(Entry::Local), 0),
             ClassRoute::Via { metric, .. } => {
-                let hops = if ways.is_egress() { &ways.foreign } else { &ways.labelled };
-                ((!hops.is_empty()).then(|| Entry::Forward(hops.clone())), *metric)
+                let hops = match ways.is_egress() {
+                    true => ways.foreign.clone(),
+                    false => ways.labelled.iter().chain(&ways.others).copied().collect(),
+                };
+                ((!hops.is_empty()).then_some(Entry::Forward(hops)), *metric)
             }
         };
         if let Some(label) = class.label {
@@ -165,7 +166,7 @@ impl Speaker {
         let known = || ways.learned.iter().map(|(_, l)| l.hops());
         let hops = if !detects_loops && known().all(|h| h.is_none()) {
             None
-        } else if ways.learned.is_empty() || known().any(|h| h.unwrap_or(0) == 0) {
+        } else if ways.learned.is_empty() || !ways.others.is_empty() || known().any(|h| h.unwrap_or(0) == 0) {
             Some(0)
         } else {
             known().flatten().max().map(|h| h.saturating_add(1))
@@ -236,8 +237,8 @@ impl Speaker {
     }
 
     /// A class needs a label.
-    fn give_label(&mut self, now: Btime, c: u32, new_label: &mut dyn FnMut() -> Option<u32>) {
-        let label = new_label();
+    fn give_label(&mut self, now: Btime, c: u32, outside: &mut dyn Outside) {
+        let label = outside.new_label();
         self.db.set_label(c, label);
         if label.is_some() {
             if self.shortage.retry.is_some() {
@@ -252,11 +253,11 @@ impl Speaker {
         }
     }
     /// One class tries to get a label. When there is one, others follow.
-    pub(super) fn retry_labels(&mut self, now: Btime, new_label: &mut dyn FnMut() -> Option<u32>) {
+    pub(super) fn retry_labels(&mut self, now: Btime, outside: &mut dyn Outside) {
         let needs_label = |c: &u32| self.db.get(*c).is_some_and(|class| class.needs_label());
         let first = self.shortage.classes.iter().find(needs_label);
         match first {
-            Some(c) => self.give_label(now, c, new_label),
+            Some(c) => self.give_label(now, c, outside),
             None => self.end_shortage(),
         }
     }

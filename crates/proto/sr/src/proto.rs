@@ -5,15 +5,12 @@ use crate::config::{self, SrConfig};
 use crate::igp::Link;
 use crate::labels::Ranges;
 use crate::options::{Action, Options, Outside, Report, RouteHop};
-use crate::routes::ldp_label;
 use crate::show;
 use crate::speaker::Speaker;
 use bird_core::linkstate::LabelBlocks;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
-use bird_core::paths::{
-    path_preexport, OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS,
-};
+use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS};
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{command, LABEL_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,14 +87,14 @@ pub(crate) struct Sr {
 struct Labels<'a> {
     core: &'a mut Core,
     ranges: &'a Ranges,
-    paths: TableId,
+    channels: PathChannels,
 }
 impl Outside for Labels<'_> {
     fn new_label(&mut self) -> Option<u32> {
         self.ranges.new_label(self.core)
     }
     fn ldp_label(&mut self, net: &NetAddr, to: &RouteHop) -> Option<u32> {
-        ldp_label(self.core, self.paths, net, to)
+        self.core.path_label_of(self.channels, Rts::Ldp, net, to)
     }
 }
 
@@ -168,9 +165,9 @@ impl Sr {
     }
     /// Do what the speaker wants. `false` when others should have their turn before the rest.
     fn take_actions(&mut self, core: &mut Core) -> bool {
-        let (now, paths) = (core.now(), core.channels[self.channels.paths].table);
+        let now = core.now();
         for i in 1.. {
-            let mut labels = Labels { core, ranges: &self.ranges, paths };
+            let mut labels = Labels { core, ranges: &self.ranges, channels: self.channels };
             let Some(action) = self.speaker.next_action(now, &mut labels) else { break };
             self.act(core, action);
             if i % ACTIONS_TOGETHER == 0 && core.is_turn_over() {
@@ -261,7 +258,7 @@ impl Sr {
         self.records_due = Some(core.now() + FIRST_RECORDS);
         self.check_due = Some(core.now() + OWN_SIDS_CHECK);
         self.tables.begin(core);
-        if self.follow_ldp(core) {
+        if core.path_follow_labels(self.channels, ProtoClassId::Ldp) {
             self.unfed.insert(self.channels.paths);
         }
         self.ranges.update_dynamic(core);
@@ -277,17 +274,6 @@ impl Sr {
         self.subscribe(core);
         self.ifaces_changed = true;
         self.wake(core);
-    }
-    /// Labels of LDP are in its paths. When nobody makes such paths, we do not want to hear about each change of the
-    /// table, which may be the main one with all routes of BGP.
-    fn follow_ldp(&self, core: &mut Core) -> bool {
-        let has_ldp =
-            |c: &Rc<bird_core::conf::Config>| c.protos.iter().any(|p| p.class.id == ProtoClassId::Ldp);
-        let is_there = core.config.as_ref().is_some_and(has_ldp);
-        if is_there {
-            core.channel_enable_export(self.channels.paths);
-        }
-        is_there
     }
     fn finish_recovery(&mut self, core: &mut Core) {
         match self.recovery.proceed(core, self.channels) {
@@ -402,7 +388,7 @@ impl Proto for Sr {
         let options = self.options(core, new.spec());
         self.speaker.reconfigure(core.now(), options);
         self.update_blocks(core);
-        self.follow_ldp(core);
+        core.path_follow_labels(self.channels, ProtoClassId::Ldp);
         self.check_due = Some(core.now() + OWN_SIDS_CHECK);
         self.ifaces_changed = true;
         self.wake(core);
@@ -436,12 +422,7 @@ impl Proto for Sr {
     }
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
-        if ch == self.channels.igp {
-            path_preexport(r) == PreExport::Reject
-        } else {
-            // From the table of paths, we only want to know the labels of LDP.
-            r.attrs.source != Rts::Ldp
-        }
+        self.channels.is_unwanted(ch, r, Rts::Ldp)
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         if self.is_unwanted(ch, n, r) {

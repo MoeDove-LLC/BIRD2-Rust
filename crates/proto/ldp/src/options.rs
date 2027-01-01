@@ -77,6 +77,24 @@ impl Options {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ConnId(pub(crate) u64);
 
+/// What the speaker asks while it makes entries. The speaker must not be called from here. A function which gives labels is
+/// enough where nobody else has any.
+pub trait Outside {
+    /// A free label for a class, which is ours until [`Action::FreeLabel`]
+    fn new_label(&mut self) -> Option<u32>;
+    /// The label which another protocol, such as segment routing, has for the network from the router behind this next hop, 3
+    /// for none on the packet. When it changes, [`crate::Speaker::label_changed`] is called.
+    fn other_label(&mut self, net: &NetAddr, to: &RouteHop) -> Option<u32> {
+        let _ = (net, to);
+        None
+    }
+}
+impl<F: FnMut() -> Option<u32>> Outside for F {
+    fn new_label(&mut self) -> Option<u32> {
+        self()
+    }
+}
+
 /// What has to be done outside, in this order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {

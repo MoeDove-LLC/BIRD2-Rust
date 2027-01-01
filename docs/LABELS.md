@@ -143,7 +143,7 @@ says the same in more words.
 | A path hides the IGP route on which it depends, is withdrawn because of that, and so on (`announce.rs:373`) | Protocols follow the IGP by a channel of the mode `Any`, refuse sources for which `Rts::is_path` is true, and take the best of the routes exported to them, not the best of the table |
 | LDP follows a route of SR and SR one of LDP, and both stay when the IGP route is gone | The same rule. It also works when a pipe brings paths back, as pipes keep the source |
 | A path follows a static route to the same router, whose next hop is found by this path. Both would stay, whatever the IGP says | Routes with a recursive next hop are refused as well (`path_preexport`) |
-| LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only |
+| LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only (`path_label_of`) |
 | `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |
 | BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose gateway needs labels which the neighbor would not get, so our own address and label are sent (RFC 8277 3.2.2). A VPN route over a path for which we have no label is not sent |
@@ -361,6 +361,7 @@ announces the host.
 | some have one | route with these | swap or pop to these |
 | none, and no next hop is an LDP neighbor | none | we are the egress: pop |
 | none, but a next hop is a neighbor | none | none, packets are dropped (RFC 3031 3.22) |
+| one has none of LDP, but a SID | as without it | swap to the SID (RFC 8661 3.1.1) |
 
 A neighbor counts as the next hop only on links where it sends Hellos: it does not switch labels on
 others (RFC 5036 2.5.5). There, and while its session is not up, it is a neighbor without a label.

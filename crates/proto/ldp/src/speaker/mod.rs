@@ -10,7 +10,7 @@ mod transmit;
 use crate::database::{ClassRoute, Database, Route, Way};
 use crate::discovery::{Adjacency, Discovery, HelloTimes, Place};
 use crate::exchange::Exchange;
-use crate::options::{Action, ConnId, Options, Report, RouteHop};
+use crate::options::{Action, ConnId, Options, Outside, Report, RouteHop};
 use crate::packet::*;
 use crate::session::{Cause, Proposal, Session, State};
 use bird_lib::bits::Bmap;
@@ -291,6 +291,13 @@ impl Speaker {
         self.db.set_route(net, route);
     }
 
+    /// The answer of [`Outside::other_label`] may be another one for a next hop of this network.
+    pub fn label_changed(&mut self, net: &NetAddr) {
+        if let Some(c) = self.db.find(net) {
+            self.db.mark(c);
+        }
+    }
+
     /// Tell the outside about all paths and entries again.
     pub fn repeat_routes(&mut self) {
         self.db.iter().map(|(c, _)| c).collect::<Vec<_>>().into_iter().for_each(|c| self.db.mark(c));
@@ -305,18 +312,17 @@ impl Speaker {
     }
 
     /// The next thing to be done outside. This is called after every event until there is nothing left.
-    /// `new_label` takes a free label for a class.
-    pub fn next_action(&mut self, now: Btime, new_label: &mut dyn FnMut() -> Option<u32>) -> Option<Action> {
+    pub fn next_action(&mut self, now: Btime, outside: &mut dyn Outside) -> Option<Action> {
         loop {
             if let Some(a) = self.actions.pop_front() {
                 return Some(a);
             }
             self.resolve_gateways();
             if std::mem::take(&mut self.shortage.is_due) {
-                self.retry_labels(now, new_label);
+                self.retry_labels(now, outside);
             }
             match self.db.next_changed() {
-                Some(c) => self.update_class(now, c, new_label),
+                Some(c) => self.update_class(now, c, outside),
                 None => {
                     self.wake_writers();
                     return self.actions.pop_front();

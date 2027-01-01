@@ -133,7 +133,7 @@ fn options() {
     };
     assert_eq!((limits(0), limits(1)), ((5, 0, 1), (0, 6, 1)));
     let modes = [0, 1].map(|i| l.core.channels[ch(&l, "a", i)].ra_mode);
-    assert_eq!(modes, [RaMode::Optimal, RaMode::Any]);
+    assert_eq!(modes, [RaMode::Any, RaMode::Any]);
 
     let mut error = |text: &str| {
         l.config_error(&format!("ipv4 table lsp4; ipv6 table lsp6; protocol tunnel {{ {text} }}"))

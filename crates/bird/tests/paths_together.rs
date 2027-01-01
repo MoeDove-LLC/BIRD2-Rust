@@ -933,3 +933,42 @@ fn random_ends() {
         r.no_bugs(&what);
     }
 }
+
+/// One router in the middle has segment routing only. The one before it puts its SID on packets in place of a label of LDP (RFC
+/// 8661 3.1.1), so services get through, and nobody else gets their packets while the protocol ends and comes back. A tunnel has the
+/// best path there, so those of the other protocols are not the best ones.
+#[test]
+fn middle_without_ldp() {
+    // a - b - c - d
+    let mut net = Net::new(1);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+    nodes.windows(2).for_each(|w| _ = net.link(w));
+    let text = |n: NodeId, block: NodeId, has_ldp: bool| {
+        let ldp = if has_ldp { ldp("table lsp4;", "", "") } else { String::new() };
+        let sr = sr("table lsp4;", "", &format!("prefix sid 192.0.2.{}/32 index {};", n + 1, n + 1));
+        let tunnel = if n == 1 { "tunnel \"t\" { to 192.0.2.4; switch delay 1; };" } else { "" };
+        Config { ranges: srgb(block), protos: vec![sr, ldp, rsvp("table lsp4;", "", tunnel)] }.text()
+    };
+    nodes.iter().for_each(|n| net.configure(*n, &text(*n, *n, true)));
+    net.run(secs(60));
+    let source = |net: &Net, n: NodeId| {
+        let table = net.lab(n).table("lsp4");
+        table.find_valid(&NetAddr::host(net.addr(3))).unwrap().best().unwrap().attrs.source
+    };
+    for (block, has_ldp) in [(2, false), (2, true), (2, false), (8, false)] {
+        net.configure(2, &text(2, block, has_ldp));
+        for step in 0..1000 {
+            net.run(Btime::millis(50));
+            for (a, b) in [(0, 3), (3, 0), (1, 3), (0, 2)] {
+                let fault = net.walk_path(a, "lsp4", net.addr(b)).err();
+                let is_early = step < 100 && fault.as_ref().is_some_and(|f| f.kind != FaultKind::WrongEnd);
+                let what = || format!("LDP at c: {has_ldp}, block {block}, step {step}, {a} to {b}");
+                assert!(fault.is_none() || is_early, "{}: {fault:?}\n{}", what(), state(&mut net, &nodes));
+            }
+        }
+        assert_eq!((source(&net, 0), source(&net, 1)), (Rts::Ldp, Rts::Rsvp));
+    }
+    let text = net.cli(1, "show mpls path 192.0.2.4 table lsp4");
+    let why = "via 10.0.1.3 on l1: label 25004 of segment routing, for packets with labels; no Hellos from this router";
+    assert!(text.contains(why), "{text}");
+}

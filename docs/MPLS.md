@@ -452,6 +452,7 @@ neighbor is another one than the common link, because of its cost. `ttl security
 | `has not announced a label` | The neighbor has a filter, or no route to this address itself |
 | `session with ... is ...` | See above |
 | `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP, see below |
+| `label ... of segment routing, for packets with labels` | The next hop has no label of LDP. Packets from others get the SID, and our own take the path of `sr` |
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
 | `the export filter refuses its routes in master4` | Our own option `export` |
 | `only routes of BGP, with a recursive next hop or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
@@ -465,8 +466,9 @@ Go from router to router on the way of the packets, in one direction and then in
    that of the VPN when the last router is the next one.
 2. On each of the others, `show mpls path <address of the last router> table lsp4` has a label for each next hop, and none
    just before the last one. A router in the middle announces its labels without waiting for others (independent control), so
-   the first one does not notice when the path is interrupted: a link without LDP takes the label off too early. Then the next
-   router gets packets with the label of the VPN, which may mean something else there.
+   the first one does not notice when the path is interrupted. Before a link without LDP, the label is taken off too early, unless
+   [segment routing](#beside-ldp) has one for it. Then the next router gets packets with the label of the VPN, which may belong **to
+   another customer** there. So LDP belongs on all links between your routers.
 3. `show mpls kernel` has `accepted` for each interface where packets with labels come in. Otherwise the kernel drops them
    silently.
 4. `show mpls labels` says `not in the kernel` when an entry is missing there, and the log has the reason, such as `File
@@ -1202,9 +1204,10 @@ a network moves from LDP to segment routing without a moment without paths:
 
 While only some routers do segment routing, a packet with a SID which comes to a router whose next hop does not know SIDs gets
 the label of LDP for the same network, if that router speaks LDP with the next hop and both protocols have the same table of
-paths. For its own packets it has the path of LDP. The opposite way, from LDP to segment routing, needs LDP on both sides of each
-link, and routers without a SID of their own are reached by LDP only. A router with neither of them breaks all paths through it:
-its neighbors have none, but routers farther away do not know that, and their packets are lost there.
+paths. For its own packets it has the path of LDP. The other way round, a packet with a label of LDP gets the SID for the same network
+when the next hop has no LDP, or no session yet. Routers without a SID of their own are reached by LDP only. A router with neither of
+them breaks all paths through it: its neighbors have none, but routers farther away do not know that. Their packets with SIDs are
+lost there. Those with labels of LDP lose their label before that router, so those of a VPN may come **to another customer**.
 
 ### Commands of protocol sr
 

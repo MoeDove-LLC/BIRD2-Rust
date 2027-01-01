@@ -2,7 +2,6 @@
 
 use crate::options::{Entry, Hop, Route, RouteHop};
 use crate::proto::Sr;
-use bird_core::lib::ip::MPLS_NULL;
 use bird_core::log_rl;
 use bird_core::paths::{path_attributes, OwnAddresses, Way};
 use bird_core::prelude::*;
@@ -117,14 +116,4 @@ impl Sr {
             "{name}: Label {label} has a route of {other} too, so one of them is not used"
         );
     }
-}
-
-/// The label which LDP has for a next hop, [`MPLS_NULL`] for none on the packet. It is in the path of LDP, which has
-/// to be in the same table as ours.
-pub(crate) fn ldp_label(core: &Core, paths: TableId, n: &NetAddr, to: &RouteHop) -> Option<u32> {
-    let routes = core.tables[paths].fib.find(n)?.valid().filter(|r| r.attrs.source == Rts::Ldp);
-    let is_it =
-        |nh: &&Nexthop| nh.gw == to.gateway && nh.iface.as_ref().is_some_and(|i| i.index.get() == to.iface);
-    let hop = routes.flat_map(|r| &r.attrs.nh).find(is_it)?;
-    Some(hop.labels.first().copied().unwrap_or(MPLS_NULL))
 }

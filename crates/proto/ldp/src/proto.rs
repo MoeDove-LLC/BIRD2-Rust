@@ -3,7 +3,7 @@
 
 use crate::config::{self, LdpConfig};
 use crate::discovery::Place;
-use crate::options::{Action, ConnId, Options, Report};
+use crate::options::{Action, ConnId, Options, Outside, Report, RouteHop};
 use crate::session::Cause;
 use crate::show;
 use crate::sockets::{Connection, Ignored, Link};
@@ -12,9 +12,7 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
-use bird_core::paths::{
-    path_preexport, OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS,
-};
+use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Arguments, Write};
@@ -122,6 +120,20 @@ pub(crate) struct Adjacent {
     pub bfd: Option<BfdRequestId>,
 }
 
+/// What the speaker asks while it makes entries.
+struct Labels<'a> {
+    core: &'a mut Core,
+    tables: &'a mut PathTables,
+}
+impl Outside for Labels<'_> {
+    fn new_label(&mut self) -> Option<u32> {
+        self.tables.new_label(self.core)
+    }
+    fn other_label(&mut self, net: &NetAddr, to: &RouteHop) -> Option<u32> {
+        self.core.path_label_of(self.tables.channels, Rts::Sr, net, to)
+    }
+}
+
 impl Ldp {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Ldp {
         let tables = PathTables::new(core, id, cf, Rts::Ldp);
@@ -204,8 +216,8 @@ impl Ldp {
     fn take_actions(&mut self, core: &mut Core) -> bool {
         let now = core.now();
         for i in 1.. {
-            let mut new_label = || self.tables.new_label(core);
-            let Some(action) = self.speaker.next_action(now, &mut new_label) else { break };
+            let mut labels = Labels { core, tables: &mut self.tables };
+            let Some(action) = self.speaker.next_action(now, &mut labels) else { break };
             self.act(core, action);
             if i % ACTIONS_TOGETHER == 0 && core.is_turn_over() {
                 return false;
@@ -293,6 +305,7 @@ impl Ldp {
         }
         self.tables.warn_without_kernel(core);
         self.tables.begin(core);
+        core.path_follow_labels(self.channels, ProtoClassId::Sr);
         self.recovery = PathRecovery::begin(core, self.channels);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
         self.update_addresses(core);
@@ -523,6 +536,7 @@ impl Proto for Ldp {
         let old = std::mem::replace(&mut self.cf, new.clone());
         let old = old.spec::<LdpConfig>();
         self.ignored.clear();
+        core.path_follow_labels(self.channels, ProtoClassId::Sr);
         self.update_keys(core);
         self.update_ttl_security(core, old);
         self.open_sockets(core);
@@ -556,7 +570,7 @@ impl Proto for Ldp {
     }
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
-        ch != self.channels.igp || path_preexport(r) == PreExport::Reject
+        self.channels.is_unwanted(ch, r, Rts::Sr)
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         if self.is_unwanted(ch, n, r) {
@@ -564,14 +578,19 @@ impl Proto for Ldp {
         }
         // Without the option `export`, all hosts have labels: VPNs need no others.
         match &core.channels[ch].out_filter {
+            _ if ch == self.channels.paths => PreExport::Accept,
             FilterRef::Undef if n.pxlen() == n.prefix().max_pxlen() => PreExport::Accept,
             FilterRef::Undef => PreExport::Reject,
             _ => PreExport::Process,
         }
     }
-    fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, _: Option<&Rte>, _: Option<&Rte>) {
-        self.update_route(core, n);
-        self.routes_changed = true;
+    fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, _: Option<&Rte>, _: Option<&Rte>) {
+        if ch == self.channels.paths {
+            self.speaker.label_changed(n);
+        } else {
+            self.update_route(core, n);
+            self.routes_changed = true;
+        }
         self.wake(core);
     }
     fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {

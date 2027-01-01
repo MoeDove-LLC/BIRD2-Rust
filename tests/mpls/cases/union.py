@@ -560,6 +560,20 @@ def test_short_failures_sr(lab):
 
 
 @kept
+def test_middle_without_ldp(lab):
+    """r1 - r4 - r2 - r6 - r3 is the way between two edges. All routers have LDP and segment routing. Then LDP goes away at r2, which
+    is a router with customers, too. r4 puts its SID on packets in place of the label of LDP."""
+    net = chain(lab)
+    flows = [net.flow(*x) for x in (("red", 1, 3), ("blue", 1, 3), ("red", 3, 1), ("v4", 3, 1), ("lo", 1, 3))]
+    net.begin(flows)
+    do(net, "quiet", lambda: None)
+    do(net, "r2: no ldp", lambda: net.set(2, ldp=False), 20)
+    do(net, "r2: ldp again", lambda: net.set(2, ldp=True), 20)
+    net.finish()
+    end(net)
+
+
+@kept
 def test_middle_without_sr(lab):
     """The same chain, where everybody prefers segment routing, and r2 has LDP only, and then neither of them."""
     net = chain(lab, sr_preference=165)

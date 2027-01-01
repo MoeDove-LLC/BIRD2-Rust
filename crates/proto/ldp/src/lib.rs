@@ -18,6 +18,7 @@
 //! | [`Speaker::set_interface`], [`Speaker::interface_down`], [`Speaker::set_target`] | configuration and state of interfaces |
 //! | [`Speaker::set_address`] | IPv4 addresses of all interfaces of the router |
 //! | [`Speaker::set_route`] | the best route of the IGP for each network which shall have a label |
+//! | [`Speaker::label_changed`] | labels of segment routing, when it runs beside LDP |
 //! | [`Speaker::receive_hello`] | UDP sockets |
 //! | [`Speaker::accept`], [`Speaker::connected`], [`Speaker::closed`], [`Speaker::receive`] | TCP sockets |
 //! | [`Speaker::timeout`] at [`Speaker::next_time`] | one timer |
@@ -120,7 +121,7 @@ mod trace;
 
 pub use database::Route;
 pub use discovery::{Adjacency, Arrival, HelloTimes, Place};
-pub use options::{Action, ConnId, Entry, Hop, NeighborOptions, Options, Report, RouteHop};
+pub use options::{Action, ConnId, Entry, Hop, NeighborOptions, Options, Outside, Report, RouteHop};
 pub use proto::LDP;
 pub use session::{Cause, State};
 pub use speaker::{ClassView, HopState, NeighborView, Speaker};
