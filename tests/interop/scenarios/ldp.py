@@ -141,6 +141,9 @@ def test_mistakes(lab, a, b):
                 before = {k: getattr(sp, k) for k in options}
                 sp.__dict__.update(options)
                 old = list(sp.sessions)
+                # The next session may be there already, with the options before.
+                for x in old:
+                    x.close(ldp.SHUTDOWN, tells=True)
                 sp.configuration += 1
                 sp.next_hello = 0
             says = lambda x: any(m.kind == ldp.NOTIFICATION and m[ldp.STATUS].code == status for m in x.inbox)
