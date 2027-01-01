@@ -1107,8 +1107,9 @@ fn limits_of_the_kernel() {
     assert!(c.cli(0, "show sr nodes").contains("neighbor on l0, no segment routing"));
     let (state, text, has_path, log) = set(&mut c, 10000);
     assert_eq!((state, text.as_str(), has_path), ("start", "Kernel accepts only labels below 10000", false));
-    let command = "s: Kernel accepts only labels below 10000, run: sysctl -w net.mpls.platform_labels=19000";
-    assert_eq!(log.iter().filter(|m| *m == command).count(), 1, "{log:?}");
+    let why = "s: Kernel accepts only labels below 10000. Protocol kernel has logged the command";
+    assert_eq!(log.iter().filter(|m| *m == why).count(), 1, "{log:?}");
+    assert_eq!(c.net.lab(1).core.mpls_needed_labels(), 19000);
     let (state, text, has_path, _) = set(&mut c, 19000);
     assert_eq!((state, text.as_str(), has_path), ("up", "2 neighbors", true));
     c.check_paths();
@@ -1122,11 +1123,11 @@ fn limits_of_the_kernel() {
     let o = moved(&c, 19000);
     c.configure(1, o);
     c.net.run(secs(40));
-    let command =
-        "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then, run: \
-                   sysctl -w net.mpls.platform_labels=41000";
+    let why = "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then. \
+               Protocol kernel has logged the command";
     let log = c.log(1);
-    assert_eq!(log.iter().filter(|m| *m == command).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|m| *m == why).count(), 1, "{log:?}");
+    assert_eq!(c.net.lab(1).core.mpls_needed_labels(), 41000);
     let text = c.cli(1, "show protocols all s");
     assert!(text.contains("New blocks:         waiting, Kernel accepts only labels below 19000"), "{text}");
     assert!(text.contains("Global block:       18000-18999 (srgb), 3 of 1000 used"), "{text}");
@@ -1182,11 +1183,10 @@ fn settings_cannot_be_changed() {
     };
     let igp = c.net.lab(1).proto("o").id;
     let wish = |c: &Chain| c.net.lab(1).core.ls_wish(igp).map(|w| w.caps.global.to_string());
-    let command = |log: &[String], end: u32| {
-        let command = format!("run: sysctl -w net.mpls.platform_labels={end}");
-        log.iter()
-            .filter(|m| m.starts_with("s: Kernel accepts only labels below ") && m.ends_with(&command))
-            .count()
+    let refusals = |log: &[String]| {
+        let (start, end) =
+            ("s: Kernel accepts only labels below ", ". Protocol kernel has logged the command");
+        log.iter().filter(|m| m.starts_with(start) && m.ends_with(end)).count()
     };
     // At the beginning
     c.configure(1, text(&c, "0", 18000));
@@ -1198,7 +1198,7 @@ fn settings_cannot_be_changed() {
             c.net.run(Btime::millis(100));
             assert_eq!((c.net.lab(1).state("s"), status(&c.net, 1).as_str(), wish(&c)), ("start", why, None));
         }
-        assert_eq!(command(&c.log(1), 19000), usize::from(present > 0), "limit {present}");
+        assert_eq!(refusals(&c.log(1)), usize::from(present > 0), "limit {present}");
     }
     c.configure(1, text(&c, "19000", 18000));
     c.wait_for_paths();
@@ -1213,7 +1213,7 @@ fn settings_cannot_be_changed() {
     }
     let log = c.log(1);
     assert!(
-        command(&log, 41000) == 1 && log.iter().any(|m| m.contains("so our blocks stay as they were")),
+        refusals(&log) == 1 && log.iter().any(|m| m.contains("so our blocks stay as they were")),
         "{log:?}"
     );
     c.configure(1, text(&c, "41000", 40000));

@@ -53,6 +53,8 @@ pub struct MplsSetup {
     /// Interfaces with protocols which use labels there
     used: Vec<(Rc<Iface>, Users)>,
     watchers: Vec<(ProtoId, Hook)>,
+    /// See [`Core::mpls_need_labels`].
+    needed: Vec<(ProtoId, u32)>,
 }
 type Users = SmallVec<[ProtoId; 2]>;
 struct Server {
@@ -120,6 +122,22 @@ impl Core {
     /// Interfaces from which labels have to be accepted, with those who want it
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])> {
         self.mpls_setup.used.iter().map(|(i, users)| (i, &users[..]))
+    }
+
+    /// The protocol cannot do anything before the kernel accepts all labels below `end`, such as those of a block which
+    /// others compute without asking. Protocol `kernel` raises the limit at once if it may, or has one command for the
+    /// administrator which is enough for everybody. This ends with the protocol.
+    pub fn mpls_need_labels(&mut self, pid: ProtoId, end: u32) {
+        let list = &mut self.mpls_setup.needed;
+        if !list.contains(&(pid, end)) {
+            list.retain(|n| n.0 != pid);
+            list.push((pid, end));
+            self.mpls_ask_for_range();
+        }
+    }
+    /// The number behind the highest label which somebody needs in this way
+    pub fn mpls_needed_labels(&self) -> u32 {
+        self.mpls_setup.needed.iter().map(|n| n.1).max().unwrap_or(0)
     }
 
     /// For protocol `kernel`: it installs label routes from now on.
@@ -200,6 +218,7 @@ impl Core {
     /// The protocol is down.
     pub(crate) fn mpls_leave(&mut self, pid: ProtoId) {
         self.mpls_setup.watchers.retain(|w| w.0 != pid);
+        self.mpls_setup.needed.retain(|n| n.0 != pid);
         let is_user = |(_, users): &&(Rc<Iface>, Users)| users.contains(&pid);
         let used: Vec<_> = self.mpls_setup.used.iter().filter(is_user).map(|(i, _)| i.clone()).collect();
         used.iter().for_each(|i| self.mpls_use_iface(pid, i, false));

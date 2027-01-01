@@ -316,7 +316,8 @@ When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`,
 state `start` with the message `Kernel has no MPLS`: there is no module, or `platform_labels` is zero, as at the
 beginning, and nobody raises it. A router which cannot forward must not announce
 labels. `sr` waits for all labels of its blocks, as others compute them without asking us. Without such a protocol
-`kernel` there is only a warning, so tests need no MPLS.
+`kernel` there is only a warning, so tests need no MPLS. While `sr` waits, it has no range, so it says which labels it needs
+(`mpls_need_labels`): protocol `kernel` has to know that for the limit, and for its command, of which there is just one for all.
 
 - All three ask `mpls_obstacle` with the end of their labels, before they begin and whenever the kernel has changed
   (`PathTables::kernel_changed`). When the limit becomes zero later, they go down, which tells their neighbors at once, and wait.

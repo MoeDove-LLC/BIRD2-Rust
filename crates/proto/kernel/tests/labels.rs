@@ -401,6 +401,33 @@ bird_core::sys::netns_tests! {
         }
     }
 
+    /// Some protocol waits until the kernel accepts all labels below a number. There is one command which is enough for
+    /// everybody, or the limit is raised.
+    fn labels_which_are_needed() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        mpls::set(LABEL_LIMIT, 20000).unwrap();
+        let mut l = lab_with(&config("").replace("mpls domain d;", "mpls domain d { label range dynamic { start 30000; length 1000; }; };"));
+        let (ldp, k) = (l.proto("ldp").id, l.proto("k").id);
+        let mut need = |ends: [u32; 2]| {
+            l.log();
+            for (pid, end) in [ldp, k].into_iter().zip(ends) {
+                l.run(|core| core.mpls_need_labels(pid, end));
+            }
+            l.settle();
+            l.log_level(bird_core::log::Level::Warn)
+        };
+        let command = |end: u32| format!("k: Kernel accepts only labels below 20000, run: sysctl -w net.mpls.platform_labels={end}");
+        assert_eq!(need([20000, 19000]), [""; 0]);
+        assert_eq!(need([24000, 22000]), [command(24000)]);
+        assert_eq!(need([24000, 23000]), [""; 0]);
+        l.command("disable ldp");
+        assert_eq!(l.core.mpls_needed_labels(), 23000);
+        l.configure(&config("mpls setup;"));
+        assert_eq!(mpls::get(LABEL_LIMIT), Some(23000));
+    }
+
     /// Without the option there is a message for each missing setting, once.
     fn messages_about_interfaces() {
         if !has_mpls() {

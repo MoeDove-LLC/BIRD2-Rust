@@ -1284,7 +1284,7 @@ ospf1, area 0.0.0.0: no way without excluded routers and links
 | Text | What to do |
 |---|---|
 | `Kernel has no MPLS` | The module `mpls_router` is not loaded, or the kernel accepts no labels: use `mpls setup on;` or the command in the log |
-| `Kernel accepts only labels below ...` | The same for the labels of our blocks. The command is in the log |
+| `Kernel accepts only labels below ...` | The same for the labels of our blocks. Protocol `kernel` has logged the command |
 | `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block, or the block has moved while this one was started again. The start follows by itself, at the latest after 30 s when the other one has returned them |
 | `Waiting for ...` | The IGP does not run |
 

@@ -12,7 +12,6 @@ use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS};
 use bird_core::prelude::*;
-use bird_core::sys::mpls::{command, LABEL_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Class to be registered in the core.
@@ -241,12 +240,12 @@ impl Sr {
         let cf = cf.spec::<SrConfig>();
         self.ranges.retry = None;
         let end = cf.end_of_blocks();
+        core.mpls_need_labels(self.id, end);
         let old = self.waits_for.take();
         self.waits_for = core.mpls_obstacle(end).or_else(|| self.ranges.reserve(core, cf).err());
         let advice = match core.mpls_kernel() {
-            // Protocol `kernel` tells about other cases.
-            Some(k) if k.limit > 0 && k.limit < end => format!(", run: {}", command(LABEL_LIMIT, end)),
-            _ => String::new(),
+            Some(k) if k.limit > 0 && k.limit < end => ". Protocol kernel has logged the command",
+            _ => "",
         };
         if let Some(why) = self.waits_for.as_ref().filter(|why| old.as_ref() != Some(why)) {
             log_warn!("{}: {why}{consequence}{advice}", self.name(core));

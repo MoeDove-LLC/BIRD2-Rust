@@ -202,7 +202,8 @@ impl Labels {
         let is_waiting = !self.has_setup && self.limit == 0;
         let ranges = core.mpls_domains.iter().flat_map(|(_, d)| d.ranges());
         let ends = ranges.filter(|r| r.has_labels() || is_waiting).map(|r| r.hi);
-        ends.chain([self.limit_needed, self.limit_refused]).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
+        let others = [self.limit_needed, self.limit_refused, core.mpls_needed_labels()];
+        ends.chain(others).max().unwrap_or(0).min(MAX_LABEL_LIMIT)
     }
     fn wanted_ifaces<'a>(&self, core: &'a Core) -> impl Iterator<Item = &'a str> {
         // Without the option, it is not known whether it is necessary.

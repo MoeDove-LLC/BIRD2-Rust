@@ -375,7 +375,8 @@ def test_settings(lab):
     lab.wait(lambda: ("platform_labels", "18000") in commands(), 5, "the command")
     setting("platform_labels", 10000)
     lab.wait(lambda: state() == ("start", "Kernel accepts only labels below 10000"), 5, "the second message")
-    check("s: Kernel accepts only labels below 10000, run: sysctl -w net.mpls.platform_labels=18000" in r1.log(), r1.log())
+    for line in ("s: Kernel accepts only labels below 10000. Protocol kernel has logged the command", "klabels: Kernel accepts only labels below 10000, run: sysctl -w net.mpls.platform_labels=18000"):
+        check(line in r1.log(), r1.log())
     setting("platform_labels", 18000)
     lab.wait(net.has_paths, 20, "paths")
     # Each interface needs a setting, too.
@@ -426,7 +427,7 @@ def test_read_only_settings(lab):
     obey(first_label(2) + 1000)
     lab.wait(lambda: has_paths(first_label(2)), 30, "paths")
     r2.reconfigure(config(2, block=40000))
-    stays = "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then, run: sysctl -w net.mpls.platform_labels=41000"
+    stays = "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then. Protocol kernel has logged the command"
     lab.wait(lambda: stays in r2.log(), 5, stays)
     time.sleep(3)
     check(r2.proto_state("s")[0] == "up" and has_paths(first_label(2)) and announced()[0][0] == "18000-18999", f"{r2.proto_state('s')} {announced()}")
