@@ -211,7 +211,9 @@ impl OspfProto {
     /// RFC 3623 3.1
     fn can_help(&self, core: &Core, n: NeighId) -> bool {
         let x = &self.neighbors[n];
-        let is_change = |e: &lsdb::LsaEntry| e.is_change_waiting && e.waiting.contains(n.index());
+        // Opaque LSAs do not matter, like in `neigh_lsadb_changed`.
+        let is_change =
+            |e: &lsdb::LsaEntry| e.ty.is_topology() && e.is_change_waiting && e.waiting.contains(n.index());
         // (1) - full adjacency
         x.state == NeighState::Full
             // (2) - no changes in LSADB

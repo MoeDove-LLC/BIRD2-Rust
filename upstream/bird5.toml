@@ -1141,9 +1141,9 @@ tests = ["split_horizon_and_requests"]
 title = "LSAs of extended prefixes and links with a broken structure"
 rfc = "RFC 7684 5"
 before = "Opaque LSAs of the types 7 and 8 were stored, acknowledged and flooded whatever was in them."
-now = "They are refused and logged when a TLV or sub-TLV goes beyond the end of what contains it. Wrong lengths of known TLVs, which fit, are still flooded, but segment routing does not use such an LSA. A refused LSA which is not used for routes, also router information and Grace-LSAs in both versions, is not requested again, so the adjacency with a neighbor who has it comes up. Before, it stayed in the state Loading."
+now = "They are refused and logged when a TLV or sub-TLV goes beyond the end of what contains it. Wrong lengths of known TLVs, which fit, are still flooded, but segment routing does not use such an LSA. A refused LSA which is not used for routes, also a Grace-LSA in both versions, is not requested again, so the adjacency with a neighbor who has it comes up. Before, it stayed in the state Loading. Router information is stored and flooded whatever it contains, as before; what cannot be read is not used."
 files = ["crates/proto/ospf/src/body.rs", "crates/proto/ospf/src/lsa.rs", "crates/proto/ospf/src/lsupd.rs", "crates/proto/ospf/src/ls/sr.rs"]
-tests = ["broken_structure", "neighbor_with_broken_opaque_lsa", "databases"]
+tests = ["broken_structure", "neighbor_with_broken_opaque_lsa", "neighbor_with_broken_router_information", "databases"]
 
 [["Protocol ospf: database and routes"]]
 title = "Opaque LSAs in words"

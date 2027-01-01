@@ -130,7 +130,8 @@ impl EvpnNet {
                 mix(u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) as u64);
             }
             for b in words.remainder() {
-                mix(*b as i8 as u64);
+                // `char` has a sign on x86, but not on ARM.
+                mix(*b as std::ffi::c_char as u64);
             }
         };
         let (mac, esi, ip) = match self {

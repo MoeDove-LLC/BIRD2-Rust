@@ -58,7 +58,7 @@ in `target/dist` then, and is installed in the same way.
 Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
 its SHA-256 and install it:
 
-    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
     sudo apt install ./bird2-rust_*.deb
 
@@ -71,7 +71,8 @@ back by itself when the new one does not work.
     sudo bird2-rust off         # the original again; `on` is the way back
     sudo apt remove bird2-rust  # remove it, the original is back
 
-This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.md](docs/INSTALL.md).
+This needs Debian 12, Ubuntu 22.04 or newer on amd64 or arm64 (ARM with 64 bits). More is in
+[docs/INSTALL.md](docs/INSTALL.md).
 
 ## Build and install
 
