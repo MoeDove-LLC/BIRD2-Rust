@@ -218,6 +218,14 @@ files = ["crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/inpu
 tests = ["origin_of_aggregates", "aggregate_community_and_origin"]
 
 [["BGP: sessions"]]
+title = "Unspecified neighbor addresses in BGP"
+rfc = ""
+before = "A template could use `neighbor :: as 65002;` and leave the address to a protocol derived from it."
+now = "BIRD rejects `::`, `0.0.0.0` and `::ffff:0.0.0.0` as individual neighbor addresses, even in a template. Use `neighbor as 65002;` in the template and, for example, `neighbor 192.0.2.2;` in the protocol. A `neighbor range` may still cover the entire address family."
+files = ["crates/proto/bgp/src/config/parse.rs"]
+tests = ["unspecified neighbor in a BGP template", "neighbor AS only in a BGP template", "reject_unspecified_neighbor_at_the_address", "split_neighbor_and_wildcard_addresses"]
+
+[["BGP: sessions"]]
 title = "BGP defaults in derived protocols"
 rfc = "RFC 8212 3, RFC 7311 3.3, RFC 8669 5.1 and 8"
 before = "A protocol copied with `from` passed on the defaults it had received. An external session derived from an internal one could accept routes without an explicit import policy. A disabled parent could also reject connections to the child."

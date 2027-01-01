@@ -228,6 +228,10 @@ fn neighbor_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
             c.remote_range = Some(range);
         } else if at_ipa(p) {
             let ip = p.ipa()?;
+            // Only an omitted address may leave the neighbor open for a later declaration.
+            if ip.is_zero2() {
+                return p.err("Unspecified neighbor address");
+            }
             let iface = p.ipa_scope()?;
             neighbor_options(p, c)?;
             check_one_neighbor(p, c)?;
@@ -647,4 +651,55 @@ fn table_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_unspecified_neighbor_at_the_address() {
+        let mut core = Core::new(vec![&crate::BGP]);
+        for items in [
+            "neighbor :: as 65002;",
+            "neighbor 0.0.0.0 as 65002;",
+            "neighbor ::ffff:0.0.0.0 as 65002;",
+            "neighbor :: as 65002; neighbor 192.0.2.2;",
+            "neighbor :: external; neighbor range ::/0;",
+            "neighbor 192.0.2.2 as 65002; neighbor ::;",
+            "neighbor range ::/0 as 65002; neighbor ::;",
+            "neighbor ::%eth0 port 0;",
+        ] {
+            let text = format!("protocol bgp {{ local as 65001; {items} }}");
+            let e = core.config_parse_str("test.conf", &text).unwrap_err();
+            assert_eq!(e.msg, "Unspecified neighbor address", "{items}");
+        }
+        let text = "define IP0 = ::;
+                    template bgp T { local as 65001; neighbor IP0 as 65002; }
+                    protocol bgp A from T { neighbor 192.0.2.2; }";
+        let e = core.config_parse_str("test.conf", text).unwrap_err();
+        assert_eq!(e.line, 2);
+        assert_eq!(e.msg, "Unspecified neighbor address");
+    }
+
+    #[test]
+    fn split_neighbor_and_wildcard_addresses() {
+        let text = "define IP1 = ::ffff:192.0.2.2;
+                    template bgp T { local as 65001; neighbor as 65002; }
+                    protocol bgp A from T { neighbor IP1; }
+                    protocol bgp B { local as 65001; neighbor as 65002; neighbor 192.0.2.2; }
+                    protocol bgp C from T { local ::; neighbor range ::/0; }
+                    protocol bgp D from T { local 0.0.0.0; neighbor range 0.0.0.0/0; }";
+        let cf = Core::new(vec![&crate::BGP]).config_parse_str("test.conf", text).unwrap();
+        let peer = |i: usize| cf.protos[i].spec::<Rc<BgpConfig>>();
+        for i in [0, 1] {
+            assert_eq!(peer(i).remote_ip, IpAddr::parse("192.0.2.2").unwrap());
+            assert_eq!(peer(i).remote_as, 65002);
+        }
+        for (i, addr) in [(2, IpAddr::NONE), (3, IpAddr::NONE4)] {
+            assert_eq!(peer(i).local_ip, addr);
+            assert_eq!(peer(i).remote_as, 65002);
+            assert_eq!(peer(i).remote_range, Some(NetAddr::from_ipa(addr, 0)));
+        }
+    }
 }

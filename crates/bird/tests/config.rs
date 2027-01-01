@@ -37,6 +37,8 @@ const REFUSED: &[(&str, &str)] = &[
     ("aggregator.txt", "no merge by"),
     // Its check of the same thing overflows.
     ("evpn.txt", "collision with the greatest tag"),
+    // Only an omitted neighbor address may be supplied by a child protocol.
+    ("rfc_bgp_routes.txt", "unspecified neighbor in a BGP template"),
     // Without the original paths validation cannot track authorization changes.
     ("rfc_bgp_routes.txt", "explicit import table off with inbound validation"),
     // OSPFv3 always computes external routes with compatibility disabled (RFC 5340 §4.8.5).

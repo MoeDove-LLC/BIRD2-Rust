@@ -70,6 +70,13 @@ protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001;
   ipv4 { import all; export all; }; flow4 { table f4; import all; export all; base table t4; }; }
 << t.conf:3:97 Flowspec validation requires base table (t4) with trie
 >>
+== unspecified neighbor in a BGP template
+template bgp UplinkTemplate { local as 65001; neighbor :: as 65002; }
+protocol bgp uplink from UplinkTemplate { neighbor 192.0.2.2; ipv4 { import all; export none; }; }
+>> t.conf:1:56 Unspecified neighbor address
+== neighbor AS only in a BGP template
+template bgp UplinkTemplate { local as 65001; neighbor as 65002; }
+protocol bgp uplink from UplinkTemplate { neighbor 192.0.2.2; ipv4 { import all; export none; }; }
 == received routes are kept when the import filter uses RPKI
 roa4 table r; aspa table a;
 filter checked { if roa_check(r, net, bgp_path.last) = ROA_INVALID then reject; accept; }

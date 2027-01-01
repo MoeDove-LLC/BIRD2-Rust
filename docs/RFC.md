@@ -299,6 +299,9 @@ protocol bgp {
 
 ## BGP: sessions
 
+- **Unspecified neighbor addresses in BGP**
+  - Before: A template could use `neighbor :: as 65002;` and leave the address to a protocol derived from it.
+  - Now: BIRD rejects `::`, `0.0.0.0` and `::ffff:0.0.0.0` as individual neighbor addresses, even in a template. Use `neighbor as 65002;` in the template and, for example, `neighbor 192.0.2.2;` in the protocol. A `neighbor range` may still cover the entire address family.
 - **BGP defaults in derived protocols** (RFC 8212 3, RFC 7311 3.3, RFC 8669 5.1 and 8)
   - Before: A protocol copied with `from` passed on the defaults it had received. An external session derived from an internal one could accept routes without an explicit import policy. A disabled parent could also reject connections to the child.
   - Now: Templates and concrete parents pass on explicit settings. Each session derives its AS numbers, reachability checks, gateway, next hop, IGP and validation tables, AIGP and Prefix-SID policy from its own settings. External neighbors outside the confederation need both policies on every address family. The child applies its own error handling and damping rules to inherited limits and damping settings. An explicit `long lived graceful restart off` on a channel overrides the session default. Turning this off or back on under a session configured as `aware` restarts the session. Sorted table requirements use the final table declaration. For equally specific incoming matches, an enabled protocol takes precedence. To retain a former default, configure it explicitly on the parent or child. Check both import and export policies before reloading.

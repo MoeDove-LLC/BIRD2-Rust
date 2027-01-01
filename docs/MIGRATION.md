@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-130 changes, 37 of them with an option.
+131 changes, 37 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -377,7 +377,8 @@ without an option has no way back, mostly because the old behaviour was a defect
 | **[Protocol aggregator](RFC.md#protocol-aggregator)**, 2 | | |
 | ATOMIC_AGGREGATE and AGGREGATOR of aggregates | 4271 5.1.6, 5.1.7, 9.1.4, 9.2.2.2 | `unset(bgp_atomic_aggr);` |
 | Origin of aggregates | 4271 9.2.2.2 |  |
-| **[BGP: sessions](RFC.md#bgp-sessions)**, 17 | | |
+| **[BGP: sessions](RFC.md#bgp-sessions)**, 18 | | |
+| Unspecified neighbor addresses in BGP |  |  |
 | BGP defaults in derived protocols | 8212 3, 7311 3.3, 8669 5.1 and 8 |  |
 | A restart needs separate evidence of preserved forwarding | 4724 3, 4.2, 8538 4, 9494 4.2 |  |
 | Dynamic neighbors wait for the end of a planned restart | 4724 4.1 |  |
