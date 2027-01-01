@@ -1,6 +1,7 @@
 """Sessions of BGP where the RFC asks for something else than the original does."""
 
 import signal
+import subprocess
 import time
 
 from netlab import check
@@ -160,6 +161,11 @@ def test_start_of_the_computer(lab, a, b):
     """RFC 4724 4.1: the forwarding state bit says that routes of the previous daemon were kept. A start with `-R` after a start of the computer
     finds none, so n2 must not keep its stale routes over n1, such as that to n3, which does not come back. After a crash of the daemon
     alone, it keeps them."""
+    with open("/proc/uptime") as f:
+        new_start = ["unshare", "--time", "--boottime", str(60 - int(float(f.read().split()[0])))]
+    with_it = subprocess.run([*new_start, "cat", "/proc/uptime"], capture_output=True, text=True).stdout
+    if not with_it or float(with_it.split()[0]) > 100:
+        return "skipped: this kernel has no time of its own for a program"
     session = """
 protocol bgp b{j} {{ local 10.0.{net}.{i} as 6500{i}; neighbor 10.0.{net}.{j} as 6500{j}; connect delay time 1; connect retry time 2;
   graceful restart on; ipv4 {{ import all; export all; }}; }}
@@ -180,11 +186,42 @@ protocol bgp b{j} {{ local 10.0.{net}.{i} as 6500{i}; neighbor 10.0.{net}.{j} as
         n1.proc.wait()
         if is_computer:
             n1.ip("route", "flush", "proto", "bird")
+            n1.wrap = new_start
         n3.stop()
         n1.start(a, c1, "-R")
         lab.wait_up(n2, "b1", "Established")
         kept = "AF preserved: ipv4" in n2.show("show protocols all b1").split("Neighbor capabilities")[1]
         check(kept == has_route() == (not is_computer), f"{n1.name}: kept: {kept}, route: {has_route()}")
+
+
+def test_upgrade_without_kernel_routes(lab, a, b):
+    """n1 passes routes on, but installs none: it is a route reflector, or a server with an address of its own. After an upgrade of its daemon,
+    nothing says that forwarding state is lost, so n2 keeps its routes while n1 waits for n4, which is not there."""
+    session = """
+protocol bgp b{j} {{ local 10.0.{net}.{i} as 65000; neighbor 10.0.{net}.{j} as 65000; connect delay time 1; connect retry time 2;
+  direct; rr client; graceful restart on; ipv4 {{ import all; export all; next hop self; }}; }}
+"""
+    common = "router id {0}.{0}.{0}.{0}; protocol device {{ scan time 1; }} protocol kernel {{ graceful restart; ipv4 {{ export {1}; }}; }}\n"
+    for k, export in enumerate(("none", "where net = 10.9.0.0/16")):
+        n1, n2, n3 = [lab.node(f"{'cd'[k]}{i}") for i in (1, 2, 3)]
+        lab.link(n1, n2, ("10.0.2.1/24", "10.0.2.2/24"))
+        lab.link(n1, n3, ("10.0.3.1/24", "10.0.3.3/24"))
+        sessions = [(2, 2), (3, 3), (3, 4)]
+        config = common.format(1, export) + "graceful restart wait 15;" + "".join(session.format(net=net, i=1, j=j) for net, j in sessions)
+        n1.start(a, config + "protocol static { ipv4; route 10.1.0.0/16 blackhole; }")
+        n2.start(b, common.format(2, "all") + session.format(net=2, i=2, j=1))
+        n3.start(b, common.format(3, "all") + session.format(net=3, i=3, j=1) + "protocol static { ipv4; route 10.3.0.0/16 blackhole; }")
+        nets = {"10.1.0.0/16", "10.3.0.0/16"}
+        has_routes = lambda: nets <= set(n2.routes("protocol b1"))
+        lab.wait(has_routes, 20, "routes of n1")
+        n1.cli("graceful restart")
+        n1.proc.wait(10)
+        n1.start(a, config + "protocol static { ipv4; route 10.1.0.0/16 blackhole; }", "-R")
+        lab.wait(lambda: n2.proto_state("b1")[0] == "start", 10, "the end of the session")
+        lab.wait_up(n2, "b1", "Established")
+        for _ in range(10):
+            check(has_routes(), f"export {export}: n2 has just {n2.routes('protocol b1')}")
+            time.sleep(0.1)
 
 
 NEW = (

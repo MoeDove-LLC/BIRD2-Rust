@@ -219,6 +219,14 @@ pub fn release_memory() {
     }
 }
 
+/// Time since the start of the computer.
+pub fn uptime() -> std::time::Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is a valid place for the result.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    std::time::Duration::from_secs(t.tv_sec as u64)
+}
+
 fn files_limit() -> Option<libc::rlimit> {
     let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `l` is a valid place for the result.

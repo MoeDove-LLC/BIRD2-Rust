@@ -1328,9 +1328,9 @@ tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free
 title = "A start with -R without routes of a previous daemon"
 rfc = "RFC 4724 4.1"
 before = "Protocol `kernel` with `graceful restart` installed nothing until the end of the recovery. When the kernel has no routes, as after a start of the computer, BGP between loopbacks could not connect, since the routes of OSPF were not installed, and the recovery waited for BGP: 240 s without any routes. BGP told its neighbors that routes were kept, so they used their old ones over this router, also those which it did not have any more."
-now = "When there are no routes of BIRD in a table of the kernel at the start, new ones are installed there at once. When there are none in any table, BGP does not set the forwarding state bit, and neighbors drop their old routes as after a start without `-R`. So `-R` can be used for every start."
-files = ["crates/proto/kernel/src/kernel.rs", "crates/core/src/proto/recovery.rs", "crates/core/src/krt.rs", "crates/proto/bgp/src/open.rs"]
-tests = ["recovery_without_old_routes", "recovery_with_old_routes_in_some_tables", "rfc_bgp_sessions.start_of_the_computer", "union.reboot"]
+now = "When there are no routes of BIRD in a table of the kernel at the start, new ones are installed there at once. When there are none in any table, and the computer was started less than 10 minutes before, BGP does not set the forwarding state bit, and neighbors drop their old routes as after a start without `-R`. So `-R` can be used for every start. Protocols `kernel` with `export none` do not count: a route reflector has nothing to lose."
+files = ["crates/proto/kernel/src/kernel.rs", "crates/core/src/proto/recovery.rs", "crates/core/src/krt.rs", "crates/proto/bgp/src/open.rs", "crates/bird/src/main.rs"]
+tests = ["recovery_without_old_routes", "recovery_with_old_routes_in_some_tables", "rfc_bgp_sessions.start_of_the_computer", "rfc_bgp_sessions.upgrade_without_kernel_routes", "union.reboot"]
 
 [["BGP: sessions"]]
 title = "Connections of both sides at the same time after a restart"

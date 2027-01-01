@@ -31,6 +31,7 @@ fn main() {
         debug: false,
         parse_only: false,
         graceful_recovery: false,
+        is_new_start: false,
         signals: true,
     };
     core.sysdep =

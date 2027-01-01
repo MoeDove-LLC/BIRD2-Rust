@@ -176,6 +176,8 @@ pub struct Params {
     pub parse_only: bool,
     /// Started with `-R`: recover from a graceful restart.
     pub graceful_recovery: bool,
+    /// The computer was started just before the daemon. When the kernel has no routes of a previous one, they are lost.
+    pub is_new_start: bool,
     /// Serve requests delivered by signals to this process.
     pub signals: bool,
 }

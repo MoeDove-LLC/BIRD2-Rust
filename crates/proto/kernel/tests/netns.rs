@@ -172,6 +172,7 @@ bird_core::sys::netns_tests! {
             cmd(&old);
             let mut l = Lab::new(&[&KERNEL, &STATIC, &LONELY]);
             l.core.params.graceful_recovery = true;
+            l.core.params.is_new_start = true;
             l.iface_flags("d0", index[0], UP, &["10.0.0.1/24", "2001:db8::1/64"]);
             l.configure(
                 "ipv4 table t; protocol lonely { ipv4; }
@@ -186,6 +187,9 @@ bird_core::sys::netns_tests! {
             l.wait(Btime::millis(2500));
             assert_eq!(has(), [0, 1, 2].map(|i| waiting != Some(i)), "{old}");
             assert_eq!(l.core.graceful_restart_has_kept(), waiting.is_some(), "{old}");
+            // Later, there may just be no routes to install.
+            l.core.params.is_new_start = false;
+            assert!(l.core.graceful_restart_has_kept());
             l.command("disable lonely1");
             l.wait(Btime::millis(2500));
             assert_eq!(has(), [true; 3], "{old}");

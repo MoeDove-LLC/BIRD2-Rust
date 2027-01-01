@@ -855,7 +855,10 @@ impl Kernel {
     /// then, and the recovery waits for BGP.
     fn begin_recovery(&mut self, core: &mut Core, table: KernelTable) {
         let is_kept = core.krt_has_old_route(table, |r| !self.is_of_other_daemon(r));
-        core.graceful_restart_note_kept(is_kept);
+        // Where nothing is installed, as on a route reflector, nothing can be lost.
+        if self.main.is_some_and(|ch| !matches!(core.channels[ch].out_filter, FilterRef::Reject)) {
+            core.graceful_restart_note_kept(is_kept);
+        }
         if !is_kept {
             return trace!(core, self.id, D_EVENTS, "No routes from before the restart");
         }

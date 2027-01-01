@@ -14,10 +14,15 @@ use classes::CLASSES;
 use options::{Exit, Options};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: bird_sys::alloc::MiMalloc = bird_sys::alloc::MiMalloc;
+
+/// After a start of the computer, the daemon begins within this time. Neighbors which have not noticed the end of the previous
+/// one before keep its routes for this time at most: hold time and restart time are 4 and 2 minutes by default.
+const NEW_START: Duration = Duration::from_secs(600);
 
 bird_sys::program!(start);
 
@@ -83,6 +88,7 @@ fn run(opts: Options) {
         debug: opts.debug.is_some(),
         parse_only: opts.parse_only,
         graceful_recovery: opts.graceful_recovery,
+        is_new_start: proc::uptime() < NEW_START,
         signals: true,
     };
     let mut core = Core::new(CLASSES.to_vec());

@@ -62,6 +62,7 @@ class Node:
         os.makedirs(self.dir)
         self.proc = None
         self.impl = None
+        self.wrap = []  # A command before that of the daemon, which executes it
         sh("ip", "netns", "add", self.ns)
         self.ip("link", "set", "lo", "up")
         # Written directly, the sysctl command is not installed everywhere.
@@ -101,7 +102,7 @@ class Node:
         env = dict(os.environ)
         if impl == "ref" and self.lab.ref_libs:
             env["LD_LIBRARY_PATH"] = self.lab.ref_libs
-        self.proc = self.popen(binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
+        self.proc = self.popen(*self.wrap, binary, "-f", "-c", conf, "-s", self.path("ctl"), *opts, stderr=out, stdout=out, env=env)
         self.lab.wait(lambda: self.proc.poll() is not None or self.is_listening(), 10, f"{self.name} to start")
         if self.proc.poll() is not None:
             raise Failure(f"{self.name} ({impl}) exited at start:\n" + open(self.path("stderr")).read()[-2000:])

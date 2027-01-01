@@ -97,10 +97,10 @@ impl Core {
     pub fn graceful_restart_note_kept(&mut self, is_kept: bool) {
         *self.pstate.has_kept_routes.get_or_insert(false) |= is_kept;
     }
-    /// Has the kernel gone on with routes of the previous daemon? It has none after a start of the computer. When nobody knows,
-    /// the option `-R` says so.
+    /// Has the kernel gone on with routes of the previous daemon? It has none after a start of the computer. At any other time, the
+    /// option `-R` says so, as there may just be no routes to install: a route reflector has none.
     pub fn graceful_restart_has_kept(&self) -> bool {
-        self.pstate.has_kept_routes.unwrap_or(true)
+        !self.params.is_new_start || self.pstate.has_kept_routes.unwrap_or(true)
     }
 
     fn relabelling_done(&mut self) {
