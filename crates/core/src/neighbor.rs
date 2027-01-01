@@ -43,6 +43,8 @@ pub struct Neighbor {
     pub scope: Cell<Option<Scope>>,
     /// Free for use by the protocol.
     pub data: Cell<u64>,
+    /// Maximum prefix length for extra subnet notifications.
+    watched_pxlen: Cell<Option<u8>>,
     /// Order of creation.
     seq: u64,
     /// Order of notifications, see [`NeighCache::move_to_end`].
@@ -57,6 +59,16 @@ impl Neighbor {
     }
     pub fn is_reachable(&self) -> bool {
         self.scope.get().is_some()
+    }
+    /// Also notify when a covering subnet up to this length is added or
+    /// removed on the current interface. The best address is unaffected.
+    pub fn watch_subnets(&self, max_len: u8) {
+        self.watched_pxlen.set(Some(max_len));
+    }
+    fn watches_subnet(&self, a: &Ifa) -> bool {
+        self.watched_pxlen.get().is_some_and(|len| {
+            a.prefix.pxlen() <= len && !a.has(IfFlags::IA_PEER) && a.prefix.contains(self.addr)
+        })
     }
     fn is_on(&self, i: &Rc<Iface>) -> bool {
         self.iface.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, i))
@@ -410,6 +422,7 @@ impl Core {
             ifa: RefCell::new(r.ifa),
             scope: Cell::new(r.scope),
             data: Cell::new(0),
+            watched_pxlen: Cell::new(None),
             seq: 0,
             turn: Cell::new(0),
             link: Cell::new(None),
@@ -440,7 +453,7 @@ impl Core {
 
     /// Reconsider an entry after a change of the given interface: it goes up,
     /// down, down and up, or it is just notified (`neigh_update`).
-    fn neigh_update(&mut self, n: &Rc<Neighbor>, i: &Rc<Iface>) {
+    fn neigh_update(&mut self, n: &Rc<Neighbor>, i: &Rc<Iface>, added: Option<&Ifa>) {
         if n.ifreq.as_ref().is_some_and(|x| !Rc::ptr_eq(x, i)) {
             return;
         }
@@ -475,6 +488,8 @@ impl Core {
             };
             if !same_ifa {
                 self.neighbors.set_reach(n, &new);
+            }
+            if !same_ifa || added.is_some_and(|a| n.watches_subnet(a)) {
                 self.neigh_send_notify(n);
             }
             return;
@@ -496,14 +511,14 @@ impl Core {
     }
     /// Entries which may be better off after an interface or its address
     /// appeared: first those connected elsewhere, then unreachable ones.
-    fn neigh_update_all(&mut self, i: &Rc<Iface>, near: Vec<Rc<Neighbor>>) {
+    fn neigh_update_all(&mut self, i: &Rc<Iface>, near: Vec<Rc<Neighbor>>, added: Option<&Ifa>) {
         let (reachable, others): (Vec<_>, Vec<_>) = near.into_iter().partition(|n| n.is_reachable());
         for n in reachable.into_iter().chain(others) {
-            self.neigh_update(&n, i);
+            self.neigh_update(&n, i, added);
         }
     }
     pub(crate) fn neigh_if_up(&mut self, i: &Rc<Iface>) {
-        self.neigh_update_all(i, self.neighbors.near_iface(i))
+        self.neigh_update_all(i, self.neighbors.near_iface(i), None)
     }
     pub(crate) fn neigh_ifa_up(&mut self, i: &Rc<Iface>, a: &Ifa) {
         let near = if i.is_up() {
@@ -512,11 +527,11 @@ impl Core {
             // Only the local address is reachable on a down interface.
             self.neighbors.at_address(a.ip)
         };
-        self.neigh_update_all(i, near)
+        self.neigh_update_all(i, near, Some(a))
     }
     pub(crate) fn neigh_if_down(&mut self, i: &Rc<Iface>) {
         for n in self.neighbors.on_iface(i) {
-            self.neigh_update(&n, i);
+            self.neigh_update(&n, i, None);
         }
     }
     /// The link state has changed; protocols decide what it means.
@@ -530,14 +545,16 @@ impl Core {
         for n in self.neighbors.on_iface(i) {
             let affected = n.ifa.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, a));
             if affected {
-                self.neigh_update(&n, i);
+                self.neigh_update(&n, i, None);
+            } else if n.watches_subnet(a) {
+                self.neigh_send_notify(&n);
             }
         }
         // Removing a subnet can make its reserved addresses usable again.
         // Such neighbors were not necessarily reachable on this interface.
         if i.is_up() {
             for addr in a.reserved_addresses() {
-                self.neigh_update_all(i, self.neighbors.at_address(addr));
+                self.neigh_update_all(i, self.neighbors.at_address(addr), None);
             }
         }
     }

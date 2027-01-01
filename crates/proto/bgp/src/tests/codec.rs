@@ -288,7 +288,7 @@ fn accumulated_metric() {
 #[test]
 fn next_hops() {
     let ip = |s: &str| IpAddr::parse(s).unwrap();
-    let nh = |global: &str, link: &str| NextHop { global: ip(global), link: ip(link) };
+    let nh = |global: &str, link: &str| NextHop { link: ip(link), ..NextHop::new(ip(global)) };
     let g = "20010db8000000000000000000000002";
     let ll = "fe800000000000000000000000000002";
     let rd = "0000000000000000";
@@ -301,7 +301,12 @@ fn next_hops() {
         // A sole link-local address has more forms.
         (Afi::IPV6, ll, nh("::", "fe80::2"), Some(format!("{}{ll}", "00".repeat(16)))),
         (Afi::IPV6, &format!("{ll}{ll}"), nh("::", "fe80::2"), Some(format!("{}{ll}", "00".repeat(16)))),
-        (Afi::IPV6, "00000000000000000000ffff0a000002", nh("10.0.0.2", "::"), None),
+        (
+            Afi::IPV6,
+            "00000000000000000000ffff0a000002",
+            NextHop { mapped: true, ..nh("10.0.0.2", "::") },
+            None,
+        ),
         (Afi::IPV6, "0a000002", nh("10.0.0.2", "::"), Some("00000000000000000000ffff0a000002".into())),
         // The second address is not a link-local one.
         (Afi::IPV6, &format!("{g}{g}"), nh("2001:db8::2", "::"), Some(g.into())),

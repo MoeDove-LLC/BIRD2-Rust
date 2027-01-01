@@ -52,6 +52,16 @@ impl Afi {
     pub const fn is_flow(self) -> bool {
         self.safi() == SAFI_FLOW
     }
+    pub(crate) const fn is_plain_ipv4(self) -> bool {
+        matches!(self, Self::IPV4 | Self::IPV4_MC)
+    }
+    pub(crate) const fn is_plain_ipv6(self) -> bool {
+        matches!(self, Self::IPV6 | Self::IPV6_MC)
+    }
+    /// NLRI families for the IPv6 next-hop capability (RFC 8950 §4).
+    pub const fn supports_ext_next_hop(self) -> bool {
+        self.is_plain_ipv4() || matches!(self, Self::IPV4_MPLS | Self::VPN4_MPLS | Self::VPN4_MC)
+    }
     /// Roles and the attribute OTC are defined for unicast only, RFC 9234.
     pub fn is_role_applicable(self) -> bool {
         self == Afi::IPV4 || self == Afi::IPV6

@@ -593,9 +593,14 @@ fn next_hop_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool>
     } else if p.eat_kws(&["extended", "next", "hop"])? {
         c.ext_next_hop = p.bool()?;
     } else if p.eat_kws(&["require", "extended", "next", "hop"])? {
-        c.require_ext_next_hop = p.bool()?;
-        if !c.afi.is_ipv4() {
-            p.warn("Require extended next hop option ignored for non-IPv4 channels");
+        let applicable = c.afi.supports_ext_next_hop();
+        c.require_ext_next_hop = p.bool()? && applicable;
+        if !applicable {
+            p.warn(if c.afi.is_ipv4() {
+                "Require extended next hop option ignored for FlowSpec channels"
+            } else {
+                "Require extended next hop option ignored for non-IPv4 channels"
+            });
         }
     } else {
         return Ok(false);
@@ -657,6 +662,45 @@ fn table_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_next_hop_requirements() {
+        let text = "flow4 table flows;
+                    protocol bgp A { local as 65001; neighbor 192.0.2.2 as 65001;
+                      ipv4 { extended next hop; require extended next hop; };
+                      ipv6 { require extended next hop; };
+                      flow4 { table flows; extended next hop; require extended next hop; };
+                    }";
+        let (cf, warnings) = bird_core::log::log_capture(|| {
+            Core::new(vec![&crate::BGP]).config_parse_str("test.conf", text).unwrap()
+        });
+        let required = bgp_channels(&cf.protos[0]).filter(|(_, c)| c.require_ext_next_hop);
+        assert_eq!(required.map(|(_, c)| c.afi).collect::<Vec<_>>(), [Afi::IPV4]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|(_, w)| w.contains("Require extended next hop option ignored")));
+    }
+
+    #[test]
+    fn inherited_next_hop_keep() {
+        for (option, implicit, plain) in
+            [("", NhMode::RsClient, NhMode::No), ("next hop keep;", NhMode::All, NhMode::All)]
+        {
+            let common = format!(
+                "disabled; local as 65001; neighbor 192.0.2.2 as 65002;
+                 ipv6 {{ import all; export all; {option} }};"
+            );
+            let text = format!(
+                "template bgp T {{ {common} rs client; }}
+                 protocol bgp A from T {{ }}
+                 protocol bgp B from A {{ rs client off; }}
+                 protocol bgp C from T {{ rs client off; }}
+                 protocol bgp D {{ {common} }}"
+            );
+            let cf = Core::new(vec![&crate::BGP]).config_parse_str("test.conf", &text).unwrap();
+            let modes = cf.protos.iter().flat_map(|p| bgp_channels(p)).map(|(_, c)| c.next_hop_keep);
+            assert_eq!(modes.collect::<Vec<_>>(), [implicit, plain, plain, plain]);
+        }
+    }
 
     #[test]
     fn reject_unspecified_neighbor_at_the_address() {

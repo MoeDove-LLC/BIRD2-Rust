@@ -647,7 +647,7 @@ pub fn encode_attrs(out: &mut Vec<u8>, attrs: &EaList, as4: bool, with_next_hop:
         let (code, data) = (ea_id(a.id), a.val.data());
         match (code, a.val.get()) {
             (BA_NEXT_HOP, _) => match NextHop::from_attr(data) {
-                nh if with_next_hop && nh.global.is_ip4() && nh.link.is_zero() => {
+                nh if with_next_hop && nh.is_ipv4() => {
                     write_attr(out, code, a.flags, &nh.global.to_ip4().octets());
                 }
                 _ => {}

@@ -78,7 +78,8 @@ impl BgpProto {
             // It implies that the neighbor will send End-of-RIB.
             c.load_state = FeedState::Loading;
         }
-        c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
+        // IPv4 transport of IPv6 routes uses a local mapping option, outside RFC 8950.
+        c.ext_next_hop = (c.afi.is_ipv6() && cf.ext_next_hop) || loc.ext_next_hop_with(&rem);
         let add_path_rx = loc.add_path.rx && rem.add_path.tx;
         let same_encoding = add_path_rx == c.add_path_rx;
         c.add_path_rx = add_path_rx;
@@ -164,6 +165,7 @@ impl BgpProto {
         }
         let c = &mut self.channels[i];
         c.link_addr = link;
+        c.update_next_hop_subnet(self.neigh.as_deref());
         // It is in the other field already.
         c.next_hop_addr = if next_hop.is_link_local() { IpAddr::NONE } else { next_hop };
     }
@@ -198,6 +200,7 @@ impl BgpProto {
     pub(crate) fn close_channel(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         (c.next_hop_addr, c.link_addr) = (IpAddr::NONE, IpAddr::NONE);
+        c.next_hop_ifa = None;
         c.pending = ChanPending::empty();
         c.tx.clear();
         c.origins.clear();

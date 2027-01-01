@@ -279,6 +279,8 @@ pub struct BgpChannel {
     pub next_hop_addr: IpAddr,
     /// Link-local version of it.
     pub link_addr: IpAddr,
+    /// The widest connected IPv6 subnet shared with the receiver.
+    pub(crate) next_hop_ifa: Option<Rc<Ifa>>,
     /// Both IPv4 and IPv6 next hops are allowed.
     pub ext_next_hop: bool,
     pub add_path_rx: bool,
@@ -333,6 +335,7 @@ impl BgpChannel {
             pending: ChanPending::empty(),
             next_hop_addr: IpAddr::NONE,
             link_addr: IpAddr::NONE,
+            next_hop_ifa: None,
             ext_next_hop: false,
             add_path_rx: false,
             add_path_tx: false,

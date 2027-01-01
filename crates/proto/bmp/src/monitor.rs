@@ -42,6 +42,15 @@ pub enum Source {
     Best,
 }
 
+impl Source {
+    fn route_format(self, format: UpdateFormat, attrs: Option<&EaList>) -> UpdateFormat {
+        match self {
+            Source::Exported => format,
+            Source::Best | Source::Candidates | Source::Received => format.for_observation(attrs),
+        }
+    }
+}
+
 /// Progress of the initial synchronisation of a stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sync {
@@ -459,7 +468,8 @@ impl Bmp {
         };
         let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod());
         let mut write = |attrs: Option<&EaList>| {
-            s.header.message(&mut self.message, time, |b| s.format.write_route(b, n, path_id, attrs))
+            let format = m.source.route_format(s.format, attrs);
+            s.header.message(&mut self.message, time, |b| format.write_route(b, n, path_id, attrs))
         };
         if !write(attrs.as_deref()) {
             log_warn!("{}: Cannot encode update for {n}", core.protos[self.id].name);
@@ -493,4 +503,30 @@ fn complete_attrs<'a>(rta: &'a Rta, format: &UpdateFormat) -> Cow<'a, EaList> {
         set_label_stack(attrs.to_mut(), &[0]);
     }
     attrs
+}
+
+#[test]
+fn observed_ipv4_next_hop_format() {
+    let base = update_format(Afi::IPV4, false, false).unwrap();
+    let net = NetAddr::from_ipa(IpAddr::parse("192.0.2.0").unwrap(), 24);
+    let address = IpAddr::parse("198.51.100.1").unwrap();
+    let mapped = NextHop::decode(&address.octets(), false).unwrap();
+    let mut route = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+    set_data(&mut route.eattrs, BA_NEXT_HOP, 0, mapped.to_attr());
+    let attrs = complete_attrs(&route, &base);
+    for source in [Source::Best, Source::Candidates, Source::Received] {
+        let format = source.route_format(base, Some(&attrs));
+        let mut body = vec![];
+        assert!(format.write_route(&mut body, &net, 0, Some(&attrs)));
+        assert_eq!(body[5], BA_MP_REACH_NLRI);
+        assert_eq!(body[11], 16);
+        assert_eq!(&body[12..28], &address.octets());
+        assert!(!source.route_format(base, None).mp);
+    }
+    assert!(!Source::Exported.route_format(base, Some(&attrs)).mp);
+    drop(attrs);
+    set_data(&mut route.eattrs, BA_NEXT_HOP, 0, NextHop::new(address).to_attr());
+    assert!(!Source::Best.route_format(base, Some(&route.eattrs)).mp);
+    let negotiated = update_format(Afi::IPV4, true, false).unwrap();
+    assert!(Source::Received.route_format(negotiated, Some(&route.eattrs)).mp);
 }

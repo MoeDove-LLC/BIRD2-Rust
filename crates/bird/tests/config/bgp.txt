@@ -84,7 +84,6 @@ protocol bgp {
 >> t.conf:8:73: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
 >> t.conf:13:32: Require extended next hop option ignored for non-IPv4 channels
 >> t.conf:14:1: ADD-PATH required but not enabled
->> t.conf:14:1: Extended next hop required but not enabled
 == flow channels
 ipv4 table t4 { trie; }; ipv6 table t6 { trie; }; flow4 table f4; flow6 table f6;
 protocol bgp {

@@ -727,6 +727,15 @@ impl BgpProto {
                 trace!(core, self.id, D_EVENTS, "Neighbor ready");
                 self.start_neighbor(core, n);
             }
+            (None, false) if state == PState::Up => {
+                // The shared subnet can change without a change of the best address.
+                for c in &mut self.channels {
+                    if c.active && c.update_next_hop_subnet(Some(n)) {
+                        c.origins.clear();
+                        core.channel_request_feeding(c.id);
+                    }
+                }
+            }
             (Some(e), false) => {
                 let is_link = e == MiscError::LinkDown;
                 trace!(core, self.id, D_EVENTS, "{}", if is_link { "Link down" } else { "Neighbor lost" });

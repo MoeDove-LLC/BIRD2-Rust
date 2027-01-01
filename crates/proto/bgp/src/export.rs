@@ -3,7 +3,7 @@
 
 use crate::attrs::*;
 use crate::config::{Interpret, Role};
-use crate::nexthop::Exported;
+use crate::nexthop::{Exported, NextHopChoice};
 use crate::prefix_sid;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
@@ -405,17 +405,16 @@ impl BgpProto {
         self.export_path(r, src, &mut attrs);
 
         let exported = Exported { to: s, channel: c, src, route: r };
-        let is_local_next_hop = exported.update_next_hop(core, &mut attrs)?;
+        let next_hop = exported.update_next_hop(core, &mut attrs)?;
         if attrs.find(EA_PREFIX_SID).is_some() {
-            let new = attrs.find(EA_NEXT_HOP);
-            let is_kept = new.is_some_and(|a| !a.fresh && r.attrs.eattrs.find(EA_NEXT_HOP) == Some(a));
-            prefix_sid::finish_sent(c.afi, c.conf.prefix_sid, src.is_some() && !is_kept, &mut attrs)?;
+            let moved = src.is_some() && next_hop != NextHopChoice::Kept;
+            prefix_sid::finish_sent(c.afi, c.conf.prefix_sid, moved, &mut attrs)?;
         }
 
         if s.is_interior && attrs.find(bgp_ea(BA_LOCAL_PREF)).is_none() {
             set_int(&mut attrs, BA_LOCAL_PREF, 0, s.conf.default_local_pref);
         }
-        if is_local_next_hop {
+        if next_hop == NextHopChoice::Local {
             self.export_aigp(core, channel, n, r, &mut attrs);
         }
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {

@@ -127,7 +127,7 @@ impl BgpProto {
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
             f.ready = true;
-            f.ext_next_hop = c.afi.is_ipv4() && c.conf.ext_next_hop;
+            f.ext_next_hop = c.afi.supports_ext_next_hop() && c.conf.ext_next_hop;
             f.add_path = c.conf.add_path;
             f.labels = c.conf.multiple_labels.count();
             if c.conf.gr_able {
@@ -289,7 +289,7 @@ impl BgpProto {
             let is_active = loc.ready && rem.ready;
             let has_paths =
                 (rem.add_path.tx || !loc.add_path.rx) && (rem.add_path.rx || !loc.add_path.tx);
-            let lacks_next_hop = is_active && c.require_ext_next_hop && !rem.ext_next_hop;
+            let lacks_next_hop = is_active && c.require_ext_next_hop && !loc.ext_next_hop_with(&rem);
             let lacks_paths = is_active && c.require_add_path && !has_paths;
             let family = AfCaps {
                 ready: !is_active && c.mandatory,
