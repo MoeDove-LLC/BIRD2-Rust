@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-132 changes, 37 of them with an option.
+133 changes, 37 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -481,5 +481,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Withdrawal of an external bridge address |  |  |
 | **[Protocol mrt](RFC.md#protocol-mrt)**, 1 | | |
 | RIB record boundaries and incomplete appends |  |  |
+| **[Configuration: local time](RFC.md#configuration-local-time)**, 1 | | |
+| Repeated local times |  |  |
 
 <!-- End of the table -->

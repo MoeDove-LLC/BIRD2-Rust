@@ -1369,3 +1369,11 @@ before = "RIB records split at 65535 entries. On a failed append BIRD tried to t
 now = "A RIB record also splits before the next entry would take the body over 1 MiB. If one entry needs more than 65535 bytes of attributes, the table is not published. A partial append of a dump or message stays on disk. The process blocks further MRT writes to that file, even through a hard link. Rotate to a new file or empty the damaged one before reuse."
 files = ["crates/proto/mrt/src/dump.rs", "crates/proto/mrt/src/file.rs", "crates/core/src/bgpwatch.rs", "crates/core/src/bgpwatch/file.rs"]
 tests = ["long_rib_entries_split_and_oversized_attributes_abort_the_table", "incomplete_copy_blocks_aliases_until_rotation_or_repair", "a_late_target_obeys_the_same_alias_exclusion", "rotated_and_broken_files"]
+
+[["Configuration: local time"]]
+title = "Repeated local times"
+rfc = ""
+before = "When the clock moved back, the interpretation of an ambiguous local time could depend on the date parsed before it."
+now = "BIRD chooses the first occurrence of a repeated local time. This affects the start and end times for generating and accepting passwords."
+files = ["crates/lib/src/time.rs", "crates/core/src/conf/options.rs"]
+tests = ["local_time_after_other_dates"]

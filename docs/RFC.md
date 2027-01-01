@@ -840,3 +840,9 @@ protocol babel {
 - **RIB record boundaries and incomplete appends**
   - Before: RIB records split at 65535 entries. On a failed append BIRD tried to truncate the file, which could discard output from another writer.
   - Now: A RIB record also splits before the next entry would take the body over 1 MiB. If one entry needs more than 65535 bytes of attributes, the table is not published. A partial append of a dump or message stays on disk. The process blocks further MRT writes to that file, even through a hard link. Rotate to a new file or empty the damaged one before reuse.
+
+## Configuration: local time
+
+- **Repeated local times**
+  - Before: When the clock moved back, the interpretation of an ambiguous local time could depend on the date parsed before it.
+  - Now: BIRD chooses the first occurrence of a repeated local time. This affects the start and end times for generating and accepting passwords.

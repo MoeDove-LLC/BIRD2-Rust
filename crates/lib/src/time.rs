@@ -334,22 +334,38 @@ fn push_local_time(fmt: &str, secs: i64, out: &mut String) -> Option<()> {
         &mut long[..]
     };
     let cfmt = std::ffi::CString::new(fmt).ok()?;
-    let secs = secs as libc::time_t;
-    // SAFETY: all pointers refer to live, properly sized objects, and
-    // `localtime_r` fills `tm` before `strftime` reads it.
-    let n = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&secs, &mut tm).is_null() {
-            return None;
-        }
-        libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm)
-    };
+    let tm = local_time(secs as libc::time_t)?;
+    // SAFETY: all pointers refer to live, properly sized objects.
+    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm) };
     out.push_str(&String::from_utf8_lossy(&buf[..n]));
     Some(())
 }
 
+fn local_time(secs: libc::time_t) -> Option<libc::tm> {
+    // SAFETY: `secs` and the result buffer are valid for the call.
+    unsafe {
+        let mut tm = std::mem::zeroed();
+        (!libc::localtime_r(&secs, &mut tm).is_null()).then_some(tm)
+    }
+}
+
+// When the clock goes back, mktime may pick either occurrence based on its previous call.
+// Try the UTC offset from a day earlier, even if the DST flag didn't change. Only accept
+// an earlier instant if it gives the same local date and time after mktime's normalization.
+fn earlier_occurrence(t: libc::time_t, tm: &libc::tm) -> Option<libc::time_t> {
+    let before = local_time(t.checked_sub(24 * 3600)?)?;
+    let shift = before.tm_gmtoff - tm.tm_gmtoff;
+    if shift <= 0 {
+        return None;
+    }
+    let earlier = t.checked_sub(shift)?;
+    let civil = |tm: &libc::tm| (tm.tm_year, tm.tm_yday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    (civil(&local_time(earlier)?) == civil(tm)).then_some(earlier)
+}
+
 /// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`). Fields
 /// out of their usual range are carried over to the next one by `mktime`.
+/// When a local time occurs twice, use the first occurrence.
 pub fn parse_time(s: &str) -> Option<Btime> {
     let mut p = Scanner(s);
     let date = [p.int()?, p.after('-')?, p.after('-')?];
@@ -366,7 +382,7 @@ pub fn parse_time(s: &str) -> Option<Btime> {
         }
     }
     // SAFETY: `tm` is fully initialised before `mktime` reads it.
-    let t = unsafe {
+    let (t, tm) = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         tm.tm_year = date[0].checked_sub(1900)?;
         tm.tm_mon = date[1].checked_sub(1)?;
@@ -374,8 +390,9 @@ pub fn parse_time(s: &str) -> Option<Btime> {
         [tm.tm_hour, tm.tm_min, tm.tm_sec] = clock;
         // Let the library find out whether summer time applies.
         tm.tm_isdst = -1;
-        libc::mktime(&mut tm)
+        (libc::mktime(&mut tm), tm)
     };
+    let t = earlier_occurrence(t, &tm).unwrap_or(t);
     let t = Btime::secs(Some(t).filter(|t| (0..=1 << 40).contains(t))?) + Btime(us);
     // The epoch itself is reserved for "no time".
     (!t.is_zero()).then_some(t)
@@ -463,6 +480,40 @@ mod tests {
         ] {
             assert_eq!(parse_time(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn local_time_after_other_dates() {
+        let zones = [
+            ("UTC0", 1_793_496_600, 1_790_818_200),
+            ("JST-9", 1_793_464_200, 1_790_785_800),
+            ("EST5EDT,M3.2.0,M11.1.0", 1_793_511_000, 1_790_832_600),
+        ];
+        // TZ affects the whole process. Run each sequence alone in a fresh copy of this test.
+        if std::env::var_os("BIRD_TEST_LOCAL_TIME").is_none() {
+            for (zone, ..) in zones {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "time::tests::local_time_after_other_dates"])
+                    .env("BIRD_TEST_LOCAL_TIME", "1")
+                    .env("TZ", zone)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{zone}: {out:?}"
+                );
+            }
+            return;
+        }
+        let tz = std::env::var("TZ").unwrap();
+        let (_, repeated, ordinary) = zones.into_iter().find(|&(zone, ..)| zone == tz).unwrap();
+        for prior in ["2026-01-10 12:00:00", "2026-07-10 12:00:00", "2026-01-10 12:00:00"] {
+            parse_time(prior).unwrap();
+            for _ in 0..2 {
+                assert_eq!(parse_time("2026-11-01 01:30:00"), Some(Btime::secs(repeated)), "{prior}");
+            }
+        }
+        assert_eq!(parse_time("2026-10-01 01:30:00"), Some(Btime::secs(ordinary)));
     }
 
     #[test]
