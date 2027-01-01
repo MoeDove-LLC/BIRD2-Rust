@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-131 changes, 37 of them with an option.
+132 changes, 37 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -414,6 +414,8 @@ without an option has no way back, mostly because the old behaviour was a defect
 | RPKI records are used at the end of a synchronisation | 8210 6, draft-ietf-sidrops-8210bis-32 6 and 12 |  |
 | Cache Reset of a backup server | 8210 8.3 |  |
 | Retry times during cache failover | 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1 |  |
+| **[Core: reconfiguration](RFC.md#core-reconfiguration)**, 1 | | |
+| Confirmation and undo of a configuration |  |  |
 | **[Core: next hops](RFC.md#core-next-hops)**, 4 | | |
 | A route which comes through pipes does not resolve its own next hop | 4271 9.1.2.1 |  |
 | Next hops set by filters are lost with their interface | 1812 5.3.12.3 | `check link off` |

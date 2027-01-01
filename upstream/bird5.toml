@@ -524,6 +524,14 @@ now = "The first server is tried before that; when it does not work, the backup 
 files = ["crates/proto/rpki/src/session.rs"]
 tests = ["cache_reset_by_a_backup_server", "end_of_the_session_of_a_backup_server"]
 
+[["Core: reconfiguration"]]
+title = "Confirmation and undo of a configuration"
+rfc = ""
+before = "A reload could replace an unconfirmed configuration. Even a failed reload could cancel an automatic undo."
+now = "The confirmation period starts when the configuration takes effect. While confirmation or a queued undo is pending, `configure` and `configure soft` return 8010 and BIRD ignores SIGHUP. `configure check` remains available. The deadline applies even before the timer callback runs. If reading or preparing a new configuration fails, the previous undo point remains available."
+files = ["crates/core/src/conf/commit.rs", "crates/core/src/cmds.rs", "crates/core/src/sysdep.rs", "crates/core/src/evloop.rs"]
+tests = ["timeout_starts_at_publication", "another_commit_cannot_replace_the_timeout", "blocked_undo_cannot_be_replaced", "expired_before_dispatch", "pending_reload_does_not_follow_undo", "failed_reload_preserves_undo"]
+
 [["Core: next hops"]]
 title = "A route which comes through pipes does not resolve its own next hop"
 rfc = "RFC 4271 9.1.2.1"

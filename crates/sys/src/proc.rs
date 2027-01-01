@@ -3,9 +3,10 @@
 
 use crate::check;
 use std::ffi::{CStr, CString};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
 /// Name of a failed system call with its error, printed as `setgid: %m`.
@@ -172,28 +173,60 @@ pub fn drop_uid(uid: u32) -> Result<(), CallError> {
     }
 }
 
-/// Continue in a child process detached from the terminal. The parent exits
-/// here. Must be called before any thread is created.
-pub fn daemonize() -> Result<(), CallError> {
-    // SAFETY: there is one thread only, so the child is in a consistent state;
-    // descriptors 0 to 2 are not owned by any object.
+/// The child keeps stderr until it has reported any startup errors.
+pub struct Startup(io::PipeWriter);
+
+impl Startup {
+    fn report(mut self, started: bool) -> io::Result<()> {
+        self.0.write_all(&[u8::from(started)])
+    }
+
+    pub fn ready(self) -> Result<(), CallError> {
+        // SAFETY: daemonize redirected stdin to /dev/null; stderr has no owner.
+        call("dup2", unsafe { libc::dup2(0, 2) })?;
+        self.report(true).map_err(|err| CallError { call: "Report daemon startup", err })
+    }
+
+    /// Call after reporting the error and cleaning up the child's files.
+    pub fn failed(self) {
+        let _ = self.report(false);
+    }
+}
+
+fn startup_result(mut reader: io::PipeReader) -> io::Result<bool> {
+    let mut status = [0];
+    reader.read_exact(&mut status)?;
+    Ok(status == [1])
+}
+
+/// Continue in a child process detached from the terminal. Must be called
+/// before any thread is created. The service manager sets the startup deadline.
+pub fn daemonize() -> Result<Startup, CallError> {
+    let null = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|err| CallError { call: "Cannot open /dev/null", err })?;
+    let (reader, writer) = io::pipe().map_err(|err| CallError { call: "pipe", err })?;
+    // SAFETY: there is one thread only, so the child is in a consistent state.
+    let pid = unsafe { libc::fork() };
+    call("fork", pid)?;
+    if pid > 0 {
+        // If the child exits without reporting, EOF also triggers cleanup here.
+        drop(writer);
+        let started = startup_result(reader).map_err(|err| CallError { call: "Daemon startup", err })?;
+        exit_now(i32::from(!started));
+    }
+    drop(reader);
+    // SAFETY: setsid accesses no memory. Standard descriptors are open and
+    // not owned by any object (see start::prepare).
     unsafe {
-        let pid = libc::fork();
-        call("fork", pid)?;
-        if pid > 0 {
-            libc::_exit(0);
-        }
-        libc::setsid();
-        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-        call("Cannot open /dev/null", null)?;
-        for fd in 0..3 {
-            call("dup2", libc::dup2(null, fd))?;
-        }
-        if null > 2 {
-            libc::close(null);
+        call("setsid", libc::setsid())?;
+        for fd in 0..2 {
+            call("dup2", libc::dup2(null.as_raw_fd(), fd))?;
         }
     }
-    Ok(())
+    Ok(Startup(writer))
 }
 
 /// Name of the machine (`get_hostname`).
@@ -212,6 +245,8 @@ pub fn hostname() -> Option<String> {
 #[derive(Debug)]
 pub struct PidFile {
     path: std::path::PathBuf,
+    identity: (u64, u64),
+    owned: bool,
     /// Open until the number is written.
     file: Option<std::fs::File>,
 }
@@ -221,17 +256,34 @@ impl PidFile {
         use std::os::unix::fs::OpenOptionsExt;
         let mut opts = std::fs::OpenOptions::new();
         // An old number stays there until the new one is written.
-        let file = opts.write(true).create(true).truncate(false).mode(0o664).open(path)?;
-        Ok(PidFile { path: path.to_owned(), file: Some(file) })
+        let (file, owned) = match opts.write(true).create_new(true).mode(0o664).open(path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (opts.create_new(false).open(path)?, false),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        Ok(PidFile { path: path.to_owned(), identity: (m.dev(), m.ino()), owned, file: Some(file) })
     }
     pub fn write(&mut self) -> Result<(), CallError> {
         let err = |call| move |err| CallError { call, err };
         let Some(mut file) = self.file.take() else { return Ok(()) };
+        let m = self.path.metadata().map_err(err("stat PID file"))?;
+        if (m.dev(), m.ino()) != self.identity {
+            return Err(err("PID file changed")(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
         file.set_len(0).map_err(err("ftruncate"))?;
+        self.owned = true;
         file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
     pub fn unlink(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        // On unexpected EOF the parent still has the original descriptor.
+        // Its offset advances only if the child wrote a PID before exiting.
+        let written = self.file.as_ref().is_some_and(|mut f| f.stream_position().is_ok_and(|n| n > 0));
+        if (self.owned || written)
+            && self.path.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -329,6 +381,79 @@ mod tests {
         assert_eq!(find_group("root"), Some(0));
         assert_eq!((find_group("123"), find_group("")), (Some(123), Some(0)));
         assert_eq!(find_group("no such group"), None);
+    }
+
+    #[test]
+    fn startup_reports_success_or_failure() {
+        let (reader, writer) = io::pipe().unwrap();
+        Startup(writer).report(true).unwrap();
+        assert!(startup_result(reader).unwrap());
+
+        let (reader, writer) = io::pipe().unwrap();
+        Startup(writer).failed();
+        assert!(!startup_result(reader).unwrap());
+    }
+
+    #[test]
+    fn startup_requires_both_ends() {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(Startup(writer));
+        assert_eq!(startup_result(reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(Startup(writer).report(true).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn pid_file_cleanup_only_removes_our_entry() {
+        let dir = std::env::temp_dir().join(format!("bird-pid-cleanup-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pid");
+        PidFile::open(&path).unwrap().unlink();
+        assert!(!path.exists());
+
+        std::fs::write(&path, "previous\n").unwrap();
+        let mut f = PidFile::open(&path).unwrap();
+        f.unlink();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous\n");
+
+        f.write().unwrap();
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, "replacement\n").unwrap();
+        f.unlink();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pid_file_cleanup_after_an_unreported_write() {
+        let path = std::env::temp_dir().join(format!("bird-pid-shared-{}", std::process::id()));
+        std::fs::write(&path, "old\n").unwrap();
+        let f = PidFile::open(&path).unwrap();
+        // A duplicate shares the file offset, just as it would after fork.
+        let mut writer = f.file.as_ref().unwrap().try_clone().unwrap();
+        writer.write_all(b"123\n").unwrap();
+        drop(writer);
+        f.unlink();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn pid_file_replaced_before_write() {
+        let dir = std::env::temp_dir().join(format!("bird-pid-replaced-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pid");
+        let old = dir.join("old");
+        std::fs::write(&path, "previous\n").unwrap();
+        let mut f = PidFile::open(&path).unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, "new\n").unwrap();
+        assert!(f.write().is_err());
+        f.unlink();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "previous\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

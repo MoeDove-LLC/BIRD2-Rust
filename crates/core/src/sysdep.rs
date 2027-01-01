@@ -19,6 +19,10 @@ use std::rc::Rc;
 /// Describes a part of the state.
 pub type DumpFn = fn(&Core, &mut Dump<'_>);
 
+pub(crate) fn log_ignored_reload(generation: u64, reason: &str) {
+    crate::log_warn!("SIGHUP ignored for configuration generation {generation}: {reason}");
+}
+
 impl Core {
     /// Reload the configuration after `SIGHUP`.
     pub fn async_config(&mut self) {
@@ -27,7 +31,7 @@ impl Core {
         }
         let generation = self.config_generation();
         if let Some(reason) = self.config_commit_blocked() {
-            crate::log_warn!("SIGHUP ignored for configuration generation {generation}: {reason}");
+            log_ignored_reload(generation, reason);
             return;
         }
         crate::log_info!("Reconfiguration requested by SIGHUP");

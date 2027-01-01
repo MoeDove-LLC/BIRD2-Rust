@@ -13,7 +13,7 @@ use crate::channel::ChState;
 use crate::conf::Config;
 use crate::evloop::{Owner, TimerId};
 use crate::log::Level;
-use crate::{die, log_info, trace};
+use crate::{log_info, trace};
 use std::collections::HashMap;
 
 /// State of the module besides instances.
@@ -457,14 +457,14 @@ impl Core {
     /// Switch protocols to a new configuration, which is the running one already
     /// (`protos_commit`). `force_restart` restarts even protocols which could
     /// change their options; `soft` does not reload routes after a change of
-    /// filters.
+    /// filters. Cold startup can still fail after scanning the interfaces.
     pub(crate) fn protos_commit(
         &mut self,
         new: &Rc<Config>,
         old: Option<&Rc<Config>>,
         force_restart: bool,
         soft: bool,
-    ) {
+    ) -> Result<(), String> {
         if old.is_none() && self.params.graceful_recovery {
             self.graceful_restart_recovery();
         }
@@ -494,13 +494,11 @@ impl Core {
         if new.router_id.get() == 0 && !new.shutdown {
             let id = self.if_choose_router_id(new.router_id_from.as_ref(), 0);
             if id == 0 {
-                die!("Cannot determine router ID, please configure it manually");
+                return Err("Cannot determine router ID, please configure it manually".into());
             }
             new.router_id.set(id);
             // Cold startup can only finish automatic RD assignment after the scan.
-            if let Err(msg) = self.prepare_rds(new) {
-                die!("{msg}");
-            }
+            self.prepare_rds(new)?;
         }
         for pid in self.proto_order.clone() {
             self.proto_rethink_goal(pid);
@@ -511,6 +509,7 @@ impl Core {
         if old.is_none() {
             self.graceful_restart_init();
         }
+        Ok(())
     }
 
     /// New configuration of an existing instance.

@@ -469,6 +469,12 @@ protocol bgp a4 {
   - Before: After the last cache failed, BIRD waited a full retry interval before trying the list again.
   - Now: With a valid snapshot, each failed server has a deadline measured from its own failure. BIRD uses the effective retry interval from that server if its last End of Data was still valid at failure. Otherwise it uses the configured interval. A successful backup replaces the routes but preserves the timing of the primary. Neither expiry of the old reply nor a disconnect following No Data resets a running countdown. BIRD tries eligible servers in preference order, one at a time. Removing a failed backup recalculates the next deadline.
 
+## Core: reconfiguration
+
+- **Confirmation and undo of a configuration**
+  - Before: A reload could replace an unconfirmed configuration. Even a failed reload could cancel an automatic undo.
+  - Now: The confirmation period starts when the configuration takes effect. While confirmation or a queued undo is pending, `configure` and `configure soft` return 8010 and BIRD ignores SIGHUP. `configure check` remains available. The deadline applies even before the timer callback runs. If reading or preparing a new configuration fails, the previous undo point remains available.
+
 ## Core: next hops
 
 - **A route which comes through pipes does not resolve its own next hop** (RFC 4271 9.1.2.1)

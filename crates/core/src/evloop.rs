@@ -128,6 +128,8 @@ pub struct EvLoop {
     /// So that the end of one protocol does not depend on the number of others.
     owned: HashMap<ProtoId, Belongings>,
     waker: Option<Waker>,
+    /// A shutdown or rejected reload has already used this iteration's signal slot.
+    signal_handled: bool,
     pub(crate) monitor: monitor::Monitor,
     /// End of the last waiting for sockets
     pub(crate) woken: Btime,
@@ -456,8 +458,20 @@ impl Core {
         is_any
     }
 
-    /// Handle requests delivered by signals. One of them is served in an
-    /// iteration.
+    /// Consume a pending reload just before confirmation or undo stops blocking it.
+    /// A later SIGHUP must remain available for normal signal dispatch.
+    pub(crate) fn ignore_blocked_reload(&mut self) {
+        if !self.params.signals || self.conf.shutting_down {
+            return;
+        }
+        let Some(reason) = self.config_commit_pending() else { return };
+        if signal::take(Request::Configure) {
+            self.evloop.signal_handled = true;
+            crate::sysdep::log_ignored_reload(self.config_generation(), reason);
+        }
+    }
+
+    /// Handle one request delivered by signals if none was served earlier in this iteration.
     fn run_signals(&mut self) -> bool {
         type Handler = fn(&mut Core);
         let handlers: [(Request, Handler); 3] = [
@@ -490,8 +504,8 @@ impl Core {
     pub fn run_once(&mut self, max_wait: Btime) {
         // A pending shutdown must displace a queued change before the last
         // obstacle can be removed. Also check for a later signal before HUP.
-        let shutdown = self.params.signals && signal::take(Request::Shutdown);
-        let commit = if shutdown { self.accept_shutdown(false) } else { None };
+        self.evloop.signal_handled = self.params.signals && signal::take(Request::Shutdown);
+        let commit = if self.evloop.signal_handled { self.accept_shutdown(false) } else { None };
         self.run_deferred();
         if let Some(commit) = commit {
             self.run_hook("signal", Owner::Core, commit);
@@ -508,7 +522,7 @@ impl Core {
         }
         let has_timers = self.fire_timers();
         self.monitor_close_event();
-        if self.exit || shutdown || self.run_signals() {
+        if self.exit || self.evloop.signal_handled || self.run_signals() {
             return;
         }
 

@@ -33,6 +33,7 @@ pub enum CommitResult {
     Queued,
     Unqueued,
     Confirm,
+    /// Also returned when cold startup cannot continue after publication.
     Shutdown,
     Rejected,
     Nothing,
@@ -73,7 +74,7 @@ pub struct ConfState {
     pub shutting_down: bool,
     /// Reconfiguration is running.
     pub configuring: bool,
-    /// Runs until an unconfirmed configuration is reverted.
+    /// Held until confirmation or undo, including while the timeout hook starts.
     timer: Option<TimerId>,
     /// Finishes the reconfiguration.
     event: Option<EventId>,
@@ -218,17 +219,15 @@ impl Core {
     }
 
     fn commit_result(&mut self, change: Change) -> CommitResult {
-        if self.config_do_commit(change) {
+        let result = self.config_do_commit(change);
+        if result == CommitResult::Done {
             self.config_done();
-            CommitResult::Done
-        } else {
-            CommitResult::Progress
         }
+        result
     }
 
-    /// Pass the configuration to all modules. Returns `true` when it was
-    /// accepted by all of them immediately.
-    fn config_do_commit(&mut self, change: Change) -> bool {
+    /// Pass the published configuration to all modules.
+    fn config_do_commit(&mut self, change: Change) -> CommitResult {
         let (new, ty, timeout) = match change {
             Change::New(mut cf, ty, timeout) => {
                 let candidate = Rc::get_mut(&mut cf).expect("unpublished configuration is private");
@@ -242,9 +241,7 @@ impl Core {
         };
         new.bind_ifaces(self);
         if timeout > Btime::ZERO {
-            self.update_time();
-            let timer = self.config_timer();
-            self.timer_start(timer, timeout);
+            self.config_timer_start(timeout);
         }
         self.conf.generation += 1;
         self.conf.undo_failed = false;
@@ -268,21 +265,26 @@ impl Core {
         self.rt_commit(&new, old_ref);
         // Compare filters only after their table references have been bound.
         crate::filter::filter_commit(&new, old.as_deref());
-        self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft);
+        if let Err(msg) = self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft) {
+            // The initial configuration is already active. Let the launcher
+            // release the PID file and listeners before terminating.
+            self.conf.shutting_down = true;
+            self.config_timer_stop();
+            self.request_exit();
+            crate::log_fatal!("{msg}");
+            return CommitResult::Shutdown;
+        }
         self.trim_after_configuration();
         // The original does all immediate consequences inside of the calls.
         self.run_deferred();
-        match old {
-            Some(old) => {
-                old.obstacles.set(old.obstacles.get() - 1);
-                let is_done = old.obstacles.get() == 0;
-                if !is_done {
-                    self.config_limit_output();
-                }
-                is_done
+        if let Some(old) = old {
+            old.obstacles.set(old.obstacles.get() - 1);
+            if old.obstacles.get() != 0 {
+                self.config_limit_output();
+                return CommitResult::Progress;
             }
-            None => true,
         }
+        CommitResult::Done
     }
     fn config_limit_output(&mut self) {
         let timer = self.conf.output_timer.unwrap_or_else(|| {
@@ -347,6 +349,9 @@ impl Core {
             if self.conf.old.is_some() {
                 log_info!("Reconfigured");
             }
+            if self.conf.queued.is_some() {
+                self.ignore_blocked_reload();
+            }
             let Some(change) = self.conf.queued.take() else {
                 if self.conf.undo.is_none() {
                     self.conf.old = None;
@@ -367,7 +372,7 @@ impl Core {
                 return;
             }
             log_info!("Reconfiguring to queued configuration");
-            if !self.config_do_commit(change) {
+            if self.config_do_commit(change) != CommitResult::Done {
                 return;
             }
         }
@@ -493,22 +498,23 @@ impl Core {
 
     // Timer of the automatic undo
 
-    fn config_timer(&mut self) -> TimerId {
-        if let Some(t) = self.conf.timer {
-            return t;
-        }
+    fn config_timer_start(&mut self, timeout: Btime) {
+        self.update_time();
         let t = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::config_timeout));
         self.conf.timer = Some(t);
-        t
+        self.timer_start(t, timeout);
     }
     fn config_timer_stop(&mut self) {
         if let Some(t) = self.conf.timer {
-            self.timer_stop(t);
+            self.ignore_blocked_reload();
+            self.conf.timer = None;
+            self.timer_free(t);
         }
         self.conf.undo_session = Weak::new();
     }
     fn config_deadline(&self) -> Option<Btime> {
-        self.conf.timer.map(|t| self.timer_expires(t)).filter(|d| !d.is_zero())
+        // A one-shot timer is already inactive when its hook runs. Zero is due.
+        self.conf.timer.map(|t| self.timer_expires(t))
     }
     fn config_timer_status(&self) -> Option<Btime> {
         self.config_deadline().map(|d| (d - Btime::now_mono()).max(Btime::ZERO))
@@ -536,6 +542,18 @@ impl Core {
 mod tests {
     use super::*;
     use crate::conf::symbols::Scope;
+
+    #[test]
+    fn failed_startup_cancels_confirmation() {
+        let mut core = Core::new(vec![]);
+        let cf = Config::new("initial", core.now(), Scope::root());
+        let (result, _) = crate::log::log_capture(|| core.config_commit(cf, Reconfig::Hard, Btime::secs(60)));
+        assert_eq!(result, CommitResult::Shutdown);
+        assert!(core.exit);
+        assert_eq!(core.config_status(), (CommitResult::Shutdown, None));
+        assert_eq!(core.config_confirm(), CommitResult::Nothing);
+        assert!(!core.config_expire_at(Btime::INFINITY));
+    }
 
     #[test]
     fn expiration_includes_the_deadline() {

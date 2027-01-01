@@ -177,7 +177,8 @@ pub struct Params {
     pub parse_only: bool,
     /// Started with `-R`: recover from a graceful restart.
     pub graceful_recovery: bool,
-    /// Serve requests delivered by signals to this process.
+    /// Serve requests delivered by signals to this process. Enable on one core only.
+    /// Confirming or undoing a timed change can also consume a pending reload.
     pub signals: bool,
 }
 

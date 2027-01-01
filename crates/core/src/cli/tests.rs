@@ -328,6 +328,72 @@ fn configure_protects_confirmation_and_queued_undo() {
 }
 
 #[test]
+fn pending_reload_does_not_follow_undo() {
+    use bird_sys::signal::{self, Request};
+
+    let schedule_reload = |core: &mut Core| {
+        let event = core.event_new(Owner::Core, Rc::new(|_| signal::inject(Request::Configure)));
+        core.event_schedule(event);
+    };
+    for (queued, during_event) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut core, _, _) = configured("sighup");
+        core.params.signals = true;
+        let original = core.config.clone().unwrap();
+        if queued {
+            core.config_add_obstacle(&original);
+        }
+        assert!(core.cli_run("configure timeout 90").contains("0022-Undo scheduled"));
+        if queued {
+            assert_eq!(core.config_undo(), CommitResult::Queued);
+        }
+        if during_event {
+            schedule_reload(&mut core);
+        } else {
+            signal::inject(Request::Configure);
+        }
+        if queued {
+            core.config_del_obstacle(&original);
+            if !during_event {
+                // A second signal after the undo belongs to the restored configuration.
+                schedule_reload(&mut core);
+            }
+        } else {
+            if !during_event {
+                // Repeated HUPs before the timeout coalesce into one rejection.
+                schedule_reload(&mut core);
+            }
+            bird_lib::time::test_clock::advance(Btime::secs(90));
+        }
+
+        let (_, log) = log_capture(|| core.run_once(Btime::ZERO));
+        assert_eq!(core.config_generation(), 3, "queued={queued} during_event={during_event}");
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+        assert_eq!(core.config_status(), (CommitResult::Done, None));
+        let reason = if queued { "undo pending" } else { "pending confirmation" };
+        let reloads: Vec<_> = log.into_iter().filter(|(_, s)| s.contains("SIGHUP")).collect();
+        assert_eq!(
+            reloads,
+            [(Level::Warn, format!("SIGHUP ignored for configuration generation 2: Configuration {reason}"))]
+        );
+        if !queued || during_event {
+            assert!(!signal::take(Request::Configure));
+            signal::inject(Request::Configure);
+        }
+        core.defer(|core| assert_eq!(core.config_generation(), 3));
+        core.run_once(Btime::ZERO);
+        assert_eq!(core.config_generation(), 4);
+        assert_eq!(core.config.as_ref().unwrap().router_id.get(), 20);
+    }
+
+    // An embedded core leaves process signals to its host.
+    let (mut core, _, _) = configured("sighup-embedded");
+    assert!(core.cli_run("configure timeout 90").contains("0022-Undo scheduled"));
+    signal::inject(Request::Configure);
+    assert_eq!(core.config_confirm(), CommitResult::Confirm);
+    assert!(signal::take(Request::Configure));
+}
+
+#[test]
 fn candidate_messages_follow_the_request() {
     let (mut core, _, other) = configured("diagnostics");
     let cli = Cli::detached();
