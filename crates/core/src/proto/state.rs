@@ -27,6 +27,8 @@ pub struct ProtoState {
     /// A soft reconfiguration is running, which reloads no routes.
     pub(crate) soft_reconfig: bool,
     pub(super) recovery: super::recovery::Recovery,
+    /// Whether routes of the previous daemon were in the kernel, as far as protocols `kernel` have looked for them
+    pub(super) has_kept_routes: Option<bool>,
 }
 
 /// How long a restart is postponed, so several channels may hit their limits at

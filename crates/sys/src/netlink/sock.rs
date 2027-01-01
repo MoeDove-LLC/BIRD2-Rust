@@ -356,6 +356,21 @@ impl NlSocket {
         })?
     }
 
+    /// Is there an object in a list for which the function returns `true`? This is the last request to the socket, as the
+    /// rest of the list would come before other answers.
+    pub fn find(mut self, mut req: Request, mut is_it: impl FnMut(&Msg<'_>) -> bool) -> Result<bool, NlError> {
+        self.send(&mut req)?;
+        let found = self.replies(|m| match m.ty as i32 {
+            libc::NLMSG_DONE => Some(done_result(m).map(|()| false)),
+            libc::NLMSG_ERROR => Some(ack_result(m).map(|()| false)),
+            _ => is_it(m).then_some(Ok(true)),
+        })?;
+        match found {
+            // There is no such table.
+            Err(e) if e.errno == libc::ENOENT => Ok(false),
+            result => result,
+        }
+    }
     /// Request a list of objects and pass them to `f` as they come. A routing
     /// table which does not exist yet is the same as an empty one.
     pub fn dump(&mut self, mut req: Request, mut f: impl FnMut(&Msg<'_>)) -> Result<(), DumpError> {

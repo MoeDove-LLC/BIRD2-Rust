@@ -156,6 +156,48 @@ bird_core::sys::netns_tests! {
         }
     }
 
+    /// Each table counts alone, and routes of other programs and those with another metric are not old ones.
+    fn recovery_with_old_routes_in_some_tables() {
+        let index = Setup::new().index;
+        let tables = ["ip route show", "ip route show table 100", "ip -6 route show"];
+        let nets = ["10.5.0.0/16", "10.5.0.0/16", "2001:db8:5::/48"];
+        let bird = "proto bird metric 32";
+        for (old, waiting) in [
+            (format!("ip route add 10.7.0.0/16 via 10.0.0.9 {bird}"), Some(0)),
+            (format!("ip route add 10.7.0.0/16 via 10.0.0.9 {bird} table 100"), Some(1)),
+            (format!("ip -6 route add 2001:db8:7::/48 dev d0 {bird}"), Some(2)),
+            ("ip route add 10.7.0.0/16 via 10.0.0.9 proto static metric 32".into(), None),
+            ("ip route add 10.7.0.0/16 via 10.0.0.9 proto bird metric 99".into(), None),
+        ] {
+            cmd(&old);
+            let mut l = Lab::new(&[&KERNEL, &STATIC, &LONELY]);
+            l.core.params.graceful_recovery = true;
+            l.iface_flags("d0", index[0], UP, &["10.0.0.1/24", "2001:db8::1/64"]);
+            l.configure(
+                "ipv4 table t; protocol lonely { ipv4; }
+                 protocol kernel k4 { graceful restart; learn; ipv4 { export all; }; }
+                 protocol kernel k6 { graceful restart; ipv6 { export all; }; }
+                 protocol kernel k100 { graceful restart; kernel table 100; ipv4 { table t; export all; }; }
+                 protocol static s4 { ipv4; route 10.5.0.0/16 via 10.0.0.2; }
+                 protocol static t4 { ipv4 { table t; }; route 10.5.0.0/16 via 10.0.0.2; }
+                 protocol static s6 { ipv6; route 2001:db8:5::/48 blackhole; }",
+            );
+            let has = || [0, 1, 2].map(|i| !cmd(&format!("{} {}", tables[i], nets[i])).is_empty());
+            l.wait(Btime::millis(2500));
+            assert_eq!(has(), [0, 1, 2].map(|i| waiting != Some(i)), "{old}");
+            assert_eq!(l.core.graceful_restart_has_kept(), waiting.is_some(), "{old}");
+            l.command("disable lonely1");
+            l.wait(Btime::millis(2500));
+            assert_eq!(has(), [true; 3], "{old}");
+            if waiting.is_some() {
+                assert!(tables.iter().all(|t| !cmd(&format!("{t} proto bird")).contains(":7::/48")), "{old}");
+                assert!(tables.iter().all(|t| !cmd(&format!("{t} proto bird")).contains("10.7.0.0")), "{old}");
+            }
+            tables.iter().for_each(|t| _ = cmd(&t.replace("show", "flush proto bird")));
+            cmd("ip route flush proto static");
+        }
+    }
+
     /// The first scan after the end of an interface may be faster than the kernel, which
     /// does not tell when it removes the routes.
     fn late_removal_of_routes() {

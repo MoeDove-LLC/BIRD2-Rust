@@ -156,6 +156,37 @@ protocol bgp b1 {{ local 192.0.2.{i} as 65001; neighbor 192.0.2.{j} as 65001; mu
             lab.wait(lambda: not n1.ip("route", "show", "proto", "bird"), 3, f"the end of routes after {name}")
 
 
+def test_start_of_the_computer(lab, a, b):
+    """RFC 4724 4.1: the forwarding state bit says that routes of the previous daemon were kept. A start with `-R` after a start of the computer
+    finds none, so n2 must not keep its stale routes over n1, such as that to n3, which does not come back. After a crash of the daemon
+    alone, it keeps them."""
+    session = """
+protocol bgp b{j} {{ local 10.0.{net}.{i} as 6500{i}; neighbor 10.0.{net}.{j} as 6500{j}; connect delay time 1; connect retry time 2;
+  graceful restart on; ipv4 {{ import all; export all; }}; }}
+"""
+    common = "router id {0}.{0}.{0}.{0}; protocol device {{ scan time 1; }} protocol kernel {{ graceful restart; ipv4 {{ export all; }}; }}\n"
+    c1 = common.format(1) + session.format(net=2, i=1, j=2) + session.format(net=3, i=1, j=3)
+    networks = [[lab.node(f"{kind}{i}") for i in (1, 2, 3)] for kind in "cd"]
+    for n1, n2, n3 in networks:
+        lab.link(n1, n2, ("10.0.2.1/24", "10.0.2.2/24"))
+        lab.link(n1, n3, ("10.0.3.1/24", "10.0.3.3/24"))
+        n1.start(a, c1)
+        n2.start(b, common.format(2) + session.format(net=2, i=2, j=1))
+        n3.start(b, common.format(3) + session.format(net=3, i=3, j=1) + "protocol static { ipv4; route 10.3.0.0/16 blackhole; }")
+    for is_computer, (n1, n2, n3) in zip((True, False), networks):
+        has_route = lambda: "10.3.0.0/16" in n2.routes("protocol b1")
+        lab.wait(has_route, 20, "the route to n3")
+        n1.proc.kill()
+        n1.proc.wait()
+        if is_computer:
+            n1.ip("route", "flush", "proto", "bird")
+        n3.stop()
+        n1.start(a, c1, "-R")
+        lab.wait_up(n2, "b1", "Established")
+        kept = "AF preserved: ipv4" in n2.show("show protocols all b1").split("Neighbor capabilities")[1]
+        check(kept == has_route() == (not is_computer), f"{n1.name}: kept: {kept}, route: {has_route()}")
+
+
 NEW = (
     test_disabled_neighbor,
     test_dynamic_restart_with_a_slow_neighbor,
@@ -163,6 +194,7 @@ NEW = (
     test_missing_capability,
     test_repeated_long_lived_restart,
     test_routes_survive_a_notification,
+    test_start_of_the_computer,
 )
 for t in NEW:
     t.new_only = True

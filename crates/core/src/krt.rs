@@ -15,7 +15,7 @@ use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::sock::{SkType, SockHooks, SockParams};
 use crate::{log_err, log_info, log_rl, log_warn, Core};
-use bird_sys::netlink::route::{dump_routes, get_nexthop, RTPROT_BIRD};
+use bird_sys::netlink::route::{dump_own_routes, dump_routes, get_nexthop, RTPROT_BIRD};
 use bird_sys::netlink::{
     Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket, Request, Route,
     RouteError,
@@ -556,6 +556,19 @@ impl Core {
         });
         hook(self, &routes);
         result
+    }
+    /// Is there a route of a previous daemon in the table, for which the function returns `true`? The search ends with the first
+    /// one. When the kernel does not tell, there may be some.
+    pub fn krt_has_old_route(&self, table: KernelTable, is_it: impl Fn(&Route) -> bool) -> bool {
+        let Ok(sock) = NlSocket::open() else { return true };
+        let _ = sock.set_strict_check();
+        let has_it = |m: &Msg<'_>| {
+            let mut routes = vec![];
+            let is_route = m.ty == libc::RTM_NEWROUTE && Route::parse_to(m, &mut routes).is_ok();
+            let is_in_table = |r: &Route| (r.family(), r.table) == (Some(table.0), table.1);
+            is_route && routes.iter().any(|r| r.protocol == RTPROT_BIRD && is_in_table(r) && is_it(r))
+        };
+        sock.find(dump_own_routes(table), has_it).unwrap_or(true)
     }
     fn krt_dump_messages(
         &mut self,

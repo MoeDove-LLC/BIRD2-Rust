@@ -191,10 +191,18 @@ pub enum RouteOp {
 /// Request to dump routes of one table, or of all tables and families
 /// (`nl_request_dump_route`).
 pub fn dump_routes(table: Option<(Family, u32)>) -> Request {
+    dump_routes_of(table, 0)
+}
+/// The same for routes of this daemon or a previous one. Kernels before 4.20 send all routes nevertheless.
+pub fn dump_own_routes(table: (Family, u32)) -> Request {
+    dump_routes_of(Some(table), RTPROT_BIRD)
+}
+fn dump_routes_of(table: Option<(Family, u32)>, protocol: u8) -> Request {
     let (family, table) = table.map_or((0, 0), |(f, t)| (f.code(), t));
     let mut h = [0; ROUTE_HEADER];
     h[0] = family;
     h[4] = u8::try_from(table).unwrap_or(0);
+    h[5] = protocol;
     let mut r = Request::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP, &h);
     if table > 255 {
         r.attr_u32(libc::RTA_TABLE, table);

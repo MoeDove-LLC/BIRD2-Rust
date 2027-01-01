@@ -252,8 +252,6 @@ struct Kernel {
     initialized: bool,
     /// There may be routes of the previous protocol, which nobody looks after before the first scan.
     has_inherited: bool,
-    /// A scan before the initial feed has found routes, which the previous daemon or protocol has left.
-    has_old: bool,
     /// Announce all learned routes at the end of the next scan.
     reload: bool,
     /// Successive scans without a complete result.
@@ -396,7 +394,6 @@ impl Kernel {
             ready: false,
             initialized: false,
             has_inherited: false,
-            has_old: false,
             reload: false,
             failures: 0,
             scan_started: Btime(0),
@@ -743,7 +740,6 @@ impl Kernel {
     fn scan_own(&mut self, core: &mut Core, r: &Route) {
         // Installed routes are not known before the end of the initial feed.
         if !self.ready {
-            self.has_old = true;
             return self.trace(core, &r.net, "ignored");
         }
         let Some(new) = self.exported(core, &r.net) else {
@@ -844,7 +840,6 @@ impl Kernel {
             self.is_compared = self.ready;
             self.disturbed.clear();
             self.labels.iter_mut().for_each(|l| l.old_are_removed(core));
-            self.go_on_without_old(core);
         }
         self.remove_duplicates(core);
         self.prune(core);
@@ -858,10 +853,15 @@ impl Kernel {
     /// New routes wait for the end of a recovery, as the kernel goes on with those of the previous daemon. When there are
     /// none, as after a start of the computer, nobody gains from that. BGP could not even reach its neighbors over an IGP
     /// then, and the recovery waits for BGP.
-    fn go_on_without_old(&mut self, core: &mut Core) {
-        if let Some(ch) = self.main.filter(|ch| core.channels[*ch].gr_wait && !self.has_old) {
-            trace!(core, self.id, D_EVENTS, "No routes from before the restart");
-            core.channel_graceful_restart_go_on(ch);
+    fn begin_recovery(&mut self, core: &mut Core, table: KernelTable) {
+        let is_kept = core.krt_has_old_route(table, |r| !self.is_of_other_daemon(r));
+        core.graceful_restart_note_kept(is_kept);
+        if !is_kept {
+            return trace!(core, self.id, D_EVENTS, "No routes from before the restart");
+        }
+        // New labels have routes at once, as they are announced during the recovery.
+        if let Some(ch) = self.main.filter(|_| self.config().graceful_restart && table.0 != Family::Mpls) {
+            core.channels[ch].gr_wait = true;
         }
     }
     /// Install missing routes and announce changes of learned ones
@@ -1209,11 +1209,8 @@ impl Kernel {
         self.timer = Some(timer);
         let check = proto_hook(id, |p: &mut Kernel, core| p.check_lost_addrs(core));
         self.lost_timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), check));
-        // New labels have routes at once, as they are announced during the recovery.
-        if core.protos[id].gr_recovery && self.config().graceful_restart && table.0 != Family::Mpls {
-            if let Some(ch) = self.main {
-                core.channels[ch].gr_wait = true;
-            }
+        if core.protos[id].gr_recovery {
+            self.begin_recovery(core, table);
         }
         true
     }
@@ -1317,7 +1314,7 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
-        (self.has_inherited, self.has_old, self.is_compared) = (false, false, false);
+        (self.has_inherited, self.is_compared) = (false, false);
         self.disturbed.clear();
         core.krt_flush();
         if let Some(l) = labels {

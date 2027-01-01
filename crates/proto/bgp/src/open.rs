@@ -120,8 +120,8 @@ impl BgpProto {
             caps.hostname = Some(self.hostname.clone());
             caps.domain = cf.domain.as_deref().map(String::from);
         }
-        // RFC 8538 4: also when just the session has ended.
-        let is_kept = is_recovery || self.is_known_neighbor(core);
+        // RFC 4724 4.1: only when it was kept. RFC 8538 4: also when just the session has ended.
+        let is_kept = is_recovery && core.graceful_restart_has_kept() || self.is_known_neighbor(core);
         let forwarding = if is_kept { GRF_FORWARDING } else { 0 };
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
