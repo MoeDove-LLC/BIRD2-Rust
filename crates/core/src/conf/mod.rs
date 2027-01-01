@@ -35,12 +35,13 @@ pub use tcpauth::{TcpAuth, TcpAuthOptions};
 use crate::channel::ChannelConfig;
 use crate::cli::{CliAction, CliRef, ConfigReport};
 use crate::iface::IfacePatt;
-use crate::log::{Level, LogConfig};
+use crate::log::{Level, LogConfig, LogTarget};
 use crate::proto::{ProtoClass, ProtoId};
 use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::TimeFormat;
 use bird_lib::{Btime, NetType};
+use bird_sys::proc::{check_output, Access};
 use lexer::Lexer;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -169,6 +170,58 @@ pub struct CliConfig {
     pub mode: u32,
 }
 
+/// A configured output and the place to report a failure preparing it.
+#[derive(Debug)]
+pub struct OutputDeclaration {
+    pub target: OutputTarget,
+    file: Rc<str>,
+    line: u32,
+    col: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// Index in [`Config::logs`].
+    Log(usize),
+    /// Each global MRT file must be checked, even if superseded later.
+    Mrt(Rc<str>),
+    /// Index in [`Config::cli`].
+    Cli(usize),
+}
+
+impl OutputDeclaration {
+    pub fn error(&self, msg: impl fmt::Display) -> Box<CfError> {
+        Box::new(CfError {
+            msg: msg.to_string(),
+            file: self.file.to_string(),
+            line: self.line,
+            col: self.col,
+        })
+    }
+
+    fn check_file(&self, cf: &Config, mode: ReadMode) -> CfResult {
+        let (name, what, access) = match &self.target {
+            OutputTarget::Log(index) => match &cf.logs[*index].target {
+                LogTarget::File { name, .. } => (name.as_str(), "log file", Access::Write),
+                LogTarget::FixedSize { name, .. } => (name.as_str(), "log file", Access::ReadWrite),
+                _ => return Ok(()),
+            },
+            OutputTarget::Mrt(name) => (name.as_ref(), "MRTDump file", Access::Write),
+            OutputTarget::Cli(_) => return Ok(()),
+        };
+        let result = match mode {
+            ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
+            ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
+            ReadMode::Load => std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(bird_lib::text::path(name))
+                .map(drop),
+        };
+        result.map_err(|e| self.error(format_args!("Unable to open {what} '{name}': {}", errno_text(&e))))
+    }
+}
+
 /// Definition of `bt_test_suite` in the configuration, used by filter tests.
 #[derive(Clone, Debug)]
 pub struct TestSuite {
@@ -196,6 +249,8 @@ pub struct Config {
     pub(crate) vpn_multicast: std::collections::HashSet<String>,
     pub def_tables: Vec<Option<Rc<TableConfig>>>,
     pub mpls_domains: Vec<Rc<crate::mpls::MplsDomainConfig>>,
+    /// In declaration order across all included files.
+    pub outputs: Vec<OutputDeclaration>,
     pub logs: Vec<LogConfig>,
     pub syslog_name: Option<String>,
     pub cli: Vec<CliConfig>,
@@ -214,7 +269,7 @@ pub struct Config {
     pub tf_log: TimeFormat,
     pub tf_base: TimeFormat,
     pub gr_wait: u32,
-    pub mrtdump_file: Option<String>,
+    pub mrtdump_file: Option<Rc<str>>,
     pub cli_debug: u32,
     pub latency_debug: bool,
     pub latency_limit: Btime,
@@ -249,6 +304,7 @@ impl Config {
             vpn_multicast: Default::default(),
             def_tables: vec![None; bird_lib::net::NET_MAX],
             mpls_domains: vec![],
+            outputs: vec![],
             logs: vec![],
             syslog_name: None,
             cli: vec![],
@@ -280,6 +336,21 @@ impl Config {
             obstacles: Cell::new(0),
         }
     }
+    /// Recheck a queued candidate without opening any files or rereading the configuration.
+    pub fn check_output_files(&self) -> CfResult {
+        self.outputs.iter().try_for_each(|output| output.check_file(self, ReadMode::Check))
+    }
+
+    /// A preparation error belongs to the effective declaration. Configurations
+    /// constructed directly can have outputs without source positions.
+    pub fn output_error(&self, target: &OutputTarget, msg: impl fmt::Display) -> Box<CfError> {
+        if let Some(output) = self.outputs.iter().rfind(|o| &o.target == target) {
+            output.error(msg)
+        } else {
+            Box::new(CfError { msg: msg.to_string(), file: String::new(), line: 0, col: 0 })
+        }
+    }
+
     /// Does it need a lot of memory, about ten times the size of the text?
     pub(crate) fn is_large(&self) -> bool {
         self.text_size > 1 << 17
@@ -333,10 +404,7 @@ pub(crate) enum ReadMode {
 /// Files encountered while parsing a configuration.
 pub struct ConfigFiles {
     /// Source files in read order, including the expansion of wildcards.
-    pub inputs: Vec<String>,
-    /// Startup opens every global MRT file, even those superseded by a later directive.
-    /// Keep the earlier names for preflight when parsing skips these opens.
-    pub earlier_mrtdumps: Vec<String>,
+    pub inputs: Vec<Rc<str>>,
     patterns: Option<Box<glob::Patterns>>,
 }
 
@@ -421,11 +489,7 @@ impl Core {
         }
         p.finish_ifaces();
         p.cf.text_size = p.lex.size;
-        let files = ConfigFiles {
-            inputs: p.lex.files,
-            earlier_mrtdumps: p.earlier_mrtdumps,
-            patterns: p.lex.patterns,
-        };
+        let files = ConfigFiles { inputs: p.lex.files, patterns: p.lex.patterns };
         Ok((p.cf, files))
     }
 

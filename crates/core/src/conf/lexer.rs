@@ -54,7 +54,7 @@ pub struct Pos {
 
 /// Source of tokens with a stack of included files.
 pub struct Lexer {
-    pub files: Vec<String>,
+    pub files: Vec<Rc<str>>,
     pub(super) patterns: Option<Box<super::glob::Patterns>>,
     /// Length of all texts read so far.
     pub size: usize,
@@ -583,7 +583,7 @@ impl Lexer {
     }
 
     fn error<T>(&self, pos: Pos, msg: impl Into<String>) -> CfResult<T> {
-        let file = self.files[pos.file as usize].clone();
+        let file = self.files[pos.file as usize].to_string();
         Err(Box::new(CfError { msg: msg.into(), file, line: pos.line, col: pos.col }))
     }
 
@@ -762,7 +762,7 @@ impl Lexer {
         if self.outer.len() as u32 + 1 >= MAX_INCLUDE_DEPTH {
             return self.error(pos, "Max include depth reached");
         }
-        let dir = Path::new(&self.files[pos.file as usize]).parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = Path::new(&*self.files[pos.file as usize]).parent().filter(|d| !d.as_os_str().is_empty());
         let path = if arg.starts_with('/') {
             arg.to_string()
         } else {
@@ -796,7 +796,7 @@ impl Lexer {
             Ok((text, source)) => {
                 self.size += text.len();
                 let new = Input::new(self.files.len(), text, source, pos, pending);
-                self.files.push(path);
+                self.files.push(path.into());
                 self.outer.push(std::mem::replace(&mut self.cur, new));
                 Ok(())
             }

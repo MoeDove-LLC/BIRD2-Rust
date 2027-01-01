@@ -1,8 +1,8 @@
 //! Top-level statements (`nest/config.Y`, `nest/mpls.Y`,
 //! `sysdep/unix/config.Y`).
 
-use super::lexer::{errno_text, Tok};
-use super::{CfResult, CliConfig, Parser, ProtoConfig, ReadMode, SymClass, SymRef};
+use super::lexer::Tok;
+use super::{CfResult, CliConfig, OutputDeclaration, OutputTarget, Parser, ProtoConfig, SymClass, SymRef};
 use crate::channel::ChannelConfig;
 use crate::filter::Val;
 use crate::log::{Level, LogConfig, LogTarget};
@@ -12,7 +12,6 @@ use crate::table::{TableConfig, TableId, TableOpts};
 use bird_lib::time::TimeFormat;
 use bird_lib::time::{MS, S};
 use bird_lib::{Btime, IpAddr, NetMask, NetType};
-use bird_sys::proc::{check_output, Access};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -228,10 +227,20 @@ impl Parser<'_> {
 
     // Logs and sockets
 
+    fn declare_output(&mut self, target: OutputTarget) -> CfResult {
+        let file = self.lex.files[self.last.file as usize].clone();
+        let output = OutputDeclaration { target, file, line: self.last.line, col: self.last.col };
+        output.check_file(&self.cf, self.read_mode)?;
+        self.cf.outputs.push(output);
+        Ok(())
+    }
+
     fn log(&mut self) -> CfResult {
         let target = self.log_target()?;
-        let mask = if self.eat_kw("all")? { !0 } else { self.log_mask_list()? };
-        self.cf.logs.push(LogConfig { target, mask, terminal: false });
+        let index = self.cf.logs.len();
+        self.cf.logs.push(LogConfig { target, mask: 0, terminal: false });
+        self.declare_output(OutputTarget::Log(index))?;
+        self.cf.logs[index].mask = if self.eat_kw("all")? { !0 } else { self.log_mask_list()? };
         Ok(())
     }
     fn log_target(&mut self) -> CfResult<LogTarget> {
@@ -257,7 +266,6 @@ impl Parser<'_> {
             let name = self.text()?.to_string();
             let limit = self.expr()?;
             let limit = self.log_limit(limit)?;
-            self.check_append(&name, "log file", Access::ReadWrite)?;
             return Ok(LogTarget::FixedSize { name, limit });
         }
         let name = self.text()?.to_string();
@@ -267,7 +275,6 @@ impl Parser<'_> {
             backup = self.text()?.to_string();
             limit = self.log_limit(size)?;
         }
-        self.check_append(&name, "log file", Access::Write)?;
         Ok(LogTarget::File { name, limit, backup })
     }
     fn log_limit(&self, limit: u32) -> CfResult<u64> {
@@ -283,29 +290,14 @@ impl Parser<'_> {
         }
         self.flag_mask(LOG_CLASSES)
     }
-    /// Check every declaration, including an MRT file superseded later.
-    fn check_append(&self, name: &str, what: &str, access: Access) -> CfResult {
-        let result = match self.read_mode {
-            ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
-            ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
-            ReadMode::Load => std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(bird_lib::text::path(name))
-                .map(drop),
-        };
-        result.map_err(|e| self.error(format!("Unable to open {what} '{name}': {}", errno_text(&e))))
-    }
 
     fn mrtdump(&mut self) -> CfResult {
         if self.eat_kw("protocols")? {
             self.cf.proto_default_mrtdump = self.mrtdump_mask()?;
         } else {
             let name = self.text()?;
-            self.check_append(&name, "MRTDump file", Access::Write)?;
-            if let Some(previous) = self.cf.mrtdump_file.replace(name.to_string()) {
-                self.earlier_mrtdumps.push(previous);
-            }
+            self.declare_output(OutputTarget::Mrt(name.clone()))?;
+            self.cf.mrtdump_file = Some(name);
         }
         Ok(())
     }
@@ -313,6 +305,7 @@ impl Parser<'_> {
     fn cli_socket(&mut self) -> CfResult {
         let mut c =
             CliConfig { name: self.text()?.to_string(), restricted: false, uid: 0, gid: 0, mode: 0o660 };
+        self.declare_output(OutputTarget::Cli(self.cf.cli.len()))?;
         self.opt_block(|p| {
             c.restricted = true;
             p.expect_kw("restrict")

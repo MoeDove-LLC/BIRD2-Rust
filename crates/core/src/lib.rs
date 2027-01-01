@@ -28,6 +28,7 @@ pub mod locks;
 pub mod log;
 pub mod mpls;
 pub mod neighbor;
+mod output;
 pub mod password;
 pub mod paths;
 pub mod proto;

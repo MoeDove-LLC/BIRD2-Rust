@@ -2,7 +2,7 @@
 //! guarantee it. The package switcher also verifies the running daemon.
 
 use crate::options::{Check, Options, UnitCheck};
-use bird_core::conf::{Config, ConfigFiles};
+use bird_core::conf::{Config, ConfigFiles, OutputTarget};
 use bird_core::lib::bytes::{parse_hex, Hex};
 use bird_core::lib::text;
 use bird_core::log::LogTarget;
@@ -170,7 +170,7 @@ pub fn before_drop(opts: &Options) -> Result<Outputs, String> {
 
 /// Configured outputs are opened after -u and -g take effect. In particular,
 /// never use the regular open path for checking a fixed-size log.
-fn startup(outputs: &mut Outputs, opts: &Options, cf: &Config, files: &ConfigFiles) -> Result<(), String> {
+fn startup(outputs: &mut Outputs, opts: &Options, cf: &Config) -> Result<(), String> {
     if let Some(file) = &opts.pid_file {
         outputs.file(file, Access::Write)?;
     }
@@ -198,8 +198,10 @@ fn startup(outputs: &mut Outputs, opts: &Options, cf: &Config, files: &ConfigFil
             _ => (),
         }
     }
-    for name in files.earlier_mrtdumps.iter().chain(&cf.mrtdump_file) {
-        outputs.file(&text::path(name), Access::Write)?;
+    for output in &cf.outputs {
+        if let OutputTarget::Mrt(name) = &output.target {
+            outputs.file(&text::path(name), Access::Write)?;
+        }
     }
     for cli in &cf.cli {
         let path = text::path(&cli.name);
@@ -228,7 +230,7 @@ pub fn report(mut outputs: Outputs, opts: &Options, cf: &Config, files: &ConfigF
         None
     };
     if opts.check == Some(Check::Start) {
-        startup(&mut outputs, opts, cf, files)?;
+        startup(&mut outputs, opts, cf)?;
     }
     if let Some(unit) = retained {
         outputs.merge(unit);

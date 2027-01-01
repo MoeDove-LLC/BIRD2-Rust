@@ -50,7 +50,6 @@ pub struct Parser<'a> {
     pub(super) read_mode: super::ReadMode,
     /// Held by the configuration command until its outcome is known.
     pub(crate) report: Option<crate::cli::ConfigReport>,
-    pub(super) earlier_mrtdumps: Vec<String>,
     /// What has to be checked when everything is known, with the place for its messages.
     end_checks: Vec<(Pos, EndCheck)>,
     pub(crate) lex: Lexer,
@@ -107,7 +106,6 @@ impl<'a> Parser<'a> {
             vpn_imports: vec![],
             read_mode: super::ReadMode::ParseOnly,
             report: None,
-            earlier_mrtdumps: vec![],
             end_checks: vec![],
             lex,
             tok: Tok::End,
@@ -163,7 +161,7 @@ impl<'a> Parser<'a> {
         self.error_at(self.last, msg.to_string())
     }
     fn error_at(&self, pos: Pos, msg: String) -> Box<CfError> {
-        let file = self.lex.files.get(pos.file as usize).cloned().unwrap_or_default();
+        let file = self.lex.files.get(pos.file as usize).map(ToString::to_string).unwrap_or_default();
         Box::new(CfError { msg, file, line: pos.line, col: pos.col })
     }
     /// Report following errors at the current token, not at the last consumed

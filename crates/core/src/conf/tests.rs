@@ -199,6 +199,8 @@ fn check_output_paths() {
             let reply = core.cli_run("configure check");
             let err = core.config_parse_file(&conf).unwrap_err();
             assert!(reply.contains(&format!("8002 {err}")), "{reply} {err}");
+            let (candidate, _) = core.config_parse_sources(&conf).unwrap();
+            assert_eq!(candidate.check_output_files().unwrap_err(), err);
             assert_eq!(err.file, dir.file("part.conf"));
             assert_eq!(err.line, 2);
             assert!(err.msg.contains(&path), "{err}");
@@ -210,15 +212,75 @@ fn check_output_paths() {
         format!(r#"log fixed "{}" 16384 all; mrtdump "{first}"; mrtdump "{last}";"#, ring.display());
     std::fs::write(&part, &outputs).unwrap();
     assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
-    let (cf, files) = core.config_parse_sources(&conf).unwrap();
-    assert_eq!(files.earlier_mrtdumps, [first.as_str()]);
-    assert_eq!(cf.mrtdump_file.as_ref(), Some(&last));
+    let (cf, _) = core.config_parse_sources(&conf).unwrap();
+    assert_eq!(cf.outputs[1].target, OutputTarget::Mrt(first.as_str().into()));
+    assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
+    cf.check_output_files().unwrap();
     assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
     assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
     // A normal load still checks all declarations, including the superseded one.
     let cf = core.config_read_file(&conf).unwrap();
-    assert_eq!(cf.mrtdump_file.as_ref(), Some(&last));
+    assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
     assert!(Path::new(&first).is_file() && Path::new(&last).is_file());
+}
+
+#[test]
+fn output_declarations() {
+    use OutputTarget::{Cli, Log, Mrt};
+    let dir = Dir::new();
+    let main = dir.file("main.conf");
+    let part = dir.file("part.conf");
+    let plain = dir.file("plain");
+    let ring = dir.file("ring");
+    let first = dir.file("first");
+    let last = dir.file("last");
+    let ctl = dir.file("ctl");
+    let text = format!(
+        "define dump_path = \"{last}\";\nlog stderr all;\ninclude \"part.conf\";\n\
+         mrtdump dump_path;\nprotocol dummy {{}}"
+    );
+    let include = format!(
+        "log \"{plain}\" all;\nmrtdump dump_path;\ncli \"{ctl}\" {{\n restrict;\n}};\n\
+         mrtdump \"{first}\";\nlog fixed \"{ring}\" 16384 all;"
+    );
+    std::fs::write(&part, include).unwrap();
+    let mut core = core();
+    core.params.parse_only = true;
+    let cf = core.config_parse_str(&main, &text).unwrap();
+    let mrt = || Mrt(last.as_str().into());
+    let expected = [
+        (Log(0), &main, 2),
+        (Log(1), &part, 1),
+        (mrt(), &part, 2),
+        (Cli(0), &part, 3),
+        (Mrt(first.as_str().into()), &part, 6),
+        (Log(2), &part, 7),
+        (mrt(), &main, 4),
+    ];
+    assert_eq!(cf.outputs.len(), expected.len());
+    for (output, (target, file, line)) in cf.outputs.iter().zip(expected) {
+        assert_eq!(output.target, target);
+        let e = output.error("failed");
+        assert_eq!((&e.file, e.line), (file, line));
+    }
+    assert!(cf.cli[0].restricted);
+    assert_eq!(cf.output_error(&mrt(), "failed").line, 4);
+    assert_eq!(cf.output_error(&Cli(0), "failed").line, 3);
+    cf.check_output_files().unwrap();
+    for path in [&plain, &ring, &first, &last, &ctl] {
+        assert!(!Path::new(path).exists());
+    }
+    // While waiting for commit the source changes and a superseded output becomes invalid.
+    std::fs::write(&part, "").unwrap();
+    std::fs::create_dir(&first).unwrap();
+    let error = cf.check_output_files().unwrap_err();
+    assert_eq!((error.file, error.line), (part, 6));
+    assert!(error.msg.contains(&first));
+
+    // Shutdown keeps the active targets without requesting any files again.
+    let shutdown = cf.for_shutdown(false);
+    shutdown.check_output_files().unwrap();
+    assert_eq!(shutdown.output_error(&Log(1), "failed").to_string(), "failed");
 }
 
 #[test]

@@ -4,7 +4,10 @@
 //! too. Messages go to all configured targets and to CLI sessions which
 //! requested an echo ([`EchoRing`]). Kinds of targets are in [`target`].
 
+mod prepare;
 mod target;
+
+pub use prepare::{log_switch, test_open};
 
 use bird_lib::text::{self, encode};
 use bird_lib::{
@@ -57,18 +60,29 @@ impl Level {
 }
 
 /// Destination of one `log` statement.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum LogTarget {
     Stderr,
     Syslog,
     /// Regular file, renamed to `backup` when it grows over `limit`; zero means
     /// no limit.
-    File { name: String, limit: u64, backup: String },
+    File {
+        name: String,
+        limit: u64,
+        backup: String,
+    },
     /// File of a constant size overwritten in a circle.
-    FixedSize { name: String, limit: u64 },
+    FixedSize {
+        name: String,
+        limit: u64,
+    },
     /// Remote syslog server. A nonempty `host` is resolved in the background,
     /// otherwise `addr` is used.
-    Udp { host: String, addr: bird_lib::IpAddr, port: u16 },
+    Udp {
+        host: String,
+        addr: bird_lib::IpAddr,
+        port: u16,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -190,60 +204,12 @@ impl Logger {
         list
     }
 
-    /// Open a configured target, taking over the old one where possible.
-    fn open_target(cf: &LogConfig, old: &mut Vec<Target>) -> Result<Target, String> {
-        let same = old.iter().position(|t| t.cf.as_ref() == Some(&cf.target));
-        let reusable = same.filter(|i| old[*i].out.reusable());
-        let out = match reusable {
-            Some(i) => old.swap_remove(i).out,
-            None => Output::open(&cf.target)?,
-        };
-        Ok(Target { mask: cf.mask, terminal: cf.terminal, cf: Some(cf.target.clone()), out })
-    }
-
     fn set_syslog_name(&mut self, name: Option<String>) {
         if self.syslog_name != name {
             syslog::open(name.as_deref());
             self.syslog_name = name;
         }
     }
-}
-
-impl Output {
-    fn open(cf: &LogTarget) -> Result<Output, String> {
-        Ok(match cf {
-            LogTarget::Stderr => Output::Stderr,
-            LogTarget::Syslog => Output::Syslog,
-            LogTarget::File { name, limit, backup } => {
-                Output::File(FileLog::open(name, *limit, backup).map_err(|e| open_error(name, &e))?)
-            }
-            LogTarget::FixedSize { name, limit } => {
-                Output::Ring(RingLog::open(name, *limit).map_err(|e| open_error(name, &e))?)
-            }
-            LogTarget::Udp { host, addr, port } => Output::Udp(UdpLog::new(host, *addr, *port)),
-        })
-    }
-    /// Files are closed when somebody removed or renamed them, so external
-    /// rotation works by reconfiguration.
-    fn reusable(&self) -> bool {
-        match self {
-            Output::File(f) => f.in_place(),
-            Output::Ring(f) => f.in_place(),
-            Output::Udp(u) => u.problem().is_none(),
-            _ => true,
-        }
-    }
-    /// The target does not work, but it may be opened again later.
-    fn problem(&self) -> Option<&str> {
-        match self {
-            Output::Udp(u) => u.problem(),
-            _ => None,
-        }
-    }
-}
-
-fn open_error(name: &str, e: &io::Error) -> String {
-    format!("Unable to open log file '{name}': {}", bird_sys::strerror(bird_sys::errno_of(e)))
 }
 
 impl DebugOut {
@@ -294,56 +260,6 @@ pub fn log_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<(Level, String)>) {
     CAPTURE.set(Some(vec![]));
     let r = f();
     (r, CAPTURE.take().unwrap_or_default())
-}
-
-/// Switch to a new set of targets (`log_switch`), or to the default ones when
-/// there are none. `initial` adds the terminal to them. On failure to open a
-/// file the old targets are kept and the error is returned. Another target which does
-/// not work is reported, too.
-pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<(), String> {
-    let mut l = lock(&LOGGER);
-    let mut old = l.targets.take().unwrap_or_default();
-    let new = if targets.is_empty() {
-        l.default_targets(initial)
-    } else {
-        // Check first, so nothing is taken from the old list on failure.
-        if let Some(e) = targets.iter().find_map(|t| test_open(&t.target).err()) {
-            l.targets = Some(old);
-            return Err(e);
-        }
-        let mut new = Vec::new();
-        for t in targets {
-            match Logger::open_target(t, &mut old) {
-                Ok(t) => new.push(t),
-                Err(e) => {
-                    // Possible only when the file system has just changed.
-                    new.append(&mut old);
-                    l.targets = Some(new);
-                    return Err(e);
-                }
-            }
-        }
-        new
-    };
-    let used = new.iter().any(|t| matches!(t.out, Output::Syslog));
-    let name = syslog_name.map_or_else(|| l.name.to_string(), str::to_owned);
-    l.set_syslog_name(used.then_some(name));
-    let problem = new.iter().find_map(|t| t.out.problem()).map(str::to_owned);
-    l.targets = Some(new);
-    drop(l);
-    problem.map_or(Ok(()), Err)
-}
-
-/// Check that a target can be used, for the configuration parser. Files which
-/// do not exist are created.
-pub fn test_open(target: &LogTarget) -> Result<(), String> {
-    match target {
-        LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
-            let r = File::options().append(true).create(true).open(text::path(name));
-            r.map(drop).map_err(|e| open_error(name, &e))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Set format of timestamps.
@@ -445,7 +361,10 @@ impl EchoRing {
 /// Pass a message to CLI sessions (`cli_echo`).
 fn echo(level: Level, msg: &str) {
     let list = lock(&ECHO);
-    list.iter().filter_map(Weak::upgrade).filter(|r| r.mask & level.mask() != 0).for_each(|r| r.push(level, msg));
+    list.iter()
+        .filter_map(Weak::upgrade)
+        .filter(|r| r.mask & level.mask() != 0)
+        .for_each(|r| r.push(level, msg));
 }
 
 /// Token bucket limiting frequency of messages (`struct tbf`).
