@@ -803,6 +803,38 @@ fn end_and_beginning() {
     }
 }
 
+/// Before a graceful restart, neighbors hear nothing: the kernel still has routes of services over tunnels, and entries of LSPs.
+/// The next daemon is a new router for them.
+#[test]
+fn end_before_a_graceful_restart() {
+    for i in [0, 1] {
+        let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
+        c.wait_for_path(2);
+        let known = |c: &mut Chain| (lsps(&mut c.net, 2), c.routes(1 - i, "mtab"), c.routes(1 - i, "lsp4"));
+        let before = known(&mut c);
+        assert!(!before.0.is_empty());
+        // Hellos have no answer any more, which neighbors notice after 3.5 s.
+        c.net.lab_mut(i).command("graceful restart");
+        assert!(c
+            .net
+            .lab(i)
+            .core
+            .find_proto("r")
+            .is_none_or(|p| c.net.lab(i).core.protos[p].state == PState::Down));
+        c.net.run(secs(2));
+        assert_eq!(known(&mut c), before, "router {i}");
+
+        let mut c = Chain::new(3, "tunnel \"one\" { to 192.0.2.3; };");
+        c.wait_for_path(2);
+        let old = lsps(&mut c.net, 2);
+        c.net.restart_gracefully(i);
+        c.net.run(secs(10));
+        c.wait_for_path(2);
+        let new = lsps(&mut c.net, 2);
+        assert!(new.len() == 1 && new != old, "router {i}: {old:?}, {new:?}");
+    }
+}
+
 /// The socket of one interface is full. Others go on, and what waits comes later, as the states are at that time.
 #[test]
 fn full_socket() {

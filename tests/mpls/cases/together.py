@@ -153,10 +153,13 @@ def tunnels_only(i):
 
 
 def test_end_of_a_tunnel_graceful(lab):
-    """The daemon where a tunnel begins is upgraded. Its kernel keeps the routes of the VPNs over the tunnel, which ends at once."""
-    return f"seconds without packets: {upgrade(lab, tunnels_only, 1)}"
+    """The daemon where a tunnel begins is upgraded. Its kernel keeps the routes of the VPNs over the tunnel, so others must not hear
+    that it ends. They notice the new daemon."""
+    lost = upgrade(lab, tunnels_only, 1)
+    check(max(lost.values()) < 4, f"seconds without packets: {lost}")
+    return f"seconds without packets: {lost}"
 
 
 def test_end_of_a_tunnel_crash(lab):
-    """The same after a crash, when nobody has told the others to forget the LSP"""
+    """The same after a crash, for comparison"""
     return f"seconds without packets: {upgrade(lab, tunnels_only, 1, 'crash')}"

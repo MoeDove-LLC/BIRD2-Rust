@@ -1516,7 +1516,9 @@ shortcuts (RFC 3906), a backup for a dead egress router.
   its own hook `shutdown`. So a protocol must not withdraw its routes in `shutdown` then (`Config::shutdown`).
 - `protos_commit` ends `ldp` before others at that time, as its sessions go over routes of OSPF which protocol `kernel` removes.
   Neighbors would not hear about the end otherwise, and use our labels until their hold time is over. This is the rule for all
-  protocols with `makes_paths`, so `rsvp` ends then, too.
+  protocols with `makes_paths`, so `rsvp` ends then, too. Before a graceful restart, it tells nobody: the kernel goes on with
+  entries of LSPs and with routes of services over its tunnels, which would lose all packets as soon as the next router forgets
+  the LSP.
 - Channels which only import call `channel_disable_export`. Otherwise each change of the table of paths asks `preexport`.
 
 ### FRR 10.5, from its sources

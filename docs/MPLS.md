@@ -852,8 +852,12 @@ of OSPF with a new LSP beside the old one. When all paths have failed, the VPN r
 `protocol ldp` in the same table of paths can stand in for it.
 
 **Maintenance.** `disable rsvp1` on a router in the middle ends its LSPs, and tunnels with another path use it at once. After that, the
-daemon or the router can be stopped without a loss. When a daemon starts again, start it with `-R`: LSPs do not
-survive that, but the kernel forwards their packets until the neighbors have noticed it, see [OPTIONS.md](OPTIONS.md#mpls).
+daemon or the router can be stopped without a loss.
+
+**An upgrade of the daemon**, `birdc graceful restart` and then `bird -R`: LSPs do not survive that, but the kernel forwards their
+packets, and neighbors hear nothing until the new daemon answers their Hellos. Then all LSPs of this router are made again. In our
+tests, VPNs over its tunnels were interrupted for 0.5 to 2 s. They need `graceful restart;` in OSPF, BGP and the protocols `kernel`,
+see [OPTIONS.md](OPTIONS.md#mpls). When the new daemon takes longer than neighbors wait for Hellos (31 s), they end the LSPs themselves.
 
 ### Commands of RSVP-TE
 

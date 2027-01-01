@@ -526,6 +526,12 @@ impl Proto for Rsvp {
         if core.protos[self.id].state != PState::Up {
             return PState::Down;
         }
+        if core.protos[self.id].down_code == DownCode::CmdGrDown {
+            // The kernel goes on with our entries, and with routes of services whose first label is that of a tunnel. So
+            // neighbors keep the LSPs until the next daemon says by its Hellos that it does not know them.
+            self.close_sockets(core);
+            return PState::Down;
+        }
         core.many_released(self.labels.len());
         self.tell(core, |s, now, routes| s.shutdown(now, routes));
         let is_end = core.is_ending();
