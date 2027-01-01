@@ -68,11 +68,9 @@ impl Restarted {
             history: vec![],
         }
     }
-    fn configure(&mut self, text: String, given: BTreeSet<u32>, has_other_kernel: bool) {
-        if has_other_kernel {
-            // It cannot tell routes of its predecessor from those of the previous daemon.
-            (self.old, self.used) = (installed(), BTreeSet::new());
-        }
+    /// A kernel protocol which has no place in the new configuration ends after the others have changed. So it has removed what
+    /// they do not want any more, and its successor finds just routes which it has to keep.
+    fn configure(&mut self, text: String, given: BTreeSet<u32>) {
         self.used.extend(&given);
         self.given.extend(given);
         self.l.configure(&text);
@@ -149,8 +147,7 @@ bird_core::sys::netns_tests! {
                     r.check();
                     continue;
                 }
-                let has_other_kernel = random.is(20);
-                kernel += has_other_kernel as usize;
+                kernel += random.is(20) as usize;
                 let mut text = format!("mpls domain d {{ label range r {{ start 500; length {length}; }}; }}
                     mpls table labels; protocol kernel k{kernel} {{ mpls {{ export all; }}; scan time 1000; mpls setup; }}");
                 text += "protocol static nets { ipv4; mpls { label range r; label policy prefix; };";
@@ -164,7 +161,7 @@ bird_core::sys::netns_tests! {
                 for label in &given {
                     text += &format!("route mpls {label} via 10.0.0.{};", 2 + random.below(200));
                 }
-                r.configure(text + "}", given, has_other_kernel);
+                r.configure(text + "}", given);
                 r.check();
             }
         }
