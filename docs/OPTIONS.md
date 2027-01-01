@@ -81,12 +81,13 @@ protocol kernel {
     kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
 
 It looks again at every scan (`scan time`) and after `reload kernel2`, and installs waiting routes then. With
-`mpls setup on;` it changes settings itself, but does not load the module:
+`mpls setup on;` it changes settings itself, but does not load modules. Routes which add labels need `mpls_iptunnel` besides
+`mpls_router`: `modprobe -a mpls_router mpls_iptunnel`.
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.
-- `input` is set for `lo` and for interfaces of the protocols `ldp`, `rsvp` and `sr`. BGP does not name interfaces: set it by hand for
-  that of a session with labels whose neighbor is on the same link.
+- `input` is set for `lo`, for interfaces in the options `interface` of `ldp` and `rsvp`, and with protocol `sr` for those which have a
+  neighbor in OSPF. BGP does not name interfaces: set it by hand for that of a session with labels whose neighbor is on the same link.
   Never do it for interfaces of customers, who could send packets to any VPN then.
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
@@ -108,20 +109,7 @@ until 60 s after the recovery, and other labels are given to routes (RFC 4781 5)
 many labels as are used. `graceful restart` of protocol `kernel` does not delay label routes.
 
 `show mpls kernel` shows what the kernel can do, and the interfaces from which it accepts labels, with
-the protocols which want that. `---` means that nobody does. The reply code is 1039.
-
-```
-bird> show mpls kernel
-Protocol:        kernel2
-Module:          mpls_router
-Labels:          below 10000
-Weights:         by repeated next hops, 16 at most
-MTU of routes:   no
-Settings by:     BIRD
-Interface        Labels     Used by
-lo               accepted   ---
-eth0             accepted   ---
-```
+the protocols which want that. [MPLS.md](MPLS.md#what-the-kernel-needs) has an example. The reply code is 1039.
 
 The option `igp table` of BGP channels and of protocol `static` can be a list. A next hop is looked for in
 the first table, and in the next one only when that has no way to it. With a table of label switched

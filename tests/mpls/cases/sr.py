@@ -8,7 +8,7 @@ from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
 
 from cases.kernel import enter, fake
-from cases.ldp import COUNT, LOOPBACK, VPN, Network, accepting, add_site, chapters, commands, documented_vpn, end_of_documented
+from cases.ldp import COUNT, LOOPBACK, VPN, Network, accepting, add_site, commands, documented, documented_vpn, end_of_documented
 from cases.rsvp import tunnel
 
 COMMON = """
@@ -113,7 +113,7 @@ def test_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md, where the daemon changes the settings of the kernel itself."""
-    nodes, _, _ = documented_vpn(lab, chapters()[1])
+    nodes, _ = documented_vpn(lab, documented("sr"))
     end_of_documented(nodes)
     return f"{2 * COUNT} packets between customers"
 

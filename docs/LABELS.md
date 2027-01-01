@@ -1106,7 +1106,7 @@ Options of `protocol ldp`:
 
 ### Segment routing
 
-The options of S1 are in [MPLS.md](MPLS.md#options-of-protocol-sr). These come later, and are refused with a message until then:
+The options of S1 are in [MPLS.md](MPLS.md#options-of-segment-routing). These come later, and are refused with a message until then:
 
 ```
 protocol sr {

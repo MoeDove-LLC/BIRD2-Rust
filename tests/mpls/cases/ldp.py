@@ -187,25 +187,69 @@ def test_vpn(lab):
     return f"{2 * COUNT} packets of a VPN over three links"
 
 
-def chapters():
-    """The parts of docs/MPLS.md about LDP and RSVP-TE, and about segment routing"""
-    with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
-        return f.read().split("\n## Segment routing\n")
+DOCUMENT = os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")
+
+
+def parts(text):
+    """Parts of a configuration which begin in the first column"""
+    return re.findall(r"^\S.*\n(?:[ }].*\n)*", text, re.M)
+
+
+def changed(base, change, replaced=None):
+    """A configuration with the parts of another one, which are added or take the place of those which begin in the same way, or
+    of the protocol `replaced`, see `crates/bird/tests/docs.rs`."""
+
+    def head(part):
+        name, _, rest = part.partition("{")
+        kinds = [c for c in ("ipv4 ", "ipv6 ", "mpls ") if name.startswith("protocol kernel") and c in rest]
+        return name + "".join(kinds[:1])
+
+    found = parts(base)
+    for new in parts(change):
+        old = [k for k, x in enumerate(found) if head(x) == (f"protocol {replaced} " if replaced else head(new))]
+        if old:
+            found[old[0]] = new
+        else:
+            found.insert(len(found) if new.startswith("protocol") else 0, new)
+    return "".join(found)
+
+
+def documented(protocol="ldp"):
+    """Configurations of the document for pe1, p and pe2. Those with another protocol are in its chapter."""
+    with open(DOCUMENT) as f:
+        text = f.read()
+    examples = {}
+    for mark, config in re.findall(r"^```bird ((?:complete|instead|with) \w+)\n(.*?)^```$", text, re.M | re.S):
+        examples.setdefault(mark, []).append(config)
+    configs = {name: examples[f"complete {name}"][0] for name in ("pe1", "p", "pe2", "reflector")}
+    check(all(len(x) == 1 for m, x in examples.items() if m.startswith("complete")), "an example is there twice")
+    if protocol == "ipv6":
+        [change] = examples["with pe1"]
+        configs["pe1"] = changed(configs["pe1"], change)
+        for a, b in (("bgp pe2", "bgp pe1"), ("local 192.0.2.1", "local 192.0.2.2"), ("neighbor 192.0.2.2", "neighbor 192.0.2.1"), ("rd 65000:1", "rd 65000:2")):
+            check(change.count(a) == 1, f"{a} in {change}")
+            change = change.replace(a, b)
+        configs["pe2"] = changed(configs["pe2"], change)
+    elif protocol != "ldp":
+        for name in ("pe1", "p", "pe2"):
+            [change] = [x for x in examples[f"instead {name}"] if x.startswith(f"protocol {protocol} ")]
+            configs[name] = changed(configs[name], change, "ldp")
+    return configs
 
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md, as somebody would do it who reads it."""
-    nodes, exchange, configs = documented_vpn(lab, chapters()[0], 4)
+    configs = documented()
+    nodes, exchange = documented_vpn(lab, configs)
     pe1, p, pe2 = nodes
     addresses = {pe1: "192.0.2.1", pe2: "192.0.2.2"}
 
     # With the route reflector instead of the session between them
-    reflector = configs[3]
     rr = lab.node("rr")
     lab.link(p, rr, ("10.0.3.9/24", "10.0.3.99/24"), names=("eth2", "eth0"))
     rr.ip("addr", "add", "192.0.2.99/32", "dev", "lo")
-    rr.start("new", reflector)
-    for n, config, other in ((pe1, configs[0], pe2), (pe2, configs[2], pe1)):
+    rr.start("new", configs["reflector"])
+    for n, config, other in ((pe1, configs["pe1"], pe2), (pe2, configs["pe2"], pe1)):
         session = f"neighbor {addresses[other]} as"
         check(session in config, f"{n.name} has no session with {other.name}")
         n.reconfigure(config.replace(session, "neighbor 192.0.2.99 as"))
@@ -222,12 +266,22 @@ def test_documented_vpn(lab):
     return f"{4 * COUNT} packets between customers"
 
 
-def documented_vpn(lab, text, count=3, mark="```bird complete\n"):
-    """Three routers with the first configurations of a text which begin with this mark, and with the commands which the reader has
-    to enter in any case. The other ones are examples of messages."""
-    configs = [part.split("```")[0] for part in text.split(mark)[1:]]
-    settings = re.findall(r"^    sysctl -w (\S+)=(\d+)$", text, re.M)
-    check(len(configs) == count and settings in ([], [("net.ipv4.ip_forward", "1")]), f"{len(configs)} configurations and the settings {settings}")
+def test_documented_ipv6(lab):
+    """The same with IPv6 in the VPN"""
+    nodes, _ = documented_vpn(lab, documented("ipv6"))
+    c1, c2 = (lab.nodes[n] for n in ("c1", "c2"))
+    lab.wait(lambda: len(send(c1, c2, "2001:db8:1::2", "2001:db8:2::2", 5, 0.3)) == 5, 20, "packets of IPv6")
+    came = [len(send(a, b, x, y, COUNT, 2)) for a, b, x, y in ((c1, c2, "2001:db8:1::2", "2001:db8:2::2"), (c2, c1, "2001:db8:2::2", "2001:db8:1::2"))]
+    check(came == [COUNT, COUNT], f"{came} packets of {COUNT} came")
+    end_of_documented(nodes)
+    return f"{4 * COUNT} packets between customers"
+
+
+def documented_vpn(lab, configs):
+    """Three routers with configurations of the document, and with the commands which the reader has to enter in any case"""
+    with open(DOCUMENT) as f:
+        settings = re.findall(r"^    sysctl -w (\S+)=(\d+)$", f.read(), re.M)
+    check(sorted(settings) == [("net.ipv4.ip_forward", "1"), ("net.ipv6.conf.all.forwarding", "1")], f"other settings: {settings}")
     pe1, p, pe2 = nodes = [lab.node(n) for n in ("pe1", "p", "pe2")]
     addresses = dict(zip(nodes, ("192.0.2.1", "192.0.2.9", "192.0.2.2")))
     lab.link(pe1, p, ("10.0.1.1/24", "10.0.1.9/24"), names=("eth0", "eth0"))
@@ -239,7 +293,12 @@ def documented_vpn(lab, text, count=3, mark="```bird complete\n"):
         lab.link(c, pe, (f"10.{i}.0.2/24", f"10.{i}.0.1/24"), names=("eth0", "eth1"))
         pe.ip("link", "set", "eth1", "master", "red")
         c.ip("route", "add", "default", "via", f"10.{i}.0.1")
-    for n, config in zip(nodes, configs):
+        # Addresses of IPv6 would be gone with the change of the VRF.
+        for n, last, name in ((c, 2, "eth0"), (pe, 1, "eth1")):
+            n.ip("-6", "addr", "add", f"2001:db8:{i}::{last}/64", "dev", name, "nodad")
+        c.ip("-6", "route", "add", "default", "via", f"2001:db8:{i}::1")
+    for n in nodes:
+        config = configs[n.name]
         check(f"router id {addresses[n]};" in config, f"the configuration of {n.name} is that of another router")
         n.ip("addr", "add", f"{addresses[n]}/32", "dev", "lo")
         for name, value in settings:
@@ -252,7 +311,7 @@ def documented_vpn(lab, text, count=3, mark="```bird complete\n"):
         len(send(c1, c2, "10.1.0.2", "10.2.0.2", count, patience)), len(send(c2, c1, "10.2.0.2", "10.1.0.2", count, patience)))
     came = exchange(COUNT, 2)
     check(came == (COUNT, COUNT), f"{came} packets of {COUNT} came")
-    return nodes, exchange, configs
+    return nodes, exchange
 
 
 def end_of_documented(nodes):

@@ -5,7 +5,7 @@ import signal
 import time
 
 from cases.kernel import enter, fake, setting
-from cases.ldp import LOOPBACK, VPN, Network, accepting, add_site, chapters, commands, documented_vpn, end_of_documented
+from cases.ldp import LOOPBACK, VPN, Network, accepting, add_site, commands, documented, documented_vpn, end_of_documented
 from netlab import check
 from traffic import Capture, Stream, fill_in_checksums, label_routes, link, refused, router, send
 
@@ -476,6 +476,6 @@ def test_freertr_in_a_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md for RSVP-TE with its settings of the kernel."""
-    nodes, _, _ = documented_vpn(lab, chapters()[0], mark="```bird complete rsvp\n")
+    nodes, _ = documented_vpn(lab, documented("rsvp"))
     end_of_documented(nodes)
     return f"{2 * COUNT} packets between customers"

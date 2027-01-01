@@ -2,31 +2,247 @@
 
 The branch `bird5` has protocols which BIRD 2.20 does not have. This document is for users of
 
-- LDP, which gives labels to all routes of the IGP, in the first chapters,
-- [`gateway indirect`](#many-routes-over-one-path-gateway-indirect), which makes the convergence of many routes quick,
+- [LDP](#ldp), which gives labels to all routes of the IGP,
 - [RSVP-TE](#rsvp-te-tunnels-over-a-chosen-way), tunnels over a way which you choose,
-- [segment routing](#segment-routing) (SR-MPLS), labels by OSPF alone.
+- [segment routing](#segment-routing) (SR-MPLS), labels by OSPF alone,
+- [`gateway indirect`](#many-routes-over-one-path-gateway-indirect), which makes the convergence of many routes quick.
+
+Each of the first three gives a path to every router, which VPNs need. One is enough to begin with, and the chapter about LDP has a
+complete example. What is the same for all of them comes first: how they work [together](#several-of-them-together), and
+[what the kernel needs](#what-the-kernel-needs).
 
 The design, and what is planned besides them, is in [LABELS.md](LABELS.md).
 
-## What LDP does
+## Several of them together
 
-LDP (RFC 5036) distributes labels for the routes of an IGP such as OSPF. Every router gives each other
-router a path through the network: packets get a label at the first router, routers on the way look at
-nothing but the label, and the last but one takes it off. So these routers need no routes of customers. The
-usual reason to have LDP are VPNs (`l3vpn`, RFC 4364), whose packets have a second label below that of LDP.
+### Who wins
 
-Protocol `ldp` puts its results in two tables:
+Protocols `ldp`, `rsvp` and `sr` put their results in two tables:
 
 - **A table of paths**, an IPv4 table for this purpose. It has one route for each router, with the label of
   the next router. BGP finds next hops of VPN routes there when its channel has the option `igp table`.
 - **The MPLS table**, which protocol `kernel` installs. It says what to do with packets which have a label
   of ours.
 
+Give all of them the same two tables. The path with the highest preference is used. When it is gone, the next one stands in, without
+a change of the configuration:
+
+| Protocol | `preference` | Labels from the range |
+|---|---|---|
+| `rsvp` | 180 | `dynamic` |
+| `ldp` | 160 | `dynamic` |
+| `sr` | 155 | `srgb` (16000 to 23999) for routers, `srlb` (15000 to 15999) for configured links, `dynamic` for other links |
+| `indirect`, BGP, `l3vpn` | | `dynamic` |
+
+`preference` in the channel `ipv4` changes the order. Packets are not divided between two protocols. `show route table lsp4` has the paths
+of all, and `show mpls path <address>` says what each protocol knows about an address.
+
+**`igp table` means two things.** In `ldp`, `rsvp` and `sr`, it is the one table whose routes are followed, usually the main table. Never
+name the table of paths there. In BGP and `static`, it is the list of tables where next hops are looked for: `igp table lsp4;` takes
+paths of all protocols and nothing else, `igp table lsp4, master4;` plain routes where there is no path.
+
+### Ranges of labels
+
+`show mpls ranges` shows them, and how many labels are in use. The predefined range `dynamic` has 9000 labels, 1000 to 9999. All protocols
+take labels from it, and each network of LDP and each route of a VPN with a label of its own needs one. For a restart without loss, it
+should have twice as many as are used. Choose it before the network is in use, as labels from 15000 to 23999 belong to
+[segment routing](#blocks-of-labels):
+
+```bird
+mpls domain backbone { label range dynamic { start 24000; length 100000; }; }   # or: start 1000; length 14000;
+```
+
+- A longer range loses no packets. One without the present labels ends all sessions of LDP and those of BGP with labels, and all LSPs of
+  RSVP-TE, so VPNs are interrupted for some seconds.
+- For a range of its own, a protocol has `label range <name>;` in its channel `mpls`. It has to lie outside of `dynamic`, whose labels are
+  for everybody, and must not have the name of a protocol, such as `ldp`.
+- Labels which were used go round, so an old label does not belong to another VPN for a long time. That is so as soon as `ldp`, `rsvp`,
+  `sr` or `indirect` takes labels from the range. On a router with BGP and `l3vpn` alone, the lowest free label is used again at once, as in
+  BIRD 2.20: when `label policy` or the range changes, packets on the way may come to another VPN for a moment. `protocol indirect { mpls
+  { table <name>; }; }` avoids that, also when no channel uses it.
+
+### From one to another
+
+Add the new protocol to all routers first. RSVP-TE takes the traffic as soon as a tunnel is up, and the others when their
+preference is the higher one. Remove the old protocol when no router prefers its paths any more. In our tests, each step lost at most one
+packet of 4700. [Beside LDP](#beside-ldp) has the steps from LDP to segment routing.
+
+### IPv6 in a VPN
+
+Paths are for IPv4, and IPv6 in a VPN uses them, too. That needs [`gateway indirect`](#many-routes-over-one-path-gateway-indirect), as Linux
+has no IPv6 routes with labels and an IPv4 next hop. Without it, the log says `Netlink: IPv6 does not support RTA_VIA attribute`, and
+IPv6 packets are lost while IPv4 works. Forwarding of IPv6 has to be on:
+
+    sysctl -w net.ipv6.conf.all.forwarding=1
+
+These parts join the [example](#example-a-vpn-over-three-routers) on router `pe1`, or take the place of those with the same name. `pe2` gets
+the same with its own addresses:
+
+```bird with pe1
+ipv6 table red6;                                # IPv6 routes of the customer
+vpn6 table vpntab6;
+
+protocol indirect { mpls { table labels_table; }; }
+protocol kernel { vrf "red"; kernel table 100; ipv6 { table red6; export where source != RTS_DEVICE; }; }
+protocol direct { vrf "red"; ipv4 { table red4; }; ipv6 { table red6; }; interface "eth1"; }
+protocol l3vpn red {
+        vrf "red";
+        ipv4 { table red4; };
+        ipv6 { table red6; };
+        vpn4 { table vpntab; };
+        vpn6 { table vpntab6; };
+        mpls { table labels_table; label policy vrf; };
+        rd 65000:1;
+        route target (rt, 65000, 1);
+}
+protocol bgp pe2 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.2 as 65000;
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
+        vpn6 mpls { table vpntab6; igp table lsp4; gateway indirect; import all; export all; };
+        mpls { table labels_table; };
+}
+```
+
+**Without a VPN**, IPv6 routes of BGP use paths in the same way: `ipv6 { extended next hop; igp table lsp4; gateway indirect; ... };`. Their packets
+have only the label of the path. When the last router asks for `explicit null`, this is the label 0, which is that of IPv4 (RFC 3032 2.1), and
+**Linux drops IPv6 packets with it**. Leave that option out there, or give these routes labels of their own (6PE, RFC 4798): `ipv6 mpls`
+instead of `ipv6` in BGP on all routers, and the channel `mpls` in the protocol which makes them.
+
+### Route reflectors
+
+They forward no packets of customers, so they need only OSPF, and no table of paths. `pe1` and `pe2` have a session with the reflector instead of
+each other, and nothing else changes for them:
+
+```bird complete reflector
+router id 192.0.2.99;
+
+vpn4 table vpntab;
+mpls domain labels;
+mpls table labels_table;
+
+protocol device { }
+protocol kernel { ipv4 { export all; }; }
+protocol ospf v2 {
+        ipv4 { import all; };
+        area 0 {
+                interface "lo" { stub; };
+                interface "eth*" { type ptp; };
+        };
+}
+template bgp pes {
+        local 192.0.2.99 as 65000;
+        rr client;
+        vpn4 mpls { table vpntab; import all; export all; next hop keep; };     # packets do not come here
+        mpls { table labels_table; };
+}
+protocol bgp pe1 from pes { neighbor 192.0.2.1 as 65000; }
+protocol bgp pe2 from pes { neighbor 192.0.2.2 as 65000; }
+```
+
+When the reflector is a router of the network and has one of the protocols nevertheless, give its channels for VPNs
+`igp table lsp4, master4;`, otherwise `configure` warns. With RSVP-TE that is necessary: it has paths only to the ends of its own
+tunnels, and does not pass routes on whose next hop it cannot find.
+
+### Traffic without a VPN
+
+With a table of its own, paths are used by VPNs only. Networks which BGP announces without a label may use them, too:
+
+```bird
+ipv4 table lsp4;
+
+protocol bgp pe2 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.2 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export all; };              # by a path, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };    # only by a path
+        mpls { table labels; };
+}
+```
+
+The next hop is looked for in the first table, and in the next one only when that has no way to it. With a path, routers in
+between need not know these networks. If they do not, leave `master4` out, as plain packets would be lost there. Never name the main
+table for a VPN: without the label of a path, its packets would come to a router which does not know the VPN. When the table of paths
+is missing in a channel with labels, there is a warning.
+
+With paths in the main table, `ipv4 { table master4; }`, everything which goes to an address of another router uses them. Then:
+
+- Routes to these addresses come from the protocol of paths and not from OSPF. A filter with `source = RTS_OSPF` does not match
+  them any more.
+- A VPN route without a path is resolved by the plain route of OSPF and its packets are lost. A pipe leaves the
+  choice: `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
+  `igp table lsp4;` still means only paths. `import none` is important, as routes of OSPF are no paths.
+
+OSPF, RIP and Babel never announce paths as their own routes, also with `export all`.
+
+## What the kernel needs
+
+Linux 6.12 and 6.18 are tested, each with the usual module and with mpls-router-enhanced. The VRF of the example is made by
+`ip link add red type vrf table 100`, `ip link set red up` and `ip link set eth1 master red`. These two are always up to you:
+
+    modprobe -a mpls_router mpls_iptunnel
+    sysctl -w net.ipv4.ip_forward=1
+
+Linux accepts no labels before it is told how many there are, and from which interfaces they may come. With the option
+`mpls setup on;` in the protocol `kernel` which has the channel `mpls`, BIRD sees to that. [OPTIONS.md](OPTIONS.md#mpls) says which settings
+it changes, and when the old values come back. Without the option, BIRD changes nothing, and the log has the exact command for each
+missing setting:
+
+    kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
+    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
+
+The same commands are in the log when BIRD may not change settings, as in a container whose `/proc/sys` is read-only: enter them
+outside of it.
+
+A router which cannot forward by labels must not announce any. So `ldp`, `rsvp` and `sr` stay in the state `start` with the message
+`Kernel has no MPLS` until the kernel accepts labels, and return to it when it does not any more. When the kernel accepts just
+the lower labels of the range `dynamic`, networks get these, and the others none. Protocol `sr` needs all labels of its blocks. BIRD looks at
+the settings with every scan of protocol `kernel`, that is within a minute, or at once after `reload kernel2`.
+
+`Kernel does not accept our labels` in the log, from `ldp`, `rsvp` or `sr`: `net.mpls.platform_labels` has become lower than labels which
+neighbors have from us. The protocol ends its sessions or LSPs and begins again at once, `ldp` and `rsvp` with lower labels. `sr` waits until
+the kernel accepts all labels of its blocks. Enter the command which protocol `kernel` has logged.
+
+`Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'` in the log: the protocol works, but nobody tells
+the kernel about labels. Add `protocol kernel { mpls { table labels_table; export all; }; }`.
+
+`show mpls kernel` shows what the kernel can do, and which interfaces accept labels for whom:
+
+```
+bird> show mpls kernel
+Protocol:        kernel2
+Module:          mpls_router
+Labels:          below 10000
+Weights:         by repeated next hops, 16 at most
+MTU of routes:   no
+Settings by:     BIRD
+Interface        Labels     Used by
+lo               accepted   ---
+eth0             accepted   ldp1
+```
+
+- Whoever can send packets with labels can send them to any VPN, so only interfaces between your own routers may accept
+  them. One with `---` does although no protocol wants it. Except for `lo`, look why.
+- BGP does not name interfaces. For a session with labels to a neighbor on the same link, such as one between two providers,
+  set `input` of the interface by hand.
+- Every label needs 4 octets, so the MTU between the routers should be at least 8 octets larger than that of customers. The first
+  router tells the sender when a packet is too long for its link, but those on the way drop it silently. With mpls-router-enhanced, a label route can have an MTU
+  of its own, which includes the labels: `export filter { krt_mtu = 9000; accept; };` in the channel `mpls` of protocol `kernel`.
+- A strict `rp_filter` drops packets whose way back is another one.
+
+## LDP
+
+### What LDP does
+
+LDP (RFC 5036) distributes labels for the routes of an IGP such as OSPF. Every router gives each other
+router a path through the network: packets get a label at the first router, routers on the way look at
+nothing but the label, and the last but one takes it off. So these routers need no routes of customers. The
+usual reason to have LDP are VPNs (`l3vpn`, RFC 4364), whose packets have a second label below that of LDP.
+
 A path is there only when the next router has announced a label for it. Without a path a VPN route is
 unreachable, which is right: without a label its packets would come to a router which does not know the VPN.
 
-## Example: a VPN over three routers
+### Example: a VPN over three routers
 
     customer --- eth1 [pe1] eth0 --- eth0 [p] eth1 --- eth0 [pe2] eth1 --- customer
                192.0.2.1                192.0.2.9               192.0.2.2
@@ -36,7 +252,7 @@ VRF `red`. The router `p` knows nothing about them.
 
 Router `pe1`:
 
-```bird complete
+```bird complete pe1
 router id 192.0.2.1;                            # also the address on lo
 
 ipv4 table lsp4;                                # paths to other routers
@@ -82,7 +298,7 @@ protocol bgp pe2 {
 
 Router `p`:
 
-```bird complete
+```bird complete p
 router id 192.0.2.9;
 
 ipv4 table lsp4;
@@ -109,7 +325,7 @@ protocol ldp {
 
 Router `pe2` is like `pe1`:
 
-```bird complete
+```bird complete pe2
 router id 192.0.2.2;
 
 ipv4 table lsp4;
@@ -153,36 +369,8 @@ protocol bgp pe1 {
 }
 ```
 
-### More than two routers with customers
+More routers with customers have a session with each other, or with a [route reflector](#route-reflectors).
 
-With a route reflector, `pe1` and `pe2` have a session with it instead of each other, and nothing else changes for them.
-The reflector does not forward packets of customers, so it needs neither LDP nor a table of paths, only OSPF:
-
-```bird complete
-router id 192.0.2.99;
-
-vpn4 table vpntab;
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth*" { type ptp; };
-        };
-}
-template bgp pes {
-        local 192.0.2.99 as 65000;
-        rr client;
-        vpn4 mpls { table vpntab; import all; export all; next hop keep; };     # packets do not come here
-        mpls { table labels_table; };
-}
-protocol bgp pe1 from pes { neighbor 192.0.2.1 as 65000; }
-protocol bgp pe2 from pes { neighbor 192.0.2.2 as 65000; }
-```
 
 Where the network has several ways of the same cost, `ecmp on;` in OSPF and `merge paths on;` in the protocols `kernel`
 which install routes let packets use all of them, and a failure of one is hardly noticed. The kernel chooses a way by the labels
@@ -190,59 +378,7 @@ and addresses of a packet, not by its ports, so all TCP connections between two 
 weights (`ecmp weight` of an interface in OSPF), packets are divided by them: in up to 16 parts with the usual module of
 Linux, exactly with [mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced).
 
-## What the kernel needs
-
-Linux 6.12 and 6.18 are tested, each with the usual module and with mpls-router-enhanced. The VRF of the example is made by
-`ip link add red type vrf table 100`, `ip link set red up` and `ip link set eth1 master red`. These two are always up to you:
-
-    modprobe -a mpls_router mpls_iptunnel
-    sysctl -w net.ipv4.ip_forward=1
-
-Linux accepts no labels before it is told how many there are, and from which interfaces they may come. With the option
-`mpls setup on;` in the protocol `kernel` which has the channel `mpls`, BIRD sees to that:
-
-- `net.mpls.platform_labels` is raised to the end of the ranges of labels in use.
-- `net.mpls.conf.IFACE.input` is set for the interfaces of the protocols `ldp`, `rsvp` and `sr`, and for `lo`.
-- The old values come back when the daemon ends. They do not with `persist`, nor after a graceful restart or a crash.
-
-Without the option, BIRD changes nothing, and the log has the exact command for each missing setting:
-
-    kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
-    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
-
-The same commands are in the log when BIRD may not change settings, as in a container whose `/proc/sys` is read-only: enter them
-outside of it.
-
-A router which cannot forward by labels must not announce any. So protocol `ldp` stays in the state `start` with the message
-`Kernel has no MPLS` until the kernel accepts labels, and returns to it when it does not any more. When the kernel accepts just
-the lower labels of the range, networks get these, and the others none. BIRD looks at the settings with
-every scan of protocol `kernel`, that is within a minute, or at once after `reload kernel2`.
-
-`show mpls kernel` shows what the kernel can do, and which interfaces accept labels for whom:
-
-```
-bird> show mpls kernel
-Protocol:        kernel2
-Module:          mpls_router
-Labels:          below 10000
-Weights:         by repeated next hops, 16 at most
-MTU of routes:   no
-Settings by:     BIRD
-Interface        Labels     Used by
-lo               accepted   ---
-eth0             accepted   ldp1
-```
-
-- Whoever can send packets with labels can send them to any VPN, so only interfaces between your own routers may accept
-  them. One with `---` does although no protocol wants it. Except for `lo`, look why.
-- BGP does not name interfaces. For a session with labels to a neighbor on the same link, such as one between two providers,
-  set `input` of the interface by hand.
-- Every label needs 4 octets, so the MTU between the routers should be at least 8 octets larger than that of customers. The first
-  router tells the sender when a packet is too long for its link, but those on the way drop it silently. With mpls-router-enhanced, a label route can have an MTU
-  of its own, which includes the labels: `export filter { krt_mtu = 9000; accept; };` in the channel `mpls` of protocol `kernel`.
-- A strict `rp_filter` drops packets whose way back is another one.
-
-## Options
+### Options of LDP
 
 ```bird
 ipv4 table lsp4;
@@ -285,7 +421,7 @@ protocol ldp {
 | `transport address <ip>` | router ID | It has to be an address of this router, and others need a route to it. The protocol waits until it is there |
 | `keepalive time <time>` | 180 s | A session without any message for this time ends. The lower value of both routers counts |
 | `control independent` | | Labels are announced without waiting for those of the next router. There is no other mode yet |
-| `explicit null <switch>` | off | Ask neighbors to send packets for us with the label 0 instead of none |
+| `explicit null <switch>` | off | Ask neighbors to send packets for us with the label 0 instead of none. [IPv6](#ipv6-in-a-vpn) without a label of its own is lost then |
 | `loop detection <switch>` | off | Path vectors (RFC 5036 2.8), with their longest length `path vector limit <number>` (32) |
 | `hop count limit <number>` | 254 | Labels with more hops are taken for a loop |
 | `graceful restart aware`, `off` | `aware` | Keep labels of a neighbor which restarts, and packets flow on (RFC 3478). `reconnect time` and `recovery time` are upper limits for what it asks for |
@@ -329,38 +465,9 @@ Start the new daemon with `-R` nevertheless, and use `graceful restart` in OSPF,
   packet with an old label never comes to a wrong VPN. For this, a range should have twice as many labels as are used.
 - Settings of the kernel stay, too, and are not taken back later.
 
-### Traffic without a VPN
+When segment routing runs on the neighbors as well, no packet is lost, see [Beside LDP](#beside-ldp).
 
-With a table of its own, paths are used by VPNs only. Networks which BGP announces without a label may use them, too:
-
-```bird
-ipv4 table lsp4;
-
-protocol bgp pe2 {
-        local 192.0.2.1 as 65000;
-        neighbor 192.0.2.2 as 65000;
-        ipv4 { igp table lsp4, master4; import all; export all; };              # by a path, otherwise as plain IP
-        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };    # only by a path
-        mpls { table labels; };
-}
-```
-
-The next hop is looked for in the first table, and in the next one only when that has no way to it. With a path, routers in
-between need not know these networks. If they do not, leave `master4` out, as plain packets would be lost there. Never name the main
-table for a VPN: without the label of LDP, its packets would come to a router which does not know the VPN. When the table of paths
-is missing in a channel with labels, there is a warning.
-
-With paths in the main table, `ipv4 { table master4; }`, everything which goes to an address of another router uses them. Then:
-
-- Routes to these addresses come from LDP and not from OSPF. A filter with `source = RTS_OSPF` does not match
-  them any more.
-- A VPN route without a path is resolved by the plain route of OSPF and its packets are lost. A pipe leaves the
-  choice: `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
-  `igp table lsp4;` still means only paths. `import none` is important, as routes of OSPF are no paths.
-
-OSPF, RIP and Babel never announce paths as their own routes, also with `export all`.
-
-## Commands
+### Commands of LDP
 
 | Command | Shows |
 |---|---|
@@ -389,7 +496,7 @@ ldp1: 14 networks
 `debug { events, packets };` in the protocol logs all messages with their labels. `receiving labels` behind a session
 means that the neighbor has not said yet that these were all. ldpd of FRR never does, so it stands there for a minute.
 
-## Problems
+### Problems with LDP
 
 **A VPN does not work.** Begin with `show mpls path` and the address of the other router on the one where packets of the
 customer come in, then on that at the other end:
@@ -413,9 +520,6 @@ has the next hops of BGP.
 |---|---|
 | `Kernel has no MPLS` | The module is not loaded, or the kernel accepts no labels. The log has the command, or use `mpls setup on;`, see [above](#what-the-kernel-needs) |
 | `Waiting for address ...` | The transport address, which is the router ID by default, is not an address of this router |
-
-`Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'` in the log: LDP works, but nobody tells
-the kernel about labels. Add `protocol kernel { mpls { table labels_table; export all; }; }`.
 
 **There is no neighbor.** `show ldp interfaces` lists the interfaces which are used. They need an IPv4 address and
 a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may drop. `Ignored Hellos` at the end of
@@ -443,7 +547,7 @@ where we have none, `Failure` those with another one. For TCP-AO, it is `TcpExtT
 TTL security refuses packets which have passed two or more other routers. That happens for good when the way of OSPF to a
 neighbor is another one than the common link, because of its cost. `ttl security off` for this neighbor allows it.
 
-### A path is missing
+#### A path is missing
 
 `show mpls path <address>` and `show ldp bindings <address>` name the next hop and what is wrong with it:
 
@@ -459,7 +563,7 @@ neighbor is another one than the common link, because of its cost. `ttl security
 | `only routes of BGP, with a recursive next hop or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
 | `there is no free one` | See `No free labels` at the end of this chapter |
 
-### Packets are lost although everything looks right
+#### Packets are lost although everything looks right
 
 Go from router to router on the way of the packets, in one direction and then in the other one:
 
@@ -477,9 +581,8 @@ Go from router to router on the way of the packets, in one direction and then in
    helps, for a label of BGP or of a VPN.
 5. `ping -M do -s 1472` between customers finds links with a short MTU.
 
-**`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
-them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer. With `Kernel accepts only labels
-below ..., some networks have none`, the range is long enough: enter the command which protocol `kernel` has logged.
+**`No free labels`** or `labels are used` in the log: every network needs one, see [Ranges of labels](#ranges-of-labels). With `Kernel accepts only
+labels below ..., some networks have none`, the range is long enough: enter the command which protocol `kernel` has logged.
 
 ## Many routes over one path: `gateway indirect`
 
@@ -519,15 +622,15 @@ kernel and changes nothing in the routes there. The daemon needs the same memory
   of OSPF as well, for IPv4, IPv6 and VPNs, and for transit of labelled BGP.
 - **VPNs with a label for each network.** Linux needs the longer for such a route the more there are, as it finds all of
   them in one list: 50000 took 41 s in the test kernel. With `gateway indirect` it was 9 s, and 119 s for 500000.
-- **IPv6 over an IPv4 network with labels** (6PE, `extended next hop`). Linux refuses IPv6 routes with labels and an IPv4 next
-  hop, but not such a route for a label.
+- **IPv6 over paths of LDP, RSVP-TE or segment routing**, [in VPNs](#ipv6-in-a-vpn) and without them (6PE, `extended next hop`). Linux refuses
+  IPv6 routes with labels and an IPv4 next hop, but not such a route for a label.
 - It does not help when the other router itself dies. Then all of its routes move to other next hops, one by one.
 - With a few thousand routes for each router, the usual way is quick enough, as the second table shows. **It is off by default, as
   every packet pays for it**, see below.
 - It has not been tried with much traffic on real network cards. Do that before you rely on it. `tests/perf/indirect.py --here`
   repeats the measurements with the kernel of your computer, and with `--packets 1000000` those of the second pass.
 
-### Example
+### Example with `gateway indirect`
 
 ```bird
 ipv4 table lsp4;                                # paths of ldp
@@ -600,7 +703,7 @@ and `show mpls path 192.0.2.9` show the same from the other side. In the kernel,
 The objects have numbers from 1107296256. BIRD removes those which no route uses after its next scans of the kernel tables (`scan time`),
 and all of them when it ends. Never remove one by hand: the kernel removes all routes with it.
 
-### Problems
+### Problems with `gateway indirect`
 
 | `show protocols` or log | What to do |
 |---|---|
@@ -627,8 +730,7 @@ The first router sends a message (Path) along the way to the last one, which ans
 Routers on the way need just protocol `rsvp` with their interfaces, tunnels are configured only where they begin. A tunnel
 has one direction, so traffic in both directions needs one from each side.
 
-Protocol `rsvp` puts its results into the same two tables as LDP, so a VPN does not see a difference. With both protocols
-and one table of paths, tunnels win: their preference is 180, that of LDP 160.
+Protocol `rsvp` puts its results into the same [two tables](#who-wins) as LDP, so a VPN does not see a difference.
 
 What it cannot do yet is refused with a message: reservations of bandwidth, computed paths, bypass tunnels (fast
 reroute), authentication and restarts without loss.
@@ -638,8 +740,8 @@ were sent through it as the middle router only. See [below](#problems-with-tunne
 
 ### Example: the VPN over a tunnel
 
-The same network as above, with `rsvp` instead of `ldp`. The way of `pe1` to `pe2` is given router by router, and the
-way back follows OSPF.
+The same as the [example](#example-a-vpn-over-three-routers) for LDP, with these blocks in place of protocol `ldp`. The way of `pe1` to `pe2` is
+given router by router, and the way back follows OSPF.
 
     customer --- eth1 [pe1] eth0 --- eth0 [p] eth1 --- eth0 [pe2] eth1 --- customer
                192.0.2.1                192.0.2.9               192.0.2.2
@@ -647,27 +749,7 @@ way back follows OSPF.
 
 Router `pe1`:
 
-```bird complete rsvp
-router id 192.0.2.1;                            # also the address on lo
-
-ipv4 table lsp4;                                # tunnels to other routers
-ipv4 table red4;                                # routes of the customer
-vpn4 table vpntab;                              # routes of all VPNs
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };       # others need the way to our address
-                interface "eth0" { type ptp; };
-        };
-}
+```bird instead pe1
 protocol rsvp {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
@@ -678,44 +760,11 @@ protocol rsvp {
                 path igp;                       # when this is not possible
         };
 }
-
-protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
-protocol l3vpn red {
-        vrf "red";
-        ipv4 { table red4; };
-        vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
-        rd 65000:1;
-        route target (rt, 65000, 1);
-}
-protocol bgp pe2 {
-        local 192.0.2.1 as 65000;
-        neighbor 192.0.2.2 as 65000;
-        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
-}
 ```
 
 Router `p`:
 
-```bird complete rsvp
-router id 192.0.2.9;
-
-ipv4 table lsp4;
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth*" { type ptp; };
-        };
-}
+```bird instead p
 protocol rsvp {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
@@ -725,54 +774,14 @@ protocol rsvp {
 
 Router `pe2` is like `pe1`:
 
-```bird complete rsvp
-router id 192.0.2.2;
-
-ipv4 table lsp4;
-ipv4 table red4;
-vpn4 table vpntab;
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth0" { type ptp; };
-        };
-}
+```bird instead pe2
 protocol rsvp {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
         interface "eth0";
         tunnel "to pe1" { to 192.0.2.1; };      # without a path: the way of OSPF
 }
-
-protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
-protocol l3vpn red {
-        vrf "red";
-        ipv4 { table red4; };
-        vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
-        rd 65000:2;
-        route target (rt, 65000, 1);
-}
-protocol bgp pe1 {
-        local 192.0.2.2 as 65000;
-        neighbor 192.0.2.1 as 65000;
-        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
-}
 ```
-
-**Route reflectors.** A router has paths only to the ends of its own tunnels. A route reflector has none, so it would find no way to
-the next hops of VPN routes and would not send them on. It does not forward packets of the VPNs, so plain routes are good enough:
-`vpn4 mpls { table vpntab; igp table lsp4, master4; ... };` there, or `igp table master4` without protocol `rsvp`.
 
 ### What the kernel needs for RSVP-TE
 
@@ -828,7 +837,7 @@ protocol rsvp {
 | `ipv4 { table <name>; ... }` | required | Table of paths. `export` chooses the routes which are followed, as with LDP |
 | `igp <protocol>` | all routes | Follow only routes of this protocol, which is defined above. Those of BGP, those with a recursive next hop and those with labels are never followed |
 | `router address <ip>` | router ID | The protocol waits until it is an address of this router. Another one ends all LSPs |
-| `explicit null <switch>` | off | Tunnels which end here have the label 0 instead of none. It needs `net.mpls.conf.lo.input=1`, otherwise all packets of VPNs are dropped |
+| `explicit null <switch>` | off | Tunnels which end here have the label 0 instead of none. It needs `net.mpls.conf.lo.input=1`, otherwise all packets of VPNs are dropped. [IPv6](#ipv6-in-a-vpn) without a label of its own is lost |
 | `limit <number>` | 10000 | LSPs of others which begin before us. More are refused |
 | `interface <patterns> { ... }` | | RSVP is spoken there, and nowhere else |
 | `refresh <time>` | 30 s | Time between messages about each LSP. Without any for about five times as long, it ends |
@@ -920,11 +929,11 @@ When it is another router, `show mpls path 192.0.2.2 table lsp4` there has the r
 **`show protocols`, and all commands of RSVP, say** `Kernel has no MPLS`: protocol `kernel` has logged the command which is
 missing, and looks again after a minute, or after `reload` with its name. `Waiting for address`: the router ID, or `router
 address`, is not an address of this router. Put it on `lo`. `Packets with our labels are dropped, as no protocol kernel has the channel
-'mpls'` in the log: nobody tells the kernel about labels, see [above](#problems).
+'mpls'` in the log: nobody tells the kernel about labels, see [above](#what-the-kernel-needs).
 
 **A tunnel is up, but there is no VPN route.** `show mpls path 192.0.2.2 table lsp4` tells whether the next hop of BGP has a path. The
 tunnel needs this address in its option `to`, not one of a link. `but the import filter keeps its path out of table lsp4` means the
-option `import`. On a route reflector, see [above](#example-the-vpn-over-a-tunnel).
+option `import`. On a route reflector, see [above](#route-reflectors).
 
 **A tunnel is up, but packets are lost.** `show route table red4` has two labels for the route, that of the tunnel first. With one of
 them, `igp table lsp4` is missing in the channel of BGP, unless the last router is the next one. Otherwise, the labels on the way are in
@@ -952,8 +961,8 @@ OSPF announces it together with the address of the router, so no other protocol 
 nothing which has to be in step with the routes. Every router has a *global block* of labels, by default 16000 to 23999, and
 its label for index 9 is 16009. When all routers have the same block, a path has the same label on its whole way.
 
-Protocol `sr` reads what OSPFv2 knows, follows the routes of the IGP, and puts its results into the same two tables as LDP: a
-table of paths for BGP, and the MPLS table. Links to neighbors have labels, too, which say "over this link" (adjacency SIDs).
+Protocol `sr` reads what OSPFv2 knows, follows the routes of the IGP, and puts its results into the same [two tables](#who-wins) as
+LDP. Links to neighbors have labels, too, which say "over this link" (adjacency SIDs).
 
 This version works in one area of OSPFv2, for IPv4. Several areas, OSPFv3, SIDs for routers without segment routing
 (`mapping`), policies and repair paths are not written yet; their options are refused with a message.
@@ -963,74 +972,21 @@ This version works in one area of OSPFv2, for IPv4. Several areas, OSPFv3, SIDs 
     customer --- eth1 [pe1] eth0 --- eth0 [p] eth1 --- eth0 [pe2] eth1 --- customer
                192.0.2.1                192.0.2.9               192.0.2.2
 
-These are complete configurations for the same network as that for LDP above.
+The same as the [example](#example-a-vpn-over-three-routers) for LDP, with these blocks in place of protocol `ldp`.
 
 Router `pe1`:
 
-```bird complete
-router id 192.0.2.1;                            # also the address on lo
-
-ipv4 table lsp4;                                # paths to other routers
-ipv4 table red4;                                # routes of the customer
-vpn4 table vpntab;                              # routes of all VPNs
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };       # others need the way to our address
-                interface "eth0" { type ptp; };
-        };
-}
+```bird instead pe1
 protocol sr {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
         prefix sid 192.0.2.1/32 index 1;          # each router has another index
 }
-
-protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
-protocol l3vpn red {
-        vrf "red";
-        ipv4 { table red4; };
-        vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
-        rd 65000:1;
-        route target (rt, 65000, 1);
-}
-protocol bgp pe2 {
-        local 192.0.2.1 as 65000;
-        neighbor 192.0.2.2 as 65000;
-        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
-}
 ```
 
 Router `p`:
 
-```bird complete
-router id 192.0.2.9;
-
-ipv4 table lsp4;
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth*" { type ptp; };
-        };
-}
+```bird instead p
 protocol sr {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
@@ -1040,60 +996,18 @@ protocol sr {
 
 Router `pe2` is like `pe1`:
 
-```bird complete
-router id 192.0.2.2;
-
-ipv4 table lsp4;
-ipv4 table red4;
-vpn4 table vpntab;
-mpls domain labels;
-mpls table labels_table;
-
-protocol device { }
-protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
-protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
-
-protocol ospf v2 {
-        ipv4 { import all; };
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth0" { type ptp; };
-        };
-}
+```bird instead pe2
 protocol sr {
         ipv4 { table lsp4; };
         mpls { table labels_table; };
         prefix sid 192.0.2.2/32 index 2;
 }
-
-protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
-protocol l3vpn red {
-        vrf "red";
-        ipv4 { table red4; };
-        vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
-        rd 65000:2;
-        route target (rt, 65000, 1);
-}
-protocol bgp pe1 {
-        local 192.0.2.2 as 65000;
-        neighbor 192.0.2.1 as 65000;
-        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
-}
 ```
 
-Load the modules by `modprobe -a mpls_router mpls_iptunnel`, and set `net.ipv4.ip_forward=1`. The rest is done by
-`mpls setup on;` in the protocol `kernel` which has the channel `mpls`: the number of labels which the kernel accepts, and from
-which interfaces. Labels are accepted from interfaces with neighbors of OSPF only, for some seconds longer than the
-neighbor is there. Without this option, the log has a command for each missing setting, and the protocol waits as long as the kernel
-takes no labels. [OPTIONS.md](OPTIONS.md#mpls) has the details. What is said about the MTU for LDP holds here, too.
+The [settings of the kernel](#what-the-kernel-needs) are the same as for LDP. Labels are accepted from interfaces with neighbors of OSPF only,
+and for 30 s after the last one was lost. What is said about the MTU for LDP holds here, too.
 
-A route reflector of BGP forwards no packets of customers, so it needs neither `sr` nor a table of paths, just OSPF. Where there are
-several ways of the same cost, `merge paths on;` in the protocols `kernel` with routes for IPv4 lets packets use all of them.
-
-### Options of protocol sr
+### Options of segment routing
 
 ```bird
 ipv4 table lsp4;
@@ -1126,7 +1040,7 @@ protocol sr {
 | `export <filter>` | all | Networks whose SIDs are used. Routes of BGP, those with a recursive next hop and those with labels of others never are |
 | `prefix sid <prefix> index <n>` | none | SID of an address or network of this router, which OSPF has to announce, too. The index is not used by any other router. It counts from 0 and has to be in the global block |
 | `{ php off; }` | on | The router before us leaves our label on the packet, so packets can be counted by it |
-| `{ explicit null; }` | off | The router before us puts the label 0 in place of ours, which keeps the traffic class |
+| `{ explicit null; }` | off | The router before us puts the label 0 in place of ours, which keeps the traffic class. [IPv6](#ipv6-in-a-vpn) without a label of its own is lost then |
 | `{ anycast; }` | off | Other routers have the same address with the same index |
 | `interface <patterns> { adjacency sid <label>; }` | dynamic | Label for the way over this link, which stays the same after a restart. It has to be in the local block. Several links to one router may have the same one |
 | `global block <range>` | `srgb` | Label range for indexes |
@@ -1162,8 +1076,7 @@ new block. Change it before or after the upgrade.
 
 #### Traffic to the routers themselves
 
-The same as with LDP: with a table of their own, paths are used by VPNs and other labelled routes. With
-`ipv4 { table master4; };`, everything that goes to an address of another router uses them.
+The same as with LDP, see [Traffic without a VPN](#traffic-without-a-vpn).
 
 #### What changes cost while packets flow
 
@@ -1219,7 +1132,7 @@ when the next hop has no LDP, or no session yet. Routers without a SID of their 
 them breaks all paths through it: its neighbors have none, but routers farther away do not know that. Their packets with SIDs are
 lost there. Those with labels of LDP lose their label before that router, so those of a VPN may come **to another customer**.
 
-### Commands of protocol sr
+### Commands of segment routing
 
 | Command | Shows |
 |---|---|
