@@ -83,6 +83,9 @@ fn rsvp(channel: &str, mpls: &str, options: &str) -> String {
 fn sr(channel: &str, mpls: &str, options: &str) -> String {
     format!("protocol sr s {{ ipv4 {{ {channel} }}; mpls {{ table mtab; {mpls} }}; {options} }}")
 }
+fn sid(n: NodeId) -> String {
+    format!("prefix sid 192.0.2.{}/32 index {};", n + 1, n + 1)
+}
 fn indirect(mpls: &str) -> String {
     format!("protocol indirect x {{ mpls {{ table mtab; {mpls} }}; }}")
 }
@@ -780,6 +783,109 @@ fn services_in_a_former_block() {
         let refused = "Label allocation in range dynamic failed for 198.51.100.0/24 from v: Labels of range dynamic still belong to \
                        the block of s";
         assert!(log.iter().any(|m| m == refused), "{log:#?}");
+    }
+}
+
+/// Routers with LDP, with segment routing, or with both, where those with just one of them have neighbors with the same or both.
+/// Whoever has a path gets packets to the right router, in the usual state and after changes.
+#[test]
+fn mixed_networks() {
+    let mut count = [0; 2];
+    for seed in number("SEED", 0)..number("SEED", 0) + number("COUNT", 4) {
+        let mut chance = Random(seed + 77);
+        let mut net = Net::new(seed);
+        let n = 5 + chance.below(2);
+        let nodes: Vec<_> = (0..n).map(|_| net.node(CLASSES)).collect();
+        let mut links: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        if chance.below(2) == 0 {
+            links.push((n - 1, 0));
+        }
+        if chance.below(3) == 0 {
+            links.push((0, 2));
+        }
+        links.iter().for_each(|(a, b)| _ = net.link(&[*a, *b]));
+        // 1 for LDP, 2 for segment routing
+        let draw = |chance: &mut Random| loop {
+            let kinds: Vec<usize> = (0..n).map(|_| chance.choose(&[1, 2, 3, 3])).collect();
+            if links.iter().all(|(a, b)| kinds[*a] & kinds[*b] > 0) {
+                return kinds;
+            }
+        };
+        let text = |n: NodeId, kind: usize| {
+            let l = (kind & 1 > 0).then(|| ldp("table lsp4;", "", ""));
+            let s = (kind & 2 > 0).then(|| sr("table lsp4;", "", &sid(n)));
+            Config { ranges: srgb(n), protos: l.into_iter().chain(s).collect() }.text()
+        };
+        let mut kinds = vec![0; n];
+        for round in 0..4 {
+            let new = draw(&mut chance);
+            for i in &nodes {
+                if new[*i] != kinds[*i] {
+                    net.configure(*i, &text(*i, new[*i]));
+                    net.run(secs(chance.choose(&[0, 1, 20])));
+                }
+            }
+            kinds = new;
+            net.run(secs(120));
+            for (a, b) in
+                nodes.iter().flat_map(|a| nodes.iter().map(move |b| (*a, *b))).filter(|(a, b)| a != b)
+            {
+                // Without a mapping server, routers with segment routing alone do not know those with LDP alone.
+                if kinds[b] & 2 == 0 {
+                    continue;
+                }
+                let has_path = net.lab(a).table("lsp4").find_valid(&NetAddr::host(net.addr(b))).is_some();
+                count[usize::from(has_path)] += 1;
+                if let Some(e) = net.walk_path(a, "lsp4", net.addr(b)).err().filter(|_| has_path) {
+                    panic!("seed {seed}, round {round}, {kinds:?}, links {links:?}: {a} to {b}: {e}");
+                }
+            }
+        }
+    }
+    assert!(count[1] > 100, "without and with a path: {count:?}");
+}
+
+/// The IGP is disabled, started again or gets another name during its recovery. `ldp` and `sr` go on with what is there then, and the
+/// recovery of the daemon ends.
+#[test]
+fn igp_changes_in_a_recovery() {
+    let graceful = |text: String| text.replace("ospf v2 o {", "ospf v2 o { graceful restart;");
+    let config = |n: NodeId| {
+        let protos = vec![ldp("table lsp4;", "", ""), sr("table lsp4;", "", &sid(n))];
+        graceful(Config { ranges: srgb(n), protos }.text())
+    };
+    for (i, change) in
+        ["disable o", "restart o", "rename", "disable l", "restart s", "reconfigure"].iter().enumerate()
+    {
+        let mut net = Net::new(1 + i as u64);
+        let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+        (0..4).for_each(|i| _ = net.link(&[nodes[i], nodes[(i + 1) % 4]]));
+        nodes.iter().for_each(|n| net.configure(*n, &config(*n)));
+        net.run(secs(100));
+        let recovers =
+            |net: &mut Net| net.cli(1, "show status").contains("Graceful restart recovery in progress");
+        net.restart_gracefully(1);
+        net.set_quality(1, Quality { loss: 100, delay: 10..11 });
+        net.run(secs(3));
+        assert!(recovers(&mut net), "{change}");
+        match *change {
+            "rename" => net.configure(1, &config(1).replace("ospf v2 o {", "ospf v2 other {")),
+            "reconfigure" => net.configure(1, &config(1)),
+            c => _ = net.cli(1, c),
+        }
+        net.run(secs(5));
+        for name in ["o", "l"] {
+            net.cli(1, &format!("enable {name}"));
+        }
+        net.set_quality(1, Quality::default());
+        net.run(secs(60));
+        let count = |name: &str| net.lab(1).routes("lsp4").iter().filter(|r| r.ends_with(name)).count();
+        assert_eq!((count("[l]"), count("[s]")), (3, 3), "{change}: {:#?}", net.lab(1).routes("lsp4"));
+        assert!(!recovers(&mut net), "{change}");
+        for to in [0, 2, 3] {
+            assert_eq!(net.walk_path(1, "lsp4", net.addr(to)).err(), None, "{change}");
+            assert_eq!(net.walk_path(to, "lsp4", net.addr(1)).err(), None, "{change}");
+        }
     }
 }
 

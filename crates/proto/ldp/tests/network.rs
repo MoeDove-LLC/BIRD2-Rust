@@ -973,7 +973,8 @@ fn shortage_of_labels() {
 fn labels_rest_after_a_restart() {
     for length in [3, 6] {
         let mut c = Chain::new(4, &usual());
-        let domain = format!("mpls domain labels {{ label range dynamic {{ start 1000; length {length}; }}; }}");
+        let domain =
+            format!("mpls domain labels {{ label range dynamic {{ start 1000; length {length}; }}; }}");
         let text = usual().replace("mpls domain labels;", &domain);
         assert_ne!(text, usual());
         c.configure(1, &text);
@@ -1115,7 +1116,11 @@ fn lost_neighbor_in_a_recovery() {
         for (a, b) in others().filter(|(a, b)| has_path(&net, *a, *b)).collect::<Vec<_>>() {
             // Router 2 cannot know that the link is broken.
             let fault = net.walk_path(a, "lsp4", net.addr(b)).err().filter(|f| f.kind != FaultKind::LinkDown);
-            assert!(fault.is_none(), "{a} to {b} after {steps} steps: {fault:?}\n{}", state(&mut net, &nodes));
+            assert!(
+                fault.is_none(),
+                "{a} to {b} after {steps} steps: {fault:?}\n{}",
+                state(&mut net, &nodes)
+            );
         }
         // Paths to all others do not wait for the lost one.
         assert!(steps < 50 || has_path(&net, 1, 0) && has_path(&net, 1, 3) && has_path(&net, 0, 1));

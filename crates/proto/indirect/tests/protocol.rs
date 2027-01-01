@@ -550,3 +550,93 @@ Router                     Label     Metric    Routes  Looked for in
     let route = text(&mut l, "show route 10.4.0.0/16 table svc");
     assert!(route.contains("10.4.0.0/16          unreachable [st"), "{route}");
 }
+
+/// Random limits of the kernel, also several ones before anybody can look at the first, with routers which come
+/// and go and suspensions of the protocol. At the end of each round, routes have labels below the limit if there are enough, each label
+/// has one router and one route, and nothing else stays.
+#[test]
+fn random_limits() {
+    use bird_core::mpls::MplsKernel;
+    for seed in 1..20u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut l = lab();
+        let core = "route 192.0.2.1/32 via 10.0.1.2; route 192.0.2.2/32 via 10.0.1.3;";
+        let more = "route 192.0.2.3/32 via 10.0.1.4; route 192.0.2.4/32 via 10.0.1.5;";
+        let text = |mask: u64| {
+            let services = (1..5)
+                .filter(|i| mask >> (i - 1) & 1 == 1)
+                .map(|i| format!("route 10.{i}.0.0/16 recursive 192.0.2.{i};"));
+            config(12, "", &services.collect::<String>()).replace(core, &format!("{core} {more}"))
+                + "protocol kernel k { mpls { table mtab; export all; }; }"
+        };
+        l.configure(&text(15).replace("protocol kernel k { mpls { table mtab; export all; }; }", ""));
+        l.configure(&text(15));
+        let kernel = l.proto("k").id;
+        let with = |limit, loopback| MplsKernel {
+            present: true,
+            limit,
+            loopback,
+            is_ready: true,
+            ..MplsKernel::default()
+        };
+        l.run(|core| core.mpls_serve(kernel, with(1000, true), Rc::new(|_, _| {})));
+        l.settle();
+        for round in 0..12 {
+            let (mut limit, mut mask) = (1000, 15);
+            for _ in 0..=below(4) {
+                match below(5) {
+                    0 => {
+                        mask = below(16);
+                        l.commit(&text(mask), bird_core::conf::Reconfig::Hard);
+                    }
+                    1 => l.run(|core| core.mpls_kernel_changed(kernel, with(limit, false))),
+                    2 => l.settle(),
+                    _ => {}
+                }
+                limit = [1000, 1000, 112, 106, 104, 102, 101, 100][below(8) as usize];
+                l.run(|core| core.mpls_kernel_changed(kernel, with(limit, true)));
+            }
+            l.commit(&text(mask), bird_core::conf::Reconfig::Hard);
+            l.settle();
+            if below(3) == 0 {
+                later(&mut l);
+            }
+            let of_label = |r: &String| {
+                r.split("%lo mpls ").nth(1).and_then(|t| t.split(' ').next()?.parse::<u32>().ok())
+            };
+            let routes = l.routes("svc");
+            let mut labels: Vec<u32> = routes.iter().filter_map(of_label).collect();
+            labels.sort();
+            let entries: Vec<u32> =
+                l.routes("mtab").iter().map(|r| r.split(' ').next().unwrap().parse().unwrap()).collect();
+            let what = format!("seed {seed}, round {round}, limit {limit}: {routes:?} {entries:?}");
+            assert!(labels.iter().all(|label| *label < limit), "{what}");
+            assert!(labels.windows(2).all(|w| w[0] != w[1]), "{what}");
+            // Routers without routes keep their labels until the next look.
+            assert!(labels.iter().all(|label| entries.contains(label)), "{what}");
+            later(&mut l);
+            let entries: Vec<u32> =
+                l.routes("mtab").iter().map(|r| r.split(' ').next().unwrap().parse().unwrap()).collect();
+            let mut labels: Vec<u32> = l.routes("svc").iter().filter_map(of_label).collect();
+            labels.sort();
+            assert_eq!(labels, entries, "{what}");
+            // After enough time, everybody has one when the kernel accepts enough.
+            (0..4).for_each(|_| later(&mut l));
+            let count = l.routes("svc").iter().filter_map(of_label).count();
+            assert_eq!(
+                count,
+                (mask.count_ones()).min(limit.min(112) - 100) as usize,
+                "{what}: {:?}",
+                l.routes("svc")
+            );
+        }
+        let bugs = l.log_level(Level::Bug);
+        assert!(bugs.is_empty(), "{bugs:?}");
+    }
+}

@@ -1599,10 +1599,17 @@ fn slow_neighbor_in_a_recovery() {
             if !has_pipe {
                 return o.text();
             }
-            let o = Options { sr: format!("igp o; {}", o.sr), channel: "table lsp4; igp table master4;".into(), ..o };
+            let o = Options {
+                sr: format!("igp o; {}", o.sr),
+                channel: "table lsp4; igp table master4;".into(),
+                ..o
+            };
             let pipe = " protocol pipe p { table master4; peer table igp4; import all; export none; }";
             let text = o.with_more(pipe).text();
-            format!("ipv4 table igp4; {}", text.replace("ipv4 { import all; };", "ipv4 { table igp4; import all; };"))
+            format!(
+                "ipv4 table igp4; {}",
+                text.replace("ipv4 { import all; };", "ipv4 { table igp4; import all; };")
+            )
         };
         let mut net = Net::new(5);
         let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
@@ -1651,7 +1658,8 @@ fn lost_neighbor_in_a_recovery() {
         for n in &nodes {
             let o = Options { ospf: "graceful restart;".into(), ..Options::new(&net, *n) };
             let sr = format!("igp o; {}", o.sr);
-            let of_triangle = |text: String| text.replace("\"l*\" { type ptp", "\"l0\", \"l1\", \"l2\" { type ptp");
+            let of_triangle =
+                |text: String| text.replace("\"l*\" { type ptp", "\"l0\", \"l1\", \"l2\" { type ptp");
             let text = match *n {
                 1 if has_other => of_triangle(o.with_more(second).with_sr(&sr).text()),
                 3 if has_other => second.into(),

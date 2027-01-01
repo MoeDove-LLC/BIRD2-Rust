@@ -345,7 +345,8 @@ impl Exported<'_> {
     fn needs_label(&self) -> bool {
         let Exported { channel: c, route, .. } = *self;
         let a = &route.attrs;
-        let is_labelled = || a.eattrs.find(EA_LABEL_STACK).is_some() || a.nh.iter().any(|nh| nh.labels_orig > 0);
+        let is_labelled =
+            || a.eattrs.find(EA_LABEL_STACK).is_some() || a.nh.iter().any(|nh| nh.labels_orig > 0);
         // Labels of EVPN are not for the path.
         c.desc.net.is_vpn() || c.desc.mpls && c.afi != Afi::EVPN && (a.source.is_path() || is_labelled())
     }

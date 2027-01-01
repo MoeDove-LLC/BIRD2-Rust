@@ -275,3 +275,32 @@ fn received_routes_without_own_label() {
     assert!(sent("ipv4", "10 0a01"));
     assert!(!sent("ipv4 mpls", "28 0012c1 0a01") && !sent("ipv4 mpls", "28 000031 0a01"));
 }
+
+/// A path which loses its label is withdrawn from the neighbor, and announced again when it has one.
+#[test]
+fn a_label_which_comes_and_goes() {
+    for options in ["", "add paths tx;"] {
+        let config = |label: &str| {
+            format!(
+                "{TABLES} protocol paths p {{ ipv4 {{ table t1; }}; path 192.0.2.7/32 via 10.0.0.7 mpls 100 {label}; }}
+                 protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+                   ipv4 mpls {{ table t1; import none; export all; {options} }}; }}"
+            )
+        };
+        let mut w = Wire::new(&[&PATHS], &config("label 1000"));
+        let text = |w: &mut Wire| {
+            let msgs = w.sent("b1");
+            // Type code of MP_REACH_NLRI or MP_UNREACH_NLRI, with the number of the family
+            let has = |code: u8| {
+                msgs.iter().any(|m| m.windows(7).any(|x| (x[0], x[1], &x[4..]) == (0x90, code, &[0, 1, 4])))
+            };
+            let has_label = |l: &str| msgs.concat().windows(3).any(|x| x == super::hex(l));
+            (has(14), has(15), has_label("003e81"), has_label("000031"))
+        };
+        assert_eq!(text(&mut w), (true, false, true, false), "{options}");
+        w.lab.configure(&config(""));
+        assert_eq!(text(&mut w), (false, true, false, false), "{options}");
+        w.lab.configure(&config("label 1000"));
+        assert_eq!(text(&mut w), (true, false, true, false), "{options}");
+    }
+}

@@ -1389,3 +1389,51 @@ fn configuration_during_a_restart() {
     let log = c.log_level(0, Level::Bug);
     assert!(log.is_empty(), "{log:?}");
 }
+
+/// Nobody is told about the end before a graceful restart, so neighbors without Hellos have to notice it by themselves, when the daemon does
+/// not come back, or comes back without the protocol or without its interfaces.
+#[test]
+fn nobody_comes_back_after_a_graceful_end() {
+    for (hello, comes_back) in [
+        ("hello off;", 0),
+        ("hello off;", 1),
+        ("hello off;", 2),
+        ("hello 1;", 0),
+        ("hello 1;", 1),
+        ("hello 1;", 2),
+    ] {
+        for i in [0, 1, 2] {
+            let mut c = Chain::new(3, "");
+            for n in 0..3 {
+                let text = rsvp(if n == 0 { "tunnel \"one\" { to 192.0.2.3; };" } else { "" })
+                    .replace("hello 1;", hello);
+                c.net.configure(n, &text);
+            }
+            c.wait_for_path(2);
+            let others: Vec<_> = (0..3).filter(|n| *n != i).collect();
+            if comes_back == 0 {
+                c.net.lab_mut(i).command("graceful restart");
+            } else {
+                c.net.restart_gracefully(i);
+                let text = if comes_back == 1 {
+                    COMMON.to_string()
+                } else {
+                    rsvp("")
+                        .replace("\"l*\" {  refresh 5", "\"x\" { refresh 5")
+                        .replace("interface \"l*\" { refresh 5", "interface \"x\" { refresh 5")
+                };
+                c.net.configure(i, &text);
+            }
+            c.net.run(secs(60));
+            for n in others {
+                // The first router tries again for ever, and the second one tells it every time that there is no answer.
+                let left: Vec<_> = lsps(&mut c.net, n).into_iter().filter(|_| n == 2).collect();
+                let paths = [c.routes(n, "lsp4"), c.routes(n, "mtab")].concat();
+                assert!(
+                    left.is_empty() && paths.is_empty(),
+                    "{hello} {comes_back}, without {i}: router {n} has {left:?} {paths:?}"
+                );
+            }
+        }
+    }
+}

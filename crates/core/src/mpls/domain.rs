@@ -377,7 +377,8 @@ impl Core {
     pub(super) fn mpls_ask_again(&mut self, domain: DomainId) {
         let d = &self.mpls_domains[domain];
         let changes = |m: MplsChannel| (m.domain == domain).then(|| d.range(m.range))?.map(|r| r.changes);
-        let is_late = |c: &Channel| c.mpls.and_then(|m| Some(changes(m)? != m.range_changes)).unwrap_or(false);
+        let is_late =
+            |c: &Channel| c.mpls.and_then(|m| Some(changes(m)? != m.range_changes)).unwrap_or(false);
         let late: Vec<_> = self.channels.iter().filter(|(_, c)| is_late(c)).map(|(ch, _)| ch).collect();
         for ch in late {
             let c = &mut self.channels[ch];

@@ -4,9 +4,9 @@
 //! verifies also what it remembers from the last calculation.
 
 use crate::body::*;
+use crate::config::GrMode;
 use crate::iface::IfaceState;
 use crate::lsa::*;
-use crate::config::GrMode;
 use crate::lsdb::{LsaKey, LsaMode};
 use crate::neighbor::NeighState;
 use crate::testnet::*;
@@ -1032,7 +1032,11 @@ fn verify_recovery(n: &mut TestNet, m: &Model, rnd: &mut Random, what: &str) -> 
         for (route, hops) in &now {
             // Without `ecmp`, it is any path of this cost. Discard routes lead nowhere.
             let is_right = before.get(route).is_some_and(|old| hops.is_subset(old) || !m.ecmp);
-            assert!(is_right || hops.is_empty(), "{what}: {} neighbors are missing: {route} {hops:?}, before: {before:#?}", missing.len());
+            assert!(
+                is_right || hops.is_empty(),
+                "{what}: {} neighbors are missing: {route} {hops:?}, before: {before:#?}",
+                missing.len()
+            );
         }
         count += now.len();
         if missing.is_empty() {
@@ -1086,7 +1090,8 @@ fn random_areas() {
         // an area without summaries, too.
         let has_transit = m.areas.iter().any(|a| a.flags.values().any(|f| f & OPT_RT_V != 0));
         if !has_transit && (m.has_summaries || m.kinds.iter().all(|k| *k == Kind::Normal)) {
-            recovered += verify_recovery(&mut n, &m, &mut rnd, &format!("seed {seed}, recovery, {}", m.config()));
+            let what = format!("seed {seed}, recovery, {}", m.config());
+            recovered += verify_recovery(&mut n, &m, &mut rnd, &what);
         }
     }
     assert!(total > count as usize * 300, "{total} results are not enough");

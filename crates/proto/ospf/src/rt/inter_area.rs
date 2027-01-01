@@ -109,7 +109,8 @@ impl OspfProto {
         let awaited: Vec<_> = self.area_list.iter().copied().filter(|oa| self.is_awaited(*oa)).collect();
         for r in self.rt.routes.iter_mut().filter(|_| !awaited.is_empty()) {
             let is_inside = |oa: AreaId| self.areas[oa].rt.nets.route(&r.net).is_some();
-            let is_detour = |n: &&mut OspfRoute| awaited.iter().any(|oa| !n.leads_through(*oa) && is_inside(*oa));
+            let is_detour =
+                |n: &&mut OspfRoute| awaited.iter().any(|oa| !n.leads_through(*oa) && is_inside(*oa));
             if let Some(n) = r.route.as_mut().filter(is_detour) {
                 n.via = Via::Missing;
             }

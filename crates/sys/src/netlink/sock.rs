@@ -358,7 +358,11 @@ impl NlSocket {
 
     /// Is there an object in a list for which the function returns `true`? This is the last request to the socket, as the
     /// rest of the list would come before other answers.
-    pub fn find(mut self, mut req: Request, mut is_it: impl FnMut(&Msg<'_>) -> bool) -> Result<bool, NlError> {
+    pub fn find(
+        mut self,
+        mut req: Request,
+        mut is_it: impl FnMut(&Msg<'_>) -> bool,
+    ) -> Result<bool, NlError> {
         self.send(&mut req)?;
         let found = self.replies(|m| match m.ty as i32 {
             libc::NLMSG_DONE => Some(done_result(m).map(|()| false)),

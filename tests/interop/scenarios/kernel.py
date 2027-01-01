@@ -963,3 +963,47 @@ def test_grammar(lab, a, b):
         if x != y:
             bad.append(f"{text}\n--- {a}\n{x}\n--- {b}\n{y}")
     check(not bad, "different results for\n" + "\n".join(bad))
+
+
+def test_nothing_is_left_at_the_end(lab, a, b):
+    """Protocol `kernel` ends after all others, and removes what it finds in the tables then: routes of protocols which have ended before
+    it, of a pipe, of two families and tables, and of a static route whose BFD session has ended."""
+    n1, n2 = nodes = [lab.node("n1"), lab.node("n2")]
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"), ("2001:db8::1/64", "2001:db8::2/64"))
+    both = """
+protocol device {{ scan time 1; }}
+protocol bfd {{ interface "*" {{ interval 100 ms; }}; }}
+protocol static s4 {{ ipv4; route 10.{i}1.0.0/16 via 10.0.0.{j} bfd; route 10.{i}2.0.0/16 recursive 10.{i}1.0.9; }}
+protocol static s6 {{ ipv6; route 2001:db8:{i}1::/48 via 2001:db8::{j} bfd; route 2001:db8:{i}2::/48 blackhole; }}
+protocol static x4 {{ ipv4 {{ table x; }}; route 10.{i}3.0.0/16 blackhole; route 10.{i}4.0.0/16 blackhole; route 10.{i}5.0.0/16 blackhole; route 10.{i}6.0.0/16 blackhole; }}
+protocol ospf v2 o {{ ipv4 {{ import all; export filter {{ if net = 10.{i}3.0.0/16 then accept; reject; }}; }}; area 0 {{ interface "to-*" {{ type ptp; hello 1; dead 4; }}; }}; }}
+protocol rip r {{ ipv4 {{ import all; export filter {{ if net = 10.{i}4.0.0/16 then accept; reject; }}; }}; interface "to-*" {{ update time 2; }}; }}
+protocol babel b {{ ipv4 {{ import all; export filter {{ if net = 10.{i}5.0.0/16 then accept; reject; }}; }}; interface "to-*" {{ type wired; }}; }}
+protocol bgp g {{ local 10.0.0.{i} as 65001; neighbor 10.0.0.{j} as 65001; connect delay time 1; bfd;
+  ipv4 {{ import all; export filter {{ if net = 10.{i}6.0.0/16 then accept; reject; }}; next hop self; }}; }}
+protocol pipe p {{ table master4; peer table x; import all; export where source != RTS_STATIC; }}
+"""
+    kernels = """
+protocol kernel k4 { ipv4 { export all; }; }
+protocol kernel k6 { ipv6 { export all; }; }
+protocol kernel k100 { kernel table 100; ipv4 { table x; export all; }; }
+"""
+    head = "router id {i}.{i}.{i}.{i}; ipv4 table x;"
+    for n, impl, i in ((n1, a, 1), (n2, b, 2)):
+        parts = (kernels, both.format(i=i, j=3 - i))
+        n.start(impl, head.format(i=i) + "".join(parts if i == 1 else reversed(parts)))
+
+    def missing(n, nets, *args):
+        words = n.ip(*args, "proto", "bird").split()
+        return [net for net in nets if net not in words]
+
+    for n, i, j in ((n1, 1, 2), (n2, 2, 1)):
+        own = {f"10.{i}{k}.0.0/16" for k in range(1, 7)}
+        of_others = {f"10.{j}{k}.0.0/16" for k in range(3, 7)}
+        lab.wait(lambda: not missing(n, own | of_others, "route", "show"), 20, f"routes of {n.name}")
+        lab.wait(lambda: not missing(n, of_others, "route", "show", "table", "100"), 10, "routes of the other table")
+        lab.wait(lambda: not missing(n, {f"2001:db8:{i}{k}::/48" for k in (1, 2)}, "-6", "route", "show"), 10, "routes of IPv6")
+    for n in nodes:
+        n.stop()
+        left = n.ip("route", "show", "table", "all", "proto", "bird") + n.ip("-6", "route", "show", "table", "all", "proto", "bird")
+        check(not left, f"{n.name}: {left}")
