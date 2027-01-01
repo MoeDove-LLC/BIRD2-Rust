@@ -506,6 +506,10 @@ def test_takeover(lab, a, b):
         ours = sorted(x for x in n.run(BRIDGE_CMD, "fdb", "show").splitlines() if "extern_learn" in x)
         return ours, n.run(BRIDGE_CMD, "vlan", "show") + n.run(BRIDGE_CMD, "vlan", "tunnelshow")
 
+    # The first packets are flooded, so traffic may come before the entries.
+    for i in (2, 4):
+        entries = f"02:00:00:00:00:0{i} dev vx0 "
+        lab.wait(lambda: sum(x.startswith(entries) for x in state()[0]) == 2, 15, "forwarding entries of the other hosts")
     before = state()
     n.proc.kill()
     n.proc.wait()
