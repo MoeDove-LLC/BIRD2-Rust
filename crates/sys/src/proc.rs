@@ -219,6 +219,13 @@ pub fn release_memory() {
     }
 }
 
+/// Size of a page of memory. It depends on the kernel: 4 kB on x86, but also 16 or 64 kB on ARM.
+pub fn page_size() -> usize {
+    // SAFETY: the call accesses no memory.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).unwrap_or(4096)
+}
+
 fn files_limit() -> Option<libc::rlimit> {
     let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `l` is a valid place for the result.

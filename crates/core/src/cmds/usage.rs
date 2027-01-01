@@ -8,8 +8,6 @@ use crate::{cli_msg, Core};
 use std::fmt::Write;
 use std::mem::{size_of, size_of_val};
 
-const PAGE_SIZE: usize = 4096;
-
 /// Size with a binary unit in a column of fixed width (`SIZE_FORMAT`).
 fn size_text(bytes: usize) -> String {
     let mut v = bytes as u64 * 10;
@@ -24,8 +22,8 @@ fn size_text(bytes: usize) -> String {
 /// Memory of the process and its part shared with others, in octets.
 fn process_memory() -> Option<(usize, usize)> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let mut pages = text.split(' ').skip(1).map(|n| n.parse::<usize>().ok());
-    Some((pages.next()?? * PAGE_SIZE, pages.next()?? * PAGE_SIZE))
+    let mut sizes = text.split(' ').skip(1).map(|n| Some(n.parse::<usize>().ok()? * crate::sys::proc::page_size()));
+    Some((sizes.next()??, sizes.next()??))
 }
 
 impl Config {
@@ -135,5 +133,16 @@ mod tests {
         ] {
             assert_eq!(size_text(n), text);
         }
+    }
+
+    /// Pages have another size on some computers.
+    #[test]
+    fn memory_of_the_process() {
+        let (all, _) = process_memory().unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.strip_suffix("kB")).unwrap();
+        let expected = line.trim().parse::<usize>().unwrap() * 1024;
+        // Other tests run at the same time.
+        assert!((expected / 2..expected * 2).contains(&all), "{all} {expected}");
     }
 }
