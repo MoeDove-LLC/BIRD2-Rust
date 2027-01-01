@@ -329,7 +329,10 @@ bird_core::sys::netns_tests! {
         let answers = watch(&mut l, "s2");
         l.configure(&text.replace("kernel k ", "kernel k2 "));
         assert!(is_installed(&mut l));
-        assert_eq!((&answers.borrow()[..], mpls::get(LABEL_LIMIT)), (&[Some(MAX_LABEL_LIMIT)][..], Some(10000)));
+        // Other answers are about `lo`, and say that label routes are installed now.
+        let mut limits = answers.borrow().clone();
+        limits.dedup();
+        assert_eq!((&limits[..], mpls::get(LABEL_LIMIT)), (&[Some(MAX_LABEL_LIMIT)][..], Some(10000)));
     }
 
     /// A protocol returns its labels when the limit cannot be raised, but will need as many again. So the command which the
