@@ -228,10 +228,12 @@ fn define_attribute(p: &mut Parser<'_>) -> CfResult {
     let Some(ea) = methods::attr_type(ty) else {
         return p.err("Custom route attribute of unsupported type");
     };
-    let Some(ca) = p.core.custom_attr(&s.name, ea) else {
+    // Report a duplicate even when its first declaration took the last slot.
+    let s = p.define(&s, SymClass::Void)?;
+    let Some(attr) = p.cf.pending_attrs.reserve(p.core, &s.name, ea) else {
         return p.err("Too many custom attributes.");
     };
-    p.define(&s, SymClass::Attribute(DynAttr::new(ea, ty, ca.code)))?;
+    *s.class.borrow_mut() = SymClass::Attribute(DynAttr::new(ea, ty, attr.code));
     Ok(())
 }
 

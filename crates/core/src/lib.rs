@@ -111,7 +111,7 @@ pub struct Core {
     pub neighbors: neighbor::NeighCache,
     pub rtas: attrs::RtaCache,
     pub srcs: attrs::SrcTable,
-    pub custom_attrs: attrs::CustomAttrs,
+    custom_attrs: attrs::CustomAttrs,
     pub tables: Arena<table::Table>,
     /// Tables in order of creation.
     pub table_order: Vec<table::TableId>,

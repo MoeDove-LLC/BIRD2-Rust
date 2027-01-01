@@ -161,6 +161,7 @@ impl Core {
     /// Check the candidate before changing timers or consuming an undo.
     /// Repeat after queueing because the active sessions may have changed.
     fn prepare_config(&self, cf: &Config, ty: Reconfig) -> Result<(), String> {
+        cf.pending_attrs.check(self)?;
         if ty == Reconfig::Soft {
             self.check_soft_reconfiguration(cf)?;
         }
@@ -222,7 +223,9 @@ impl Core {
     /// accepted by all of them immediately.
     fn config_do_commit(&mut self, change: Change) -> bool {
         let (new, ty) = match change {
-            Change::New(cf, ty, timeout) => {
+            Change::New(mut cf, ty, timeout) => {
+                let candidate = Rc::get_mut(&mut cf).expect("unpublished configuration is private");
+                candidate.pending_attrs.publish(&mut self.custom_attrs);
                 self.conf.undo = self.config.as_ref().map(|_| ty);
                 if timeout > Btime::ZERO {
                     self.update_time();

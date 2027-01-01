@@ -1026,14 +1026,76 @@ impl SrcTable {
 /// Custom attributes defined by `attribute`, by index in their code. They are
 /// never removed: routes may keep an attribute whose definition is gone.
 #[derive(Default)]
-pub struct CustomAttrs {
-    pub list: Vec<Rc<CustomAttr>>,
+pub(crate) struct CustomAttrs {
+    list: Vec<Rc<CustomAttr>>,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CustomAttr {
     pub name: String,
     pub ty: EaType,
     pub code: EaCode,
+}
+
+impl CustomAttr {
+    fn index(&self) -> usize {
+        (self.code & !EA_CUSTOM_BIT) as usize
+    }
+}
+
+/// Only new definitions belong to a candidate. Both reused codes and the
+/// starting index for new codes depend on the existing registry, if any.
+#[derive(Debug, Default)]
+pub(crate) struct PendingAttrs {
+    /// The first entry identifies its registry for as long as the registry lives.
+    owner: Option<Weak<CustomAttr>>,
+    added: SmallVec<[Rc<CustomAttr>; 2]>,
+}
+
+impl PendingAttrs {
+    /// Reuse a published definition or reserve its number (`ca_lookup`).
+    /// The parser rejects duplicate names before reserving them.
+    pub(crate) fn reserve(&mut self, core: &Core, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
+        let current = core.custom_attrs();
+        if let Some(first) = current.first() {
+            self.owner.get_or_insert_with(|| Rc::downgrade(first));
+            if let Some(a) = current.iter().find(|a| a.name == name && a.ty == ty) {
+                return Some(a.clone());
+            }
+        }
+        let index = current.len() + self.added.len();
+        let id = u16::try_from(index).ok().filter(|i| *i < EA_CUSTOM_BIT)?;
+        let a = Rc::new(CustomAttr { name: name.into(), ty, code: id | EA_CUSTOM_BIT });
+        self.added.push(a.clone());
+        Some(a)
+    }
+
+    /// A candidate may have been overtaken. Filters and grouping keys already
+    /// contain the assigned codes, so any overlap must agree before comparison.
+    pub(crate) fn check(&self, core: &Core) -> Result<(), String> {
+        let current = core.custom_attrs();
+        if self.owner.as_ref().is_some_and(|owner| Some(owner.as_ptr()) != current.first().map(Rc::as_ptr)) {
+            return Err("Custom attributes belong to another instance, reparse the file".into());
+        }
+        let Some(first) = self.added.first() else { return Ok(()) };
+        let Some(added) = current.get(first.index()..) else {
+            return Err("Missing custom attribute definitions".into());
+        };
+        for (a, b) in self.added.iter().zip(added) {
+            if a != b {
+                return Err(format!("Stale number for custom attribute '{}', reparse the file", a.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish(&mut self, current: &mut CustomAttrs) {
+        let Some(first) = self.added.first() else { return };
+        let shared = current.list.len() - first.index();
+        current.list.extend(std::mem::take(&mut self.added).into_iter().skip(shared));
+        // Even a candidate parsed against an empty registry now depends on the
+        // receiving registry. An earlier commit may have supplied its first entry.
+        self.owner = current.list.first().map(Rc::downgrade);
+    }
 }
 
 impl Core {
@@ -1138,16 +1200,16 @@ impl Core {
             self.rtas.sweep();
         }
     }
-    /// Find or register a custom attribute (`ca_lookup`). `None` means `Too many
-    /// custom attributes.`
+    /// Published custom attributes in order of their codes.
+    pub fn custom_attrs(&self) -> &[Rc<CustomAttr>] {
+        &self.custom_attrs.list
+    }
+    /// Find or immediately register a custom attribute. Returns `None` if
+    /// there is no free number for a new definition.
     pub fn custom_attr(&mut self, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
-        let list = &mut self.custom_attrs.list;
-        if let Some(a) = list.iter().find(|a| a.name == name && a.ty == ty) {
-            return Some(a.clone());
-        }
-        let id = u16::try_from(list.len()).ok().filter(|i| *i < EA_CUSTOM_BIT)?;
-        let a = Rc::new(CustomAttr { name: name.into(), ty, code: id | EA_CUSTOM_BIT });
-        list.push(a.clone());
+        let mut pending = PendingAttrs::default();
+        let a = pending.reserve(self, name, ty)?;
+        pending.publish(&mut self.custom_attrs);
         Some(a)
     }
 
@@ -1171,7 +1233,7 @@ impl Core {
         let class = e.id >> 8;
         let start = out.len();
         let text = if e.id & EA_CUSTOM_BIT != 0 {
-            match self.custom_attrs.list.get((e.id & !EA_CUSTOM_BIT) as usize) {
+            match self.custom_attrs().get((e.id & !EA_CUSTOM_BIT) as usize) {
                 Some(a) => AttrText::Name(a.name.to_string().into()),
                 None => {
                     let _ = write!(out, "{class:02x}.");
@@ -1413,6 +1475,9 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::{CommitResult, Config, Reconfig, SymClass};
+    use crate::filter::{copy_common, route_key, FilterRef, FilterResult, RouteKey};
+    use crate::proto::ProtoClass;
 
     fn nh(gw: &str, weight: u8, labels: &[u32]) -> Nexthop {
         Nexthop { gw: IpAddr::parse(gw).unwrap(), weight, labels: labels.into(), ..Nexthop::default() }
@@ -1617,6 +1682,211 @@ mod tests {
     }
     impl crate::proto::Proto for Idle {
         crate::proto_common!();
+    }
+
+    fn attr_core() -> Core {
+        static IDLE: ProtoClass = ProtoClass {
+            id: ProtoClassId::Bgp,
+            init: |_, id, _| Box::new(Idle { id }),
+            parse_item: |p, cf| {
+                if !p.eat_kw("key")? {
+                    return Ok(false);
+                }
+                cf.spec = Box::new(route_key(p)?.unwrap());
+                Ok(true)
+            },
+            ..crate::testutil::DUMMY_CLASS
+        };
+        Core::new(vec![&IDLE])
+    }
+
+    fn candidate(core: &mut Core, text: &str) -> Config {
+        let text = format!("router id 1; {text} protocol dummy {{ disabled; }}");
+        core.config_parse_str("test", &text).unwrap()
+    }
+
+    fn attr_code(cf: &Config, name: &str) -> EaCode {
+        match *cf.root_scope.find(name).unwrap().class.borrow() {
+            SymClass::Attribute(a) => a.code,
+            _ => panic!("expected attribute {name}"),
+        }
+    }
+
+    #[test]
+    fn custom_attributes_checks() {
+        let mut core = attr_core();
+        core.params.config_name = crate::testutil::temp_dir("attrs").join("check.conf");
+        let input = "attribute int tone; protocol dummy {}";
+        for (tail, expected) in [
+            ("", "0020 "),
+            ("wrong;", "8002 "),
+            ("attribute int tone;", "Symbol 'tone' already defined"),
+            ("attribute string tone;", "Symbol 'tone' already defined"),
+        ] {
+            std::fs::write(&core.params.config_name, format!("{input} {tail}")).unwrap();
+            for _ in 0..2 {
+                let output = core.cli_run("configure check");
+                assert!(output.contains(expected), "{output}");
+                assert!(core.custom_attrs().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn custom_attributes_overlapping_candidates() {
+        let mut core = attr_core();
+        let prefix = candidate(&mut core, "attribute int shade;");
+        let full = candidate(&mut core, "attribute int shade; attribute int color;");
+        let stale = [
+            candidate(&mut core, "attribute int shade; attribute string color;"),
+            candidate(&mut core, "attribute int shade; attribute int other;"),
+        ];
+        // The first entry already belongs to the receiver when the prefix
+        // is published. Undo must accept that same registry.
+        let shade = core.custom_attr("shade", EaType::Int).unwrap();
+        assert_eq!(core.config_commit(prefix, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let previous = core.config.clone().unwrap();
+        assert_eq!(core.config_commit(full, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        for cf in stale {
+            assert_eq!(core.config_commit(cf, Reconfig::Soft, Btime::secs(60)), CommitResult::Rejected);
+        }
+        let names: Vec<_> = core.custom_attrs().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["shade", "color"]);
+        assert_eq!(core.config_status(), (CommitResult::Done, None));
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert!(Rc::ptr_eq(&core.custom_attrs()[0], &shade));
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &previous));
+        assert!(previous.root_scope.find("color").is_none());
+    }
+
+    #[test]
+    fn custom_attributes_from_another_core() {
+        let shade = "attribute int shade;";
+        let color = "attribute int color;";
+        let (portable, plain, reused, appended) = {
+            let mut core = attr_core();
+            let portable = candidate(&mut core, color);
+            let first = candidate(&mut core, shade);
+            assert_eq!(core.config_commit(first, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            (portable, candidate(&mut core, ""), candidate(&mut core, shade), candidate(&mut core, color))
+        };
+
+        let mut core = attr_core();
+        assert_eq!(core.config_commit(plain, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        assert_eq!(core.config_commit(portable, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let active = core.config.as_ref().unwrap().clone();
+        assert_eq!(attr_code(&active, "color"), attr_code(&reused, "shade"));
+        assert_ne!(attr_code(&active, "color"), attr_code(&appended, "color"));
+        let results = [reused, appended].map(|cf| core.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+        assert_eq!(results, [CommitResult::Rejected; 2]);
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &active));
+        assert_eq!(core.custom_attrs().len(), 1);
+        let local = candidate(&mut core, color);
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert_eq!(core.config_commit(local, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+    }
+
+    #[test]
+    fn custom_attributes_recovered_after_publication() {
+        let published = {
+            let mut core = attr_core();
+            let cf = candidate(&mut core, "attribute int shade;");
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            core.config.clone().unwrap()
+        };
+        let cf = Rc::into_inner(published).unwrap();
+        let mut core = attr_core();
+        let other = core.custom_attr("other", EaType::String).unwrap();
+        assert_eq!(attr_code(&cf, "shade"), other.code);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Rejected);
+        assert!(core.config.is_none());
+        assert_eq!(core.custom_attrs(), &[other]);
+    }
+
+    #[test]
+    fn custom_attributes_publish_and_undo() {
+        let mut core = attr_core();
+        let text = "router id 1; attribute int shade; attribute int color;
+            filter paint { color = 7; shade = 9; accept; }
+            protocol dummy { disabled; key color; }";
+        let cf = core.config_parse_str("test", text).unwrap();
+        let color = attr_code(&cf, "color");
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let active = core.config.as_ref().unwrap().clone();
+        let src = core.rt_get_source(active.protos[0].proto.get(), 0);
+        let mut route = Rte::new(Rta::new_discard(Rts::Static), &src);
+        let net = bird_lib::NetAddr::ip4(bird_lib::Ip4(0x0a000000), 8);
+        let filter = active.root_scope.find("paint").unwrap().filter().unwrap();
+        assert_eq!(core.f_run(&FilterRef::Filter(filter), &net, &mut route, false), FilterResult::Accept);
+        let keys = std::slice::from_ref(active.protos[0].spec::<RouteKey>());
+        let mut merged = Rta::new_discard(Rts::Aggregated);
+        copy_common(keys, std::iter::once(&route), &mut merged);
+        assert_eq!(merged.eattrs.get_int(color, 0), 7);
+
+        let typed = candidate(&mut core, "attribute string color;");
+        let other = attr_code(&typed, "color");
+        assert_ne!(color, other);
+        assert_eq!(core.config_commit(typed, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let shown: Vec<_> = shown_attrs(&route.attrs.eattrs).flat_map(|e| core.ea_format(e)).collect();
+        assert_eq!(shown, ["shade: 9", "color: 7"]);
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert_eq!(attr_code(core.config.as_ref().unwrap(), "color"), color);
+        let next = candidate(&mut core, "attribute int fresh; attribute string color;");
+        assert_eq!(attr_code(&next, "color"), other);
+    }
+
+    #[test]
+    fn custom_attributes_queue() {
+        for immediate in [None, Some("queued"), Some("other")] {
+            let mut core = attr_core();
+            let change = |core: &mut Core, name: &str| {
+                let cf = candidate(core, &format!("attribute int {name};"));
+                core.config_commit(cf, Reconfig::Hard, Btime::ZERO)
+            };
+            assert_eq!(change(&mut core, "original"), CommitResult::Done);
+            let old = core.config.as_ref().unwrap().clone();
+            core.config_add_obstacle(&old);
+            assert_eq!(change(&mut core, "active"), CommitResult::Progress);
+            assert_eq!(change(&mut core, "replaced"), CommitResult::Queued);
+            assert_eq!(change(&mut core, "cancelled"), CommitResult::Queued);
+            assert_eq!(core.config_undo(), CommitResult::Unqueued);
+            assert_eq!(change(&mut core, "queued"), CommitResult::Queued);
+            assert_eq!(core.custom_attrs().len(), 2);
+            let registered = immediate.map(|name| core.custom_attr(name, EaType::Int).unwrap());
+            core.config_del_obstacle(&old);
+            core.run_events(crate::evloop::Class::Normal, usize::MAX);
+            assert_eq!(core.custom_attrs().len(), 3);
+            let last = core.custom_attrs().last().unwrap();
+            assert_eq!(last.name, immediate.unwrap_or("queued"));
+            if let Some(a) = registered {
+                assert!(Rc::ptr_eq(last, &a));
+            }
+            assert_eq!(core.config_generation(), if immediate == Some("other") { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn custom_attributes_limit_and_explicit_bgp() {
+        let mut core = attr_core();
+        let mut text = String::new();
+        for i in 0..EA_CUSTOM_BIT - 1 {
+            write!(text, "attribute int field{i};").unwrap();
+        }
+        let cf = candidate(&mut core, &text);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let err = core.config_parse_str("test", "attribute int last; attribute int last;").unwrap_err();
+        assert_eq!(err.msg, "Symbol 'last' already defined");
+        let cf = candidate(&mut core, "attribute int last;");
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let err = core.config_parse_str("test", "attribute string last;").unwrap_err();
+        assert_eq!(err.msg, "Too many custom attributes.");
+        let cf = candidate(&mut core, "attribute int last; attribute bgp 99 bytestring extra;");
+        assert_eq!(attr_code(&cf, "last"), u16::MAX);
+        assert_eq!(attr_code(&cf, "extra"), ea_code(ProtoClassId::Bgp, 99));
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        assert_eq!(core.custom_attr("last", EaType::Int).unwrap().code, u16::MAX);
+        assert!(core.custom_attr("last", EaType::String).is_none());
+        assert_eq!(core.custom_attrs().len(), EA_CUSTOM_BIT as usize);
     }
 
     #[test]
