@@ -639,6 +639,8 @@ impl BgpProto {
         core.proto_notify_state(self.id, PState::Stop);
         for side in Side::BOTH {
             match self.conns[side].state {
+                // The reason is not there yet when an error ends the protocol.
+                ConnState::Idle | ConnState::Close if !core.is_ending() => continue,
                 ConnState::Idle | ConnState::Close => {}
                 ConnState::Connect | ConnState::Active => self.enter_idle(core, side),
                 _ => match self.cease_error(&cease) {
