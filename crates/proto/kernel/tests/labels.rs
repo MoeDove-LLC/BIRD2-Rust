@@ -4,7 +4,7 @@
 use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
-use bird_core::sys::testns::cmd;
+use bird_core::sys::testns::{cmd, has_mpls};
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
@@ -19,6 +19,8 @@ fn lab(kernel: &str) -> Lab {
     lab_with(&config(kernel))
 }
 fn lab_with(config: &str) -> Lab {
+    // The module is loaded before the daemon looks for it.
+    has_mpls();
     let mut l = Lab::new(&[&KERNEL, &STATIC, &PATHS]);
     for i in [0, 1] {
         add_iface(&mut l, i);
@@ -51,9 +53,6 @@ fn use_iface(l: &mut Lab, name: &str, on: bool) {
 /// Which interfaces accept labels
 fn open_ifaces() -> Vec<&'static str> {
     ["lo", "d0", "d1"].into_iter().filter(|i| mpls::get(&mpls::input(i)) == Some(1)).collect()
-}
-fn has_mpls() -> bool {
-    mpls::get(LABEL_LIMIT).is_some()
 }
 /// Is the route in the kernel, as `show route` says?
 fn is_installed(l: &mut Lab) -> bool {

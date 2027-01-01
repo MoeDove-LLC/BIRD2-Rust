@@ -1,7 +1,9 @@
 //! Support for tests which need their own network namespace.
 
+use crate::mpls::{self, LABEL_LIMIT};
 use std::io::Write;
 use std::process::{Command, Output};
+use std::sync::Once;
 
 const INSIDE: &str = "BIRD_TEST_IN_NETNS";
 /// Options of the program `unshare`. In a test kernel, where the user is root and nobody else is
@@ -77,4 +79,13 @@ pub fn cmd(line: &str) -> String {
     let (ok, out) = try_cmd(line);
     assert!(ok, "{line}: {out}");
     out
+}
+
+/// Does the kernel have MPLS? It loads its module with the first label of any program. That is done here, as
+/// the answer would otherwise change while a test runs, also by others at the same time.
+pub fn has_mpls() -> bool {
+    static LOAD: Once = Once::new();
+    // The route is refused, because its gateway is in the same network.
+    LOAD.call_once(|| _ = try_cmd("ip route add 192.0.2.0/24 encap mpls 16 via 192.0.2.1"));
+    mpls::get(LABEL_LIMIT).is_some()
 }
