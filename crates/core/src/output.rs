@@ -20,22 +20,29 @@ pub(crate) struct CreatedFile {
     expected: Box<Metadata>,
 }
 
-/// Never truncate during preparation. Only exclusive creation gives us the
-/// right to remove a file if another output fails.
-pub(crate) fn open_output(path: &Path, options: &mut OpenOptions) -> io::Result<(File, Option<CreatedFile>)> {
+/// Obtain the file we checked or exclusively create the missing one. Only
+/// exclusive creation gives us the right to remove it if another output fails.
+pub(crate) fn open_output(
+    path: &Path,
+    options: &mut OpenOptions,
+    expected: Option<FileId>,
+) -> io::Result<(File, FileId, Option<CreatedFile>)> {
     options.custom_flags(libc::O_NONBLOCK).truncate(false).create(false).create_new(false);
-    match options.open(path) {
-        Ok(file) => return Ok((file, None)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if let Some(id) = expected {
+        let file = options.open(path)?;
+        if file_id(&file.metadata()?) != id {
+            return Err(io::Error::other("Output file changed while opening"));
+        }
+        return Ok((file, id, None));
     }
     let file = options.create_new(true).open(path)?;
-    let expected = file.metadata()?;
-    if expected.len() != 0 || expected.nlink() != 1 {
+    let meta = file.metadata()?;
+    if meta.len() != 0 || meta.nlink() != 1 {
         return Err(io::Error::other("New output file changed during preparation"));
     }
-    let created = CreatedFile { path: Some(path.into()), file, expected: Box::new(expected) };
-    Ok((created.file.try_clone()?, Some(created)))
+    let id = file_id(&meta);
+    let created = CreatedFile { path: Some(path.into()), file, expected: Box::new(meta) };
+    Ok((created.file.try_clone()?, id, Some(created)))
 }
 
 impl CreatedFile {
@@ -77,29 +84,45 @@ mod tests {
         let dir = crate::testutil::temp_dir("output-cleanup");
         let path = dir.join("out");
         let moved = dir.join("moved");
-        let create = || open_output(&path, File::options().append(true)).unwrap();
-        let (mut file, mut created) = create();
+        let create = || open_output(&path, File::options().append(true), None).unwrap();
+        let (mut file, _, mut created) = create();
         file.write_all(b"initial").unwrap();
         created.as_mut().unwrap().record().unwrap();
         drop(created);
         assert!(!path.exists());
 
-        let (_, created) = create();
+        let (_, _, created) = create();
         fs::write(&path, b"external").unwrap();
         drop(created);
         assert_eq!(fs::read(&path).unwrap(), b"external");
-        assert!(create().1.is_none());
         fs::remove_file(&path).unwrap();
 
-        let (_, created) = create();
+        let (_, _, created) = create();
         fs::rename(&path, &moved).unwrap();
         symlink(&moved, &path).unwrap();
         drop(created);
         assert!(path.is_symlink());
         fs::remove_file(&path).unwrap();
-        let (_, created) = create();
+        let (_, _, created) = create();
         fs::rename(&moved, &path).unwrap();
         drop(created);
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn open_requires_the_checked_file_or_an_empty_slot() {
+        let dir = crate::testutil::temp_dir("output-open");
+        let path = dir.join("out");
+        let open = |expected| open_output(&path, File::options().append(true), expected);
+        let (_, id, created) = open(None).unwrap();
+        created.unwrap().keep();
+        assert!(open(Some(id)).unwrap().2.is_none());
+        assert!(open(None).is_err());
+        fs::rename(&path, dir.join("old")).unwrap();
+        assert!(open(Some(id)).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"replacement").unwrap();
+        assert!(open(Some(id)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
 }

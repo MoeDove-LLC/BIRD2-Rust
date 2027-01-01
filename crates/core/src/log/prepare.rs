@@ -1,6 +1,7 @@
 //! Stage a switch without taking a writer away from the active logger.
 
 use super::*;
+use crate::conf::OutputTarget;
 use crate::output::{file_id, open_output, CreatedFile, FileId};
 use bird_sys::proc::{check_output, entry_key, entry_parent, symlink_entries, Access, EntryKey};
 use std::cell::LazyCell;
@@ -190,15 +191,13 @@ impl Active {
             options.append(true);
         }
         let err = |e| open_error(name, e);
-        let (file, mut guard) = open_output(&text::path(name), &mut options).map_err(err)?;
-        let key = file_id(&file.metadata().map_err(err)?);
-        if expected != guard.is_none().then_some(key) {
-            return Err(format!("Log file '{name}' changed while opening"));
-        }
+        let (file, key, mut guard) = open_output(&text::path(name), &mut options, expected).map_err(err)?;
         let out = match cf {
             LogTarget::File { limit, backup, .. } => Output::File(FileLog::new(file, name, *limit, backup)),
             LogTarget::FixedSize { limit, .. } => {
-                let mut ring = RingLog::new(file).map_err(err)?;
+                // Only a preexisting file without a known writer can be a legacy ring.
+                let legacy_size = (guard.is_none() && undo.is_none()).then_some(*limit);
+                let mut ring = RingLog::new(file, legacy_size).map_err(err)?;
                 if let Some(created) = &mut guard {
                     let result = ring.resize(*limit);
                     created.record().map_err(err)?;
@@ -454,10 +453,24 @@ impl Prepared {
     /// The last rejectable step of configuration. Validate every destination
     /// before taking a writer or changing the contents of a ring file.
     /// Retire unclaimed writers after installing the new list (`log_close`).
-    pub(crate) fn apply(mut self) -> Result<(FixedFiles, Vec<String>), Error> {
+    pub(crate) fn apply(
+        mut self,
+        mrt: Option<(&str, FileId)>,
+    ) -> Result<(FixedFiles, Vec<String>), (OutputTarget, String)> {
         let mut logger = lock(&LOGGER);
+        // An outgoing log may have rotated onto the new MRT name. Hold the
+        // lock from this check until that writer has been retired.
+        if let Some((name, id)) = mrt {
+            if destination(name) != Some(id) {
+                return Err((
+                    OutputTarget::Mrt(name.into()),
+                    format!("MRTDump file '{name}' changed during preparation"),
+                ));
+            }
+        }
         for (i, t) in self.targets.iter_mut().enumerate() {
-            t.validate(logger.targets.as_deref_mut().unwrap_or_default()).map_err(|e| (i, e))?;
+            t.validate(logger.targets.as_deref_mut().unwrap_or_default())
+                .map_err(|e| (OutputTarget::Log(i), e))?;
         }
 
         let mut problems = vec![];
@@ -486,23 +499,12 @@ impl Prepared {
 /// A resize may fail after handover is irrevocable. Wait until the new
 /// configuration is visible before reporting its degraded destinations.
 pub(crate) fn report_switch_errors(problems: Vec<String>, generation: Option<u64>) {
-    if problems.is_empty() {
-        return;
-    }
-    let stderr = lock(&LOGGER)
-        .targets
-        .iter()
-        .flatten()
-        .any(|t| matches!(t.out, Output::Stderr) && t.mask & Level::Err.mask() != 0);
     for problem in problems {
         let msg = match generation {
             Some(n) => format!("Configuration generation {n}: {problem}"),
             None => problem,
         };
-        if !stderr {
-            let _ = writeln!(io::stderr(), "bird: {msg}");
-        }
-        log_msg(Level::Err, format_args!("{msg}"));
+        log_text(Level::Err, &msg, true);
     }
 }
 
@@ -523,8 +525,8 @@ pub(crate) fn prepare(
 /// Initial setup and callers changing destinations only retain the current
 /// host and time format. A rejected switch leaves all old targets active.
 pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<(), String> {
-    let (_, problems) =
-        Prepared::new(initial, targets, syslog_name, None).and_then(Prepared::apply).map_err(|(_, e)| e)?;
+    let prepared = Prepared::new(initial, targets, syslog_name, None).map_err(|(_, e)| e)?;
+    let (_, problems) = prepared.apply(None).map_err(|(_, e)| e)?;
     report_switch_errors(problems, None);
     Ok(())
 }

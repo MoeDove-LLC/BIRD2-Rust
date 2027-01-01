@@ -1,5 +1,5 @@
 use super::*;
-use crate::conf::{symbols::Scope, CommitResult::*, Config, Reconfig, SysdepHooks};
+use crate::conf::{symbols::Scope, CommitResult::*, Config, OutputTarget, Reconfig, SysdepHooks};
 use crate::Core;
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -9,7 +9,8 @@ use std::path::Path;
 // Serializing the tests that change targets still lets an unrelated test
 // write to their files. Give the thread inspecting file contents its own logger.
 thread_local! {
-    static ISOLATED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static ISOLATED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static STDERR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 pub(super) struct TestLogger;
@@ -37,6 +38,7 @@ pub(super) fn isolate() -> impl Drop {
     impl Drop for Guard {
         fn drop(&mut self) {
             *lock(&LOGGER) = INITIAL_LOGGER;
+            STDERR.take();
             ISOLATED.set(false);
         }
     }
@@ -73,7 +75,7 @@ fn stage(config: &[LogConfig], hostname: Option<&str>) -> Result<Prepared, (usiz
 
 #[track_caller]
 fn install(prepared: Prepared) {
-    let (_, problems) = prepared.apply().unwrap();
+    let (_, problems) = prepared.apply(None).unwrap();
     assert!(problems.is_empty(), "{problems:?}");
 }
 
@@ -103,6 +105,48 @@ fn publish(core: &mut Core, outputs: &str) -> Result<(), String> {
     let prepared = core.prepare_outputs(&config, Some("test".into()), None)?;
     core.sysdep_commit(&config, prepared);
     Ok(())
+}
+
+#[test]
+fn startup_failure_reaches_the_launcher() {
+    with_logger("startup-failure", |dir| {
+        let reason = "Cannot determine router ID, please configure it manually";
+        let (fatal, err) = (Level::Fatal.mask(), Level::Err.mask());
+        let logged = format!("now <FATAL> {reason}\n");
+        let fallback = format!("bird: {reason}\n");
+        for (mask, stderr) in [(fatal, Some(fatal)), (fatal, None), (err, Some(err))] {
+            let mut core = output_core();
+            let path = dir.join(format!("{mask}-{stderr:?}"));
+            let mut logs = vec![LogConfig { mask, ..file(&path) }];
+            if let Some(mask) = stderr {
+                let terminal = LogConfig { target: LogTarget::Stderr, mask, terminal: false };
+                logs.extend([terminal.clone(), terminal]);
+            }
+            let mut cf = log_config("startup", logs);
+            cf.tf_log.fmt1 = "now".into();
+            cf.router_id.set(0);
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), Shutdown);
+            assert_eq!(fs::read_to_string(path).unwrap(), if mask == fatal { &logged } else { "" });
+            assert_eq!(&STDERR.take(), if stderr == Some(fatal) { &logged } else { &fallback });
+        }
+        // An embedded core leaves the existing masks alone.
+        let errors = LogConfig { target: LogTarget::Stderr, mask: err, terminal: true };
+        log_switch(false, &[errors], None).unwrap();
+        let mut embedded = Core::new(vec![]);
+        let cf = Config::new("embedded", Btime::ZERO, Scope::root());
+        assert_eq!(embedded.config_commit(cf, Reconfig::Hard, Btime::ZERO), Shutdown);
+        assert!(STDERR.take().is_empty());
+    });
+}
+
+#[test]
+fn handover_errors_reach_stderr_once() {
+    let _guard = isolate();
+    for mask in [Level::Fatal.mask(), Level::Err.mask()] {
+        log_switch(false, &[LogConfig { target: LogTarget::Stderr, mask, terminal: true }], None).unwrap();
+        report_switch_errors(vec!["Listener disabled".into()], Some(3));
+        assert_eq!(STDERR.take(), "bird: Configuration generation 3: Listener disabled\n");
+    }
 }
 
 #[test]
@@ -261,7 +305,7 @@ fn failure_keeps_every_old_destination() {
         let prepared = stage(&list, Some("new")).unwrap();
         fs::rename(&e, dir.join("moved")).unwrap();
         fs::write(&e, "replacement").unwrap();
-        assert_eq!(prepared.apply().unwrap_err().0, 3);
+        assert_eq!(prepared.apply(None).unwrap_err().0, OutputTarget::Log(3));
         assert!(!c.exists() && !d.exists());
         assert_eq!(fs::read(&e).unwrap(), b"replacement");
         assert_eq!(original, [fs::read(&a).unwrap(), fs::read(&b).unwrap()]);
@@ -350,12 +394,42 @@ fn consumes_live_handles_once_and_resizes_at_handover() {
 }
 
 #[test]
+fn legacy_blank_ring_gets_a_marker_only_at_handover() {
+    with_logger("log-legacy", |dir| {
+        let path = dir.join("ring");
+        let config = [ring(&path, 16384)];
+        let blank = vec![b'\n'; 16384];
+        fs::write(&path, &blank).unwrap();
+        assert!(stage(&[ring(&path, 32768)], None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), blank);
+        let pending = stage(&config, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), blank);
+        let mut changed = blank.clone();
+        *changed.last_mut().unwrap() = b'X';
+        fs::write(&path, &changed).unwrap();
+        assert!(pending.apply(None).is_err());
+        assert!(stage(&config, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+
+        fs::write(&path, &blank).unwrap();
+        install(stage(&config, None).unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), blank.len());
+        assert!(text.starts_with("------ end of log, older messages follow ------\n"));
+        install(stage(&[ring(&path, 32768)], None).unwrap());
+        crate::log_info!("first");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 32768);
+        assert!(text.contains("first"));
+    });
+}
+
+#[test]
 fn foreign_fixed_logs_are_untouched_including_after_first_write() {
     with_logger("log-replaced", |dir| {
         let (path, moved) = (dir.join("log"), dir.join("log.old"));
         let config = [ring(&path, 16384)];
-        for len in [200, 16384] {
-            let bytes = vec![b'Z'; len];
+        for bytes in [vec![b'Z'; 200], vec![b'\n'; 200], vec![0; 16384], vec![b'Z'; 16384]] {
             fs::write(&path, &bytes).unwrap();
             assert!(stage(&config, None).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -364,7 +438,9 @@ fn foreign_fixed_logs_are_untouched_including_after_first_write() {
         log_switch(false, &config, None).unwrap();
         crate::log_info!("original");
         fs::rename(&path, &moved).unwrap();
-        for payload in [vec![], vec![b'Z'; 200], vec![b'Z'; 16384], fs::read(&moved).unwrap()] {
+        for payload in
+            [vec![], vec![b'Z'; 200], vec![b'Z'; 16384], vec![b'\n'; 16384], fs::read(&moved).unwrap()]
+        {
             fs::write(&path, &payload).unwrap();
             for size in [16384, 32768] {
                 assert!(log_switch(false, &[ring(&path, size)], None).is_err());
@@ -396,6 +472,11 @@ fn only_the_undo_point_pins_retired_ring_files() {
                 Arc::downgrade(&ring.file)
             };
             commit_logs(&mut core, "other", vec![file(&other)]);
+            // A pinned writer already had a marker, even if it logged nothing.
+            let blank = [b'\n'; 4096];
+            fs::write(&path, blank).unwrap();
+            assert_eq!(core.config_undo(), Rejected);
+            assert_eq!(fs::read(&path).unwrap(), blank);
             fs::remove_file(&path).unwrap();
             assert!(original.upgrade().is_some());
             fs::write(&path, []).unwrap();
@@ -425,7 +506,7 @@ fn precreated_file_must_still_be_empty_and_unshared() {
         assert_eq!(pending.check_mrt(b.to_str().unwrap(), Some((m.dev(), m.ino()))).unwrap_err().0, 0);
         assert_eq!(fs::metadata(&a).unwrap().len(), 0);
         fs::write(&b, "external").unwrap();
-        assert!(pending.apply().is_err());
+        assert!(pending.apply(None).is_err());
         assert_eq!(fs::read(&a).unwrap(), b"external");
 
         fs::write(&a, "").unwrap();
@@ -480,6 +561,46 @@ fn rotation_needs_its_own_writer_and_backup() {
 }
 
 #[test]
+fn rotation_must_not_replace_a_pending_mrtdump() {
+    with_logger("log-rotate-mrt", |dir| {
+        let (path, backup, scratch) = (dir.join("log"), dir.join("backup"), dir.join("scratch"));
+        install(stage(&[rotating(&path, &backup)], Some("current")).unwrap());
+        crate::log_info!("before");
+        let before = fs::read(&path).unwrap();
+        assert!(!before.is_empty() && !backup.exists());
+        let name = backup.to_str().unwrap();
+        let fixed = dir.join("fixed");
+        let blank = [b'\n'; 4096];
+        fs::write(&fixed, blank).unwrap();
+        let mrt = crate::bgpwatch::PreparedMrt::prepare(None, name).unwrap();
+        let pending = stage(&[file(&scratch), ring(&fixed, 4096)], Some("candidate")).unwrap();
+        let (_, id) = mrt.target().unwrap();
+        pending.check_mrt(name, Some(id)).unwrap();
+        crate::log_info!("{}", "rotate".repeat(20));
+        let (target, msg) = pending.apply(mrt.target()).unwrap_err();
+        assert_eq!(target, OutputTarget::Mrt(name.into()));
+        assert!(msg.contains("changed during preparation"));
+        drop(mrt);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        assert_eq!(fs::read(&fixed).unwrap(), blank);
+        assert!(!scratch.exists());
+        assert_eq!(lock(&LOGGER).hostname.as_deref(), Some("current"));
+    });
+}
+
+#[test]
+fn mrtdump_can_take_an_unused_backup_name() {
+    with_logger("log-retire-backup", |dir| {
+        let mut core = output_core();
+        let (path, backup) = (dir.join("log"), dir.join("backup"));
+        commit_logs(&mut core, "current", vec![rotating(&path, &backup)]);
+        publish(&mut core, &format!("mrtdump {backup:?};")).unwrap();
+        core.mrtdump.as_mut().unwrap().write(b"new", Btime::secs(10));
+        assert_eq!(fs::read(&backup).unwrap(), b"new");
+    });
+}
+
+#[test]
 fn detects_rotation_during_preparation_and_backup_aliases() {
     with_logger("log-rotation", |dir| {
         let (path, backup, scratch) = (dir.join("log"), dir.join("backup"), dir.join("scratch"));
@@ -488,7 +609,7 @@ fn detects_rotation_during_preparation_and_backup_aliases() {
         log_switch(false, std::slice::from_ref(&cf), None).unwrap();
         let pending = stage(&list, None).unwrap();
         crate::log_info!("{}", "rotate".repeat(20));
-        assert!(pending.apply().is_err());
+        assert!(pending.apply(None).is_err());
         assert!(!scratch.exists());
         let m = fs::metadata(&backup).unwrap();
         assert!(stage(&list, None)
@@ -513,7 +634,7 @@ fn damaged_ring_stays_untouched_until_repaired() {
         let pending = stage(&config, None).unwrap();
         let data = vec![b'Z'; 4096];
         fs::write(&path, &data).unwrap();
-        assert!(pending.apply().is_err());
+        assert!(pending.apply(None).is_err());
         crate::log_info!("fallback");
         assert_eq!(fs::read(&path).unwrap(), data);
         fs::write(&path, original).unwrap();

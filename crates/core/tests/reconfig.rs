@@ -480,12 +480,16 @@ fn failed_log_preparation_discards_only_new_files() {
         log.display(),
         ring.display()
     );
+    // Pass the read-only size check, then fail when the writer looks for its marker.
+    let original = [b'X'; 4096];
+    fs::write(&ring, original).unwrap();
     let cf = lab.run(|core| core.config_parse_str("test.conf", &text).unwrap());
-    fs::write(&ring, b"keep").unwrap();
+    assert!(!mrt.exists() && !log.exists());
     assert_eq!(lab.run(|core| core.config_commit(cf, Hard, LIMIT)), Rejected);
+    assert!(lab.log_level(Level::Err).iter().any(|s| s.contains("Unrecognized fixed-size log")));
     assert_eq!(lab.core.config_generation(), 1);
     assert_eq!(lab.core.config_status(), (Done, None));
-    assert_eq!(fs::read(ring).unwrap(), b"keep");
+    assert_eq!(fs::read(ring).unwrap(), original);
     assert!(!mrt.exists() && !log.exists());
     log_info!("after failed preparation");
     assert!(fs::read_to_string(active).unwrap().contains("after failed preparation"));

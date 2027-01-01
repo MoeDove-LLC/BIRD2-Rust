@@ -116,6 +116,8 @@ pub(super) struct RingLog {
     pub(super) file: Arc<File>,
     size: u64,
     pos: u64,
+    /// Empty files and untouched legacy rings need their first position marker.
+    blank: bool,
     /// Another writer invalidated this file in place. Preserve its contents.
     lost: bool,
 }
@@ -123,12 +125,17 @@ pub(super) struct RingLog {
 impl RingLog {
     /// Opening an existing file must not modify even a single byte. A
     /// pre-created empty file can be initialized once the switch is committed.
-    pub fn new(file: File) -> io::Result<RingLog> {
+    pub fn new(file: File, legacy_size: Option<u64>) -> io::Result<RingLog> {
         let meta = file.metadata()?;
         check_fixed_log(&meta)?;
-        let mut ring = RingLog { file: Arc::new(file), size: meta.len(), pos: 0, lost: false };
+        let mut ring = RingLog { file: Arc::new(file), size: meta.len(), pos: 0, blank: true, lost: false };
         if ring.size != 0 {
-            ring.pos = ring.find_mark()?.ok_or_else(|| io::Error::other("Unrecognized fixed-size log"))?;
+            if let Some(pos) = ring.find_mark()? {
+                ring.pos = pos;
+                ring.blank = false;
+            } else if legacy_size.map(|n| n.max(MIN_FIXED_LOG_SIZE)) != Some(ring.size) {
+                return Err(io::Error::other("Unrecognized fixed-size log"));
+            }
         }
         Ok(ring)
     }
@@ -136,9 +143,13 @@ impl RingLog {
     /// An active writer may have advanced the mark since preparation.
     pub fn recheck(&mut self, len: u64) -> bool {
         let mut mark = [0; RING_MARK.len()];
-        self.lost = self.size != len
-            || (len != 0
-                && (self.file.read_exact_at(&mut mark, self.pos).is_err() || mark != RING_MARK.as_bytes()));
+        self.lost = if self.size != len {
+            true
+        } else if self.blank {
+            len != 0 && !matches!(self.find_mark(), Ok(None))
+        } else {
+            self.file.read_exact_at(&mut mark, self.pos).is_err() || mark != RING_MARK.as_bytes()
+        };
         !self.lost
     }
 
@@ -146,38 +157,46 @@ impl RingLog {
     /// messages and the current write position whenever they still fit.
     pub fn resize(&mut self, limit: u64) -> io::Result<()> {
         let size = limit.max(MIN_FIXED_LOG_SIZE);
-        if size == self.size {
-            return Ok(());
-        }
         if self.size < size {
             self.fill(self.size, size)?;
-        } else {
+        } else if self.size > size {
             self.file.set_len(size)?;
         }
-        if self.size == 0 || self.pos + RING_MARK.len() as u64 > size {
+        if self.blank || self.pos + RING_MARK.len() as u64 > size {
             self.file.write_all_at(RING_MARK.as_bytes(), 0)?;
             self.pos = 0;
+            self.blank = false;
         }
         self.size = size;
         Ok(())
     }
 
+    /// Older writers filled a new file with newlines and left it unmarked
+    /// until the first message. Only that exact content may lack a marker.
     fn find_mark(&self) -> io::Result<Option<u64>> {
         let mark = RING_MARK.as_bytes();
         let mut file = self.file.as_ref();
         file.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::new();
         let mut start = 0;
+        let mut blank = true;
         loop {
             if file.take(1 << 20).read_to_end(&mut buf)? == 0 {
-                return Ok(None);
+                return if blank && start + buf.len() as u64 == self.size {
+                    Ok(None)
+                } else {
+                    Err(io::Error::other("Unrecognized fixed-size log"))
+                };
             }
-            if let Some(i) = buf
-                .windows(mark.len())
-                .enumerate()
-                .position(|(i, w)| w == mark && (if i == 0 { start == 0 } else { buf[i - 1] == b'\n' }))
-            {
-                return Ok(Some(start + i as u64));
+            if buf.iter().any(|&b| b != b'\n') {
+                blank = false;
+                if let Some(i) = buf
+                    .windows(mark.len())
+                    .enumerate()
+                    .position(|(i, w)| w == mark && (if i == 0 { start == 0 } else { buf[i - 1] == b'\n' }))
+                {
+                    return Ok(Some(start + i as u64));
+                }
             }
             // Keep the byte before a possible mark split between chunks.
             let done = buf.len().saturating_sub(mark.len());
@@ -395,7 +414,7 @@ mod tests {
         let name = tmp("ring");
         let open =
             || File::options().read(true).write(true).create(true).truncate(false).open(&name).unwrap();
-        let mut f = RingLog::new(open()).unwrap();
+        let mut f = RingLog::new(open(), None).unwrap();
         f.resize(4096).unwrap();
         let line = |i: usize| format!("message {i} {}\n", "z".repeat(40));
         for i in 0..30 {
@@ -404,7 +423,7 @@ mod tests {
         // Reopening finds the position.
         let pos = f.pos;
         drop(f);
-        let mut f = RingLog::new(open()).unwrap();
+        let mut f = RingLog::new(open(), None).unwrap();
         assert_eq!(f.pos, pos);
         for i in 30..100 {
             f.write(&line(i));

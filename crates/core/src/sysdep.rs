@@ -94,7 +94,7 @@ impl Core {
         cf.check_output_files().map_err(|e| e.to_string())?;
         let mrt = match &cf.mrtdump_file {
             None => PreparedMrt::Disabled,
-            Some(name) => PreparedMrt::prepare(self.mrtdump.as_ref(), Some(name)).map_err(|e| {
+            Some(name) => PreparedMrt::prepare(self.mrtdump.as_ref(), name).map_err(|e| {
                 let msg = format_args!("Unable to open MRTDump file '{name}': {e}");
                 cf.output_error(&OutputTarget::Mrt(name.clone()), msg).to_string()
             })?,
@@ -115,13 +115,13 @@ impl Core {
         if let Some(current) = &self.mrtdump {
             logs.check_mrt(current.name(), current.identity()).map_err(fail)?;
         }
-        if let Some(name) = &cf.mrtdump_file {
-            let key = mrt.identity();
-            if key.is_some_and(|key| logs.active_log(key)) {
+        let pending_mrt = mrt.target();
+        if let Some((name, key)) = pending_mrt {
+            if logs.active_log(key) {
                 let msg = format_args!("MRTDump file '{name}' conflicts with an active log");
-                return Err(cf.output_error(&OutputTarget::Mrt(name.clone()), msg).to_string());
+                return Err(cf.output_error(&OutputTarget::Mrt(name.into()), msg).to_string());
             }
-            logs.check_mrt(name, key).map_err(fail)?;
+            logs.check_mrt(name, Some(key)).map_err(fail)?;
         }
         for socket in self.cli.listener_configs().chain(&cf.cli) {
             logs.check_cli(&socket.name).map_err(fail)?;
@@ -130,7 +130,8 @@ impl Core {
             Some(i) => cf.output_error(&OutputTarget::Cli(i), msg).to_string(),
             None => msg,
         })?;
-        let (previous, log_errors) = logs.apply().map_err(fail)?;
+        let (previous, log_errors) =
+            logs.apply(pending_mrt).map_err(|(target, msg)| cf.output_error(&target, msg).to_string())?;
         Ok(PreparedOutputs { mrt, cli: Some(cli), hostname, previous, log_errors })
     }
 

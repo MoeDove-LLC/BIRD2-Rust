@@ -326,7 +326,7 @@ impl Core {
             self.conf.shutting_down = true;
             self.config_timer_stop();
             self.request_exit();
-            crate::log_fatal!("{msg}");
+            crate::log::log_text(crate::log::Level::Fatal, &msg, self.sysdep.manage_outputs);
             return CommitResult::Shutdown;
         }
         self.trim_after_configuration();

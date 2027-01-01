@@ -189,14 +189,23 @@ fn real_time(fmt: &str) -> String {
     format_real_time(fmt, Btime::now_real()).unwrap_or_else(|| "<error>".into())
 }
 
+fn write_stderr(line: &str) {
+    #[cfg(test)]
+    if switch_tests::ISOLATED.get() {
+        return switch_tests::STDERR.with_borrow_mut(|s| s.push_str(line));
+    }
+    let _ = io::stderr().write_all(&encode(line));
+}
+
 impl Logger {
-    fn write(&mut self, level: Level, msg: &str) {
+    fn write(&mut self, level: Level, msg: &str, require_stderr: bool) {
         let Some(targets) = &mut self.targets else {
             // Before initialisation, which happens in tests only.
             eprintln!("bird: {msg}");
             return;
         };
         let mut line = String::new();
+        let mut wrote_stderr = false;
         for t in targets.iter_mut().filter(|t| t.mask & level.mask() != 0) {
             line.clear();
             match t.out {
@@ -215,13 +224,20 @@ impl Logger {
             }
             // There is nowhere to report failures of logging.
             match &mut t.out {
-                Output::Stderr => drop(io::stderr().write_all(&encode(&line))),
+                Output::Stderr if require_stderr && wrote_stderr => {}
+                Output::Stderr => {
+                    write_stderr(&line);
+                    wrote_stderr = true;
+                }
                 Output::Debug => self.debug.write(&line),
                 Output::File(f) => f.write(&line, &self.time_format),
                 Output::Ring(f) => f.write(&line),
                 Output::Udp(u) => u.write(&line),
                 Output::Syslog => {}
             }
+        }
+        if require_stderr && !wrote_stderr {
+            write_stderr(&format!("bird: {msg}\n"));
         }
     }
 
@@ -266,18 +282,23 @@ thread_local! {
 
 /// Log one message to all targets accepting its class.
 pub fn log_msg(level: Level, args: fmt::Arguments<'_>) {
-    let msg = args.to_string();
-    write_targets(level, &msg);
-    echo(level, &msg);
+    log_text(level, &args.to_string(), false);
+}
+
+/// The new log targets may filter out the error which prevented startup
+/// or degraded an output during handover. Keep stderr in that case.
+pub(crate) fn log_text(level: Level, msg: &str, require_stderr: bool) {
+    write_targets(level, msg, require_stderr);
+    echo(level, msg);
 }
 
 /// Startup and file readers report diagnostics to their usual destinations,
 /// without broadcasting a candidate's messages to running sessions.
 pub(crate) fn diagnostic(level: Level, args: fmt::Arguments<'_>) {
-    write_targets(level, &args.to_string());
+    write_targets(level, &args.to_string(), false);
 }
 
-fn write_targets(level: Level, msg: &str) {
+fn write_targets(level: Level, msg: &str, require_stderr: bool) {
     let captured = CAPTURE.with_borrow_mut(|c| match c {
         Some(list) => {
             list.push((level, msg.to_owned()));
@@ -286,7 +307,7 @@ fn write_targets(level: Level, msg: &str) {
         None => false,
     });
     if !captured {
-        lock(&LOGGER).write(level, msg);
+        lock(&LOGGER).write(level, msg, require_stderr);
     }
 }
 
@@ -469,8 +490,8 @@ pub fn bug(args: fmt::Arguments<'_>) -> ! {
 /// called when anything has failed, even logging itself.
 fn log_last_words(level: Level, text: &str) {
     match LOGGER.try_lock() {
-        Ok(mut l) => l.write(level, text),
-        Err(TryLockError::Poisoned(l)) => l.into_inner().write(level, text),
+        Ok(mut l) => l.write(level, text, false),
+        Err(TryLockError::Poisoned(l)) => l.into_inner().write(level, text, false),
         Err(TryLockError::WouldBlock) => eprintln!("bird: {text}"),
     }
 }

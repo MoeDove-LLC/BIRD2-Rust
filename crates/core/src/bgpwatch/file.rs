@@ -34,26 +34,25 @@ pub(crate) enum PreparedMrt {
 }
 
 impl PreparedMrt {
-    pub(crate) fn prepare(current: Option<&MrtLog>, name: Option<&str>) -> io::Result<Self> {
-        let Some(name) = name else { return Ok(Self::Disabled) };
+    pub(crate) fn prepare(current: Option<&MrtLog>, name: &str) -> io::Result<Self> {
         let path = bird_lib::text::path(name);
-        let metadata = check_output(&path, Access::Write)?;
-        if let (Some(file), Some(m)) = (current.and_then(|log| log.file.as_ref()), metadata) {
-            if file.matches(&m) {
-                return Ok(Self::Reuse { name: name.into(), id: file.id });
+        let expected = check_output(&path, Access::Write)?.as_ref().map(file_id);
+        if let Some(id) = expected {
+            if current.and_then(MrtLog::identity) == Some(id) {
+                return Ok(Self::Reuse { name: name.into(), id });
             }
         }
-        let (file, created) = open_output(&path, File::options().append(true))?;
+        let (file, _, created) = open_output(&path, File::options().append(true), expected)?;
         let mut log = MrtLog::new(name);
         log.file = Some(MrtFile::register(file)?);
         Ok(Self::Open { log, created })
     }
 
-    pub(crate) fn identity(&self) -> Option<FileId> {
+    pub(crate) fn target(&self) -> Option<(&str, FileId)> {
         match self {
             Self::Disabled => None,
-            Self::Reuse { id, .. } => Some(*id),
-            Self::Open { log, .. } => log.identity(),
+            Self::Reuse { name, id } => Some((name, *id)),
+            Self::Open { log, .. } => Some((log.name(), log.identity()?)),
         }
     }
 
@@ -186,12 +185,12 @@ mod tests {
         let dir = temp_dir("mrt-alias");
         let (path, alias) = (dir.join("out"), dir.join("alias"));
         let mut current = None;
-        let prepared = PreparedMrt::prepare(None, path.to_str()).unwrap();
-        let id = prepared.identity().unwrap();
+        let prepared = PreparedMrt::prepare(None, path.to_str().unwrap()).unwrap();
+        let (_, id) = prepared.target().unwrap();
         prepared.apply(&mut current);
         fs::hard_link(&path, &alias).unwrap();
-        let prepared = PreparedMrt::prepare(current.as_ref(), alias.to_str()).unwrap();
-        assert_eq!(prepared.identity(), Some(id));
+        let prepared = PreparedMrt::prepare(current.as_ref(), alias.to_str().unwrap()).unwrap();
+        assert_eq!(prepared.target(), Some((alias.to_str().unwrap(), id)));
         assert_eq!(current.as_ref().unwrap().name(), path.to_str().unwrap());
         prepared.apply(&mut current);
         current.as_mut().unwrap().write(b"old", Btime::secs(10));
@@ -199,7 +198,7 @@ mod tests {
         current.as_mut().unwrap().write(b"new", Btime::secs(12));
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(fs::read(&alias).unwrap(), b"new");
-        PreparedMrt::prepare(current.as_ref(), None).unwrap().apply(&mut current);
+        PreparedMrt::Disabled.apply(&mut current);
         assert!(current.is_none());
         MrtFile::open(&alias, false).unwrap();
     }
@@ -208,7 +207,7 @@ mod tests {
     fn prepared_mrtdump_switches_rotated_files_only_on_apply() {
         let dir = temp_dir("mrt-rotate");
         let (path, moved) = (dir.join("out"), dir.join("out.1"));
-        let prepare = |current| PreparedMrt::prepare(current, path.to_str()).unwrap();
+        let prepare = |current| PreparedMrt::prepare(current, path.to_str().unwrap()).unwrap();
         let mut current = None;
         prepare(None).apply(&mut current);
         current.as_mut().unwrap().write(b"old", Btime::secs(10));
@@ -233,7 +232,7 @@ mod tests {
         let (path, alias) = (dir.join("out"), dir.join("alias"));
         let mut other = MrtFile::open(&path, true).unwrap();
         fs::hard_link(&path, &alias).unwrap();
-        let prepare = || PreparedMrt::prepare(None, alias.to_str());
+        let prepare = || PreparedMrt::prepare(None, alias.to_str().unwrap());
         assert_eq!(prepare().err().unwrap().kind(), io::ErrorKind::ResourceBusy);
         other.write_all(b"partial").unwrap();
         drop(other);

@@ -161,12 +161,8 @@ fn run(opts: Options) {
         core.cli_shutdown();
     }
     if let Err(e) = result {
-        if core.exit {
-            // The fatal error was sent to the newly configured log, which
-            // need not include the launcher's stderr.
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "bird: {e}");
-        } else {
+        // A fatal error after publication already reached the launcher's stderr.
+        if !core.exit {
             bird_core::log_fatal!("{e}");
         }
         if let Some(child) = startup {
@@ -182,7 +178,7 @@ fn run(opts: Options) {
 fn finish_startup(result: CommitResult, startup: &mut Option<proc::Startup>) -> Result<(), String> {
     // The first configuration has no earlier generation to retire.
     if result == CommitResult::Shutdown {
-        return Err("Startup failed after applying the initial configuration. See the BIRD log".into());
+        return Err("Startup failed after applying the initial configuration".into());
     }
     if result != CommitResult::Done {
         return Err("Initial configuration rejected".into());
