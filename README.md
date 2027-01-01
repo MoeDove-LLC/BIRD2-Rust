@@ -18,11 +18,11 @@ branch say `5.0.0` already: the [packages](https://github.com/MoeDove-LLC/BIRD2-
 |---|---|
 | Behaviour as the RFCs say, more than 120 changes from 2.20 | ready, see [docs/RFC.md](docs/RFC.md); about a third have an option for the old behaviour, and [upstream/bird5.toml](upstream/bird5.toml) names the tests of each |
 | LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md). Paths through a router are lost while its daemon restarts |
-| RSVP-TE for IPv4: tunnels over a chosen way or that of the IGP, with other paths for failures, and VPNs over them | ready, tried with freeRtr and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way). No bandwidth, computed paths, fast reroute or authentication yet |
-| Labels in the kernel: weights, MTU, settings, and restarts without lost packets for labels of BGP and L3VPN | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| RSVP-TE for IPv4: tunnels over a chosen way or that of the IGP, with other paths for failures, and VPNs over them | ready, tried with freeRtr and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way). No bandwidth, computed paths, fast reroute, authentication or restart without loss yet |
+| Labels in the kernel: weights, MTU, settings, and restarts without lost packets for labels of BGP, L3VPN and segment routing, not for paths of LDP and RSVP-TE | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
 | `gateway indirect`: a moved path to another router is one change in the kernel, not one for each of its routes | ready, off by default: each packet goes through the kernel twice, and large TCP transfers become clearly slower. Not measured on a real network card, see [docs/MPLS.md](docs/MPLS.md) |
-| OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
+| OSPFv2: links and attributes for traffic engineering | announced and shown; beside protocol `sr`, `show te path` computes a path from them, but no protocol uses such paths yet |
 | SRv6 | BGP knows and reflects VPN routes with SIDs of SRv6, but no packet is sent by them |
 | SR-MPLS in one area of OSPFv2, with VPNs over it, and a change from LDP to it without loss | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md#segment-routing). No other areas, OSPFv3, policies or fast reroute yet |
 | Policies, fast reroute, SR for IPv6 | planned, see [docs/LABELS.md](docs/LABELS.md) |
@@ -229,19 +229,21 @@ route server was measured, so take this figure as approximate.
 ![Seven figures relative to the better result of BIRD 3.4.1. For the large table, bird5 needs 38% of the CPU time, 54% of the time and 40% of the memory. For the route server it needs 39%, 77%, 3.4 times the peak of memory, and 64% of the memory afterwards](docs/images/bird3.png)
 
 - `bird5` needs as much CPU time and memory as `main` for the large table, and 5 % more CPU time for the route server.
-- BIRD 3 is better in one figure: its peak of memory is 56 MB when 10 thousand routes are sent to 300 sessions at once,
+- In these two loads, BIRD 3 is better in one figure: its peak of memory is 56 MB when 10 thousand routes are sent to 300 sessions at once,
   ours is 188 MB. Afterwards ours is 35 MB and that of BIRD 3 is 55 MB.
 - With 8 threads BIRD 3 finishes the route server in 3.1 s instead of 5.0 s, `bird5` in 2.4 s with one thread.
 - Not in the chart: with `roa_check` or `aspa_check` in an import filter, `bird5` keeps all received routes, about 15 MB for
   200 thousand of them. `import table off;` avoids that.
-- Other loads were not compared with BIRD 3.
+- `main` was compared with BIRD 3.4.1 in 101 loads on 2027-01-01, one round each. It needed less CPU time than BIRD 3 with one and with
+  8 threads in 96 of them, less time in 83, and had a lower peak of memory in 97. Where many sessions send to many others, 8 threads are quicker:
+  when 1000 sessions announce two routes each, BIRD 3 needs 2.8 s and `main` 6.4 s.
 
 ## Limits
 
 - Other systems than Linux are not supported.
 - LDP is for IPv4 and works outside of VRFs only. It does not keep its labels over a restart of this router, and OSPF uses a new
   link before LDP is ready there.
-- RSVP-TE is for IPv4 and works outside of VRFs only. It has no authentication, so accept its messages from your own routers only.
+- RSVP-TE is for IPv4 and works outside of VRFs only. It has no authentication, so accept its messages from your own routers only. Its LSPs do not survive a restart of the daemon.
 - Segment routing is for IPv4, in one area of OSPFv2.
 - Not included, as in the original: IS-IS, BGP-LS, BGPsec.
 

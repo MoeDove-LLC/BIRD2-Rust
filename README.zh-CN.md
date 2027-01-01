@@ -16,11 +16,11 @@ English: [README.md](README.md)
 |---|---|
 | 按 RFC 修正行为，与 2.20 相差 120 多处 | 可用，见 [docs/RFC.md](docs/RFC.md)。约三分之一可以用选项退回旧行为，每处对应的测试写在 [upstream/bird5.toml](upstream/bird5.toml) |
 | LDP（IPv4），以及承载在上面的 VPN | 可用。已和 FRR 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md)。本机守护进程重启期间，经过本机的标签路径会中断 |
-| RSVP-TE（IPv4）：隧道可以指定路径，也可以跟随 IGP，能配多条备用路径，VPN 可以承载在上面 | 可用。已和 freeRtr 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way)。还没有带宽预留、自动算路、快速重路由和认证 |
-| 内核里的标签路由：权重、MTU、内核设置，以及 BGP 和 L3VPN 的标签在重启时不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| RSVP-TE（IPv4）：隧道可以指定路径，也可以跟随 IGP，能配多条备用路径，VPN 可以承载在上面 | 可用。已和 freeRtr 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way)。还没有带宽预留、自动算路、快速重路由和认证，重启守护进程时 LSP 会中断 |
+| 内核里的标签路由：权重、MTU、内核设置，以及重启时不丢包（限 BGP、L3VPN 和 segment routing 的标签，不包括 LDP 和 RSVP-TE 的路径） | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | 依次在多张表里解析下一跳（`igp table lsp4, master4`） | 可用 |
 | `gateway indirect`：去往某台路由器的路径变化时，内核里只改一条路由，不用逐条改 | 可用，默认关闭。代价是每个报文要在内核里走两遍，大流量 TCP 会明显变慢；还没有在真实网卡上测过，见 [docs/MPLS.md](docs/MPLS.md) |
-| OSPFv2 的流量工程信息 | 能通告、能查看，还没有功能用它计算路径 |
+| OSPFv2 的流量工程信息 | 能通告、能查看；启用 `sr` 协议后，可以用 `show te path` 试算路径，但还没有协议按算出的路径转发 |
 | SRv6 | BGP 能识别并反射带 SRv6 SID 的 VPN 路由，还不能用来转发 |
 | SR-MPLS（OSPFv2 单区域），以及承载在上面的 VPN；从 LDP 换过来可以不丢包 | 可用。已和 FRR 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md#segment-routing)。还不支持多区域、OSPFv3、策略和快速重路由 |
 | SR 策略、快速重路由、IPv6 的 SR | 计划中，见 [docs/LABELS.md](docs/LABELS.md) |
@@ -191,7 +191,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 
 测量的 305 个阶段里，251 个的 CPU 时间、处理器周期和内存三项都不高于原版。其余的是：
 
-- 只要几毫秒的操作：有 1000 个协议时重载配置（CPU 时间最多 1.4 倍，多 3 毫秒）、大表时的
+- 只要几毫秒的操作：有 1000 个协议时重载配置（CPU 时间最多 1.4 倍，多 3 毫秒）、路由表很大时的
   `show protocols all`、单条路由穿过 200 个管道或 200 个 EVPN 实例。
 - 200 个接口的路由器通告，CPU 时间最多 1.2 倍，30 秒里多用 0.1 秒。
 - 运行 OSPF、BFD、BGP 的路由器在没有变化时，每秒多用约 0.2 毫秒 CPU。
@@ -207,18 +207,20 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 ![七项指标，以 BIRD 3.4.1 的较好成绩为 100%。大表负载下 bird5 的 CPU 时间是 38%，完成时间 54%，内存 40%；路由服务器负载下分别是 39%、77%，内存峰值是 3.4 倍，发完后的内存是 64%](docs/images/bird3.zh-CN.png)
 
 - 大表负载下，`bird5` 的 CPU 时间和内存与 `main` 相同；路由服务器负载下多用 5% 的 CPU 时间。
-- BIRD 3 有一项更好：把 1 万条路由同时发给 300 个会话时，它的内存峰值是 56 MB，我们是 188 MB。发完以后我们占
+- 在这两种负载里，BIRD 3 有一项更好：把 1 万条路由同时发给 300 个会话时，它的内存峰值是 56 MB，我们是 188 MB。发完以后我们占
   35 MB，BIRD 3 占 55 MB。
 - 开 8 线程时，BIRD 3 完成路由服务器负载的时间从 5.0 秒降到 3.1 秒；`bird5` 用一个线程是 2.4 秒。
 - 图里没有体现的一点：导入过滤器用了 `roa_check` 或 `aspa_check` 时，`bird5` 会保存收到的全部路由，20 万条约占 15 MB。
   可以用 `import table off;` 关掉。
-- 其他负载没有和 BIRD 3 比过。
+- 2027-01-01 又用 `main` 和 BIRD 3.4.1 对比了 101 种负载，每种只测一轮。和 BIRD 3 单线程、8 线程中较好的成绩相比，`main` 有 96 种
+  CPU 时间更少，83 种完成得更快，97 种内存峰值更低。很多会话互相发送路由时，8 线程的 BIRD 3 更快：1000 个会话各发两条路由，
+  BIRD 3 用 2.8 秒，`main` 用 6.4 秒。
 
 ## 限制
 
 - 只支持 Linux。
 - LDP 只支持 IPv4，也不支持在 VRF 里使用。本机重启时不能保留自己的标签；链路刚恢复时，OSPF 不会等 LDP 就绪，会先用上这条链路。
-- RSVP-TE 只支持 IPv4，也不支持在 VRF 里使用。它还没有认证，请用防火墙只放行自己路由器发来的 RSVP 报文。
+- RSVP-TE 只支持 IPv4，也不支持在 VRF 里使用。它还没有认证，请用防火墙只放行自己路由器发来的 RSVP 报文。守护进程重启后，LSP 要重新建立。
 - segment routing 只支持 IPv4，限 OSPFv2 的单个区域。
 - 和原版一样不包含：IS-IS、BGP-LS、BGPsec。
 

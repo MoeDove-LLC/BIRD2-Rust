@@ -204,9 +204,10 @@ by its `ProtoClass`.
 | wire format | `packet.rs`, `nlri.rs`, `attrs.rs` and similar of the crate | interoperability scenarios |
 
 Options, commands and attributes which the original does not have are also in
-`docs/OPTIONS.md` with an example. Examples in documents are tested (`cargo test -p bird
---test docs`) when their block begins with ` ```bird `, or with ` ```bird channel ` for options of a
-channel.
+`docs/OPTIONS.md` with an example, commands and details of label switched paths in `docs/MPLS.md`. Examples in
+documents are tested (`cargo test -p bird --test docs`) when their block begins with ` ```bird `, or with
+` ```bird channel ` for options of a channel. A whole configuration has ` ```bird complete NAME `, and what is
+different in another one ` ```bird with NAME ` or ` ```bird instead NAME `, so nothing has to be there twice.
 
 Every new option needs a case in `crates/bird/tests/config/*.txt`. `BIRD_REFERENCE=/path/to/bird
 BIRD_BLESS=1 cargo test -p bird --test config` fills in the answers of both programs.
@@ -315,8 +316,6 @@ with these, the quickest one which is sufficient first:
 - **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
   and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
   scenarios with other programs, such as `others.frr_ospf_segments`, which is skipped without it.
-- **`bird_testkit::kernel`** stands for protocol `kernel` with label routes. The log says when requests to the kernel were
-  sent, and an option gives the limit of labels.
 - **`_ldp_speaker.py` and `_rsvp_speaker.py`** in `tests/interop/scenarios` are neighbors for scenarios. They
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
