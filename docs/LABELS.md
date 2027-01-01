@@ -247,8 +247,9 @@ labels from them (`conf/blocks.rs`). A changed global block does not restart the
 stay beside the new ones for 30 s, and when a label would get another meaning, no global block is announced for these
 30 s, with a message. Configured labels of adjacencies stay. A restart would have to wait as long, without any labels.
 
-Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with an entry are leased and shown. As long as
-somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
+Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with an entry are leased and shown. Nobody gets any other
+label of a block by another range, such as `dynamic` after a change of the configuration, as long as `sr` has not given the block
+back. As long as somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
 in the state `start`, and tries again each second. The same holds while the kernel does not accept all labels of it. A block
 which begins at another label is another range for the domain, so a new instance of `sr` does not take labels which had another
 meaning for the last one. That holds within one daemon: after a restart with `-R`, nobody knows what the labels of the

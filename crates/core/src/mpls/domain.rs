@@ -45,7 +45,7 @@ pub struct MplsRange {
     pub(super) is_block: bool,
     removed: bool,
     /// All labels below this one are used.
-    first_free: u32,
+    pub(super) first_free: u32,
     /// Some allocation has failed.
     exhausted: bool,
     /// See [`MplsChannel::range_changes`].
@@ -170,32 +170,29 @@ impl MplsDomain {
     /// Allocate the given label or the lowest free one in the range
     /// (`mpls_new_label`). Those which wait in `leases` are the last ones.
     pub(super) fn new_label(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
-        self.new_label_for(range, wanted, None, now, MPLS_MAX_LABEL)
+        self.new_label_for(range, wanted, None, now)
     }
-    /// The same for a channel which leases the label. One which is not given has to be below a limit.
+    /// The same for a channel which leases the label. One which is not given has to be below the limit of the kernel.
     pub(super) fn new_label_for(
         &mut self,
         range: RangeId,
         wanted: Option<u32>,
         ch: Option<ChannelId>,
         now: Btime,
-        limit: u32,
     ) -> Option<u32> {
-        let r = self.ranges.iter_mut().find(|r| r.id == range)?;
-        if r.holder.is_some() && r.holder != ch {
-            r.exhausted |= wanted.is_none();
-            return None;
-        }
+        let limit = self.limit_for(ch.is_some());
+        let r = self.range(range)?;
+        let is_of_other = r.holder.is_some() && r.holder != ch;
         let label = match wanted {
-            Some(l) => l,
+            _ if is_of_other => None,
+            Some(l) if self.is_in_block(l, ch) => None,
+            Some(l) if r.contains(l) && !self.labels.test(l) => Some(l),
+            Some(_) => self.take_waiting(range, wanted, now, ch.is_some()),
             None => {
-                r.first_free = self.labels.first_zero_in_range(r.first_free.max(r.lo), r.hi);
-                r.first_free
+                let first = self.first_free(range).filter(|l| *l < limit);
+                first.or_else(|| self.take_waiting(range, None, now, ch.is_some()))
             }
         };
-        let is_allowed = wanted.is_some() || label < limit;
-        let is_free = r.contains(label) && is_allowed && !self.labels.test(label);
-        let label = if is_free { Some(label) } else { self.take_waiting(range, wanted, now, limit) };
         let r = self.range_mut(range)?;
         let Some(label) = label else {
             r.exhausted |= wanted.is_none();

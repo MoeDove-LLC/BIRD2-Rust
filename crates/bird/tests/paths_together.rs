@@ -621,6 +621,46 @@ fn random_histories() {
     }
 }
 
+/// A block of segment routing moves, and labels for adjacencies come from where it was. The old labels of the block rest
+/// beside the new ones, and a network which gets its route only now has one of them, too. No adjacency may have the same.
+#[test]
+fn adjacencies_in_a_former_block() {
+    let mut net = Net::new(1);
+    let (a, b) = (net.node(CLASSES), net.node(CLASSES));
+    net.link(&[a, b]);
+    let config = |ranges: &str, channel: &str, n: usize| {
+        let p = sr(channel, "", &format!("prefix sid 192.0.2.{}/32 index {};", n + 1, n));
+        Config { ranges: ranges.into(), protos: vec![p] }.text()
+    };
+    // Without routes, only our own network has a label of the block, which is not the first one.
+    let of_a = |ranges: &str, channel: &str| config(ranges, channel, a).replace("index 0", "index 5");
+    net.configure(
+        a,
+        &of_a(
+            "label range srgb { start 1000; length 100; }; label range dynamic { start 20000; length 100; };",
+            "table lsp4; export none;",
+        ),
+    );
+    // The entry of its prefix differs from that of the adjacency: it puts explicit null on packets.
+    let of_b = config(&srgb(b), "table lsp4;", b).replace("index 1;", "index 0 { explicit null; };");
+    net.configure(b, &of_b);
+    net.run(secs(60));
+    net.configure(a, &of_a("label range srgb { start 17000; length 1000; };", "table lsp4; export none;"));
+    net.run(secs(5));
+    net.configure(a, &of_a("label range srgb { start 17000; length 1000; };", "table lsp4;"));
+    net.run(secs(5));
+    net.run(secs(100));
+    let text = net.cli(a, "show sr sids");
+    let label = text.split("adjacency to 192.0.2.2 via 10.0.0.2 on l0: label ").nth(1).expect("no adjacency");
+    let label = label.split_whitespace().next().unwrap();
+    let routes = net.lab(a).routes("mtab");
+    assert!(
+        routes.contains(&format!("{label} unicast 10.0.0.2%l0 [s]")),
+        "label {label} of the adjacency\n{text}\n{routes:#?}\n{}",
+        net.cli(a, "show mpls labels")
+    );
+}
+
 /// Time of common events with many routes, for a look at how it grows
 #[test]
 #[ignore]

@@ -552,3 +552,35 @@ fn show_labels() {
     l.configure("protocol lessee x { ipv4; }");
     assert!(l.cli("show mpls labels").contains("No MPLS domain defined"));
 }
+
+/// The limit of the kernel becomes lower. A protocol returns its labels and takes others, each of which has to be found
+/// without a look at all returned ones above the limit.
+#[test]
+fn many_labels_above_a_new_limit() {
+    const COUNT: u32 = 32000;
+    let mut l = Lab::new(&[&LESSEE]);
+    l.iface("eth0", 1, &["10.9.0.1/24"]);
+    let domain = "mpls domain d { label range dynamic { start 10000; length 900000; }; }; mpls table m;";
+    let lessee = |name| format!("protocol lessee {name} {{ mpls {{ table m; }}; }}");
+    l.configure(&format!("{domain} {} {}", lessee("a"), lessee("k")));
+    let k = l.proto("k").id;
+    l.run(|core| core.mpls_serve(k, below(MPLS_MAX_LABEL), Rc::new(|_, _| {})));
+    let (ch, r) = (channel(&l, "a"), range(&mut l, "a", None));
+    let time = l.run(|core| {
+        let labels: Vec<_> = (0..2 * COUNT).map(|_| core.mpls_label_new(ch, r).unwrap()).collect();
+        // The higher ones are free for a longer time.
+        let (low, high) = labels.split_at(COUNT as usize);
+        high.iter().for_each(|l| core.mpls_label_free(ch, *l, Btime::ZERO));
+        low.iter().for_each(|l| core.mpls_label_free(ch, *l, Btime(1)));
+        Lab::skip_time(Btime::secs(1));
+        core.run_once(Btime::ZERO);
+        core.mpls_kernel_changed(k, below(10000 + COUNT));
+        let start = std::time::Instant::now();
+        // There is none for the last quarter.
+        let found = (0..COUNT + COUNT / 4).filter(|_| core.mpls_label_new(ch, r).is_some()).count();
+        assert_eq!(found, COUNT as usize);
+        start.elapsed()
+    });
+    // It takes some milliseconds. With a look at each of them, it was seconds.
+    assert!(time.as_millis() < 1000, "{time:?}");
+}

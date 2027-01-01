@@ -888,9 +888,21 @@ fn blocks_of_others() {
     c.check_paths();
     c.net.run(secs(40));
     assert!(labels(&mut c.net, 1).iter().all(|l| *l > 20000), "{:?}", labels(&mut c.net, 1));
-    // The same for a protocol which begins only then
+    // The same for a protocol which begins only then. While our labels of the block rest, LDP takes none of them, so
+    // it has to begin again after that.
     c.configure(1, before);
-    c.net.run(secs(80));
+    c.net.run(secs(20));
+    let of_ldp = |c: &mut Chain| {
+        let text = c.cli(1, "show mpls labels");
+        let rows = text.lines().filter(|m| m.contains(" l "));
+        let label = |m: &str| m.trim_start_matches("1030-").split_whitespace().next()?.parse::<u32>().ok();
+        rows.filter_map(label).collect::<Vec<_>>()
+    };
+    assert!(of_ldp(&mut c).iter().all(|l| *l >= 21000), "{:?}", of_ldp(&mut c));
+    c.net.run(secs(60));
+    c.net.lab_mut(1).command("restart l");
+    c.net.run(secs(20));
+    assert!(of_ldp(&mut c).iter().all(|l| *l < 21000), "{:?}", of_ldp(&mut c));
     c.net.lab_mut(1).command("disable s");
     c.net.run(secs(1));
     c.log(1);

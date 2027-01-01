@@ -20,6 +20,7 @@ use crate::{log_warn, Core};
 use bird_lib::bits::Bmap;
 use bird_lib::Btime;
 use hashbrown::HashMap;
+use smallvec::SmallVec;
 use std::collections::BTreeSet;
 
 /// Labels of a domain which are leased, and labels which wait: nobody has them, but they are
@@ -27,9 +28,11 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Leases {
     labels: HashMap<u32, Lease>,
-    /// Returned labels of each current range in the order in which they are given again.
-    /// Ranges may overlap, so a label may be there several times.
-    returned: BTreeSet<(RangeId, Btime, u32)>,
+    /// Returned labels of each current range in the order in which they are given again, those which nobody can have
+    /// now apart from others. Ranges may overlap, so a label may be there several times.
+    returned: BTreeSet<(RangeId, Place, Btime, u32)>,
+    /// The kernel accepted labels below this one when the last was leased.
+    limit: u32,
     /// Labels of the previous daemon
     found: Bmap,
     /// Ranges which channels have or had for themselves. A channel knows what its labels were for, also in a
@@ -51,6 +54,16 @@ enum Lease {
 }
 /// There may be many of them.
 const _: () = assert!(size_of::<Lease>() == 16);
+
+/// Who may have a returned label
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Place {
+    Usual,
+    /// The kernel does not accept it, so it is not leased.
+    AboveLimit,
+    /// It is in a range which a channel has for itself, and is given from that one only.
+    InBlock,
+}
 
 /// Why a label was not leased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,23 +118,47 @@ impl Leases {
         }
         self.found.clear(label);
         if let Some(Lease::Returned { from, .. }) = self.labels.remove(&label) {
-            MplsRange::all_with(label, ranges).for_each(|r| {
-                self.returned.remove(&(r, from, label));
-            });
+            for place in self.places(label, from, ranges) {
+                self.returned.remove(&place);
+            }
         }
         true
     }
-    /// Number of labels of the range which nobody has, but which are not given either
+    /// What `returned` has for a label.
+    fn places(
+        &self,
+        label: u32,
+        from: Btime,
+        ranges: &[MplsRange],
+    ) -> SmallVec<[(RangeId, Place, Btime, u32); 4]> {
+        let place = |r| match label {
+            _ if block_with(label, r, ranges).is_some() => Place::InBlock,
+            l if l >= self.limit => Place::AboveLimit,
+            _ => Place::Usual,
+        };
+        MplsRange::all_with(label, ranges).map(|r| (r, place(r), from, label)).collect()
+    }
+    /// Number of labels of the range which nobody has, but which are not given before some time has passed
     fn unavailable(&self, r: &MplsRange, now: Btime) -> u32 {
-        let resting = self.returned.range((r.id(), now, u32::MAX)..=(r.id(), Btime(i64::MAX), u32::MAX));
+        let of = |place| (r.id(), place, now, u32::MAX)..=(r.id(), place, Btime(i64::MAX), u32::MAX);
+        let places = [Place::Usual, Place::AboveLimit, Place::InBlock];
+        let resting: usize = places.map(|p| self.returned.range(of(p)).count()).iter().sum();
         let found = self.found.iter().filter(|label| r.contains(*label));
-        (resting.count() + found.count()) as u32
+        (resting + found.count()) as u32
     }
-    /// Returned label below a limit which has been free for the longest time
-    fn longest_free(&self, range: RangeId, now: Btime, limit: u32) -> Option<u32> {
-        let free = (range, Btime(i64::MIN), 0)..=(range, now, u32::MAX);
-        self.returned.range(free).map(|(_, _, label)| *label).find(|label| *label < limit)
+    /// Returned label which has been free for the longest time. Only leases respect the limit of the kernel.
+    fn longest_free(&self, range: RangeId, now: Btime, is_lease: bool) -> Option<u32> {
+        let first = |place| {
+            let free = (range, place, Btime(i64::MIN), 0)..=(range, place, now, u32::MAX);
+            self.returned.range(free).next().map(|(_, _, from, label)| (*from, *label))
+        };
+        let above = first(Place::AboveLimit).filter(|_| !is_lease);
+        first(Place::Usual).into_iter().chain(above).min().map(|(_, label)| label)
     }
+}
+/// The range which contains the label and belongs to one channel alone, other than the given range
+fn block_with(label: u32, range: RangeId, ranges: &[MplsRange]) -> Option<&MplsRange> {
+    ranges.iter().find(|r| r.holder.is_some() && r.contains(label) && r.id() != range)
 }
 
 impl MplsDomain {
@@ -134,13 +171,14 @@ impl MplsDomain {
         range: RangeId,
         wanted: Option<u32>,
         now: Btime,
-        limit: u32,
+        is_lease: bool,
     ) -> Option<u32> {
+        let limit = self.limit_for(is_lease);
         let r = self.range(range)?;
         let (lo, hi) = (r.lo, r.hi.min(limit));
         let label = match wanted {
             Some(l) => Some(l).filter(|l| r.contains(*l)),
-            None => self.leases.longest_free(range, now, limit),
+            None => self.leases.longest_free(range, now, is_lease),
         };
         if label.is_some_and(|l| self.leases.stop_waiting(l, &self.ranges)) {
             return label;
@@ -150,7 +188,30 @@ impl MplsDomain {
         }
         let name = self.range(range).map_or("?", |r| &r.name);
         log_warn!("MPLS range {name} is too small for a restart, labels from before it are used again");
-        Some(self.labels.first_zero_in_range(lo, hi))
+        self.first_free(range).filter(|l| *l < hi)
+    }
+    /// The first label which is too high
+    pub(super) fn limit_for(&self, is_lease: bool) -> u32 {
+        if is_lease {
+            self.leases.limit
+        } else {
+            MPLS_MAX_LABEL
+        }
+    }
+    /// The lowest label of the range which was not used yet and does not belong to another channel with its whole range. Two
+    /// current ranges do not overlap then, but old labels stay for a while after a change of the configuration.
+    pub(super) fn first_free(&mut self, range: RangeId) -> Option<u32> {
+        let r = self.ranges.iter_mut().find(|r| r.id() == range)?;
+        r.first_free = self.labels.first_zero_in_range(r.first_free.max(r.lo), r.hi);
+        let (mut label, hi) = (r.first_free, r.hi);
+        while let Some(block) = block_with(label, range, &self.ranges).filter(|_| label < hi) {
+            label = self.labels.first_zero_in_range(block.hi, hi);
+        }
+        Some(label).filter(|l| *l < hi)
+    }
+    /// Does the label belong to somebody else with its whole range?
+    pub(super) fn is_in_block(&self, label: u32, ch: Option<ChannelId>) -> bool {
+        self.ranges.iter().any(|r| r.contains(label) && r.holder.is_some() && r.holder != ch)
     }
 
     /// `false` when the channel has it already.
@@ -167,7 +228,10 @@ impl MplsDomain {
         limit: u32,
     ) -> Option<u32> {
         self.range(range).filter(|r| r.lessees.contains(&ch))?;
-        let label = self.new_label_for(range, wanted, Some(ch), now, limit)?;
+        if std::mem::replace(&mut self.leases.limit, limit) != limit {
+            self.sort_returned();
+        }
+        let label = self.new_label_for(range, wanted, Some(ch), now)?;
         self.leases.labels.insert(label, Lease::Held { ch, range });
         Some(label)
     }
@@ -189,6 +253,11 @@ impl MplsDomain {
         let is_own = |r: RangeId| self.leases.reserved.contains(&(r, ch));
         let r = self.range(range).filter(|r| r.holder.is_none_or(|h| h == ch)).ok_or(None)?;
         let (lo, mut hi) = (r.lo, r.hi);
+        // Others may begin to use any label of their blocks.
+        let is_of_other = |r: &&MplsRange| r.holder.is_some_and(|h| h != ch) && r.lo < hi && lo < r.hi;
+        if let Some(other) = self.ranges.iter().find(is_of_other) {
+            return Err(Some(other.lo.max(lo)));
+        }
         let mut moved = vec![];
         while let Some(label) = self.labels.last_one_in_range(lo, hi) {
             hi = label;
@@ -217,6 +286,7 @@ impl MplsDomain {
             self.leases.labels.insert(label, Lease::Held { ch, range });
             self.move_label(old, range);
         }
+        self.sort_returned();
         Ok(())
     }
     /// The channel does not take labels from the range any more. `false` while somebody has labels of it.
@@ -225,8 +295,12 @@ impl MplsDomain {
         if r.label_count > 0 {
             return false;
         }
+        let was_block = r.holder.is_some();
         r.leave(ch);
         self.drop_unused_ranges();
+        if was_block {
+            self.sort_returned();
+        }
         true
     }
     /// The channel is gone.
@@ -239,22 +313,27 @@ impl MplsDomain {
             self.end_lease(ch, label, now);
         }
         self.leases.reserved.retain(|(_, c)| *c != ch);
+        let had_block = self.ranges.iter().any(|r| r.holder == Some(ch));
         self.ranges.iter_mut().for_each(|r| r.leave(ch));
         self.drop_unused_ranges();
+        if had_block {
+            self.sort_returned();
+        }
     }
     /// Return a label of a range to all ranges which have it. While there is none, nobody can get it.
     pub(super) fn put_back(&mut self, range: RangeId, label: u32, from: Btime) {
         self.leases.labels.insert(label, Lease::Returned { from, range });
-        self.leases.returned.extend(MplsRange::all_with(label, &self.ranges).map(|r| (r, from, label)));
+        let places = self.leases.places(label, from, &self.ranges);
+        self.leases.returned.extend(places);
     }
-    /// Sort returned labels into changed ranges.
+    /// Sort returned labels into changed ranges, or by another limit.
     pub(super) fn sort_returned(&mut self) {
         let returned = self.leases.labels.iter().filter_map(|(label, l)| match l {
             Lease::Returned { from, .. } => Some((*label, *from)),
             Lease::Held { .. } => None,
         });
-        let sort = |(label, from)| MplsRange::all_with(label, &self.ranges).map(move |r| (r, from, label));
-        self.leases.returned = returned.flat_map(sort).collect();
+        let places = |(label, from)| self.leases.places(label, from, &self.ranges);
+        self.leases.returned = returned.flat_map(places).collect();
     }
 
     fn mark_found(&mut self, label: u32) {
@@ -393,9 +472,11 @@ impl Core {
         let limit = self.mpls_kernel().map_or(MPLS_MAX_LABEL, |k| k.limit);
         self.mpls_domains[m.domain].lease(ch, range, wanted, now, limit)
     }
-    /// Protocol which has the label, by a lease or for a class of routes
+    /// Protocol which has the label, by a lease, for a class of routes, or with a whole range
     pub(super) fn mpls_label_owner(&self, domain: DomainId, label: u32) -> Option<ProtoId> {
-        if let Some(ch) = self.mpls_domains[domain].leases.holder(label) {
+        let d = &self.mpls_domains[domain];
+        let block = || d.ranges.iter().find(|r| r.contains(label) && r.holder.is_some())?.holder;
+        if let Some(ch) = d.leases.holder(label).or_else(block) {
             return self.channels.get(ch).map(|c| c.proto);
         }
         let has_label = |m: &FecMap| m.domain == domain && m.has_label(label);
@@ -479,6 +560,42 @@ mod tests {
         assert_eq!((d.lease(ch, a, None, NOW, ANY), d.lease(ch, a, None, NOW, ANY)), (Some(101), Some(103)));
     }
 
+    /// After a change of the configuration, another range may have labels of a block whose holder still uses it. Nobody
+    /// else gets them, also those which its holder has not used yet.
+    #[test]
+    fn labels_of_a_former_block() {
+        let ch = channels(3);
+        let mut d = MplsDomain::new(&config(&[("block", 100, 110), ("a", 200, 300)]));
+        let old = d.find_range("block").unwrap();
+        d.reserve(ch[0], old, NOW).unwrap();
+        for label in [100, 101] {
+            assert_eq!(d.lease(ch[0], old, Some(label), NOW, ANY), Some(label));
+        }
+        assert!(d.end_lease(ch[0], 101, NOW));
+        d.reconfigure(&config(&[("block", 200, 210), ("a", 98, 112)]));
+        let (new, a) = (d.find_range("block").unwrap(), d.find_range("a").unwrap());
+        d.reserve(ch[0], new, NOW).unwrap();
+        d.lease_range(ch[1], a);
+        let labels: Vec<_> = std::iter::from_fn(|| d.lease(ch[1], a, None, NOW, ANY)).collect();
+        assert_eq!(labels, [98, 99, 110, 111]);
+        assert_eq!((d.new_label(a, None, NOW), d.new_label(a, Some(105), NOW)), (None, None));
+        assert_eq!(d.lease(ch[1], a, Some(105), NOW, ANY), None);
+        // The holder may use all of them, and nobody else can have the whole range.
+        assert_eq!(d.lease(ch[0], old, Some(105), NOW, ANY), Some(105));
+        for label in [98, 99, 110, 111] {
+            assert!(d.end_lease(ch[1], label, NOW));
+        }
+        assert_eq!(d.reserve(ch[2], a, NOW), Err(Some(100)));
+        // They are like others when the block is given back.
+        for label in [100, 105] {
+            assert!(d.end_lease(ch[0], label, at(30)));
+        }
+        assert!(d.return_range(ch[0], old));
+        let labels: Vec<_> = std::iter::from_fn(|| d.lease(ch[1], a, None, NOW, ANY)).collect();
+        assert_eq!(labels, [102, 103, 104, 106, 107, 108, 109, 98, 99, 101, 110, 111]);
+        assert_eq!(d.lease(ch[1], a, None, at(30), ANY), Some(100));
+    }
+
     /// What a label is in the simple reference. Ranges are numbers of [`Reference::ranges`].
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum State {
@@ -518,6 +635,8 @@ mod tests {
     struct Reference {
         labels: Vec<State>,
         ranges: Vec<RefRange>,
+        /// The limit at the last lease
+        limit: u32,
     }
     const LABELS: u32 = 64;
 
@@ -543,7 +662,20 @@ mod tests {
             };
             let r = &self.ranges[i];
             let is_reserved = r.bounds.1 < MPLS_FIRST_LABEL || r.holder.is_some_and(|h| h != c);
-            !is_reserved && !self.labels_in(i).any(|(_, s)| is_others(s))
+            let is_in_block = |l| self.blocks_with(l).any(|(_, holder)| holder != c);
+            !is_reserved && !self.labels_in(i).any(|(l, s)| is_others(s) || is_in_block(l))
+        }
+        /// Ranges with the label which belong to one channel, and these channels
+        fn blocks_with(&self, label: u32) -> impl Iterator<Item = (usize, ChannelId)> + '_ {
+            let ranges = self.ranges.iter().enumerate().filter(move |(_, r)| r.has(label));
+            ranges.filter_map(|(i, r)| Some((i, r.holder?)))
+        }
+        fn place(&self, i: usize, label: u32) -> Place {
+            match label {
+                l if self.blocks_with(l).any(|(j, _)| j != i) => Place::InBlock,
+                l if l >= self.limit => Place::AboveLimit,
+                _ => Place::Usual,
+            }
         }
         fn get(
             &mut self,
@@ -556,14 +688,21 @@ mod tests {
             if self.ranges[i].holder.is_some() && self.ranges[i].holder != c {
                 return None;
             }
-            let is_low = |label: &u32| *label < limit;
-            let first =
-                |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0).filter(is_low);
             if let Some(w) = wanted {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
-                return self.labels_in(i).find(|(l, s)| *l == w && !is_used(*s)).map(|x| x.0);
+                let is_of_other = self.blocks_with(w).any(|(_, holder)| Some(holder) != c);
+                let mut labels = self.labels_in(i).filter(|_| !is_of_other);
+                return labels.find(|(l, s)| *l == w && !is_used(*s)).map(|x| x.0);
             }
-            let oldest = self.returned(i).filter(|x| x.0 <= now && is_low(&x.1)).min();
+            let is_low = |label: &u32| *label < limit;
+            let may_have = |r: &Reference, l| l < limit && r.place(i, l) != Place::InBlock;
+            let first = |r: &Reference, wanted| {
+                r.labels_in(i)
+                    .find(|x| x.1 == wanted && r.place(i, x.0) != Place::InBlock)
+                    .map(|x| x.0)
+                    .filter(is_low)
+            };
+            let oldest = self.returned(i).filter(|x| x.0 <= now && may_have(self, x.1)).min();
             if let Some(l) = first(self, State::Free).or(oldest.map(|x| x.1)) {
                 return Some(l);
             }
@@ -610,7 +749,7 @@ mod tests {
             assert_eq!(d.leases.labels.len(), self.labels.iter().filter(is_known).count());
             let mut returned = BTreeSet::new();
             for (i, r) in self.ranges.iter().enumerate() {
-                returned.extend(self.returned(i).map(|(from, l)| (r.id, from, l)));
+                returned.extend(self.returned(i).map(|(from, l)| (r.id, self.place(i, l), from, l)));
                 let is_counted = |s: &&State| matches!(s, State::Class(j) | State::Held(_, j) if *j == i);
                 let count = self.labels.iter().filter(is_counted).count();
                 let known = d.range(r.id).map(|r| r.label_count);
@@ -642,7 +781,8 @@ mod tests {
         let mut d = MplsDomain::new(&config(&cf));
         let range = |b: &Bounds| (d.find_range(b.0).unwrap(), *b);
         let ranges = cf.iter().map(range).map(|(id, bounds)| RefRange::new(id, bounds));
-        let mut r = Reference { labels: vec![State::Free; LABELS as usize], ranges: ranges.collect() };
+        let mut r =
+            Reference { labels: vec![State::Free; LABELS as usize], ranges: ranges.collect(), limit: 0 };
         for _ in 0..60_000 {
             // Those which were replaced are used for a while, too.
             let existing: Vec<_> =
@@ -666,6 +806,7 @@ mod tests {
                     // The kernel does not accept all labels at some times.
                     let limit = [ANY, ANY, 25, 45][below(4)];
                     let l = d.lease(c, id, wanted, now, limit);
+                    r.limit = limit;
                     assert_eq!(l, r.get(i, wanted, Some(c), now, limit));
                     l.into_iter().for_each(|l| r.labels[l as usize] = State::Held(c, i));
                     (given, refused) = (given + l.is_some() as u32, refused + l.is_none() as u32);
