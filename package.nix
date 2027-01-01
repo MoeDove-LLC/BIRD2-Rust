@@ -16,12 +16,6 @@ rustPlatform.buildRustPackage (finalAttrs: {
   src = ./.;
   cargoLock.lockFile = ./Cargo.lock;
 
-  # Not the whole workspace, or the programs would have the movable clock of tests.
-  cargoBuildFlags = [
-    "--package=bird"
-    "--package=bird-client"
-  ];
-  cargoTestFlags = finalAttrs.cargoBuildFlags;
   checkType = "debug";
   nativeCheckInputs = [
     iproute2
