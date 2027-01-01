@@ -869,7 +869,7 @@ daemon or the router can be stopped without a loss.
 
 **An upgrade of the daemon**, `birdc graceful restart` and then `bird -R`: LSPs do not survive that, but the kernel forwards their
 packets, and neighbors hear nothing until the new daemon answers their Hellos. Then all LSPs of this router are made again. In our
-tests, VPNs over its tunnels were interrupted for 0.5 to 2 s. They need `graceful restart;` in OSPF, BGP and the protocols `kernel`,
+tests, VPNs over its tunnels were interrupted for 0.5 to 3 s. They need `graceful restart;` in OSPF, BGP and the protocols `kernel`,
 see [OPTIONS.md](OPTIONS.md#mpls). When the new daemon takes longer than neighbors wait for Hellos (31 s), they end the LSPs themselves.
 
 ### Commands of RSVP-TE
