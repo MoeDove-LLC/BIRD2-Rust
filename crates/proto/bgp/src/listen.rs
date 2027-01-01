@@ -13,6 +13,8 @@ use bird_core::prelude::*;
 
 /// Period of attempts to open sockets on interfaces which could not be opened.
 const RETRY: Btime = Btime::secs(10);
+/// Connections which both sides have opened at the same time come within this time.
+const CROSSING_TIME: Btime = Btime::secs(1);
 
 /// What a socket is bound to (`struct bgp_socket_params`).
 #[derive(Clone)]
@@ -320,7 +322,11 @@ impl BgpProto {
         let running = matches!(core.protos[self.id].state, PState::Start | PState::Up);
         let is_replaceable = self.conns.inc.state <= crate::proto::ConnState::OpenSent;
         let mut accepted = running && self.start_state >= StartState::Connect && is_replaceable;
-        if self.conn.is_some() && self.gr_ready {
+        // RFC 4724 4.2: the neighbor has restarted, and the end of the old connection was not noticed. But when it has just
+        // come back from a restart, both sides have connected at the same time, and this is the other connection (RFC
+        // 4271 6.8). Old routes would be gone with a second restart.
+        let is_crossing = self.is_restarting() && core.now() - self.last_established < CROSSING_TIME;
+        if self.conn.is_some() && self.gr_ready && !is_crossing {
             self.store_error(core, None, MiscError::GracefulRestart.into());
             self.restart_session(core, crate::fsm::FSM_TCP_CONFIRMED);
             // The protocol stops when no routes are kept.

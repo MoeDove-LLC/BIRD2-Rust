@@ -618,6 +618,33 @@ fn is_stale(net: &Net) -> bool {
     t.fib.iter().any(|n| n.routes.iter().any(|r| r.flags.contains(RteFlags::STALE)))
 }
 
+/// The neighbor has restarted, and both sides connect to each other at the same time. One connection becomes the session, and the other one comes
+/// a moment later. That is no second restart, after which stale routes would be gone (RFC 4724 4.2), but a collision (RFC 4271 6.8).
+#[test]
+fn crossing_connections_after_a_restart() {
+    let (mut net, p) = restartable("", GR);
+    drop(p);
+    net.wait_state("start");
+    let mut first = net.establish(&open_with(GR));
+    let second = net.connect();
+    net.lab.settle();
+    drop(second);
+    net.lab.settle();
+    assert_eq!((is_stale(&net), net.lab.state("b1")), (true, "up"));
+    first.expect(&mut net.lab, UPDATE);
+    first.announce();
+    first.end_of_rib();
+    net.lab.run_until("fresh routes", |core| {
+        let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+        t.fib.iter().any(|n| n.routes.iter().any(|r| !r.flags.contains(RteFlags::STALE)))
+    });
+    // A later one is from a neighbor which has restarted again.
+    Lab::skip_time(Btime::secs(2));
+    let _third = net.connect();
+    net.wait_state("start");
+    assert!(is_stale(&net));
+}
+
 #[test]
 fn graceful_restart() {
     let (mut net, p) = restartable("", GR);
@@ -1048,6 +1075,8 @@ fn sessions_are_announced() {
     assert_eq!(take(), ["up b1 65002 true", "lost"]);
 
     let _p = net.establish(&open_with(GR));
+    // At once, it would be the other one of two connections, see `crossing_connections_after_a_restart`.
+    Lab::skip_time(Btime::secs(2));
     let mut second = net.connect();
     second.expect(&mut net.lab, OPEN);
     net.lab.settle();
