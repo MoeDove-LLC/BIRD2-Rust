@@ -1003,6 +1003,43 @@ fn many_networks() {
     assert_eq!(msgs.len(), 3);
 }
 
+/// Once the announcement has gone, the old source can be held solely by
+/// a withdrawal. A different source must not replace that withdrawal.
+#[test]
+fn withdrawal_until_sent() {
+    use crate::txqueue::Next;
+    let mut w = sender("", "add paths tx;");
+    let st = w.lab.proto("st");
+    let (pid, ch) = (st.id, st.main_channel.unwrap());
+    let n = NetAddr::host(Ip4(0xc000_0201).into());
+    let announce = |w: &mut Wire, private| {
+        let src = w.lab.core.rt_get_source(pid, private);
+        let route = Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole), &src);
+        w.lab.core.rte_update(ch, &n, Some(route), &src);
+        src
+    };
+    let old = announce(&mut w, 10);
+    let id = old.global_id;
+    assert_eq!(w.sent("b1").len(), 1);
+    w.lab.core.rte_update(ch, &n, None, &old);
+    let queued = w.with("b1", |p, _| p.channels[0].tx.peek(Next::Withdraw));
+    assert_eq!(queued, Some((n.clone(), id)));
+    drop(old);
+    w.lab.core.rt_prune_sources();
+    let new = announce(&mut w, 20);
+    w.with("b1", |p, core| {
+        let tx = &mut p.channels[0].tx;
+        assert_eq!(tx.select(), Some(Next::Withdraw));
+        assert_eq!(tx.peek(Next::Withdraw), Some((n.clone(), id)));
+        tx.pop(Next::Withdraw);
+        core.rt_prune_sources();
+        assert!(core.rt_find_source(pid, 10).is_none());
+        assert_ne!(new.global_id, id);
+        assert_eq!(tx.select(), Some(Next::Announce));
+        assert_eq!(tx.peek(Next::Announce), Some((n, new.global_id)));
+    });
+}
+
 /// More paths of one network
 #[test]
 fn additional_paths() {
@@ -1026,6 +1063,86 @@ fn additional_paths() {
     assert_eq!(hops(&mut w), ["next_hop: 10.0.0.9"]);
     let info = w.with("b2", |p, _| p.info.clone());
     assert_eq!(info.remote_as, 65001);
+}
+
+/// Keep more sources waiting than the reflector caches at once. The clients
+/// share an address, a received path ID and attributes, but have distinct router IDs.
+#[test]
+fn reflection_of_waiting_paths() {
+    use super::{assert_distinct_ports, find_attr, hex, update_sections, BgpProto};
+    use crate::export::Origins;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut config = String::from(
+        "protocol bgp dst { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+           ipv4 { import none; export all; add paths tx; }; }",
+    );
+    let mut clients: Vec<_> = (1..=Origins::MAX as u32 + 1).collect();
+    for i in &clients {
+        config.push_str(&format!(
+            "protocol bgp src{i} {{
+               local 10.0.0.1 port {port} as 65001; neighbor 10.0.0.3 port {port} as 65001;
+               rr client; direct; ipv4 {{ gateway direct; import all; export none; add paths rx; }}; }}",
+            port = 2000 + i,
+        ));
+    }
+    let nlri = "00000007 180a0102";
+    let announce = update("", "40010100 400200 4003040a000003 40050400000064", nlri);
+    let withdraw = update(nlri, "", "");
+    for _ in 0..2 {
+        let mut w = Wire::new(&[], &config);
+        assert_distinct_ports(&w.lab, clients.iter().map(|i| format!("src{i}")));
+        let dst = w.lab.proto("dst").id;
+        let mut waiting = BTreeSet::new();
+        for &i in &clients {
+            let name = format!("src{i}");
+            let id = w.with(&name, |p, core| {
+                p.remote_id = 0xc000_0200 + i;
+                p.stats.established_transitions = 1;
+                p.publish_info(core);
+                p.id
+            });
+            w.receive(&name, &announce).unwrap();
+            assert!(waiting.insert(id));
+            if waiting.len() < Origins::MAX {
+                continue;
+            }
+
+            // The cache fills and then loses earlier origins while all paths still wait.
+            let c = &w.lab.core.proto_ref::<BgpProto>(dst).unwrap().channels[0];
+            assert_eq!(c.tx.len(), waiting.len());
+            let cached: BTreeSet<_> = c.origins.protocols().collect();
+            if waiting.len() == Origins::MAX {
+                assert_eq!(cached, waiting);
+            } else {
+                assert!(cached.contains(&id));
+                assert!(cached.len() < waiting.len());
+            }
+        }
+        let mut paths = BTreeMap::new();
+        for msg in w.sent("dst") {
+            let (gone, _, net) = update_sections(&msg);
+            assert!(gone.is_empty());
+            assert_eq!(net.len(), 8);
+            assert_eq!(net[4..], [24, 10, 1, 2]);
+            let originator = find_attr(&msg, 9).unwrap();
+            assert!(paths.insert(originator, net.to_vec()).is_none());
+        }
+        assert_eq!(paths.values().collect::<BTreeSet<_>>().len(), clients.len());
+
+        // Each received withdrawal must remove the path sent for that client.
+        for &i in &clients {
+            w.receive(&format!("src{i}"), &withdraw).unwrap();
+            let originator = hex(&format!("800904 {:08x}", 0xc000_0200 + i));
+            let sent = w.sent("dst");
+            assert_eq!(sent.len(), 1);
+            let (gone, attrs, announced) = update_sections(&sent[0]);
+            assert_eq!(gone, paths.remove(&originator).unwrap());
+            assert!(attrs.is_empty() && announced.is_empty());
+        }
+        assert!(paths.is_empty());
+        clients.reverse();
+    }
 }
 
 fn large_update(count: u32, extra: &str, nets: &str) -> Vec<u8> {

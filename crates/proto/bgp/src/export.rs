@@ -103,7 +103,12 @@ pub(crate) struct Origins {
 }
 impl Origins {
     /// Lists of more sessions would be slower than to make the attributes.
-    const MAX: usize = 64;
+    pub(crate) const MAX: usize = 64;
+
+    #[cfg(test)]
+    pub(crate) fn protocols(&self) -> impl Iterator<Item = ProtoId> + '_ {
+        self.list.iter().map(|o| o.src.proto)
+    }
 
     /// Numbers are not used again, so everything made before is forgotten.
     pub fn clear(&mut self) {
@@ -329,19 +334,13 @@ impl BgpProto {
         old: Option<&Rte>,
     ) {
         let Some(route) = new.or(old) else { return };
-        // When the route has to be withdrawn, it is known by its own identifier.
-        let path_id = if self.channels[channel].add_path_tx { route.src.global_id } else { 0 };
-        let tx = &mut self.channels[channel].tx;
+        let c = &mut self.channels[channel];
         let projection = self.prepared.take();
-        if new.is_some() {
-            let bucket = match projection.expect("BGP export without candidate") {
-                Prepared::Cached(id) => id,
-                Prepared::New(attrs, source) => tx.bucket(attrs, source),
-            };
-            tx.announce(n, path_id, bucket);
-        } else {
-            tx.set(n, path_id, None);
-        }
+        let bucket = new.map(|_| match projection.expect("BGP export without candidate") {
+            Prepared::Cached(id) => id,
+            Prepared::New(attrs, source) => c.tx.bucket(attrs, source),
+        });
+        c.tx.export(n, c.add_path_tx.then_some(&route.src), bucket);
         self.schedule_update(core, channel);
     }
 

@@ -21,6 +21,23 @@ use bird_core::table::RaMode;
 use bird_testkit::Lab;
 use std::any::Any;
 
+/// The stand-ins skip both incoming connection lookup (local port) and
+/// the object lock for static neighbors (remote port).
+pub(crate) fn assert_distinct_ports(lab: &Lab, names: impl IntoIterator<Item = impl AsRef<str>>) {
+    use std::collections::BTreeSet;
+
+    let mut addresses = BTreeSet::new();
+    let mut local = BTreeSet::new();
+    let mut remote = BTreeSet::new();
+    for name in names {
+        let cf = lab.proto(name.as_ref()).cf.spec::<Rc<crate::config::BgpConfig>>();
+        addresses.insert((cf.local_ip, cf.remote_ip));
+        assert!(local.insert(cf.local_port), "duplicate local port {}", cf.local_port);
+        assert!(remote.insert(cf.remote_port), "duplicate remote port {}", cf.remote_port);
+    }
+    assert_eq!(addresses.len(), 1);
+}
+
 /// The protocol with an open session from its start.
 struct Offline(BgpProto);
 

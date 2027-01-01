@@ -170,11 +170,13 @@ fn input_family_path_and_local_role() {
     }
 }
 
+const OTHER: &str = "protocol bgp other from ib { local port 180; neighbor port 180; }";
+
 #[test]
 fn input_belongs_to_the_receiving_instance() {
     let first = config("work", "import all;");
-    let second = "protocol bgp other from ib { local 192.0.2.1 port 180 as 65001; }";
-    let mut lab = configured(&format!("{first} {second}"));
+    let mut lab = configured(&format!("{first} {OTHER}"));
+    crate::tests::assert_distinct_ports(&lab, ["ib", "other"]);
     let mut route = |name| {
         let pid = lab.proto(name).id;
         lab.core
@@ -200,14 +202,15 @@ fn input_sessions_of_one_reflection_client_share_the_aggregate_key() {
 
     let mut lab = Lab::new(&[&LOCAL, &AGGREGATOR]);
     let mut text = config("work", "import all;").replace("as 65002;", "as 65001; rr client;");
+    text.push_str(OTHER);
     text.push_str(
-        "protocol bgp other from ib { local 192.0.2.1 port 180 as 65001; }
-         protocol aggregator summary {
+        "protocol aggregator summary {
            table work; peer table spare; export all;
            aggregate to 10.0.0.0/8; aggregate on net; merge by { accept; };
          }",
     );
     assert_eq!(lab.configure(&text), Done);
+    crate::tests::assert_distinct_ports(&lab, ["ib", "other"]);
     let mut contribute = |name: &str, session, prefix| {
         let pid = lab.proto(name).id;
         let ch = lab.proto(name).channels[0];
