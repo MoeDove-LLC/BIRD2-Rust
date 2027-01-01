@@ -19,6 +19,8 @@ pub struct Entry {
     pub vid: u16,
     /// Index of the interface.
     pub port: u32,
+    /// Lifetime of this attachment, including the master.
+    pub generation: u64,
     pub tunnel: Option<Tunnel>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -35,14 +37,18 @@ pub struct Tunnel {
 impl Entry {
     /// The kernel omits VNIs equal to the device defaults, and the VLAN
     /// of a tunnel entry must be inferred from the source VNI.
-    pub fn from_tunnel(f: &Fdb, device_vni: u32, vid: u16) -> Self {
+    pub fn from_tunnel(f: &Fdb, device_vni: u32, generation: u64, vid: u16) -> Self {
         let tunnel =
             Tunnel { dst: f.dst, vni: f.vni.unwrap_or(device_vni), src_vni: f.src_vni.unwrap_or(device_vni) };
-        Entry { mac: f.mac, vid, port: f.ifindex, tunnel: Some(tunnel) }
+        Entry { mac: f.mac, vid, port: f.ifindex, generation, tunnel: Some(tunnel) }
     }
 
     pub fn is_untagged_master(&self) -> bool {
         self.tunnel.is_none() && self.vid == 0 && !self.mac.is_zero()
+    }
+    /// A tunnel dump identifies the destination without the VID.
+    pub fn withdrawal_key(&self) -> Self {
+        Self { vid: if self.tunnel.is_some() { 0 } else { self.vid }, ..self.clone() }
     }
     pub fn learned_elsewhere(&self, f: &Fdb) -> bool {
         f.kind == FdbKind::Dynamic && f.ifindex != self.port
@@ -58,8 +64,8 @@ impl Entry {
         }
     }
     /// Entries of tunnel devices for one address may be in different places.
-    fn place(&self) -> Option<(u32, u32)> {
-        self.tunnel.map(|t| (self.port, t.src_vni))
+    fn place(&self) -> Option<(u32, u64, u32)> {
+        self.tunnel.map(|t| (self.port, self.generation, t.src_vni))
     }
     pub fn to_kernel(&self) -> Fdb {
         let some = |vni: u32| Some(vni).filter(|v| *v != 0);
@@ -100,7 +106,8 @@ pub trait Kernel {
     /// the replaced one.
     fn send(&mut self, op: FdbOp, e: &Entry, old: Option<&Entry>) -> bool;
     /// Is the VLAN configured on the port as requested by its owner?
-    fn has_vlan(&self, port: u32, vid: u16) -> bool;
+    fn has_vlan(&self, e: &Entry, src_vni: Option<u32>) -> bool;
+    fn vlan_write_failed(&self, port: u32) -> bool;
     fn trace(&mut self, e: &Entry, what: &str);
     /// The entry waits for its VLAN.
     fn trace_ignored(&mut self, e: &Entry, what: &str);
@@ -119,11 +126,12 @@ struct Slot {
 }
 
 impl Slot {
-    fn is_allowed(&self, k: &dyn Kernel) -> bool {
-        self.waiting < self.users || k.has_vlan(self.entry.port, self.entry.vid)
+    fn is_allowed(&self, k: &dyn Kernel, paired_src_vni: Option<u32>) -> bool {
+        let src_vni = self.entry.tunnel.map(|t| t.src_vni).or(paired_src_vni);
+        (self.waiting < self.users && paired_src_vni.is_none()) || k.has_vlan(&self.entry, src_vni)
     }
-    fn update(&mut self, k: &mut dyn Kernel) {
-        if !self.is_allowed(k) {
+    fn update(&mut self, k: &mut dyn Kernel, paired_src_vni: Option<u32>) {
+        if !self.is_allowed(k, paired_src_vni) {
             k.trace_ignored(&self.entry, "update");
             self.remove(k);
         } else if self.installed.as_ref() != Some(&self.entry) {
@@ -155,7 +163,7 @@ impl Slot {
         }
     }
     fn withdraw(mut self, k: &mut dyn Kernel) {
-        if self.installed.is_none() && !self.is_allowed(k) {
+        if self.installed.is_none() && !self.is_allowed(k, None) {
             k.trace_ignored(&self.entry, "withdraw");
         }
         self.remove(k);
@@ -163,12 +171,19 @@ impl Slot {
     /// Only a previous installation or an exact match during initial sync
     /// establishes ownership. A different port or destination may be in use by
     /// another control plane, even if the external-learning flag is set.
-    fn found(&mut self, k: &mut dyn Kernel, e: &Entry, managed: bool, initial: bool) {
+    fn found(
+        &mut self,
+        k: &mut dyn Kernel,
+        e: &Entry,
+        managed: bool,
+        initial: bool,
+        paired_src_vni: Option<u32>,
+    ) {
         if self.entry.place() != e.place() || self.seen == Seen::Conflict {
             return;
         }
         let ours = self.installed.as_ref() == Some(e);
-        let adopt = initial && self.entry == *e && self.is_allowed(k);
+        let adopt = initial && self.entry == *e && self.is_allowed(k, paired_src_vni);
         if managed && (ours || adopt) {
             self.installed = Some(e.clone());
             self.seen = Seen::Owned;
@@ -193,6 +208,7 @@ enum Seen {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Target {
     port: u32,
+    generation: u64,
     tunnel: Option<Tunnel>,
 }
 
@@ -213,6 +229,13 @@ struct Stored {
     seen: Seen,
 }
 
+impl Stored {
+    /// A bridge entry does not itself carry the source VNI of its paired tunnel.
+    fn required_src_vni(&self) -> Option<u32> {
+        self.target.tunnel.filter(|_| self.needs_vlan).map(|t| t.src_vni)
+    }
+}
+
 /// Address, VLAN and the database: that of the bridge or of the tunnel device.
 type Location = (MacAddr, u16, bool);
 
@@ -228,7 +251,13 @@ struct Addresses {
 }
 
 fn to_slot(others: &mut HashMap<Location, Entry>, p: Location, s: &Stored) -> Slot {
-    let entry = Entry { mac: p.0, vid: p.1, port: s.target.port, tunnel: s.target.tunnel };
+    let entry = Entry {
+        mac: p.0,
+        vid: p.1,
+        port: s.target.port,
+        generation: s.target.generation,
+        tunnel: s.target.tunnel,
+    };
     let installed = match s.state {
         State::Missing => None,
         State::Installed => Some(entry.clone()),
@@ -255,13 +284,13 @@ impl Addresses {
     }
     /// Note that a scan has found the right entry, which is usual. Returns `false` when
     /// it is not so simple.
-    fn confirm(&mut self, k: &dyn Kernel, e: &Entry) -> bool {
+    fn confirm(&mut self, e: &Entry) -> bool {
         let pair = self.list.get_mut(&(e.mac, e.vid));
         let Some(s) = pair.and_then(|p| p[usize::from(e.tunnel.is_some())].as_mut()) else { return false };
         let is_right = s.seen == Seen::Missing
             && s.state == State::Installed
-            && (s.target.port, s.target.tunnel) == (e.port, e.tunnel)
-            && (!s.needs_vlan || k.has_vlan(e.port, e.vid));
+            && s.target.generation == e.generation
+            && (s.target.port, s.target.tunnel) == (e.port, e.tunnel);
         if is_right {
             s.seen = Seen::Owned;
         }
@@ -275,14 +304,15 @@ impl Addresses {
         from_slot(&mut self.others, p, s, slot);
         Some(r)
     }
-    fn for_all(&mut self, mut f: impl FnMut(&mut Slot, bool)) {
+    fn for_all(&mut self, mut f: impl FnMut(&mut Slot, bool, Option<u32>)) {
         for ((mac, vid), pair) in &mut self.list {
             let conflict = pair.iter().flatten().any(|s| s.seen == Seen::Conflict);
+            let required = pair[1].as_ref().and_then(Stored::required_src_vni);
             for (is_tunnel, s) in [false, true].into_iter().zip(pair) {
                 let Some(s) = s else { continue };
                 let p = (*mac, *vid, is_tunnel);
                 let mut slot = to_slot(&mut self.others, p, s);
-                f(&mut slot, conflict);
+                f(&mut slot, conflict, required);
                 from_slot(&mut self.others, p, s, slot);
             }
         }
@@ -301,7 +331,11 @@ impl Addresses {
     }
     /// Set the wanted entry. What is in the kernel does not change yet.
     fn set(&mut self, p: Location, w: Wanted) {
-        let target = self.target(Target { port: w.entry.port, tunnel: w.entry.tunnel });
+        let target = self.target(Target {
+            port: w.entry.port,
+            generation: w.entry.generation,
+            tunnel: w.entry.tunnel,
+        });
         let needs_vlan = w.needs_vlan;
         let slot = &mut self.list.entry((p.0, p.1)).or_default()[usize::from(p.2)];
         let Some(s) = slot else {
@@ -337,12 +371,25 @@ pub struct Database {
     /// What is wanted by routes to destinations of flooded frames, by VLAN and source.
     floods: HashMap<(u16, u32), Wanted>,
     /// VLANs of wanted entries of tunnel devices by their places, during a scan.
-    vlans: HashMap<(u32, u32), Vec<u16>>,
+    vlans: HashMap<(u32, u64, u32), Vec<u16>>,
+    /// Attachments still waiting for their first usable snapshot.
+    pending_initial: HashSet<(u32, u64)>,
     /// The first scan was done. Nothing is changed in the kernel before.
     pub synced: bool,
 }
 
 impl Database {
+    /// A port can have a VLAN request before it has any wanted addresses.
+    pub fn defer_initial(&mut self, failed_ports: impl Iterator<Item = (u32, u64)>) {
+        if !self.synced {
+            self.pending_initial.extend(failed_ports);
+        }
+    }
+
+    fn synced_on(&self, port: u32, generation: u64) -> bool {
+        self.synced && !self.pending_initial.contains(&(port, generation))
+    }
+
     /// Program a remote address from the tunnel out. A bridge entry pointing
     /// at a tunnel controlled by somebody else could forward to the wrong peer.
     pub fn set_route(
@@ -381,9 +428,14 @@ impl Database {
             }
             return;
         };
+        let target_synced = self.synced_on(new.entry.port, new.entry.generation);
         self.addresses.set(p, new);
-        if self.synced {
-            self.addresses.with(p, |s| s.update(k));
+        if target_synced {
+            self.addresses.with(p, |s| s.update(k, None));
+        } else if self.synced {
+            // The new port must wait, but a move still releases the old
+            // entry. The next scan will look for the new tunnel only.
+            self.addresses.with(p, |s| s.remove(k));
         }
     }
 
@@ -398,6 +450,7 @@ impl Database {
         }
         // The new destination goes first, so that there is always one.
         if let Some(Wanted { entry, needs_vlan }) = new {
+            let target_synced = self.synced_on(entry.port, entry.generation);
             let slot = self.slots.entry(entry.clone()).or_insert_with(|| Slot {
                 entry,
                 users: 0,
@@ -407,8 +460,8 @@ impl Database {
             });
             slot.users += 1;
             slot.waiting += u32::from(needs_vlan);
-            if self.synced {
-                slot.update(k);
+            if target_synced {
+                slot.update(k, None);
             }
         }
         let Some(old) = old else { return };
@@ -420,7 +473,7 @@ impl Database {
                 slot.withdraw(k);
             }
         } else if slot.installed.is_some() {
-            slot.update(k);
+            slot.update(k, None);
         }
     }
 
@@ -450,24 +503,31 @@ impl Database {
 
     /// Return the destination port when the tagged entry could conflict
     /// with an untagged write. Most copies are of an installed master.
-    pub fn copy_target(&self, f: &Fdb) -> Option<u32> {
+    pub fn copy_target(&self, f: &Fdb, generation: u64) -> Option<(u32, u64)> {
         let s = self.addresses.get((f.mac, 0, false))?;
-        let ours = f.kind == FdbKind::External && s.state == State::Installed && s.target.port == f.ifindex;
-        (!ours).then_some(s.target.port)
+        let ours = f.kind == FdbKind::External
+            && s.state == State::Installed
+            && s.target.port == f.ifindex
+            && s.target.generation == generation;
+        (!ours).then_some((s.target.port, s.target.generation))
     }
 
     /// A return to the port may have installed this copy again.
     pub fn uses_copy(&mut self, e: &Entry) -> bool {
         self.addresses.with((e.mac, 0, false), |s| {
-            s.seen == Seen::Owned && s.installed.as_ref().is_some_and(|master| master.port == e.port)
+            s.seen == Seen::Owned
+                && s.installed
+                    .as_ref()
+                    .is_some_and(|master| master.port == e.port && master.generation == e.generation)
         }) == Some(true)
     }
 
     /// A master write without a VLAN also replaces entries on the port's
     /// VLANs. Only the copies of a known master can move with it.
-    pub fn check_copy(&mut self, mac: MacAddr, port: u32, kind: FdbKind) {
+    pub fn check_copy(&mut self, mac: MacAddr, port: u32, generation: u64, kind: FdbKind) {
         self.addresses.with((mac, 0, false), |s| {
-            let same_port = s.installed.as_ref().is_some_and(|e| e.port == port);
+            let same_port =
+                s.installed.as_ref().is_some_and(|e| e.port == port && e.generation == generation);
             if same_port && kind == FdbKind::External {
                 return;
             }
@@ -486,9 +546,9 @@ impl Database {
     /// Begin a scan, or begin again.
     pub fn scan_begin(&mut self) {
         self.vlans.clear();
-        let mut add = |vid: u16, port: u32, t: &Option<Tunnel>| {
+        let mut add = |vid: u16, port: u32, generation: u64, t: &Option<Tunnel>| {
             let Some(t) = t else { return };
-            let list = self.vlans.entry((port, t.src_vni)).or_default();
+            let list = self.vlans.entry((port, generation, t.src_vni)).or_default();
             if !list.contains(&vid) {
                 list.push(vid);
             }
@@ -496,32 +556,71 @@ impl Database {
         for ((_, vid), pair) in &mut self.addresses.list {
             for s in pair.iter_mut().flatten() {
                 s.seen = Seen::Missing;
-                add(*vid, s.target.port, &s.target.tunnel);
+                add(*vid, s.target.port, s.target.generation, &s.target.tunnel);
             }
         }
         for s in self.slots.values_mut() {
             s.seen = Seen::Missing;
-            add(s.entry.vid, s.entry.port, &s.entry.tunnel);
+            add(s.entry.vid, s.entry.port, s.entry.generation, &s.entry.tunnel);
+        }
+    }
+    /// A complete FDB can prove an independent tagged master is missing
+    /// even if the VLAN dump failed. Keep the previous installation and
+    /// adoption decisions for all other entries until a full scan.
+    pub fn repair_local(&mut self, k: &mut dyn Kernel, present: impl Iterator<Item = (MacAddr, u16)>) {
+        if !self.synced {
+            return;
+        }
+        let mut missing = HashSet::new();
+        for (&key, pair) in &self.addresses.list {
+            let [Some(s), None] = pair else { continue };
+            if key.1 != 0
+                && !s.needs_vlan
+                && s.state != State::Other
+                && self.synced_on(s.target.port, s.target.generation)
+            {
+                missing.insert(key);
+            }
+        }
+        for key in present {
+            missing.remove(&key);
+        }
+        for (mac, vid) in missing {
+            self.addresses.with((mac, vid, false), |s| {
+                s.installed = None;
+                s.update(k, None);
+            });
         }
     }
     /// VLAN for which a route wants an entry of a tunnel device. The kernel does not tell
     /// that, as the device knows network identifiers only.
     pub fn vlan_of(&self, e: &Entry) -> Option<u16> {
-        let vlans = self.vlans.get(&e.place()?)?.iter().copied();
+        let place = e.place()?;
+        let vlans = self.vlans.get(&place)?.iter().copied();
         vlans.into_iter().find(|vid| match e.is_flood() {
             true => self.slots.contains_key(&Entry { vid: *vid, ..e.clone() }),
-            false => self.addresses.get((e.mac, *vid, true)).is_some(),
+            false => self.addresses.get((e.mac, *vid, true)).is_some_and(|s| {
+                s.target.tunnel.is_some_and(|t| (s.target.port, s.target.generation, t.src_vni) == place)
+            }),
         })
     }
     /// Match the physical location, including the source VNI. Managed entries
     /// still have to match the exact target before they can be adopted.
     pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry, managed: bool, withdrawn: bool) {
-        if managed && self.addresses.confirm(k, e) {
+        if managed && self.addresses.confirm(e) {
             return k.trace(e, "seen");
         }
-        let initial = !self.synced;
+        let initial = !self.synced_on(e.port, e.generation);
+        let paired_src_vni = if initial && e.tunnel.is_none() {
+            self.addresses.get((e.mac, e.vid, true)).and_then(Stored::required_src_vni)
+        } else {
+            None
+        };
         let mut remove = managed && withdrawn;
         self.with_slot(&e.key(), |s| {
+            if k.vlan_write_failed(s.entry.port) {
+                return;
+            }
             // The route may have returned or moved while the delete was pending.
             if remove && s.entry.place() == e.place() {
                 if s.seen != Seen::Conflict {
@@ -529,7 +628,7 @@ impl Database {
                 }
                 remove = false;
             }
-            s.found(k, e, managed, initial);
+            s.found(k, e, managed, initial, paired_src_vni);
         });
         if remove {
             k.send(FdbOp::Delete, e, None);
@@ -538,7 +637,11 @@ impl Database {
 
     pub fn scan_end(&mut self, k: &mut dyn Kernel) {
         self.vlans = HashMap::new();
-        let mut check = |s: &mut Slot, conflict| {
+        self.pending_initial.retain(|(port, _)| k.vlan_write_failed(*port));
+        let mut check = |s: &mut Slot, conflict, paired_src_vni| {
+            if k.vlan_write_failed(s.entry.port) {
+                return;
+            }
             match s.seen {
                 Seen::Conflict => return,
                 Seen::Missing => s.installed = None,
@@ -547,17 +650,17 @@ impl Database {
             if conflict {
                 s.remove(k);
             } else {
-                s.update(k);
+                s.update(k, paired_src_vni);
             }
         };
         self.addresses.for_all(&mut check);
-        self.slots.values_mut().for_each(|s| check(s, false));
+        self.slots.values_mut().for_each(|s| check(s, false, None));
         self.synced = true;
     }
 
     /// Remove everything from the kernel.
     pub fn flush(&mut self, k: &mut dyn Kernel) {
-        self.addresses.for_all(|s, _| s.remove(k));
+        self.addresses.for_all(|s, _, _| s.remove(k));
         self.slots.values_mut().for_each(|s| s.remove(k));
         self.clear();
     }
@@ -570,14 +673,15 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     /// Behaves as Linux does.
     #[derive(Default)]
     struct Fake {
         /// Address, VLAN, port, tunnel.
         entries: Vec<Entry>,
-        vlans: BTreeSet<(u32, u16)>,
+        vlans: BTreeMap<(u32, u16), u32>,
+        failed_port: Option<u32>,
         log: Vec<String>,
         /// The next change fails, at once or later.
         broken: Option<When>,
@@ -626,8 +730,12 @@ mod tests {
             }
             true
         }
-        fn has_vlan(&self, port: u32, vid: u16) -> bool {
-            self.vlans.contains(&(port, vid))
+        fn has_vlan(&self, e: &Entry, src_vni: Option<u32>) -> bool {
+            !self.vlan_write_failed(e.port)
+                && self.vlans.get(&(e.port, e.vid)).is_some_and(|v| src_vni.is_none_or(|id| id == *v))
+        }
+        fn vlan_write_failed(&self, port: u32) -> bool {
+            self.failed_port == Some(port)
         }
         fn trace(&mut self, e: &Entry, what: &str) {
             self.log.push(format!("{} {what}", show(e)));
@@ -640,7 +748,7 @@ mod tests {
     fn entry(mac: u8, port: u32, dst: Option<u8>) -> Entry {
         let tunnel =
             dst.map(|d| Tunnel { dst: IpAddr::parse(&format!("192.0.2.{d}")), vni: 100, src_vni: 7 });
-        Entry { mac: MacAddr([0, 0, 0, 0, 0, mac]), vid: 10, port, tunnel }
+        Entry { mac: MacAddr([0, 0, 0, 0, 0, mac]), vid: 10, port, generation: 1, tunnel }
     }
     fn wanted(entry: Entry, needs_vlan: bool) -> Option<Wanted> {
         Some(Wanted { entry, needs_vlan })
@@ -657,6 +765,90 @@ mod tests {
             db.scan(k, &e, true, false);
         }
         db.scan_end(k);
+    }
+
+    #[test]
+    fn initial_adoption_checks_the_paired_source_vni() {
+        let (mut db, mut k) = (Database::default(), Fake::default());
+        k.vlans.insert((4, 10), 7);
+        let mut wrong = entry(2, 4, Some(2));
+        wrong.tunnel.as_mut().unwrap().src_vni = 8;
+        let foreign = [entry(2, 4, None), wrong];
+        k.entries.extend(foreign.clone());
+        k.entries.push(entry(3, 4, None));
+        let unpaired_and_foreign = k.entries.clone();
+        k.entries.extend([entry(1, 4, None), entry(1, 4, Some(1))]);
+        let before = k.entries.clone();
+        for e in &before {
+            set(&mut db, &mut k, e.clone(), true);
+        }
+        scan(&mut db, &mut k);
+        assert_eq!(k.entries, before);
+
+        // The VID is still active. Only the pair using VNI 7 lost its mapping.
+        k.vlans.insert((4, 10), 9);
+        scan(&mut db, &mut k);
+        assert_eq!(k.entries, unpaired_and_foreign);
+        db.flush(&mut k);
+        assert_eq!(k.entries, foreign);
+    }
+
+    #[test]
+    fn moving_to_a_port_waiting_for_initial_sync_withdraws_the_old_pair() {
+        let (mut db, mut k) = (Database::default(), Fake::default());
+        let route = |db: &mut Database, k: &mut Fake, port| {
+            let master = entry(1, port, None);
+            let tunnel = entry(1, port, Some(1));
+            db.set_route(k, master.mac, master.vid, wanted(master, true), wanted(tunnel, true));
+        };
+        k.vlans.extend([((4, 10), 7), ((5, 10), 7)]);
+        k.failed_port = Some(5);
+        db.defer_initial([(5, 1)].into_iter());
+        route(&mut db, &mut k, 4);
+        k.entries.extend([entry(1, 4, None), entry(1, 4, Some(1))]);
+        scan(&mut db, &mut k);
+        assert_eq!(k.show(), ["1@10 p4", "1@10 p4 192.0.2.1 7/100"]);
+
+        route(&mut db, &mut k, 5);
+        assert!(k.entries.is_empty());
+        scan(&mut db, &mut k);
+        assert!(k.entries.is_empty());
+        k.failed_port = None;
+        scan(&mut db, &mut k);
+        assert_eq!(k.show(), ["1@10 p5", "1@10 p5 192.0.2.1 7/100"]);
+    }
+
+    #[test]
+    fn a_vlan_of_another_mac_cannot_confirm_an_old_attachment() {
+        let (mut db, mut k) = (Database::default(), Fake::default());
+        let old = entry(1, 4, Some(1));
+        let new = Entry { generation: 2, ..entry(2, 4, Some(2)) };
+        set(&mut db, &mut k, old.clone(), true);
+        set(&mut db, &mut k, new.clone(), true);
+        db.scan_begin();
+        assert_eq!(db.vlan_of(&new), Some(10));
+        assert_eq!(db.vlan_of(&Entry { generation: 2, vid: 0, ..old }), None);
+    }
+
+    #[test]
+    fn incomplete_vlan_read_repairs_only_absent_independent_masters() {
+        let (mut db, mut k) = (Database::default(), Fake::default());
+        k.vlans.insert((5, 10), 7);
+        set(&mut db, &mut k, entry(1, 4, None), false);
+        set(&mut db, &mut k, entry(2, 5, None), true);
+        set(&mut db, &mut k, entry(2, 5, Some(2)), true);
+        set(&mut db, &mut k, entry(3, 4, None), false);
+        set(&mut db, &mut k, entry(4, 4, None), false);
+        set(&mut db, &mut k, entry(4, 4, Some(4)), false);
+        scan(&mut db, &mut k);
+        let all = k.show();
+        k.entries.clear();
+        k.entries.push(entry(3, 6, None));
+        db.repair_local(&mut k, [(entry(3, 6, None).mac, 10)].into_iter());
+        assert_eq!(k.show(), ["1@10 p4", "3@10 p6"]);
+        k.entries.retain(|e| e.port != 6);
+        scan(&mut db, &mut k);
+        assert_eq!(k.show(), all);
     }
 
     #[test]
@@ -797,7 +989,7 @@ mod tests {
         db.set_flood(&mut k, 10, 1, wanted(entry(0, 5, Some(1)), true));
         scan(&mut db, &mut k);
         assert_eq!(k.show(), [""; 0]);
-        k.vlans.insert((5, 10));
+        k.vlans.insert((5, 10), 7);
         scan(&mut db, &mut k);
         assert_eq!(k.show(), ["0@10 p5 192.0.2.1 7/100", "1@10 p5"]);
         // One of two routes does not need the VLAN.

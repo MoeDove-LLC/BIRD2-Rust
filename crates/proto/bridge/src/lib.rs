@@ -149,12 +149,30 @@ impl Requests {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Withdrawal {
-    vid: u16,
-    generation: u64,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Withdrawal {
+    /// The mapping was unknown. No delete has been issued yet.
+    Deferred(u16),
+    /// Lookup or deletion failed. A flood destination needs another FDB dump.
+    Failed(u16),
     /// Learning moved the untagged master. Only its VLAN copies remain ours.
-    moved: bool,
+    Moved,
+}
+
+impl Withdrawal {
+    fn failed(e: &Entry, moved: bool) -> Self {
+        if moved {
+            Self::Moved
+        } else {
+            Self::Failed(e.vid)
+        }
+    }
+    fn vid(self) -> u16 {
+        match self {
+            Self::Deferred(vid) | Self::Failed(vid) => vid,
+            Self::Moved => 0,
+        }
+    }
 }
 
 struct Bridge {
@@ -162,6 +180,7 @@ struct Bridge {
     cf: Rc<ProtoConfig>,
     main: Option<ChannelId>,
     timer: Option<TimerId>,
+    retry_event: Option<EventId>,
     /// Duration of the last scan.
     scan_cost: Btime,
     /// All routes were exported for the first time.
@@ -178,7 +197,7 @@ struct Bridge {
     vlans: Vlans,
     /// First read of unfiltered port memberships since the last scan.
     /// Cache failure too, so a batch of changes shares one retry.
-    membership_read: Option<bool>,
+    membership_read: Option<(u64, bool)>,
     /// Why the protocol does not start.
     failure: Option<String>,
     limit: RateLimit,
@@ -210,6 +229,7 @@ impl Bridge {
             cf: cf.clone(),
             main,
             timer: None,
+            retry_event: None,
             scan_cost: Btime(0),
             ready: false,
             reloading: false,
@@ -278,14 +298,31 @@ impl Bridge {
             }
         }
     }
-    /// `kbr_started`
-    fn begin(&mut self, core: &mut Core) {
-        if !core.krt_open() {
-            return;
+    fn retry_open(&mut self, core: &mut Core) {
+        let id = self.id;
+        let timer = self.timer.get_or_insert_with(|| {
+            let hook = proto_hook(id, |p: &mut Bridge, core| p.try_start(core, false));
+            core.timer_new(Owner::Proto(id), Btime::ZERO, Btime::ZERO, hook)
+        });
+        core.timer_set_min(*timer, core.now() + OVERRUN_DELAY);
+    }
+    fn start_scans(&mut self, core: &mut Core) {
+        if let Some(start) = self.timer.take() {
+            core.timer_free(start);
         }
         let id = self.id;
         let hook = proto_hook(id, |p: &mut Bridge, core| p.scan(core));
         self.timer = Some(core.timer_new(Owner::Proto(id), self.config().scan_time, Btime(0), hook));
+        let retry = proto_hook(id, |p: &mut Bridge, core| p.rescan(core));
+        self.retry_event = Some(core.event_new(Owner::Proto(id), retry));
+    }
+    /// `kbr_started`
+    fn begin(&mut self, core: &mut Core) {
+        if !core.krt_open() {
+            return self.retry_open(core);
+        }
+        let id = self.id;
+        self.start_scans(core);
         core.proto_notify_state(id, PState::Up);
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Bridge, _>(id, |p, core| p.notice(core, n));
@@ -300,58 +337,85 @@ impl Bridge {
             core.bus_subscribe(id, &topic, Rc::new(hook));
         }
     }
+    /// Shutdown has a single bounded window for reading and restoring the
+    /// port. Even a late successful read must release the FDB first.
+    fn finish_writes(
+        &mut self,
+        core: &mut Core,
+        mut read: impl FnMut(&mut Self, &mut Core) -> bool,
+        mut delete: impl FnMut(&mut Netlink<'_>, &Entry),
+    ) {
+        let filtered =
+            self.config().vlan_filtering && (self.ready || self.db.synced || !self.withdrawals.is_empty());
+        for _ in 0..2 {
+            if filtered && !read(self, core) {
+                continue;
+            }
+            if self.db.synced || !self.withdrawals.is_empty() {
+                self.flush_fdb(core, &mut delete);
+            }
+            if !filtered || !self.ready {
+                break;
+            }
+            self.vlans.withdraw_all();
+            if self.remove_vlans(core) {
+                break;
+            }
+        }
+    }
+
+    fn flush_fdb(&mut self, core: &mut Core, mut delete: impl FnMut(&mut Netlink<'_>, &Entry)) {
+        trace!(core, self.id, D_EVENTS, "Flushing bridge routes");
+        let (db, mut k) = self.kernel(core);
+        db.flush(&mut k);
+        k.mode = WriteMode::FinalRetry;
+        let mut moves = Vec::new();
+        for (mut e, w) in std::mem::take(k.withdrawals) {
+            e.vid = w.vid();
+            if !k.can_finish(&e, w) {
+                continue;
+            }
+            if w == Withdrawal::Moved
+                || (e.is_untagged_master() && matches!(k.lookup(&e), Ok(Some(f)) if e.learned_elsewhere(&f)))
+            {
+                moves.push(e);
+            } else {
+                delete(&mut k, &e);
+            }
+        }
+        // Only a proven move warrants checking the old port's individual
+        // VLANs, without a wildcard delete. This is the unfiltered case.
+        if !moves.is_empty() && self.read_vlans(core) {
+            let (_, mut k) = self.kernel(core);
+            k.mode = WriteMode::FinalRetry;
+            for mut e in moves {
+                let Some(members) = k.vlans.members(e.port, e.generation, usize::MAX) else { continue };
+                for vid in members {
+                    e.vid = vid;
+                    delete(&mut k, &e);
+                }
+            }
+        }
+    }
+
     /// `kbr_shutdown`
     fn end(&mut self, core: &mut Core) {
         self.finish_requests(core);
-        if self.db.synced {
-            trace!(core, self.id, D_EVENTS, "Flushing bridge routes");
-            let (db, mut k) = self.kernel(core);
-            db.flush(&mut k);
-            // No timer survives shutdown. Give unresolved unicast deletes
-            // one final lookup while we still own the bridge.
-            k.mode = WriteMode::FinalRetry;
-            let mut moves = Vec::new();
-            for (mut e, w) in std::mem::take(k.withdrawals) {
-                let same = k.core.if_find_by_index(e.port).is_some_and(|i| i.generation() == w.generation);
-                if !same || e.mac.is_zero() {
-                    continue;
-                }
-                e.vid = w.vid;
-                if w.moved
-                    || (e.is_untagged_master()
-                        && matches!(k.lookup(&e), Ok(Some(f)) if e.learned_elsewhere(&f)))
-                {
-                    moves.push(e);
-                } else {
-                    k.send(FdbOp::Delete, &e, None);
-                }
-            }
-            // No more scans. Only a proven move warrants checking the old
-            // port's individual VLANs, without a wildcard delete.
-            if !moves.is_empty() && self.read_vlans(core) {
-                let (_, mut k) = self.kernel(core);
-                k.mode = WriteMode::FinalRetry;
-                for mut e in moves {
-                    for vid in k.vlans.members(e.port, usize::MAX).unwrap() {
-                        e.vid = vid;
-                        k.send(FdbOp::Delete, &e, None);
-                    }
-                }
-            }
-        }
+        self.finish_writes(core, Self::read_vlans, |k, e| {
+            k.send(FdbOp::Delete, e, None);
+        });
         self.db.clear();
         self.withdrawals = HashMap::new();
-        if self.ready && self.config().vlan_filtering {
-            self.vlans.withdraw_all();
-            if self.read_vlans(core) {
-                self.remove_vlans(core);
-            }
-        }
         self.vlans = Vlans::default();
         self.membership_read = None;
         self.ready = false;
         self.reloading = false;
-        self.timer = None;
+        if let Some(timer) = self.timer.take() {
+            core.timer_free(timer);
+        }
+        if let Some(event) = self.retry_event.take() {
+            core.event_free(event);
+        }
         core.krt_unwatch(self.id);
 
         // Another instance may be waiting for the device.
@@ -375,18 +439,21 @@ impl Bridge {
     }
     fn kernel<'a>(&'a mut self, core: &'a mut Core) -> (&'a mut Database, Netlink<'a>) {
         let bridge = self.index();
+        let members_known = self.membership_read == Some((core.if_generation(), true));
         let mut k = Netlink {
             core,
             id: self.id,
             main: self.main,
             bridge,
+            vlan_filtering: self.config().vlan_filtering,
             mode: WriteMode::Live,
             withdrawals: &mut self.withdrawals,
             timer: self.timer,
+            retry_event: self.retry_event,
             requests: &self.requests,
             answer: &self.answer,
             vlans: &self.vlans,
-            members_known: self.membership_read == Some(true),
+            members_known,
             old_copies: HashMap::new(),
             limit: &mut self.limit,
         };
@@ -401,7 +468,7 @@ impl Bridge {
     }
 
     fn find_port(&self, core: &Core, index: u32) -> Port {
-        let iface = core.if_find_by_index(index).filter(|i| i.master_index.get() == self.index());
+        let iface = core.if_find_by_index(index).filter(|i| self.vlans.is_port(i, self.index()));
         let vxlan = iface.as_ref().filter(|i| iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN));
         let vni = vxlan.map(|i| device_vni(i));
         Port { index, iface, vni }
@@ -479,15 +546,18 @@ impl Bridge {
             r.vlans.len(),
             r.iface.name
         );
-        let port = r.iface.index.get();
+        let Some((port, generation)) = r.port(core, self.index()) else { return };
+        if r.update && (core.protos.get(r.owner).is_none() || !self.vlans.is_port(&r.iface, self.index())) {
+            return;
+        }
         let mut is_changed = false;
         if !r.update && r.vlans.is_empty() {
-            is_changed = self.vlans.withdraw(r.owner, None);
+            is_changed = self.vlans.withdraw(port, generation, r.owner, None);
         }
         for (vid, vni) in &r.vlans {
             let vid = *vid as u16;
             is_changed |= if r.update {
-                self.vlans.request(port, vid, r.owner, *vni).unwrap_or_else(|c| {
+                self.vlans.request(port, generation, vid, r.owner, *vni).unwrap_or_else(|c| {
                     let name = |p: ProtoId| core.protos.get(p).map_or("?".into(), |p| p.name.clone());
                     log_warn!(
                         "{}: VLAN {vid} on {} requested by {} with VNI {vni}, but {} uses it with VNI {}",
@@ -500,7 +570,7 @@ impl Bridge {
                     true
                 })
             } else {
-                self.vlans.withdraw(r.owner, Some((port, vid)))
+                self.vlans.withdraw(port, generation, r.owner, Some(vid))
             };
         }
         if is_changed {
@@ -509,40 +579,81 @@ impl Bridge {
     }
     /// Read VLANs of ports; `false` when it is not possible.
     fn read_vlans(&mut self, core: &mut Core) -> bool {
+        self.vlans.read_complete = false;
         let Ok((list, true)) = core.krt_dump_all(&dump_vlans()) else { return false };
-        let bridge = self.index();
-        let ports = list.into_iter().filter_map(|e| match e {
-            Event::Vlans { new: true, port } if port.master == bridge => Some(port),
-            _ => None,
-        });
-        self.vlans.scanned(ports.collect(), |i| core.if_find_by_index(i).map_or(0, |i| device_vni(&i)));
+        self.learn_vlans(core, list);
         true
     }
-    /// `kbr_prune_vlans0`
-    fn add_vlans(&mut self, core: &mut Core) {
-        for c in self.vlans.additions() {
-            let Some(i) = core.if_find_by_index(c.port) else { continue };
-            if !c.is_partial {
-                let what = if c.old.member.is_none() { "Adding" } else { "Updating" };
-                let vni = c.new.vni.unwrap_or_else(|| device_vni(&i));
-                trace!(core, self.id, D_EVENTS, "{what} VLAN {} VNI {vni} on {}", c.vid, i.name);
+
+    fn learn_vlans(&mut self, core: &Core, list: Vec<Event>) {
+        let bridge = self.index();
+        let mut detached = std::collections::HashMap::new();
+        let ports = list.into_iter().filter_map(|e| match e {
+            Event::Vlans { new: true, port } if port.master == bridge => Some(port),
+            Event::Vlans { port, .. } => {
+                if let Some(i) =
+                    core.if_find_by_index(port.ifindex).filter(|i| i.master_index.get() == bridge)
+                {
+                    detached.insert(port.ifindex, i.attachment_generation());
+                }
+                None
             }
-            self.change_vlan(core, &c);
+            _ => None,
+        });
+        self.vlans.scanned(ports.collect(), |index| {
+            let i = core.if_find_by_index(index).filter(|i| {
+                i.master_index.get() == bridge && bridge != 0 && !detached.contains_key(&index)
+            })?;
+            Some((i.attachment_generation(), device_vni(&i)))
+        });
+        self.vlans.detached = detached;
+    }
+    /// `kbr_prune_vlans0`
+    fn add_vlans(&mut self, core: &mut Core, complete_fdb: bool) {
+        let list = if complete_fdb { self.vlans.additions() } else { self.vlans.repairs() };
+        self.apply_vlans(core, list, true, Self::change_vlan);
+        if complete_fdb {
+            let failed = self.vlans.failed_ports.iter().map(|(&port, &generation)| (port, generation));
+            self.db.defer_initial(failed);
         }
     }
     /// `kbr_prune_vlans1`
-    fn remove_vlans(&mut self, core: &mut Core) {
-        for c in self.vlans.removals() {
-            let Some(i) = core.if_find_by_index(c.port) else { continue };
-            let what = if c.new.member.is_none() { "Removing" } else { "Restoring" };
-            trace!(core, self.id, D_EVENTS, "{what} VLAN {} on {}", c.vid, i.name);
-            self.change_vlan(core, &c);
-        }
+    fn remove_vlans(&mut self, core: &mut Core) -> bool {
+        self.apply_vlans(core, self.vlans.removals(), false, Self::change_vlan)
     }
-    fn change_vlan(&mut self, core: &mut Core, c: &Change) {
-        let mut list = update_vlan(c.port, c.vid, c.old, c.new).into_iter();
-        let is_done = list.all(|r| core.krt_request(r.request, r.ignore_missing).is_ok());
-        self.vlans.done(c, is_done);
+    fn apply_vlans(
+        &mut self,
+        core: &mut Core,
+        list: Vec<Change>,
+        adding: bool,
+        mut write: impl FnMut(&mut Core, &Change) -> bool,
+    ) -> bool {
+        for c in list {
+            if self.vlans.failed_ports.contains_key(&c.port) {
+                continue;
+            }
+            let Some(i) =
+                self.find_port(core, c.port).iface.filter(|i| i.attachment_generation() == c.generation)
+            else {
+                continue;
+            };
+            if !c.is_partial && adding {
+                let what = if c.old.member.is_none() { "Adding" } else { "Updating" };
+                let vni = c.new.vni.unwrap_or_else(|| device_vni(&i));
+                trace!(core, self.id, D_EVENTS, "{what} VLAN {} VNI {vni} on {}", c.vid, i.name);
+            } else if !c.is_partial {
+                let what = if c.new.member.is_none() { "Removing" } else { "Restoring" };
+                trace!(core, self.id, D_EVENTS, "{what} VLAN {} on {}", c.vid, i.name);
+            }
+            let ok = write(core, &c);
+            self.vlans.done(&c, ok);
+        }
+        self.vlans.failed_ports.is_empty()
+    }
+    fn change_vlan(core: &mut Core, c: &Change) -> bool {
+        update_vlan(c.port, c.vid, c.old, c.new)
+            .into_iter()
+            .all(|r| core.krt_request(r.request, r.ignore_missing).is_ok())
     }
 
     // Exported routes
@@ -554,7 +665,11 @@ impl Bridge {
         let i = nh.iface.as_ref()?;
         // For now, VLANs are managed only for EVPN.
         let needs_vlan = self.config().vlan_filtering && r.attrs.source == Rts::Evpn;
-        let entry = |tunnel| Wanted { entry: Entry { mac, vid, port: i.index.get(), tunnel }, needs_vlan };
+        let generation = i.attachment_generation();
+        let entry = |tunnel| Wanted {
+            entry: Entry { mac, vid, port: i.index.get(), generation, tunnel },
+            needs_vlan,
+        };
         let vni = |v: u32| if v != 0 { v } else { device_vni(i) };
         let tunnel = (!nh.gw.is_zero()).then(|| Tunnel {
             dst: Some(nh.gw),
@@ -601,19 +716,38 @@ struct Netlink<'a> {
     id: ProtoId,
     main: Option<ChannelId>,
     bridge: u32,
+    vlan_filtering: bool,
     mode: WriteMode,
     withdrawals: &'a mut HashMap<Entry, Withdrawal>,
     timer: Option<TimerId>,
+    retry_event: Option<EventId>,
     requests: &'a Requests,
     answer: &'a Rc<dyn Fn(bool)>,
     vlans: &'a Vlans,
     members_known: bool,
     /// External entries outside the new port's VLANs, during reconciliation.
-    old_copies: HashMap<(MacAddr, u32), Vec<u16>>,
+    old_copies: HashMap<(MacAddr, u32, u64), Vec<u16>>,
     limit: &'a mut RateLimit,
 }
 
 impl Netlink<'_> {
+    fn can_finish(&self, e: &Entry, w: Withdrawal) -> bool {
+        let Some(i) = self.core.if_find_by_index(e.port) else { return false };
+        if i.attachment_generation() != e.generation || !self.vlans.is_port(&i, self.bridge) {
+            return false;
+        }
+        if !e.mac.is_zero() {
+            return true;
+        }
+        // GET cannot identify individual flood destinations. Issue an
+        // exact postponed delete once. A previously failed one must wait
+        // for a complete FDB and must not be replayed on shutdown.
+        matches!(w, Withdrawal::Deferred(_))
+            && e.tunnel.is_some_and(|t| {
+                t.dst.is_some() && (e.vid == 0 || self.vlans.mapped(e.port, e.generation, e.vid, t.src_vni))
+            })
+    }
+
     fn lookup(&mut self, e: &Entry) -> Result<Option<Fdb>, ()> {
         match self.core.krt_get(e.to_kernel().lookup(self.bridge)) {
             Ok(None) => Ok(None),
@@ -645,13 +779,17 @@ impl Netlink<'_> {
                 .is_some_and(|i| i.index.get() != e.port && i.master_index.get() == self.bridge)
     }
 
-    fn retry(&mut self, withdrawal: Option<(&Entry, bool)>, iface: &Iface) {
-        if let Some((e, moved)) = withdrawal {
-            let mut key = e.clone();
-            if key.tunnel.is_some() {
-                key.vid = 0;
+    fn retry(&mut self, withdrawal: Option<(&Entry, Withdrawal)>) {
+        if self.mode == WriteMode::FinalRetry {
+            return;
+        }
+        if let Some((e, reason)) = withdrawal {
+            let key = e.withdrawal_key();
+            if matches!(reason, Withdrawal::Deferred(_)) {
+                self.withdrawals.entry(key).or_insert(reason);
+            } else {
+                self.withdrawals.insert(key, reason);
             }
-            self.withdrawals.insert(key, Withdrawal { vid: e.vid, generation: iface.generation(), moved });
             // During reconciliation, account for the cost of this scan first.
             if self.mode == WriteMode::Snapshot {
                 return;
@@ -675,8 +813,8 @@ impl Netlink<'_> {
         }
         // Bound extra synchronous probes by the number of requests in
         // one batch. Larger VLAN ranges share a single FDB scan.
-        let Some(members) = self.vlans.members(e.port, BATCH_MAX) else {
-            self.retry(None, iface);
+        let Some(members) = self.vlans.members(e.port, e.generation, BATCH_MAX) else {
+            self.retry(None);
             return false;
         };
         for vid in members {
@@ -710,7 +848,7 @@ impl Netlink<'_> {
                 // just the old VLAN copies. Missing alone proves no move.
                 let moved = delete && self.mode == WriteMode::Live && self.learned_move(e);
                 if moved || missing.is_err() {
-                    self.retry(delete.then_some((e, moved)), iface);
+                    self.retry(delete.then_some((e, Withdrawal::failed(e, moved))));
                 }
                 return None;
             }
@@ -731,10 +869,11 @@ impl Netlink<'_> {
         }
         let old = if delete { Some(e) } else { old };
         let old = old.filter(|_| found.kind == FdbKind::External)?;
+        let generation = self.core.if_find_by_index(found.ifindex)?.attachment_generation();
         let actual = if found.own {
-            Entry::from_tunnel(&found, device_vni(iface), old.vid)
+            Entry::from_tunnel(&found, device_vni(iface), generation, old.vid)
         } else {
-            Entry { mac: found.mac, vid: found.vid, port: found.ifindex, tunnel: None }
+            Entry { mac: found.mac, vid: found.vid, port: found.ifindex, generation, tunnel: None }
         };
         (actual == *old).then_some(Permission::Change)
     }
@@ -745,12 +884,29 @@ impl Kernel for Netlink<'_> {
         let is_delete = op == FdbOp::Delete;
         // Entries are gone with their interface.
         let Some(i) = self.core.if_find_by_index(e.port) else { return is_delete };
-        if i.master_index.get() != self.bridge {
+        if i.attachment_generation() != e.generation {
+            return is_delete;
+        }
+        if !self.vlans.is_port(&i, self.bridge) {
             if !is_delete {
                 let name = &self.core.protos[self.id].name;
                 log_rl!(self.limit, Warn, "{name}: Interface {} is not a port of the bridge", i.name);
             }
             return is_delete;
+        }
+        if self.vlan_filtering
+            && (self.vlan_write_failed(e.port)
+                || old.is_some_and(|e| self.vlan_write_failed(e.port))
+                || (!self.vlans.read_complete && (is_delete || e.tunnel.is_some() || old.is_some())))
+        {
+            // A failed VLAN pass already schedules a retry after measuring
+            // this scan. Keep its deadline and record outstanding deletes.
+            if is_delete {
+                self.retry(Some((e, Withdrawal::Deferred(e.vid))));
+            } else if self.mode == WriteMode::Live {
+                self.retry(None);
+            }
+            return false;
         }
         let permission = self.may_change(e, old, &i, is_delete);
         if permission.is_none() || (!is_delete && !self.may_write_copies(e, old, &i)) {
@@ -760,8 +916,11 @@ impl Kernel for Netlink<'_> {
         let request: Request = e.to_kernel().request(op);
         if is_delete {
             if self.core.krt_request(request, true).is_err() {
-                self.retry(Some((e, permission == Some(Permission::Moved))), &i);
+                self.retry(Some((e, Withdrawal::failed(e, permission == Some(Permission::Moved)))));
                 return false;
+            }
+            if !self.withdrawals.is_empty() {
+                self.withdrawals.remove(&e.withdrawal_key());
             }
             return true;
         }
@@ -770,11 +929,11 @@ impl Kernel for Netlink<'_> {
         let mut copies = Vec::new();
         if let Some(old) = old.filter(|_| e.tunnel.is_none() && e.vid == 0) {
             if self.mode == WriteMode::Snapshot {
-                copies = self.old_copies.remove(&(e.mac, old.port)).unwrap_or_default();
-            } else if let Some(members) = self.vlans.members(old.port, BATCH_MAX) {
-                copies.extend(members.filter(|&vid| !self.vlans.is_member(e.port, vid)));
+                copies = self.old_copies.remove(&(e.mac, old.port, old.generation)).unwrap_or_default();
+            } else if let Some(members) = self.vlans.members(old.port, old.generation, BATCH_MAX) {
+                copies.extend(members.filter(|&vid| !self.vlans.is_member(e.port, e.generation, vid)));
             } else {
-                self.retry(None, &i);
+                self.retry(None);
                 return false;
             }
         }
@@ -782,7 +941,7 @@ impl Kernel for Netlink<'_> {
             // Wait for confirmation. Each explicit delete checks the exact
             // port and VLAN, using the snapshot or a fresh lookup.
             if self.core.krt_request(request, false).is_err() {
-                self.retry(None, &i);
+                self.retry(None);
                 return false;
             }
             for vid in copies {
@@ -790,7 +949,11 @@ impl Kernel for Netlink<'_> {
             }
         } else {
             self.requests.sent.borrow_mut().push_back((e.clone(), old.cloned()));
-            self.core.krt_request_later(request, Some(Accepted::Hook(self.answer.clone())), false);
+            let receipt = match self.retry_event {
+                Some(event) => Accepted::HookWithRetry(self.answer.clone(), event),
+                None => Accepted::Hook(self.answer.clone()),
+            };
+            self.core.krt_request_later(request, Some(receipt), false);
         }
         // An address which we take over is not a local one any more.
         if let (None, Some(ch)) = (e.tunnel, self.main) {
@@ -801,8 +964,11 @@ impl Kernel for Netlink<'_> {
         }
         true
     }
-    fn has_vlan(&self, port: u32, vid: u16) -> bool {
-        self.vlans.is_active(port, vid)
+    fn has_vlan(&self, e: &Entry, src_vni: Option<u32>) -> bool {
+        self.vlans.is_active(e.port, e.generation, e.vid, src_vni)
+    }
+    fn vlan_write_failed(&self, port: u32) -> bool {
+        self.vlans.failed_ports.contains_key(&port)
     }
     /// `kbr_trace`
     fn trace(&mut self, e: &Entry, what: &str) {
@@ -846,7 +1012,9 @@ impl Proto for Bridge {
             return false;
         }
         let old = std::mem::replace(&mut self.cf, new.clone());
-        if let (true, Some(t)) = (old.spec::<BridgeConfig>().scan_time != c.scan_time, self.timer) {
+        let running = core.protos[id].state == PState::Up;
+        if let (true, Some(t)) = (running && old.spec::<BridgeConfig>().scan_time != c.scan_time, self.timer)
+        {
             core.timer_set_recurrent(t, c.scan_time);
             // Preserve a pending retry even when periodic scans are disabled.
             self.scan_within(core, Btime(0));
@@ -888,9 +1056,9 @@ impl Proto for Bridge {
         let Some(source) = new.or(old).map(|r| r.src.global_id) else { return };
         let (bridge, tunnel) = new.and_then(|r| self.wanted(n, r)).map_or((None, None), |w| (Some(w.0), w.1));
         let untagged = vid == 0 && !mac.is_zero() && bridge.is_some();
-        if self.db.synced && untagged && self.membership_read.is_none() {
+        if self.db.synced && untagged && self.membership_read.is_none_or(|(g, _)| g != core.if_generation()) {
             let complete = self.read_vlans(core);
-            self.membership_read = Some(complete);
+            self.membership_read = Some((core.if_generation(), complete));
             if !complete {
                 self.rescan(core);
             }

@@ -326,7 +326,7 @@ impl Evpn {
         let (Some(t), Some(iface)) = (&self.tunnel, self.device().cloned()) else { return };
         let what = if update { "request" } else { "withdraw" };
         trace!(core, self.id, D_EVENTS, "VLAN {what} published for {} VLANs on {}", vlans.len(), iface.name);
-        let request = VlanRequest { iface, owner: self.id, update, vlans };
+        let request = VlanRequest::new(iface, self.id, update, vlans);
         core.bus_publish(&format!("vlan:{}", t.bridge.name), Rc::new(request));
     }
     fn request_vlans(&self, core: &mut Core, update: bool, vlans: impl Iterator<Item = Vlan>) {

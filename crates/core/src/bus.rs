@@ -65,11 +65,36 @@ pub const TOPIC_BGP_MESSAGES: &str = "bgp-messages";
 #[derive(Clone, Debug)]
 pub struct VlanRequest {
     pub iface: Rc<crate::iface::Iface>,
+    index: u32,
+    master: u32,
+    generation: u64,
     pub owner: ProtoId,
     /// Update or withdraw.
     pub update: bool,
     /// VLAN ID and VNI.
     pub vlans: Vec<(u32, u32)>,
+}
+
+impl VlanRequest {
+    /// Capture the attachment before the bus defers delivery. Even the same
+    /// interface object may have become a different port by then.
+    pub fn new(iface: Rc<crate::iface::Iface>, owner: ProtoId, update: bool, vlans: Vec<(u32, u32)>) -> Self {
+        let index = iface.index.get();
+        let master = iface.master_index.get();
+        let generation = iface.attachment_generation();
+        Self { iface, index, master, generation, owner, update, vlans }
+    }
+
+    pub fn port(&self, core: &Core, bridge: u32) -> Option<(u32, u64)> {
+        let i = core.if_find_by_index(self.index)?;
+        let master = core.if_find_by_index(bridge)?;
+        (self.master == bridge
+            && i.master_index.get() == bridge
+            && i.master.borrow().as_ref().is_some_and(|m| Rc::ptr_eq(m, &master))
+            && Rc::ptr_eq(&i, &self.iface)
+            && i.attachment_generation() == self.generation)
+            .then_some((self.index, self.generation))
+    }
 }
 
 impl Core {

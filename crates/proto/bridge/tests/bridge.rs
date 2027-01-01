@@ -482,7 +482,7 @@ bird_core::sys::netns_tests! {
         let vx0 = l.core.if_find_by_name("vx0").unwrap();
         let owner = l.core.proto_order[0];
         let send = |l: &mut Lab, update, vlans: &[(u32, u32)]| {
-            let r = VlanRequest { iface: vx0.clone(), owner, update, vlans: vlans.to_vec() };
+            let r = VlanRequest::new(vx0.clone(), owner, update, vlans.to_vec());
             l.run(|core| core.bus_publish("vlan:br0", Rc::new(r)));
             wait_log(l, "Pruning")
         };

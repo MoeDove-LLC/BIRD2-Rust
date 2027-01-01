@@ -122,6 +122,14 @@ impl Iface {
         self.generation.get()
     }
 
+    /// Lifetime of this port on its current master. Both interfaces get a fresh
+    /// list order on replacement, including a move that keeps the same index.
+    /// Compare together with the port and master indices.
+    pub fn attachment_generation(&self) -> u64 {
+        let master = self.master.borrow();
+        self.order.get().max(master.as_ref().map_or(0, |i| i.order.get()))
+    }
+
     pub fn has(&self, f: IfFlags) -> bool {
         self.flags.get().contains(f)
     }

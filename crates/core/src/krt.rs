@@ -95,6 +95,8 @@ pub enum Accepted {
     /// The function gets the results in the order of requests. It must not use anything
     /// borrowed when requests are made.
     Hook(Rc<dyn Fn(bool)>),
+    /// Same ordered receipts, with a coalesced wakeup on failure.
+    HookWithRetry(Rc<dyn Fn(bool)>, EventId),
 }
 
 /// Route which is being installed.
@@ -117,19 +119,21 @@ struct Queued {
 impl Queued {
     /// Note the result, `None` for success.
     fn finish(self, core: &mut Core, error: Option<&NlError>) {
+        if error.is_some() {
+            if let Some(Accepted::RescanOnError(ev) | Accepted::HookWithRetry(_, ev)) = self.accepted {
+                if !core.event_active(ev) {
+                    core.event_schedule(ev);
+                }
+            }
+        }
         match self.accepted {
             // EEXIST can be a route that discards packets or sends them
             // to another destination. Only a positive receipt confirms ours.
             Some(Accepted::Route(r)) => core.rt_note_installation(&r, error.is_some()),
             Some(Accepted::Object(id)) if error.is_some() => core.krt.objects.refused(id),
             Some(Accepted::Object(_)) => {}
-            Some(Accepted::RescanOnError(ev)) => {
-                if error.is_some() && !core.event_active(ev) {
-                    core.event_schedule(ev);
-                }
-            }
-            Some(Accepted::Hook(hook)) => hook(error.is_none()),
-            None => {}
+            Some(Accepted::Hook(hook) | Accepted::HookWithRetry(hook, _)) => hook(error.is_none()),
+            Some(Accepted::RescanOnError(_)) | None => {}
         }
     }
 }
