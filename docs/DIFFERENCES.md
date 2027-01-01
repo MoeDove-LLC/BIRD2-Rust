@@ -1491,9 +1491,9 @@ Graceful restart:
 
 ## Clients
 
-- The daemon greets clients with `BIRD Rust 2.20.1-2 ready.`, in C `BIRD 2.20.1 ready.` The number behind the hyphen is ours,
-  and a build between two releases has more behind it. `show status` and `bird --version` have the same number, but the usual
-  words, as programs like birdwatcher expect a digit behind `BIRD`.
+- The daemon greets clients with `BIRD 2.20.1 ready, Rust 2.20.1-3.`, in C `BIRD 2.20.1 ready.` The number behind the hyphen is
+  ours, and a build between two releases has more behind it. The beginning is that of C, as Bird's Eye refuses all answers
+  without it. `show status` and `bird --version` have the whole number in the usual words.
 - `birdc help` and `birdc quit` as single commands wait forever in C, because the
   daemon does not know them; here they work. `birdc 'show route ?'` prints help.
 - The C clients send commands of any length and a C daemon hangs on those over

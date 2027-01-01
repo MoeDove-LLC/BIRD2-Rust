@@ -40,11 +40,14 @@ pub mod trie;
 pub use bird_lib as lib;
 pub use bird_sys as sys;
 
+/// Version of the original which we correspond to.
+pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Version shown to users. Without the environment variable `BIRD_VERSION` when the program is
 /// built, it is just the one of the original; `tools/version.sh` tells the whole one.
 pub const VERSION: &str = match option_env!("BIRD_VERSION") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => BASE_VERSION,
 };
 
 /// Everything commonly needed by a protocol implementation.
