@@ -6,7 +6,7 @@
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_testkit::kernel::FORWARDER;
-use bird_testkit::net::{Net, NodeId, Quality};
+use bird_testkit::net::{FaultKind, Net, NodeId, Quality};
 use bird_testkit::Lab;
 
 const LDP: &ProtoClass = &bird_proto_ldp::LDP;
@@ -967,57 +967,95 @@ fn shortage_of_labels() {
     assert_eq!(c.net.check_paths("lsp4"), 2);
 }
 
-/// The daemon is upgraded, and one neighbor is slower than the others. OSPF finds other ways until it is back, whose routers
-/// still send packets this way. Nobody hears of labels for such ways, and there is no path (RFC 3623 2.1).
-#[test]
-fn slow_neighbor_in_a_recovery() {
-    let text = usual().replace("ospf v2 o {", "ospf v2 o { graceful restart;");
+/// Four routers in a ring, whose OSPF restarts gracefully. With a pipe, it has a table of its own.
+fn graceful_ring(has_pipe: bool) -> (Net, Vec<NodeId>) {
+    let usual = usual();
+    let ospf = "ospf v2 o { graceful restart; ipv4 { import all; }";
+    let mut text = usual.replace("ospf v2 o { ipv4 { import all; }", ospf);
+    assert_ne!(text, usual);
+    if has_pipe {
+        let with_table = ospf.replace("ipv4 {", "ipv4 { table igp4;");
+        let pipe = "protocol pipe p { table master4; peer table igp4; import all; export none; }";
+        text = format!("ipv4 table igp4; {} {pipe}", text.replace(ospf, &with_table));
+    }
     let mut net = Net::new(5);
-    let nodes: Vec<_> = (0..4).map(|_| net.node(&[LDP, OSPF])).collect();
-    let links: Vec<_> = (0..4).map(|i| net.link(&[nodes[i], nodes[(i + 1) % 4]])).collect();
+    let nodes: Vec<_> = (0..4).map(|_| net.node(&[LDP, OSPF, PIPE])).collect();
+    (0..4).for_each(|i| _ = net.link(&[nodes[i], nodes[(i + 1) % 4]]));
     nodes.iter().for_each(|n| net.configure(*n, &text));
     wait_for_all(&mut net, &nodes);
     net.run(secs(20));
-    // The way to router 2 has one link, or three around the ring.
-    let paths = |net: &Net| net.lab(1).routes("lsp4");
-    let before = paths(&net);
-    assert!(before.contains(&"192.0.2.3/32 unicast 10.0.1.3%l1 [l]".to_string()), "{before:?}");
+    (net, nodes)
+}
+fn recovers(net: &mut Net) -> bool {
+    net.cli(1, "show status").contains("Graceful restart recovery in progress")
+}
+const SILENT: Quality = Quality { loss: 100, delay: 10..11 };
 
-    net.restart_gracefully(1);
-    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
-    let recovers =
-        |net: &mut Net| net.cli(1, "show status").contains("Graceful restart recovery in progress");
-    let mut steps = 0;
-    while recovers(&mut net) {
-        steps += 1;
-        assert!(steps < 1000, "the recovery does not end");
-        if steps == 60 {
-            let text = net.cli(1, "show route table master4");
-            assert!(text.contains("192.0.2.3/32") && sessions(&net, 1).starts_with("1 of"), "{text}");
-            net.set_quality(links[1], Quality::default());
+/// The daemon is upgraded, and one neighbor is slower than the others. OSPF leaves out routes over it until it is back, as
+/// routers on other ways still send these packets here (RFC 3623 2.1). So there is no path then, and others stay as they were. That
+/// does not depend on where OSPF has its routes, nor on LDP, which may be started again meanwhile.
+#[test]
+fn slow_neighbor_in_a_recovery() {
+    for (has_pipe, restarts) in [(false, false), (true, false), (false, true)] {
+        let (mut net, nodes) = graceful_ring(has_pipe);
+        let paths = |net: &Net| net.lab(1).routes("lsp4");
+        let before = paths(&net);
+        // The way to router 2 has one link, or three around the ring, and there are two equal ones to router 3.
+        assert!(before.contains(&"192.0.2.3/32 unicast 10.0.1.3%l1 [l]".to_string()), "{before:?}");
+        assert!(before[2].contains("10.0.0.1%l0") && before[2].contains("10.0.1.3%l1"), "{before:?}");
+        net.restart_gracefully(1);
+        net.set_quality(1, SILENT);
+        let mut steps = 0;
+        while recovers(&mut net) {
+            steps += 1;
+            assert!(steps < 1000, "the recovery does not end");
+            if steps == 10 && restarts {
+                net.lab_mut(1).command("restart l");
+            }
+            if steps == 60 {
+                assert_eq!(paths(&net).len(), 2, "{:?}", paths(&net));
+                net.set_quality(1, Quality::default());
+            }
+            net.run(Btime::millis(100));
+            for (to, way) in paths(&net).iter().map(|r| r.split_once(" unicast ").unwrap()) {
+                let usual = before.iter().find(|r| r.starts_with(to)).unwrap();
+                let hops: Vec<_> = way.split(' ').filter(|w| w.contains('%')).collect();
+                let is_known = hops.iter().all(|hop| usual.split(' ').any(|w| w == *hop));
+                assert!(!hops.is_empty() && is_known, "{to} after {steps} steps: {way}, usual: {usual}");
+            }
         }
-        net.run(Btime::millis(100));
-        for (net, way) in paths(&net).iter().map(|r| r.split_once(" unicast ").unwrap()) {
-            let usual = before.iter().find(|r| r.starts_with(net)).unwrap();
-            assert_eq!(way.split(' ').next(), usual.split(' ').nth(2), "{net} after {steps} steps");
-        }
+        assert!(steps > 60, "{steps}");
+        // Services have their paths before unknown routes are removed from the kernel. That a protocol which has started
+        // again meanwhile is waited for cannot be expected.
+        assert!(paths(&net).len() == 3 || restarts);
+        net.run(secs(5));
+        wait_for_all(&mut net, &nodes);
+        check_all(&mut net, &nodes);
     }
-    assert!(steps > 60, "{steps}");
-    // Services have their paths before unknown routes are removed from the kernel.
-    assert_eq!(paths(&net).len(), 3);
-    net.run(secs(5));
-    wait_for_all(&mut net, &nodes);
-    check_all(&mut net, &nodes);
+}
 
-    // It does not come back at all. OSPF waits for it, but we do not do so for ever: others have no labels of ours.
+/// A neighbor does not come back after an upgrade, and nobody notices: the link is up, but loses everything. OSPF waits until its
+/// grace period is over, and others go on with what they know. Whoever has a path gets its packets to the right router all the time.
+#[test]
+fn lost_neighbor_in_a_recovery() {
+    let (mut net, nodes) = graceful_ring(false);
     net.restart_gracefully(1);
-    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
-    net.run(secs(12));
-    assert!(recovers(&mut net) && paths(&net).is_empty());
-    net.run(secs(5));
-    assert!(recovers(&mut net));
-    assert!(paths(&net).contains(&"192.0.2.1/32 unicast 10.0.0.1%l0 [l]".to_string()), "{:?}", paths(&net));
-    assert!(paths(&net).len() == 3 && has_path(&net, 0, 1));
+    net.set_quality(1, SILENT);
+    let others = || nodes.iter().flat_map(|a| nodes.iter().map(move |b| (*a, *b))).filter(|(a, b)| a != b);
+    // After 120 s in all, link states change as after any failure.
+    for steps in 0..1100 {
+        net.run(Btime::millis(100));
+        for (a, b) in others().filter(|(a, b)| has_path(&net, *a, *b)).collect::<Vec<_>>() {
+            // Router 2 cannot know that the link is broken.
+            let fault = net.walk_path(a, "lsp4", net.addr(b)).err().filter(|f| f.kind != FaultKind::LinkDown);
+            assert!(fault.is_none(), "{a} to {b} after {steps} steps: {fault:?}\n{}", state(&mut net, &nodes));
+        }
+        // Paths to all others do not wait for the lost one.
+        assert!(steps < 50 || has_path(&net, 1, 0) && has_path(&net, 1, 3) && has_path(&net, 0, 1));
+        assert!(recovers(&mut net) && !has_path(&net, 1, 2));
+    }
+    net.run(secs(20));
+    wait_for_all(&mut net, &nodes);
 }
 
 /// Nothing is left of a protocol which is disabled, and its labels are the last ones to be used again.

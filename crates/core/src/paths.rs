@@ -25,7 +25,7 @@ pub use gateways::{Gateway, GatewayHop, Gateways};
 pub use hop::{PathEntry, PathHop, RouteHop};
 pub use numbers::{KeyIndex, Keyed, Slab, WorkList};
 pub use own::{is_in_vrf, OwnAddresses};
-pub use recovery::{PathRecovery, RecoveryStep};
+pub use recovery::PathRecovery;
 pub use show::label_text;
 pub use tables::{path_attributes, PathTables};
 pub use way::Way;

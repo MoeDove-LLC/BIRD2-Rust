@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-127 changes, 39 of them with an option.
+128 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -423,7 +423,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | ATOMIC_AGGREGATE can be set | 4271 5.1.6, 9.1.4 |  |
 | **[Protocols static and direct](RFC.md#protocols-static-and-direct)**, 1 | | |
 | Static and direct routes need a link by default | 1812 5.3.12.3 | `check link off` |
-| **[Protocol ospf: database and routes](RFC.md#protocol-ospf-database-and-routes)**, 18 | | |
+| **[Protocol ospf: database and routes](RFC.md#protocol-ospf-database-and-routes)**, 19 | | |
 | Addresses of the other ends of point-to-point links are announced | 2328 12.4.1.1 | `ptp peer no` |
 | Forwarding addresses are only those which others can reach | 2328 16.4, 3101 2.5 (3) |  |
 | External LSAs with a forwarding address in a stub area or an NSSA | 3101 2.5 (3) |  |
@@ -442,6 +442,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | LSAs of extended prefixes and links with a broken structure | 7684 5 |  |
 | Opaque LSAs in words | 3630, 7684, 7770, 8665 |  |
 | Options in the header of router information LSAs | 2328 12.1.2 |  |
+| Routes during the own graceful restart | 3623 2.1 |  |
 | **[Protocol ospf: configuration, interfaces and neighbors](RFC.md#protocol-ospf-configuration-interfaces-and-neighbors)**, 1 | | |
 | Wait time follows the dead interval | 2328 9 | `wait <seconds>` |
 | **[Protocol babel](RFC.md#protocol-babel)**, 24 | | |

@@ -460,7 +460,8 @@ another way meanwhile if there is one. When the daemon is not back within `dead`
 Start the new daemon with `-R` nevertheless, and use `graceful restart` in OSPF, BGP and the protocols `kernel`:
 
 - Routes of VPNs stay in the kernel until there are new paths, so packets which begin at this router go on.
-- LDP uses routes of OSPF only when that has found all neighbors again, or after 15 s. Before, they could lead packets in circles.
+- Paths are there again as soon as OSPF has found the neighbors on them. Until all are back, or its grace period is over, OSPF has no
+  routes around a missing one: they could lead packets in circles.
 - Labels of the previous daemon stay in the kernel until 60 s after the recovery, and nobody else gets them before. So a
   packet with an old label never comes to a wrong VPN. For this, a range should have twice as many labels as are used.
 - Settings of the kernel stay, too, and are not taken back later.
@@ -1101,7 +1102,7 @@ is lost with `graceful restart;` in these protocols of the router:
 - `bgp`, on routers with customers;
 - each `kernel` with routes for IPv4, also that of a VRF. Label routes stay without the option.
 
-Entries are not changed before OSPF has recovered. After a crash, neighbors were not told of the restart, so this costs as much as for plain
+While OSPF recovers, no entry gets another way than before. After a crash, neighbors were not told of the restart, so this costs as much as for plain
 IP, usually some tenths of a second to a second.
 
 LDP beside it loses its own labels during an upgrade, but not the packets: when the neighbors have both protocols, they put SIDs on

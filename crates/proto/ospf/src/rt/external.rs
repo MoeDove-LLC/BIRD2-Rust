@@ -4,7 +4,7 @@
 use super::aggregates::{longest_match, prefix_lengths, Aggregate};
 use super::compare::is_better_lsa;
 use super::hops::with_gateway;
-use super::{ExtInfo, Ort, OspfRoute, RouteKind, Translation};
+use super::{ExtInfo, Ort, OspfRoute, RouteKind, Translation, Via};
 use crate::body::*;
 use crate::lsa::*;
 use crate::lsdb::{LsaEntry, LsaId, LsaMode};
@@ -35,6 +35,10 @@ impl OspfProto {
     /// `ospf_ext_spf`
     pub(super) fn calc_externals(&mut self, core: &Core, externals: &[LsaId]) {
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for ext routes");
+        // Its boundary routers are not known, and they may be better.
+        if self.area_list.iter().any(|oa| self.is_awaited(*oa)) {
+            return;
+        }
         // There are no external LSAs in stub areas and NSSAs, but some may be left when a border
         // router has lost the backbone.
         let main = self.main_area().filter(|oa| self.areas[*oa].is_ext());
@@ -152,7 +156,7 @@ impl OspfProto {
             let found = longest_match(&self.rt.routes, lengths, &NetAddr::host(addr), is_internal)?;
             let route = found.route.as_ref()?;
             // Configured stub networks do not have any next hops.
-            if route.via.hops().is_empty() {
+            if route.via.hops().is_empty() && !matches!(route.via, Via::Missing) {
                 return None;
             }
             let via = route.via.resolve_devices(self.hop_limit(), |hop| vec![with_gateway(hop, addr)])?;

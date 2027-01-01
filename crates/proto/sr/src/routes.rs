@@ -40,7 +40,6 @@ impl Sr {
     pub(crate) fn update_route(&mut self, core: &Core, n: &NetAddr) {
         let route = match self.is_own_address(n) {
             true => Some(Route::Local),
-            false if self.recovery.holds(n) => return,
             false => self.route_of(core, n),
         };
         self.speaker.set_route(n, route.as_ref());

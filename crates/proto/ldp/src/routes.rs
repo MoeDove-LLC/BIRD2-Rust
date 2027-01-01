@@ -20,10 +20,7 @@ impl Ldp {
     /// Tell the speaker about the present route to a network.
     pub(crate) fn update_route(&mut self, core: &Core, n: &NetAddr) {
         let route = self.route_of(core, n);
-        // Our own networks do not depend on what the IGP finds.
-        if route == Some(Route::Local) || !self.recovery.holds(n) {
-            self.speaker.set_route(n, route.as_ref());
-        }
+        self.speaker.set_route(n, route.as_ref());
     }
     /// The route of a network which should have a label.
     fn route_of(&self, core: &Core, n: &NetAddr) -> Option<Route> {

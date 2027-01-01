@@ -4,9 +4,10 @@ use super::hops::with_gateway;
 use super::{Hop, OspfRoute, RouteKind, Via};
 use crate::body::*;
 use crate::config::{GrMode, IfaceType};
-use crate::iface::{IfaceId, OspfIface};
+use crate::iface::{IfaceId, IfaceState, OspfIface};
 use crate::lsa::*;
 use crate::lsdb::{LsaEntry, LsaId, LsaKey};
+use crate::neighbor::NeighState;
 use crate::proto::{AreaId, OspfProto};
 use crate::*;
 use smallvec::SmallVec;
@@ -155,6 +156,9 @@ impl OspfProto {
         let domain = area.id;
         let is_usable = |id: &LsaId| self.lsdb.get(*id).is_some_and(|e| !e.is_max_age() && e.has_body());
         let Some(root) = area.rt_lsa.filter(is_usable) else { return };
+        if self.gr_recovery && !self.has_database(oa) {
+            return;
+        }
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for area {}", RouterId(domain));
         let has_vlinks = self.ifaces.iter().any(|(_, i)| i.is_vlink());
         let mut spf = Spf { p: self, oa, domain, root, candidates: BinaryHeap::new(), added: 0, has_vlinks };
@@ -165,6 +169,18 @@ impl OspfProto {
         if !spf.p.ospf2 {
             spf.process_prefixes(prefixes);
         }
+    }
+
+    /// After our restart, a neighbor has given us all LSAs of the area. Before that, links are missing, and routes would
+    /// lead to routers which still send these packets to us.
+    fn has_database(&self, oa: AreaId) -> bool {
+        let mut ifaces = self.iface_list.iter().filter(|i| self.ifaces[**i].oa == oa);
+        ifaces.any(|i| self.neighbors_of(*i).any(|n| n.state == NeighState::Full))
+    }
+    /// Nobody is back yet in an area where there may be neighbors.
+    pub(super) fn is_awaited(&self, oa: AreaId) -> bool {
+        let is_open = |i: &OspfIface| i.oa == oa && i.state > IfaceState::Loop && !i.stub;
+        self.gr_recovery && !self.has_database(oa) && self.ifaces.iter().any(|(_, i)| is_open(i))
     }
 
     /// Add a route to a network unless there is a better one (`ri_install_net`). The
@@ -520,7 +536,8 @@ impl Spf<'_> {
         // Of links between routers, only addresses for virtual links are needed.
         let all = par.is_net || self.has_vlinks;
         let Some(back) = self.p.links_back(en, e, par, edge.lif, edge.nif, all) else { return };
-        let Some(via) = self.next_hops(en, par, edge, &back) else {
+        let via = self.next_hops(en, par, edge, &back);
+        let Some(via) = via.or_else(|| self.p.gr_recovery.then_some(Via::Missing)) else {
             let e = &self.p.lsdb[en];
             let (id, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));
             log_warn!(
@@ -535,9 +552,8 @@ impl Spf<'_> {
         if order.is_some_and(|o| o.dist() == edge.dist) {
             let limit = self.p.ecmp as usize;
             let node = self.node(en);
-            // Paths through virtual links are dummy, so others are preferred to them.
-            if !node.via.is_vlink() {
-                if limit > 0 && !via.is_vlink() {
+            if !node.via.is_dummy() {
+                if limit > 0 && !via.is_dummy() {
                     node.via.merge(&via, limit);
                     if node.lb.is_zero() {
                         node.lb = lb;

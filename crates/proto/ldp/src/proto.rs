@@ -12,7 +12,7 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
-use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS};
+use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, PATH_HOOKS};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Arguments, Write};
@@ -41,9 +41,6 @@ const LATE: Btime = Btime::millis(100);
 const FIRST_DATA: Btime = Btime::millis(10);
 /// How often connections are looked at.
 const CHECK_TIME: Btime = Btime::secs(5);
-/// How long we wait for the recovery of the IGP. Its neighbors are back after one Hello of theirs, which comes every 10 s by
-/// default. Ours have forgotten our labels, so there are no paths through this router meanwhile.
-const PATIENCE: Btime = Btime::secs(15);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 
@@ -68,7 +65,6 @@ pub(crate) struct Ldp {
     has_waited: bool,
 
     pub own: OwnAddresses,
-    /// The daemon was restarted, and the IGP has not found all neighbors yet.
     pub recovery: PathRecovery,
     /// Something may be new about interfaces and their addresses, or about routes to neighbors.
     pub ifaces_changed: bool,
@@ -199,9 +195,7 @@ impl Ldp {
         if std::mem::take(&mut self.ifaces_changed) && !self.update_ifaces(core) {
             return;
         }
-        if let RecoveryStep::Routes(nets) = self.recovery.proceed(core, self.channels) {
-            nets.iter().for_each(|n| self.update_route(core, n));
-        }
+        self.recovery.proceed(core, self.channels.paths, None);
         self.update_ways(core);
         loop {
             if !self.take_actions(core) {
@@ -309,7 +303,7 @@ impl Ldp {
         self.tables.warn_without_kernel(core);
         self.tables.begin(core);
         core.path_follow_labels(self.channels, ProtoClassId::Sr);
-        self.recovery = PathRecovery::begin(core, self.channels, Some(PATIENCE));
+        self.recovery = PathRecovery::begin(core, self.channels.paths);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
         self.update_addresses(core);
         self.open_sockets(core);

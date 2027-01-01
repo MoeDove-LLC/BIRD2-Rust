@@ -29,6 +29,9 @@ pub enum Via {
     /// Path through a virtual link. It has to be replaced by the real one according
     /// to summary LSAs in the transit area.
     Vlink,
+    /// Path over a neighbor which is not back yet after our restart. Others still count on it, so packets
+    /// must not take another one.
+    Missing,
     /// None, and packets must not follow a less specific route, see `activate_area_nets`.
     Discard,
     Hops(Hops),
@@ -37,6 +40,10 @@ pub enum Via {
 impl Via {
     pub fn is_vlink(&self) -> bool {
         matches!(self, Via::Vlink)
+    }
+    /// Is there a path whose next hops are not known? Others of the same cost are preferred.
+    pub fn is_dummy(&self) -> bool {
+        matches!(self, Via::Vlink | Via::Missing)
     }
     pub fn hops(&self) -> &[Hop] {
         match self {
@@ -60,6 +67,7 @@ impl Via {
         match (self, other) {
             (Via::Hops(a), Via::Hops(b)) => a.ptr_eq(b),
             (Via::Vlink, Via::Vlink) | (Via::Nowhere, Via::Nowhere) | (Via::Discard, Via::Discard) => true,
+            (Via::Missing, Via::Missing) => true,
             _ => false,
         }
     }

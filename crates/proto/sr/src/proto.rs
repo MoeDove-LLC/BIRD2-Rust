@@ -10,7 +10,7 @@ use crate::speaker::Speaker;
 use bird_core::linkstate::LabelBlocks;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
-use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, RecoveryStep, PATH_HOOKS};
+use bird_core::paths::{OwnAddresses, PathChannels, PathRecovery, PathTables, PATH_HOOKS};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -262,7 +262,7 @@ impl Sr {
         }
         self.ranges.update_dynamic(core);
         let options = self.options(core, self.conf());
-        let recovery = PathRecovery::begin(core, self.channels, None);
+        let recovery = PathRecovery::begin(core, self.channels.paths);
         if !recovery.is_over() {
             // Neighbors still use our labels, which the kernel has from the previous daemon. When the recovery of
             // the IGP ends, it withdraws what nobody wants.
@@ -275,13 +275,9 @@ impl Sr {
         self.wake(core);
     }
     fn finish_recovery(&mut self, core: &mut Core) {
-        match self.recovery.proceed(core, self.channels) {
-            RecoveryStep::Nothing => {}
-            RecoveryStep::Routes(nets) => {
-                nets.iter().for_each(|n| self.update_route(core, n));
-                self.wake(core);
-            }
-            RecoveryStep::End => self.announce(core, Some(self.speaker.announcement())),
+        let igp = self.igp_name().clone();
+        if self.recovery.proceed(core, self.channels.paths, Some(&igp)) {
+            self.announce(core, Some(self.speaker.announcement()));
         }
     }
     /// The kernel may have lost its module, or takes labels at last.

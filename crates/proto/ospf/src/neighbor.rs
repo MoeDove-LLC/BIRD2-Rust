@@ -320,6 +320,10 @@ impl OspfProto {
             *fadj = if is_adjacent { *fadj + 1 } else { fadj.saturating_sub(1) };
             // RFC 2328 12.4 Event 4 - neighbor enters/leaves Full state
             self.notify_adjacency(ifa);
+            // Our LSAs do not change then, but there may be routes over it.
+            if self.gr_recovery {
+                self.schedule_rtcalc(core);
+            }
         }
 
         self.ls_neighbor_changed(core, n, self.neighbors[n].ip);

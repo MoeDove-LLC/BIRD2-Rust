@@ -30,9 +30,11 @@ impl OspfProto {
     }
     /// The rest is done in [`Self::cleanup_gr_recovery`]. Reorigination of router
     /// and network LSAs is already scheduled (`ospf_stop_gr_recovery`).
-    fn stop_gr_recovery(&mut self) {
+    fn stop_gr_recovery(&mut self, core: &mut Core) {
         self.gr_recovery = false;
         self.gr_cleanup = true;
+        // Nobody counts on lost neighbors any more.
+        self.schedule_rtcalc(core);
     }
     /// `ospf_cleanup_gr_recovery`
     pub fn cleanup_gr_recovery(&mut self, core: &mut Core) {
@@ -85,7 +87,7 @@ impl OspfProto {
     pub fn update_gr_recovery(&mut self, core: &mut Core) {
         if core.now() >= self.gr_timeout {
             log_info!("{}: Graceful restart ended - grace period expired", self.name);
-            return self.stop_gr_recovery();
+            return self.stop_gr_recovery(core);
         }
         let mut is_complete = true;
         for oa in &self.area_list {
@@ -93,13 +95,13 @@ impl OspfProto {
                 Ok(done) => is_complete &= done,
                 Err((dsc, val)) => {
                     log_info!("{}: Graceful restart ended - {dsc} ({})", self.name, RouterId(val));
-                    return self.stop_gr_recovery();
+                    return self.stop_gr_recovery(core);
                 }
             }
         }
         if is_complete {
             ptrace!(self, core, D_EVENTS, "Graceful restart finished");
-            self.stop_gr_recovery();
+            self.stop_gr_recovery(core);
         }
     }
 

@@ -112,6 +112,9 @@ impl OspfRoute {
     pub fn is_nssa(&self) -> bool {
         self.ext.is_some_and(|e| e.is_nssa)
     }
+    fn leads_through(&self, oa: AreaId) -> bool {
+        self.oa == oa || self.voa == Some(oa)
+    }
     fn is_boundary_router(&self) -> bool {
         self.options & OPT_RT_E != 0
     }
@@ -388,6 +391,9 @@ impl OspfProto {
             if self.areas[*oa].rt.is_transit && self.areas[*oa].id != 0 {
                 self.calc_transit_summaries(*oa, &input.summaries);
             }
+        }
+        if self.gr_recovery {
+            self.leave_out_detours(&input.summaries);
         }
         if self.is_abr() {
             self.update_border_networks(core);

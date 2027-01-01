@@ -6,7 +6,9 @@
 use crate::body::*;
 use crate::iface::IfaceState;
 use crate::lsa::*;
-use crate::lsdb::LsaKey;
+use crate::config::GrMode;
+use crate::lsdb::{LsaKey, LsaMode};
+use crate::neighbor::NeighState;
 use crate::testnet::*;
 use crate::*;
 use std::cmp::Reverse;
@@ -1004,12 +1006,52 @@ fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
     o.routes.len() + o.exts.len()
 }
 
+/// The router restarts gracefully, and its neighbors come back one after another. Others go on with what they know from it, so
+/// until the last one is there, a route is the same as before, maybe with fewer next hops, or there is none.
+fn verify_recovery(n: &mut TestNet, m: &Model, rnd: &mut Random, what: &str) -> usize {
+    let before = seen_routes(n);
+    let mut missing = n.with(|p, core| {
+        // A change of the options has started it, and it would end the recovery.
+        core.timer_stop(p.disp_timer);
+        (p.gr_recovery, p.gr_mode) = (true, GrMode::Able);
+        // Neighbors have sent us our own LSAs.
+        let own: Vec<_> = p.lsdb.iter().filter(|(_, e)| e.lsa.rt == p.router_id).map(|(id, _)| id).collect();
+        for id in own {
+            let e = &mut p.lsdb[id];
+            (e.mode, e.gr_dirty) = (LsaMode::Basic, true);
+        }
+        let ids = p.neighbors.ids();
+        ids.iter().for_each(|x| p.neighbors[*x].state = NeighState::Loading);
+        ids
+    });
+    let mut count = 0;
+    loop {
+        n.with(|p, core| p.rt_spf(core));
+        n.lab.settle();
+        let now = seen_routes(n);
+        for (route, hops) in &now {
+            // Without `ecmp`, it is any path of this cost. Discard routes lead nowhere.
+            let is_right = before.get(route).is_some_and(|old| hops.is_subset(old) || !m.ecmp);
+            assert!(is_right || hops.is_empty(), "{what}: {} neighbors are missing: {route} {hops:?}, before: {before:#?}", missing.len());
+        }
+        count += now.len();
+        if missing.is_empty() {
+            let is_same = now == before || !m.ecmp && now.keys().eq(before.keys());
+            assert!(is_same, "{what}: {now:#?} instead of {before:#?}");
+            break;
+        }
+        let back = missing.swap_remove(rnd.below(missing.len()));
+        n.with(|p, _| p.neighbors[back].state = NeighState::Full);
+    }
+    count
+}
+
 #[test]
 fn random_areas() {
     // More of them can be run with BIRD_PROGRAMS.
     let count = std::env::var("BIRD_PROGRAMS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
     let first = std::env::var("BIRD_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let mut total = 0;
+    let (mut total, mut recovered) = (0, 0);
     for seed in first..first + count {
         let mut rnd = Random(seed);
         let mut m = Model::new(&mut rnd);
@@ -1040,6 +1082,13 @@ fn random_areas() {
             n.tick();
             total += verify(&mut n, &m, &format!("seed {seed}, step {step}, {}", m.config()));
         }
+        // While an area is not there, nobody tells that it improves paths of the backbone, or that it has a network which is in
+        // an area without summaries, too.
+        let has_transit = m.areas.iter().any(|a| a.flags.values().any(|f| f & OPT_RT_V != 0));
+        if !has_transit && (m.has_summaries || m.kinds.iter().all(|k| *k == Kind::Normal)) {
+            recovered += verify_recovery(&mut n, &m, &mut rnd, &format!("seed {seed}, recovery, {}", m.config()));
+        }
     }
     assert!(total > count as usize * 300, "{total} results are not enough");
+    assert!(recovered > count as usize, "{recovered} results are not enough");
 }

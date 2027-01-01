@@ -1,7 +1,7 @@
 //! Routes between areas (RFC 2328 16.2, 16.3), and the work of area border
 //! routers: aggregation, summary LSAs (12.4.3) and virtual links.
 
-use super::{Aggregates, Ort, OspfRoute, RouteKind};
+use super::{Aggregates, Ort, OspfRoute, RouteKind, Via};
 use crate::body::*;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::*;
@@ -19,11 +19,12 @@ impl OspfProto {
     /// Destination and metric of a summary LSA in an area, `None` for one which is
     /// not used for the calculation.
     fn usable_summary(&self, id: LsaId, domain: u32) -> Option<(Summary, u32)> {
-        let en = self.lsdb.get(id).filter(|e| e.domain == domain && !e.is_max_age())?;
         // 16.2 (2), 16.3 (2)
-        if en.lsa.rt == self.router_id {
-            return None;
-        }
+        let is_own = self.lsdb.get(id)?.lsa.rt == self.router_id;
+        self.summary(id, domain).filter(|_| !is_own)
+    }
+    fn summary(&self, id: LsaId, domain: u32) -> Option<(Summary, u32)> {
+        let en = self.lsdb.get(id).filter(|e| e.domain == domain && !e.is_max_age())?;
         let (dst, metric) = if en.ty == LsaType::SUM_NET {
             let lsa = parse_sum_net(&en.lsa, en.body(), self.ospf2, self.af);
             if !is_valid_prefix(&lsa.net) {
@@ -84,6 +85,40 @@ impl OspfProto {
                 }
             }
         }
+    }
+
+    /// After our restart, neighbors in some areas may be back before others. What this router has announced to an area
+    /// before, it has not reached through that area, so such a path is not the right one (RFC 3623 2.1).
+    pub(super) fn leave_out_detours(&mut self, summaries: &[LsaId]) {
+        for oa in self.area_list.clone() {
+            let domain = self.areas[oa].id;
+            for id in summaries.iter().filter(|id| self.lsdb[**id].lsa.rt == self.router_id) {
+                let Some((dst, _)) = self.summary(*id, domain) else { continue };
+                let route = match &dst {
+                    // It may stand for others.
+                    Summary::Net(net) if self.is_range_elsewhere(oa, net) => None,
+                    Summary::Net(net) => self.rt.routes.find_mut(net).and_then(|r| r.route.as_mut()),
+                    Summary::Router { id, .. } => self.areas[oa].rt.routers.get_mut(id),
+                };
+                if let Some(r) = route.filter(|r| r.leads_through(oa)) {
+                    r.via = Via::Missing;
+                }
+            }
+        }
+        // Just the range of such a network was announced.
+        let awaited: Vec<_> = self.area_list.iter().copied().filter(|oa| self.is_awaited(*oa)).collect();
+        for r in self.rt.routes.iter_mut().filter(|_| !awaited.is_empty()) {
+            let is_inside = |oa: AreaId| self.areas[oa].rt.nets.route(&r.net).is_some();
+            let is_detour = |n: &&mut OspfRoute| awaited.iter().any(|oa| !n.leads_through(*oa) && is_inside(*oa));
+            if let Some(n) = r.route.as_mut().filter(is_detour) {
+                n.via = Via::Missing;
+            }
+        }
+    }
+
+    fn is_range_elsewhere(&self, oa: AreaId, net: &NetAddr) -> bool {
+        let has_it = |a: &OspfArea| a.rt.nets.find(net).is_some_and(|range| !range.is_hidden);
+        self.areas.iter().any(|(id, a)| id != oa && has_it(a))
     }
 
     /// 16.3: better paths from the backbone through a transit area, which replace

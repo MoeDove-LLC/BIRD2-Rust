@@ -341,8 +341,9 @@ impl OspfProto {
         self.update_topology(core);
         // Process LSA DB
         self.update_lsadb(core);
-        // Calculate routing table
-        if self.config().spf_delay.is_none() && self.calcrt != CalcRt::No {
+        // Calculate routing table, at once before others hear of the end of the recovery
+        let is_due = self.config().spf_delay.is_none() || self.gr_cleanup;
+        if is_due && self.calcrt != CalcRt::No {
             self.rt_spf(core);
         }
         self.ls_forget_returning(core);

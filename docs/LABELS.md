@@ -276,12 +276,13 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
   ones, not those of other programs.
 - When a range has no other labels, the old ones are used again, with a warning. Refused routes would
   not be tried again after the recovery.
-- `ldp` and `sr` do not follow routes of the IGP before that one has recovered (`PathRecovery`): some neighbors are missing, so
-  entries made from them would lead to others who send the packets back, while those of the previous daemon are right (RFC 3623
-  2.1). `ldp` has its sessions already, so paths are there at once then. But its neighbors have forgotten our labels, and OSPF may wait
-  for a neighbor which does not come back, so `ldp` waits for 15 s at most. The recovery of the daemon ends a second later:
-  services look for their paths meanwhile, and protocol `kernel` would remove their routes. `rsvp` does not wait, as Path finds no
-  way in circles.
+- While OSPF recovers, some neighbors are missing. Others still count on the old link states of this router, so a way around such a
+  neighbor could lead to routers which send the packets back (RFC 3623 2.1). Therefore OSPF leaves out routes which are not as before
+  the restart (`Via::Missing`), and its other routes can be followed from the first one on. So nothing waits for a neighbor which
+  does not come back but the paths over it, whose old entries stay. It was wrong to let `ldp` and `sr` wait for the end of the recovery
+  instead: they have to know which IGP their routes are from, also behind a pipe, and OSPF may wait for minutes.
+- `ldp` and `sr` keep the daemon in its recovery until a second after that of the IGP (`PathRecovery`): services look for their paths
+  meanwhile, and protocol `kernel` would remove their routes.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
   a function for that: at least 60 s before the end of the recovery, then what is left of them.
 
@@ -837,8 +838,8 @@ pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // f
 pub struct Gateways<W> { .. }                                               // hop, leave, drop_unused, get, route_hop, resolve
 pub struct Slab<T> { .. }  pub struct KeyIndex { .. }  pub struct WorkList { .. }
 
-// crates/core/src/paths/recovery.rs: routes of the IGP after a start with -R
-pub struct PathRecovery { .. }                                              // begin, holds, proceed, next_time, is_over
+// crates/core/src/paths/recovery.rs: the end of the recovery after a start with -R
+pub struct PathRecovery { .. }                                              // begin, proceed, next_time, is_over
 
 // crates/core/src/paths/tables.rs: tables and labels while the protocol is up
 pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }

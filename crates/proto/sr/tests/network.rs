@@ -1589,42 +1589,96 @@ fn graceful_restart() {
     c.check_paths();
 }
 
-/// A neighbor is slower than the others when we come back, so OSPF finds other ways for some time, or none. Entries of the
-/// previous daemon are still right, and those neighbors who help us count on them (RFC 3623 2.1).
+/// A neighbor is slower than the others when we come back. Entries of the previous daemon over it are still right, and those
+/// neighbors who help us count on them (RFC 3623 2.1), so nobody changes them. That does not depend on where OSPF has its routes.
 #[test]
 fn slow_neighbor_in_a_recovery() {
-    let ring = |net: &Net, n| Options { ospf: "graceful restart;".into(), ..Options::new(net, n) }.text();
-    let mut net = Net::new(5);
-    let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
-    let links: Vec<_> = (0..4).map(|i| net.link(&[nodes[i], nodes[(i + 1) % 4]])).collect();
-    for n in &nodes {
-        let text = ring(&net, *n);
-        net.configure(*n, &text);
-    }
-    wait_for_all(&mut net, &nodes);
-    net.run(secs(20));
-    let before = net.lab(1).routes("mtab");
-    let to_neighbor = |routes: &[String]| routes.iter().find(|r| r.starts_with("18003 ")).cloned();
-    assert!(to_neighbor(&before).is_some_and(|r| r.contains("10.0.1.3%")), "{before:?}");
-
-    net.restart_gracefully(1);
-    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
-    let (mut wrong, mut steps) = (vec![], 0);
-    while net.cli(1, "show status").contains("Graceful restart recovery in progress") {
-        steps += 1;
-        assert!(steps < 1000, "the recovery does not end");
-        if steps == 60 {
-            net.set_quality(links[1], Quality::default());
+    for has_pipe in [false, true] {
+        let ring = |net: &Net, n| {
+            let o = Options { ospf: "graceful restart;".into(), ..Options::new(net, n) };
+            if !has_pipe {
+                return o.text();
+            }
+            let o = Options { sr: format!("igp o; {}", o.sr), channel: "table lsp4; igp table master4;".into(), ..o };
+            let pipe = " protocol pipe p { table master4; peer table igp4; import all; export none; }";
+            let text = o.with_more(pipe).text();
+            format!("ipv4 table igp4; {}", text.replace("ipv4 { import all; };", "ipv4 { table igp4; import all; };"))
+        };
+        let mut net = Net::new(5);
+        let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+        let links: Vec<_> = (0..4).map(|i| net.link(&[nodes[i], nodes[(i + 1) % 4]])).collect();
+        for n in &nodes {
+            let text = ring(&net, *n);
+            net.configure(*n, &text);
         }
-        net.run(Btime::millis(100));
-        let routes = net.lab(1).routes("mtab");
-        wrong.extend(to_neighbor(&routes).filter(|r| !r.contains("10.0.1.3%")));
+        wait_for_all(&mut net, &nodes);
+        net.run(secs(20));
+        let before = net.lab(1).routes("mtab");
+        let to_neighbor = |routes: &[String]| routes.iter().find(|r| r.starts_with("18003 ")).cloned();
+        assert!(to_neighbor(&before).is_some_and(|r| r.contains("10.0.1.3%")), "{before:?}");
+
+        net.restart_gracefully(1);
+        net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
+        let (mut wrong, mut steps) = (vec![], 0);
+        while net.cli(1, "show status").contains("Graceful restart recovery in progress") {
+            steps += 1;
+            assert!(steps < 1000, "the recovery does not end");
+            if steps == 60 {
+                net.set_quality(links[1], Quality::default());
+            }
+            net.run(Btime::millis(100));
+            let routes = net.lab(1).routes("mtab");
+            wrong.extend(to_neighbor(&routes).filter(|r| !r.contains("10.0.1.3%")));
+        }
+        assert!(steps > 60, "{steps}");
+        wrong.dedup();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(net.lab(1).routes("mtab"), before);
+        check_all(&mut net, &nodes);
     }
-    assert!(steps > 60, "{steps}");
-    wrong.dedup();
-    assert!(wrong.is_empty(), "{wrong:?}");
-    assert_eq!(net.lab(1).routes("mtab"), before);
-    check_all(&mut net, &nodes);
+}
+
+/// The IGP recovers, but a neighbor does not come back: one of this IGP, or one of another with routes in the same table. Entries for
+/// others do not wait for it. They are necessary, as the kernel has none after a start of the computer, and changes count.
+#[test]
+fn lost_neighbor_in_a_recovery() {
+    for has_other in [false, true] {
+        // A triangle, and router 3 behind router 1
+        let mut net = Net::new(3);
+        let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+        [[0, 1], [1, 2], [2, 0], [1, 3]].iter().for_each(|link| _ = net.link(link));
+        let second = "protocol ospf v2 q { graceful restart; ipv4; area 0 { interface \"l3\" { type ptp; hello 2; dead 8; }; }; }";
+        for n in &nodes {
+            let o = Options { ospf: "graceful restart;".into(), ..Options::new(&net, *n) };
+            let sr = format!("igp o; {}", o.sr);
+            let of_triangle = |text: String| text.replace("\"l*\" { type ptp", "\"l0\", \"l1\", \"l2\" { type ptp");
+            let text = match *n {
+                1 if has_other => of_triangle(o.with_more(second).with_sr(&sr).text()),
+                3 if has_other => second.into(),
+                _ => o.text(),
+            };
+            net.configure(*n, &text);
+        }
+        net.run(secs(40));
+        let entry = |net: &Net| {
+            net.lab(1).routes("mtab").into_iter().find(|r| r.starts_with("18001 ")).unwrap_or_default()
+        };
+        assert!(entry(&net).contains("10.0.0.1%"), "{}", entry(&net));
+        net.restart_gracefully(1);
+        net.set_quality(3, Quality { loss: 100, delay: 10..11 });
+        let recovers =
+            |net: &mut Net| net.cli(1, "show status").contains("Graceful restart recovery in progress");
+        net.run(secs(5));
+        assert!(entry(&net).contains("10.0.0.1%") && has_path(&net, 1, 0), "{has_other}: {:?}", entry(&net));
+        assert!(recovers(&mut net));
+        if has_other {
+            net.run(secs(15));
+            net.cut(0, true);
+            net.run(secs(10));
+            assert!(entry(&net).contains("10.0.1.3%"), "{}", entry(&net));
+            assert!(recovers(&mut net));
+        }
+    }
 }
 
 /// The same with LDP, which has labels for the table of paths. Its routes are read before we begin, also in a recovery.
