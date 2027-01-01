@@ -649,6 +649,10 @@ impl BgpProto {
                     }
                 },
             }
+            if core.is_ending() {
+                // Protocol `kernel` ends after this hook, and the route to the neighbor may go with it.
+                self.transmit(core, side);
+            }
         }
         core.event_schedule(self.event);
     }

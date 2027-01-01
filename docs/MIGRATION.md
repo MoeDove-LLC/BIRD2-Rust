@@ -324,7 +324,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-126 changes, 39 of them with an option.
+127 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -377,7 +377,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | **[Protocol aggregator](RFC.md#protocol-aggregator)**, 2 | | |
 | ATOMIC_AGGREGATE and AGGREGATOR of aggregates | 4271 5.1.6, 5.1.7, 9.1.4, 9.2.2.2 | `unset(bgp_atomic_aggr);` |
 | Origin of aggregates | 4271 9.2.2.2 | `bgp_origin = ORIGIN_IGP;` |
-| **[BGP: sessions](RFC.md#bgp-sessions)**, 16 | | |
+| **[BGP: sessions](RFC.md#bgp-sessions)**, 17 | | |
 | Forwarding continues when only the session has ended | 8538 4, 4724 4.2 |  |
 | Dynamic neighbors wait for the end of a planned restart | 4724 4.1 |  |
 | Stale routes stay when the neighbor restarts again | 9494 4.2, 8538 4.1 |  |
@@ -394,6 +394,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Long messages from a neighbor without the capability | 8654 4, 5, 6 |  |
 | Notification for a silent neighbor with long-lived restarts | 4271 6.5, 4724 4, 8538 4 | `hold timer graceful` |
 | Changes of RPKI data are applied to received routes | 6811 4, 9324 4 and 5 | `import table off` |
+| Neighbors hear of the end of the daemon | 4271 8.2.2 |  |
 | **[BFD: sessions](RFC.md#bfd-sessions)**, 11 | | |
 | First packets on point-to-point links | 5881 6 |  |
 | Neighbor which has started again | 5881 3 |  |

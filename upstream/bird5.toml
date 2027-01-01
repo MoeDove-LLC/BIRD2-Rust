@@ -1323,3 +1323,11 @@ before = "Protocol `kernel` with `graceful restart` installed nothing until the 
 now = "When the first scan finds no routes of BIRD in a table of the kernel, new ones are installed there at once. So `-R` can be used for every start."
 files = ["crates/proto/kernel/src/kernel.rs", "crates/core/src/proto/recovery.rs"]
 tests = ["recovery_without_old_routes", "union.reboot"]
+
+[["BGP: sessions"]]
+title = "Neighbors hear of the end of the daemon"
+rfc = "RFC 4271 8.2.2"
+before = "When the daemon ended, protocol `kernel` could remove the route to a neighbor before the last message was sent. So a session between loopbacks over routes of OSPF or `static` stayed at the other side until its hold timer expired."
+now = "Protocol `kernel` ends after all others, and the Cease is sent before that."
+files = ["crates/core/src/proto/state.rs", "crates/proto/bgp/src/fsm.rs"]
+tests = ["rfc_bgp_sessions.end_of_the_daemon"]

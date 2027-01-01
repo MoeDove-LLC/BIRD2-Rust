@@ -410,6 +410,9 @@ protocol bgp a4 {
   - Before: When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning.
   - Now: A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change.
   - Old behaviour: `import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before
+- **Neighbors hear of the end of the daemon** (RFC 4271 8.2.2)
+  - Before: When the daemon ended, protocol `kernel` could remove the route to a neighbor before the last message was sent. So a session between loopbacks over routes of OSPF or `static` stayed at the other side until its hold timer expired.
+  - Now: Protocol `kernel` ends after all others, and the Cease is sent before that.
 
 ## BFD: sessions
 

@@ -123,9 +123,33 @@ def test_disabled_neighbor(lab, a, b):
     bgp.exchange(lab, n1, n2)
 
 
+def test_end_of_the_daemon(lab, a, b):
+    """RFC 4271 8.2.2: who ends a session says so. The session is between loopbacks, over routes of the daemon itself, which protocol
+    `kernel` removes at the end."""
+    n1, n2 = nodes = [lab.node("n1"), lab.node("n2")]
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    conf = """
+router id 192.0.2.{i};
+protocol device {{ scan time 1; }}
+protocol kernel {{ ipv4 {{ export all; }}; }}
+protocol static {{ ipv4; route 192.0.2.{j}/32 via 10.0.0.{j}; }}
+protocol bgp b1 {{ local 192.0.2.{i} as 65001; neighbor 192.0.2.{j} as 6500{x}; multihop; hold time 60; connect delay time 1; connect retry time 2;
+  ipv4 {{ import all; export none; }}; }}
+"""
+    for i, n in enumerate(nodes, 1):
+        n.ip("addr", "add", f"192.0.2.{i}/32", "dev", "lo")
+    for n, impl, i in ((n1, a, 1), (n2, b, 2)):
+        n.start(impl, conf.format(i=i, j=3 - i, x=1))
+    up(lab, n1, n2)
+    n1.stop()
+    wait_log(lab, n2, "b1: Received: Administrative shutdown", 3)
+    check(not n1.ip("route", "show", "proto", "bird"), "routes are left")
+
+
 NEW = (
     test_disabled_neighbor,
     test_dynamic_restart_with_a_slow_neighbor,
+    test_end_of_the_daemon,
     test_missing_capability,
     test_repeated_long_lived_restart,
     test_routes_survive_a_notification,

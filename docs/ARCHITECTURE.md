@@ -106,6 +106,12 @@ not up. `shutdown` returns `Stop` or `Down`, or it reports `Down` later.
 `proto_configure_channels` and returns `false` when a restart is needed. Adding
 or removing a channel and another table of a channel always need one.
 
+When the daemon ends (`Core::is_ending`), protocol `kernel` ends after all others, since their sessions may go over
+routes which it removes. So what neighbors have to hear is sent in the hook `shutdown`. Nothing has to be withdrawn
+then, as `kernel` removes what it finds in the tables. What a protocol has asked of others, such as labels accepted
+from an interface, ends before the routes do. While a protocol `kernel` for labels restarts, its last answer
+counts (`Core::mpls_kernel`), and nobody else ends because of that.
+
 Order of notifications: an interface going down is reported to neighbors first,
 then its addresses, then the interface itself. The order is opposite when it
 comes up.
