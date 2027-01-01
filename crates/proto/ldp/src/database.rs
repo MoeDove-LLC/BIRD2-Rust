@@ -2,17 +2,14 @@
 //!
 //! A class has a number, by which everything else refers to it: labels of neighbors are arrays and
 //! their states are bitmaps ([`crate::exchange`]). It exists while there is a route or somebody has a
-//! label for it. The next hops of all routes are in one list, as many routes have the same.
-//! Each of them knows its neighbor, so a route finds the labels without any search.
+//! label for it. The next hops of all routes are in one list ([`Gateways`]), and each of them knows its neighbor.
 
 use crate::exchange::Extra;
 use crate::options::RouteHop;
-use bird_lib::bits::Bmap;
+use bird_core::paths::{GatewayHop, Gateways, KeyIndex, Keyed, Slab, WorkList};
 use bird_lib::{IpAddr, NetAddr};
-use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
+use hashbrown::HashMap;
 use smallvec::SmallVec;
-use std::collections::VecDeque;
-use std::hash::BuildHasher;
 use std::rc::Rc;
 
 /// Where a network is, according to the routing table.
@@ -24,19 +21,11 @@ pub enum Route {
     Via { hops: SmallVec<[RouteHop; 1]>, metric: u32 },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ClassHop {
-    /// Number in the list of gateways.
-    pub gateway: u32,
-    pub weight: u8,
-    pub onlink: bool,
-}
-
 #[derive(PartialEq, Eq)]
 pub(crate) enum ClassRoute {
     None,
     Local,
-    Via { hops: SmallVec<[ClassHop; 2]>, metric: u32 },
+    Via { hops: SmallVec<[GatewayHop; 2]>, metric: u32 },
 }
 
 /// What is announced together with a label.
@@ -67,6 +56,12 @@ pub(crate) struct Class {
     pub is_moved: bool,
 }
 
+impl Keyed for Class {
+    type Key = NetAddr;
+    fn key(&self) -> &NetAddr {
+        &self.net
+    }
+}
 impl Class {
     /// Neither we nor neighbors need the label.
     pub fn is_label_free(&self) -> bool {
@@ -79,64 +74,50 @@ impl Class {
 }
 
 /// The router behind a next hop.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Way {
     /// It does not speak LDP.
     Foreign,
     /// It does, but labels cannot be used: there is no session, or it does not switch labels
     /// on this link.
+    #[default]
     Closed,
     /// Number of the neighbor.
     Open(u32),
 }
 
-pub(crate) struct Gateway {
-    pub addr: IpAddr,
-    pub iface: u32,
-    pub way: Way,
-    users: u32,
-}
-
 #[derive(Default)]
 pub(crate) struct Database {
-    classes: Vec<Option<Class>>,
-    free: Vec<u32>,
-    index: HashTable<u32>,
-    hasher: DefaultHashBuilder,
+    classes: Slab<Class>,
+    index: KeyIndex,
     /// Classes by our labels.
     labels: HashMap<u32, u32>,
-    /// Classes to be looked at, in order and as a set.
-    queue: VecDeque<u32>,
-    is_queued: Bmap,
-    gateways: Vec<Gateway>,
-    free_gateways: Vec<u32>,
-    gateway_index: HashMap<(IpAddr, u32), u32>,
-    /// Gateways whose way is not known yet.
-    pub new_gateways: Vec<u32>,
+    /// Classes to be looked at
+    queue: WorkList,
+    pub gateways: Gateways<Way>,
     /// Neighbors with this address. There should be one of them.
     owners: HashMap<IpAddr, SmallVec<[u32; 2]>>,
 }
 
 impl Database {
     pub fn len(&self) -> usize {
-        self.classes.len() - self.free.len()
+        self.classes.len()
     }
     /// All numbers are lower than this one.
     pub fn end(&self) -> u32 {
-        self.classes.len() as u32
+        self.classes.end()
     }
     pub fn get(&self, c: u32) -> Option<&Class> {
-        self.classes.get(c as usize)?.as_ref()
+        self.classes.get(c)
     }
     pub fn get_mut(&mut self, c: u32) -> Option<&mut Class> {
-        self.classes.get_mut(c as usize)?.as_mut()
+        self.classes.get_mut(c)
     }
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Class)> {
-        self.classes.iter().enumerate().filter_map(|(c, class)| Some((c as u32, class.as_ref()?)))
+        self.classes.iter()
     }
     pub fn find(&self, net: &NetAddr) -> Option<u32> {
-        let hash = self.hasher.hash_one(net);
-        self.index.find(hash, |c| self.get(*c).is_some_and(|class| class.net == *net)).copied()
+        self.index.find(&self.classes, net)
     }
     /// The class of the network, which is created when there is none.
     pub fn create(&mut self, net: &NetAddr) -> u32 {
@@ -155,32 +136,16 @@ impl Database {
             has_entry: false,
             is_moved: false,
         };
-        let c = self.free.pop().unwrap_or(self.classes.len() as u32);
-        match self.classes.get_mut(c as usize) {
-            Some(place) => *place = Some(class),
-            None => self.classes.push(Some(class)),
-        }
-        let Database { index, hasher, classes, .. } = self;
-        let hash_of = |c: &u32| {
-            let class = classes.get(*c as usize).and_then(|class| class.as_ref());
-            class.map_or(0, |class| hasher.hash_one(&class.net))
-        };
-        index.insert_unique(hasher.hash_one(net), c, hash_of);
-        c
+        self.index.add(&mut self.classes, class)
     }
     /// Remove a class which nobody uses.
     pub fn remove(&mut self, c: u32) {
-        let Some(class) = self.classes.get_mut(c as usize).and_then(Option::take) else { return };
-        let hash = self.hasher.hash_one(&class.net);
-        if let Ok(entry) = self.index.find_entry(hash, |other| *other == c) {
-            entry.remove();
-        }
-        self.free.push(c);
+        self.index.remove(&mut self.classes, c);
     }
 
     /// Give our label to a class, or take it back.
     pub fn set_label(&mut self, c: u32, label: Option<u32>) {
-        let Some(class) = self.classes.get_mut(c as usize).and_then(Option::as_mut) else { return };
+        let Some(class) = self.classes.get_mut(c) else { return };
         if let Some(old) = std::mem::replace(&mut class.label, label) {
             self.labels.remove(&old);
         }
@@ -192,23 +157,18 @@ impl Database {
         self.get(*self.labels.get(&label)?)
     }
     pub fn into_classes(self) -> impl Iterator<Item = Class> {
-        self.classes.into_iter().flatten()
+        self.classes.into_values()
     }
 
     /// The class has to be looked at, see [`Self::next_changed`].
     pub fn mark(&mut self, c: u32) {
-        if !self.is_queued.test(c) {
-            self.is_queued.set(c);
-            self.queue.push_back(c);
-        }
+        self.queue.add(c);
     }
     pub fn is_marked(&self, c: u32) -> bool {
-        self.is_queued.test(c)
+        self.queue.has(c)
     }
     pub fn next_changed(&mut self) -> Option<u32> {
-        let c = self.queue.pop_front()?;
-        self.is_queued.clear(c);
-        Some(c)
+        self.queue.take_next()
     }
     /// One user more, and one less.
     pub fn hold(&mut self, c: u32) {
@@ -247,12 +207,8 @@ impl Database {
             None => ClassRoute::None,
             Some(Route::Local) => ClassRoute::Local,
             Some(Route::Via { hops, metric }) => {
-                let hops = hops.iter().map(|h| ClassHop {
-                    gateway: self.use_gateway(h.gateway, h.iface),
-                    weight: h.weight,
-                    onlink: h.onlink,
-                });
-                ClassRoute::Via { hops: hops.collect(), metric: *metric }
+                let hops = hops.iter().map(|h| self.gateways.hop(h)).collect();
+                ClassRoute::Via { hops, metric: *metric }
             }
         };
         let Some(class) = self.get_mut(c) else { return };
@@ -263,74 +219,33 @@ impl Database {
             self.mark(c);
         }
         if let ClassRoute::Via { hops, .. } = old {
-            hops.iter().for_each(|h| self.unuse_gateway(h.gateway));
+            hops.iter().for_each(|h| self.gateways.leave(h));
+            self.gateways.drop_unused();
         }
     }
 
-    fn use_gateway(&mut self, addr: IpAddr, iface: u32) -> u32 {
-        if let Some(g) = self.gateway_index.get(&(addr, iface)) {
-            self.gateways[*g as usize].users += 1;
-            return *g;
-        }
-        let gateway = Gateway { addr, iface, way: Way::Closed, users: 1 };
-        let g = self.free_gateways.pop().unwrap_or(self.gateways.len() as u32);
-        match self.gateways.get_mut(g as usize) {
-            Some(place) => *place = gateway,
-            None => self.gateways.push(gateway),
-        }
-        self.gateway_index.insert((addr, iface), g);
-        self.new_gateways.push(g);
-        g
-    }
-    fn unuse_gateway(&mut self, g: u32) {
-        let gateway = &mut self.gateways[g as usize];
-        gateway.users -= 1;
-        if gateway.users == 0 {
-            self.gateway_index.remove(&(gateway.addr, gateway.iface));
-            self.free_gateways.push(g);
-        }
-    }
-    pub fn gateway(&self, h: &ClassHop) -> &Gateway {
-        &self.gateways[h.gateway as usize]
-    }
-    /// Find the ways of the given gateways again. Marks all classes whose gateways have changed.
-    pub fn resolve(&mut self, which: impl Iterator<Item = u32>, way: impl Fn(&Database, IpAddr, u32) -> Way) {
-        let mut changed = Bmap::new();
-        let mut is_any = false;
-        for g in which {
-            let gateway = &self.gateways[g as usize];
-            let new = way(self, gateway.addr, gateway.iface);
-            if new != gateway.way {
-                self.gateways[g as usize].way = new;
-                changed.set(g);
-                is_any = true;
-            }
-        }
-        if is_any {
-            let is_changed = |class: &Class| match &class.route {
-                ClassRoute::Via { hops, .. } => hops.iter().any(|h| changed.test(h.gateway)),
-                _ => false,
-            };
-            let classes: Vec<u32> =
-                self.iter().filter(|(_, class)| is_changed(class)).map(|(c, _)| c).collect();
-            classes.into_iter().for_each(|c| self.mark(c));
-        }
-    }
-    pub fn all_gateways(&self) -> std::ops::Range<u32> {
-        0..self.gateways.len() as u32
+    /// Find the routers behind new gateways, or behind all of them, from the neighbors which have announced their
+    /// address. Marks all classes whose gateways have changed.
+    pub fn resolve(&mut self, all: bool, way: impl Fn(&[u32], IpAddr, u32) -> Way) {
+        let Database { gateways, owners, classes, queue, .. } = self;
+        let owners = |a: IpAddr| owners.get(&a).map_or(&[][..], |o| o);
+        let Some(changed) = gateways.resolve(all, |a, iface| way(owners(a), a, iface)) else { return };
+        let is_changed = |class: &Class| match &class.route {
+            ClassRoute::Via { hops, .. } => hops.iter().any(|h| changed.test(h.gateway)),
+            _ => false,
+        };
+        classes.iter().filter(|(_, class)| is_changed(class)).for_each(|(c, _)| queue.add(c));
     }
     /// Is the neighbor a next hop of the class?
     pub fn uses(&self, c: u32, n: u32) -> bool {
         match self.get(c).map(|class| &class.route) {
-            Some(ClassRoute::Via { hops, .. }) => hops.iter().any(|h| self.gateway(h).way == Way::Open(n)),
+            Some(ClassRoute::Via { hops, .. }) => {
+                hops.iter().any(|h| self.gateways.get(h).way == Way::Open(n))
+            }
             _ => false,
         }
     }
 
-    /// Neighbors which have announced this address.
-    pub fn owners(&self, a: IpAddr) -> &[u32] {
-        self.owners.get(&a).map_or(&[], |o| o)
-    }
     pub fn add_owner(&mut self, a: IpAddr, n: u32) {
         let owners = self.owners.entry(a).or_default();
         if !owners.contains(&n) {

@@ -12,6 +12,8 @@ pub use decode::{first_pdu, Fault, Pdu};
 pub use encode::{datagram, Writer};
 pub use status::Status;
 
+pub use bird_core::mpls::{EXPLICIT_NULL, EXPLICIT_NULL6, IMPLICIT_NULL};
+use bird_core::mpls::{MPLS_FIRST_LABEL, MPLS_MAX_LABEL};
 use bird_lib::ip::RouterId;
 use bird_lib::{Ip4, Ip6, IpAddr, NetAddr};
 use smallvec::SmallVec;
@@ -28,13 +30,9 @@ const LDP_ID_LEN: usize = 6;
 const MESSAGE_HEADER: usize = 8;
 const TLV_HEADER: usize = 4;
 
-/// Labels with a meaning of their own (RFC 3032 2.1).
-pub const EXPLICIT_NULL: u32 = 0;
-pub const EXPLICIT_NULL6: u32 = 2;
-pub const IMPLICIT_NULL: u32 = 3;
-/// First label without one, and the last label.
-const FIRST_LABEL: u32 = 16;
-const LAST_LABEL: u32 = (1 << 20) - 1;
+/// First label without a meaning of its own, and the last label.
+const FIRST_LABEL: u32 = MPLS_FIRST_LABEL;
+const LAST_LABEL: u32 = MPLS_MAX_LABEL - 1;
 
 /// Types of messages, without the bit U.
 mod kind {

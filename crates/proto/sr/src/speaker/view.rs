@@ -2,10 +2,11 @@
 
 use super::forwarding::state_of;
 use super::*;
-use crate::database::{Class, ClassHop, Sent};
+use crate::database::{Class, Sent};
 use crate::sids::{announced, Announced, Candidate, Unused};
 use bird_core::lib::ip::{RouterId, MPLS_NULL};
 use bird_core::linkstate::{AdjSid, PrefixFlags, PrefixSid, SrCaps};
+use bird_core::paths::GatewayHop;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -268,9 +269,9 @@ impl Speaker {
         let hops = if let ClassRoute::Via { hops, .. } = &class.route { &hops[..] } else { &[] };
         let sent = if let Sent::Forward(list) = &class.sent { &list[..] } else { &[] };
         let index = class.index().filter(|_| matches!(sid, Some(Ok(_))));
-        let state = |h: &ClassHop| {
+        let state = |h: &GatewayHop| {
             let ldp = sent.iter().find(|o| o.is_ldp && o.hop == *h).map(|o| HopState::Ldp { label: o.label });
-            let state = state_of(class, index?, self.db.gateway(h).router.as_deref());
+            let state = state_of(class, index?, self.db.gateways.get(h).way.as_deref());
             Some(ldp.unwrap_or(state))
         };
         Some(ClassView {
@@ -279,7 +280,7 @@ impl Speaker {
             label: class.labels[0],
             is_local: class.route == ClassRoute::Local,
             has_path: class.path.is_some(),
-            next_hops: hops.iter().map(|h| (self.db.route_hop(h), state(h))).collect(),
+            next_hops: hops.iter().map(|h| (self.db.gateways.route_hop(h), state(h))).collect(),
         })
     }
     /// Our neighbors: where they are, their router IDs, and the SIDs of our adjacencies with them.

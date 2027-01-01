@@ -32,7 +32,7 @@ Label switched paths (LDP, RSVP-TE, segment routing), which the original does no
 designed in [LABELS.md](LABELS.md). Their protocols follow the routes of an IGP by a second channel and
 import paths by the first one (`core::paths`), and take labels directly from the domain (`core::mpls`). What they
 have in common is in `core::paths`: channels, tables and labels (`paths::tables`), next hops (`paths::hop`), the way to a network
-(`paths::way`), and addresses of this router (`paths::own`). In
+(`paths::way`), addresses of this router (`paths::own`), and lists for their state machines (`paths::gateways`, `paths::numbers`). In
 `crates/proto/ldp`, `crates/proto/rsvp` and `crates/proto/sr`, everything about the protocol is in state machines without
 sockets and tables; the heads of their `lib.rs` say how the rest drives them. RSVP writes the IP headers of its messages itself and
 gets messages for other routers by the option router alert: see `SkFlags::HDRINCL` and `ROUTER_ALERT` in `bird-sys`.

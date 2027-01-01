@@ -128,7 +128,6 @@ mod proto;
 mod random;
 mod routes;
 mod show;
-mod slab;
 mod sockets;
 mod speaker;
 mod state;

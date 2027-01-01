@@ -1,17 +1,14 @@
 //! Words of commands which several path protocols have.
 
+use crate::mpls::{EXPLICIT_NULL, EXPLICIT_NULL6, IMPLICIT_NULL};
 use crate::Core;
-use bird_lib::ip::MPLS_NULL;
 use bird_lib::Btime;
-
-/// Labels which mean that there is none, for IPv4 and for IPv6 below them (RFC 3032 2.1)
-const EXPLICIT_NULL: [u32; 2] = [0, 2];
 
 /// What a router wants to see on packets.
 pub fn label_text(label: u32) -> String {
     match label {
-        MPLS_NULL => "implicit null".into(),
-        l if EXPLICIT_NULL.contains(&l) => "explicit null".into(),
+        IMPLICIT_NULL => "implicit null".into(),
+        EXPLICIT_NULL | EXPLICIT_NULL6 => "explicit null".into(),
         l => format!("label {l}"),
     }
 }

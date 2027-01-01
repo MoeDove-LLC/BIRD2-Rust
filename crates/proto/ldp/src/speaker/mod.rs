@@ -490,10 +490,8 @@ impl Speaker {
             ClassRoute::None | ClassRoute::Local => &[],
         };
         let next_hops = hops.iter().map(|h| {
-            let gateway = self.db.gateway(h);
-            let to =
-                RouteHop { gateway: gateway.addr, iface: gateway.iface, weight: h.weight, onlink: h.onlink };
-            let state = match gateway.way {
+            let to = self.db.gateways.route_hop(h);
+            let state = match self.db.gateways.get(h).way {
                 Way::Foreign => HopState::NotNeighbor,
                 Way::Closed => HopState::NoSession,
                 Way::Open(n) => {

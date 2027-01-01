@@ -3,7 +3,7 @@
 
 use crate::follow::NextHop;
 use crate::hello::Hello;
-use crate::slab::Slab;
+use bird_core::paths::Slab;
 use bird_lib::Btime;
 use std::collections::{BTreeSet, HashMap};
 

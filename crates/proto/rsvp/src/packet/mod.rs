@@ -21,6 +21,8 @@ pub use route::{Prefix, Record, Records, Step, Steps};
 pub(crate) use traffic::ended_flow;
 pub use traffic::{advertise, first_advertisement, Bucket, Flow, Service};
 
+pub use bird_core::mpls::{EXPLICIT_NULL, EXPLICIT_NULL6, IMPLICIT_NULL};
+use bird_core::mpls::{MPLS_FIRST_LABEL, MPLS_MAX_LABEL};
 use bird_lib::Ip4;
 
 /// Number of the protocol in IP.
@@ -30,13 +32,9 @@ const VERSION: u8 = 1;
 const HEADER: usize = 8;
 const OBJECT_HEADER: usize = 4;
 
-/// Labels with a meaning of their own (RFC 3032 2.1).
-pub const EXPLICIT_NULL: u32 = 0;
-pub const EXPLICIT_NULL6: u32 = 2;
-pub const IMPLICIT_NULL: u32 = 3;
-/// First label without one, and the last label.
-pub const FIRST_LABEL: u32 = 16;
-pub const LAST_LABEL: u32 = (1 << 20) - 1;
+/// First label without a meaning of its own, and the last label.
+pub const FIRST_LABEL: u32 = MPLS_FIRST_LABEL;
+pub const LAST_LABEL: u32 = MPLS_MAX_LABEL - 1;
 
 /// Protocols in an LSP, as in Ethernet.
 pub const L3_IP4: u16 = 0x0800;

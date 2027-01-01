@@ -185,7 +185,7 @@ impl Speaker {
                 self.update_class(c, outside);
                 continue;
             }
-            self.db.drop_unused_gateways();
+            self.db.gateways.drop_unused();
             self.update_adjacencies(now, outside);
             self.announce();
             if self.actions.is_empty() {
@@ -203,7 +203,6 @@ impl Speaker {
         class.is_some_and(|class| class.route == ClassRoute::Local)
     }
     fn resolve_gateways(&mut self) {
-        let new = std::mem::take(&mut self.db.new_gateways);
         let Speaker { records, adjacencies, db, .. } = self;
         // Several gateways may be the same router.
         let mut known = HashMap::<u32, Rc<Neighbor>>::new();
@@ -212,11 +211,7 @@ impl Speaker {
             let new = || Rc::new(Neighbor::new(id, records.get(&id).map(|r| &**r)));
             Some(known.entry(id).or_insert_with(new).clone())
         };
-        if std::mem::take(&mut self.routers_changed) {
-            db.resolve(db.all_gateways(), router);
-        } else if !new.is_empty() {
-            db.resolve(new.into_iter(), router);
-        }
+        db.resolve(std::mem::take(&mut self.routers_changed), router);
     }
 
     fn update_adjacencies(&mut self, now: Btime, outside: &mut dyn Outside) {

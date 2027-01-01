@@ -1,40 +1,28 @@
 //! Classes: prefixes with their SIDs and routes, and what was made of them.
 //!
 //! A class has a number, by which everything else refers to it. It exists while there is a route or a SID for
-//! it. The next hops of all routes are in one list, as many routes have the same. Each of them knows its
-//! router, so a route finds the labels without any search.
+//! it. The next hops of all routes are in one list ([`Gateways`]), and each of them knows its router.
 
 use crate::conflicts::{Claims, PrefixFec};
-use crate::options::{NextHop, Route, RouteHop};
+use crate::options::{NextHop, Route};
 use crate::sids::Candidate;
-use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::MPLS_NULL;
 use bird_core::linkstate::{LabelBlocks, LsNode};
-use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
+use bird_core::paths::{GatewayHop, Gateways, KeyIndex, Keyed, Slab, WorkList};
 use smallvec::SmallVec;
-use std::collections::VecDeque;
-use std::hash::BuildHasher;
 use std::rc::Rc;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ClassHop {
-    /// Number in the list of gateways
-    pub gateway: u32,
-    pub weight: u8,
-    pub onlink: bool,
-}
 
 #[derive(PartialEq, Eq)]
 pub enum ClassRoute {
     None,
     Local,
-    Via { hops: Box<[ClassHop]>, metric: u32, origin: Option<u32> },
+    Via { hops: Box<[GatewayHop]>, metric: u32, origin: Option<u32> },
 }
 
 /// Next hop with the label which packets get there, [`MPLS_NULL`] for none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Out {
-    pub hop: ClassHop,
+    pub hop: GatewayHop,
     pub label: u32,
     /// The label is that of LDP, so it is only for the MPLS table.
     pub is_ldp: bool,
@@ -98,6 +86,12 @@ pub struct Class {
     /// The outside has to hear everything again.
     pub is_repeated: bool,
 }
+impl Keyed for Class {
+    type Key = PrefixFec;
+    fn key(&self) -> &PrefixFec {
+        &self.fec
+    }
+}
 impl Class {
     fn new(fec: PrefixFec) -> Class {
         Class {
@@ -140,103 +134,66 @@ impl Neighbor {
     }
 }
 
-pub struct Gateway {
-    pub at: NextHop,
-    /// `None` when it is no neighbor in the IGP.
-    pub router: Option<Rc<Neighbor>>,
-    users: u32,
-}
-
 #[derive(Default)]
 pub struct Database {
-    classes: Vec<Option<Class>>,
-    free: Vec<u32>,
-    index: HashTable<u32>,
-    hasher: DefaultHashBuilder,
+    classes: Slab<Class>,
+    index: KeyIndex,
     pub claims: Claims,
-    /// Classes to be looked at, in order and as a set.
-    queue: VecDeque<u32>,
-    is_queued: Bmap,
-    gateways: Vec<Gateway>,
-    free_gateways: Vec<u32>,
-    gateway_index: HashMap<NextHop, u32>,
-    /// Gateways without a route. Old entries, with which new ones are compared, may still refer to them.
-    unused_gateways: Vec<u32>,
-    /// Gateways whose routers are not known yet
-    pub new_gateways: Vec<u32>,
+    /// Classes to be looked at
+    queue: WorkList,
+    /// Each knows the router behind it, `None` when that is no neighbor in the IGP. Those without a route stay until all
+    /// classes were looked at, as old entries, with which new ones are compared, may still refer to them.
+    pub gateways: Gateways<Option<Rc<Neighbor>>>,
 }
 
 impl Database {
     pub fn get(&self, c: u32) -> Option<&Class> {
-        self.classes.get(c as usize)?.as_ref()
+        self.classes.get(c)
     }
     pub fn get_mut(&mut self, c: u32) -> Option<&mut Class> {
-        self.classes.get_mut(c as usize)?.as_mut()
+        self.classes.get_mut(c)
     }
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Class)> {
-        self.classes.iter().enumerate().filter_map(|(c, class)| Some((c as u32, class.as_ref()?)))
+        self.classes.iter()
     }
     pub fn find(&self, fec: &PrefixFec) -> Option<u32> {
-        let is_it = |c: &u32| self.get(*c).is_some_and(|class| class.fec == *fec);
-        self.index.find(self.hasher.hash_one(fec), is_it).copied()
+        self.index.find(&self.classes, fec)
     }
     pub fn find_class(&self, fec: &PrefixFec) -> Option<&Class> {
         self.get(self.find(fec)?)
     }
     /// The class of the prefix, which is created when there is none.
     fn create(&mut self, fec: PrefixFec) -> u32 {
-        if let Some(c) = self.find(&fec) {
-            return c;
-        }
-        let c = self.free.pop().unwrap_or(self.classes.len() as u32);
-        match self.classes.get_mut(c as usize) {
-            Some(place) => *place = Some(Class::new(fec)),
-            None => self.classes.push(Some(Class::new(fec))),
-        }
-        let Database { index, hasher, classes, .. } = self;
-        let hash_of = |c: &u32| {
-            let class = classes.get(*c as usize).and_then(|class| class.as_ref());
-            class.map_or(0, |class| hasher.hash_one(class.fec))
-        };
-        index.insert_unique(hasher.hash_one(fec), c, hash_of);
-        c
+        self.find(&fec).unwrap_or_else(|| self.index.add(&mut self.classes, Class::new(fec)))
     }
     pub fn drop_if_unused(&mut self, c: u32) {
-        let Some(fec) = self.get(c).filter(|class| class.is_unused()).map(|class| class.fec) else { return };
-        self.classes[c as usize] = None;
-        if let Ok(entry) = self.index.find_entry(self.hasher.hash_one(fec), |other| *other == c) {
-            entry.remove();
+        if self.get(c).is_some_and(Class::is_unused) {
+            self.index.remove(&mut self.classes, c);
         }
-        self.free.push(c);
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.count() == 0 && self.index.is_empty() && self.gateways.len() == self.free_gateways.len()
+        self.classes.is_empty() && self.gateways.is_empty()
     }
 
     /// The class has to be looked at, see [`Self::next_changed`].
     pub fn mark(&mut self, c: u32) {
-        if !self.is_queued.test(c) {
-            self.is_queued.set(c);
-            self.queue.push_back(c);
-        }
+        self.queue.add(c);
     }
     pub fn mark_all(&mut self) {
-        (0..self.classes.len() as u32).for_each(|c| self.mark(c));
+        (0..self.classes.end()).for_each(|c| self.queue.add(c));
     }
     /// Tell the outside once more about everything it knows.
     pub fn repeat(&mut self) {
-        self.classes.iter_mut().flatten().for_each(|class| class.is_repeated = true);
+        self.classes.values_mut().for_each(|class| class.is_repeated = true);
         self.mark_all();
     }
     pub fn count(&self) -> usize {
-        self.classes.len() - self.free.len()
+        self.classes.len()
     }
     pub fn next_changed(&mut self) -> Option<u32> {
-        let c = self.queue.pop_front()?;
-        self.is_queued.clear(c);
-        Some(c)
+        self.queue.take_next()
     }
 }
 
@@ -312,12 +269,8 @@ impl Database {
             None => ClassRoute::None,
             Some(Route::Local) => ClassRoute::Local,
             Some(Route::Via { hops, metric, origin }) => {
-                let hops = hops.iter().map(|h| ClassHop {
-                    gateway: self.use_gateway(NextHop { iface: h.iface, address: h.gateway }),
-                    weight: h.weight,
-                    onlink: h.onlink,
-                });
-                ClassRoute::Via { hops: hops.collect(), metric: *metric, origin: *origin }
+                let hops = hops.iter().map(|h| self.gateways.hop(h)).collect();
+                ClassRoute::Via { hops, metric: *metric, origin: *origin }
             }
         };
         let Some(class) = self.get_mut(c) else { return false };
@@ -328,82 +281,24 @@ impl Database {
             self.mark(c);
         }
         if let ClassRoute::Via { hops, .. } = old {
-            hops.iter().for_each(|h| self.unuse_gateway(h.gateway));
+            hops.iter().for_each(|h| self.gateways.leave(h));
         }
         is_ours
     }
-    fn use_gateway(&mut self, at: NextHop) -> u32 {
-        if let Some(g) = self.gateway_index.get(&at) {
-            self.gateways[*g as usize].users += 1;
-            return *g;
-        }
-        let gateway = Gateway { at, router: None, users: 1 };
-        let g = self.free_gateways.pop().unwrap_or(self.gateways.len() as u32);
-        match self.gateways.get_mut(g as usize) {
-            Some(place) => *place = gateway,
-            None => self.gateways.push(gateway),
-        }
-        self.gateway_index.insert(at, g);
-        self.new_gateways.push(g);
-        g
-    }
-    fn unuse_gateway(&mut self, g: u32) {
-        let gateway = &mut self.gateways[g as usize];
-        gateway.users -= 1;
-        if gateway.users == 0 {
-            self.unused_gateways.push(g);
-        }
-    }
-    /// All classes were looked at, so nobody refers to gateways without a route any more.
-    pub fn drop_unused_gateways(&mut self) {
-        for g in std::mem::take(&mut self.unused_gateways) {
-            let Gateway { at, users: 0, .. } = self.gateways[g as usize] else { continue };
-            // It may be here twice.
-            if self.gateway_index.get(&at) == Some(&g) {
-                self.gateway_index.remove(&at);
-                self.free_gateways.push(g);
-            }
-        }
-    }
-    pub fn gateway(&self, h: &ClassHop) -> &Gateway {
-        &self.gateways[h.gateway as usize]
-    }
-    pub fn route_hop(&self, h: &ClassHop) -> RouteHop {
-        let NextHop { iface, address } = self.gateway(h).at;
-        RouteHop { gateway: address, iface, weight: h.weight, onlink: h.onlink }
-    }
-    pub fn all_gateways(&self) -> std::ops::Range<u32> {
-        0..self.gateways.len() as u32
-    }
     /// Is the router behind any of the gateways?
     pub fn has_router(&self, id: u32) -> bool {
-        self.gateways.iter().any(|g| g.router.as_ref().is_some_and(|r| r.id == id))
+        self.gateways.iter().any(|g| g.way.as_ref().is_some_and(|r| r.id == id))
     }
-    /// Find the routers behind the given gateways again. Marks all classes whose gateways have changed.
-    pub fn resolve(
-        &mut self,
-        which: impl Iterator<Item = u32>,
-        mut router: impl FnMut(NextHop) -> Option<Rc<Neighbor>>,
-    ) {
-        let mut changed = Bmap::new();
-        let mut is_any = false;
-        for g in which {
-            let gateway = &mut self.gateways[g as usize];
-            let new = router(gateway.at);
-            if new != gateway.router {
-                gateway.router = new;
-                changed.set(g);
-                is_any = true;
-            }
-        }
-        if is_any {
-            let is_changed = |class: &Class| match &class.route {
-                ClassRoute::Via { hops, .. } => hops.iter().any(|h| changed.test(h.gateway)),
-                _ => false,
-            };
-            let all = self.iter().filter(|(_, class)| is_changed(class));
-            all.map(|(c, _)| c).collect::<Vec<_>>().into_iter().for_each(|c| self.mark(c));
-        }
+    /// Find the routers behind new gateways, or behind all of them. Marks all classes whose gateways have changed.
+    pub fn resolve(&mut self, all: bool, mut router: impl FnMut(NextHop) -> Option<Rc<Neighbor>>) {
+        let Database { gateways, classes, queue, .. } = self;
+        let changed = gateways.resolve(all, |address, iface| router(NextHop { iface, address }));
+        let Some(changed) = changed else { return };
+        let is_changed = |class: &Class| match &class.route {
+            ClassRoute::Via { hops, .. } => hops.iter().any(|h| changed.test(h.gateway)),
+            _ => false,
+        };
+        classes.iter().filter(|(_, class)| is_changed(class)).for_each(|(c, _)| queue.add(c));
     }
 }
 

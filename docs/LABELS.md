@@ -817,6 +817,11 @@ pub struct RouteHop { pub gateway: IpAddr, pub iface: u32, pub weight: u8, pub o
 pub struct PathHop { pub to: RouteHop, pub label: Option<u32> }             // without a label, ours is removed
 pub enum PathEntry { Local, Forward(Vec<PathHop>) }                         // for packets with a label of ours
 
+// crates/core/src/paths/gateways.rs and numbers.rs: for state machines. The next hops of all routes are in one list, and who is
+// behind each of them is found once. Objects by numbers and by keys, and numbers of those which have to be looked at
+pub struct Gateways<W> { .. }                                               // hop, leave, drop_unused, get, route_hop, resolve
+pub struct Slab<T> { .. }  pub struct KeyIndex { .. }  pub struct WorkList { .. }
+
 // crates/core/src/paths/tables.rs: tables and labels while the protocol is up
 pub struct PathTables { pub channels: PathChannels, pub mpls: ChannelId, .. }
 // new (makes the channels), begin, reconfigure, new_label, why_no_label, free_label, label_usage, check_labels

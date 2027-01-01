@@ -31,14 +31,12 @@ impl Speaker {
     /// Find the neighbors of next hops: by their addresses (RFC 5036 2.7), and only on links
     /// where they send Hellos, as they do not switch labels on others (2.5.5).
     pub(super) fn resolve_gateways(&mut self) {
-        let new = std::mem::take(&mut self.db.new_gateways);
         let Speaker { neighbors, discovery, db, .. } = self;
         let has_link = |n: u32, iface: u32| {
             let neighbor = neighbors.get(n);
             neighbor.is_some_and(|neighbor| neighbor.links.contains(&iface))
         };
-        let way = |db: &Database, addr: IpAddr, iface: u32| {
-            let owners = db.owners(addr);
+        let way = |owners: &[u32], addr: IpAddr, iface: u32| {
             let says_hello = || discovery.at(Place::Link(iface)).any(|(_, a)| a.from == addr);
             match owners.iter().find(|n| has_link(**n, iface)) {
                 Some(n) => Way::Open(*n),
@@ -46,11 +44,7 @@ impl Speaker {
                 None => Way::Foreign,
             }
         };
-        if std::mem::take(&mut self.links_changed) {
-            db.resolve(db.all_gateways(), way);
-        } else if !new.is_empty() {
-            db.resolve(new.into_iter(), way);
-        }
+        db.resolve(std::mem::take(&mut self.links_changed), way);
     }
 
     /// Bring everything about a class up to date after any change.
@@ -71,10 +65,8 @@ impl Speaker {
             return ways;
         };
         for h in hops {
-            let gateway = self.db.gateway(h);
-            let to =
-                RouteHop { gateway: gateway.addr, iface: gateway.iface, weight: h.weight, onlink: h.onlink };
-            let neighbor = match gateway.way {
+            let to = self.db.gateways.route_hop(h);
+            let neighbor = match self.db.gateways.get(h).way {
                 Way::Foreign => {
                     ways.foreign.push(Hop { to, label: None });
                     continue;
@@ -199,7 +191,7 @@ impl Speaker {
         let is_moved = std::mem::take(&mut class.is_moved);
         let Some(ClassRoute::Via { hops, .. }) = self.db.get(c).map(|class| &class.route) else { return };
         for h in hops {
-            let Way::Open(n) = self.db.gateway(h).way else { continue };
+            let Way::Open(n) = self.db.gateways.get(h).way else { continue };
             let neighbor = self.neighbors.get_mut(n);
             let Some(neighbor) = neighbor.filter(|n| n.is_up && n.labels.learned(c).is_none()) else {
                 continue;

@@ -1,12 +1,11 @@
 //! From SIDs and routes to entries and paths.
 
 use super::*;
-use crate::database::{on_packet, Class, ClassHop, Out, Problem, Sent, SentPath};
+use crate::database::{on_packet, Class, Out, Problem, Sent, SentPath};
 use bird_core::lib::ip::MPLS_NULL;
 use bird_core::linkstate::SidFlags;
-
-/// Explicit null for IPv4 and for IPv6 (RFC 3032 2.1)
-const EXPLICIT_NULL: [u32; 2] = [0, 2];
+use bird_core::mpls::{EXPLICIT_NULL, EXPLICIT_NULL6};
+use bird_core::paths::GatewayHop;
 
 /// Label for a packet to a next hop, by RFC 8665 5 and RFC 8660 2.10.1.
 pub(super) fn state_of(class: &Class, index: u32, router: Option<&Neighbor>) -> HopState {
@@ -17,7 +16,7 @@ pub(super) fn state_of(class: &Class, index: u32, router: Option<&Neighbor>) -> 
         // The router has the prefix itself, whether the route ends there or passes through.
         Some(flags) if !flags.contains(SidFlags::NO_PHP) => return labelled(MPLS_NULL),
         Some(flags) if flags.contains(SidFlags::EXPLICIT_NULL) => {
-            return labelled(EXPLICIT_NULL[usize::from(class.fec.is_ip6())]);
+            return labelled(if class.fec.is_ip6() { EXPLICIT_NULL6 } else { EXPLICIT_NULL });
         }
         Some(_) => {}
         // A mapping server does not know what the owner of the prefix wants.
@@ -66,12 +65,12 @@ impl Speaker {
             ClassRoute::Local => return Sent::Local,
             ClassRoute::Via { hops, .. } => hops,
         };
-        let mut out = |hop: &ClassHop| {
-            let state = state_of(class, index, self.db.gateway(hop).router.as_deref());
+        let mut out = |hop: &GatewayHop| {
+            let state = state_of(class, index, self.db.gateways.get(hop).way.as_deref());
             if let HopState::Labelled { label, .. } = state {
                 return Some(Out { hop: *hop, label, is_ldp: false });
             }
-            let label = outside.ldp_label(&class.fec.net(), &self.db.route_hop(hop))?;
+            let label = outside.ldp_label(&class.fec.net(), &self.db.gateways.route_hop(hop))?;
             Some(Out { hop: *hop, label, is_ldp: true })
         };
         let list: Box<[Out]> = hops.iter().filter_map(&mut out).collect();
@@ -145,7 +144,7 @@ impl Speaker {
         }
     }
     fn hop(&self, o: &Out) -> Hop {
-        Hop { to: self.db.route_hop(&o.hop), label: on_packet(o.label) }
+        Hop { to: self.db.gateways.route_hop(&o.hop), label: on_packet(o.label) }
     }
 
     /// Report classes which have a new problem, but only one of them with its details: there may be

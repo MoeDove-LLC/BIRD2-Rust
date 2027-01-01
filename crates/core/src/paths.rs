@@ -8,13 +8,17 @@
 //! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
 //! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
 
+mod gateways;
 mod hop;
+mod numbers;
 mod own;
 mod show;
 mod tables;
 mod way;
 
+pub use gateways::{Gateway, GatewayHop, Gateways};
 pub use hop::{PathEntry, PathHop, RouteHop};
+pub use numbers::{KeyIndex, Keyed, Slab, WorkList};
 pub use own::{is_in_vrf, OwnAddresses};
 pub use show::label_text;
 pub use tables::{path_attributes, PathTables};

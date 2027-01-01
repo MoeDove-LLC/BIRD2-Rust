@@ -33,6 +33,7 @@ pub use shortage::LabelShortage;
 pub use show::{SHOW_MPLS_LABELS, SHOW_MPLS_RANGES};
 
 use crate::attrs::Rta;
+use bird_lib::ip::MPLS_NULL;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -41,6 +42,11 @@ pub const MPLS_MAX_LABEL: u32 = 1 << 20;
 /// Labels below this one have a special meaning (RFC 3032) and are never
 /// allocated.
 pub const MPLS_FIRST_LABEL: u32 = 16;
+/// The router wants to see this label in place of one of its own, for IPv4 and IPv6 below it, or none at all (RFC 3032
+/// 2.1).
+pub const EXPLICIT_NULL: u32 = 0;
+pub const EXPLICIT_NULL6: u32 = 2;
+pub const IMPLICIT_NULL: u32 = MPLS_NULL;
 
 /// `MPLS_POLICY_*`
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
