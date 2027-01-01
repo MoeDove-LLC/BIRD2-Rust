@@ -44,8 +44,7 @@ protocol bgp b{i} {{ local {address} as {asn}; neighbor 10.0.0.1 as 65000; stric
 
 
 def run(args, impl, nets):
-    lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-    try:
+    with Lab.for_run(args) as lab:
         server, clients = lab.node("server"), lab.node("clients")
         lab.link(server, clients, ("10.0.0.1/16", "10.0.1.0/16"))
         for i in range(args.sessions):
@@ -100,8 +99,6 @@ def run(args, impl, nets):
         step("routes sent to all", total, len(nets), "enable own")
         step("routes sent again", total, total, "reload out all")
         step("routes withdrawn", others, len(nets), "disable own", "Import withdraws")
-    finally:
-        lab.close()
 
 
 def main():

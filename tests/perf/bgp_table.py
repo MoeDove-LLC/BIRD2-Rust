@@ -49,21 +49,27 @@ def networks(count, ipv6=False):
     return [f"{a >> 24}.{a >> 16 & 255}.{a >> 8 & 255}.{a & 255}/{n}" for a, n in sorted(nets)]
 
 
+def route_attributes(rnd, more):
+    # Keep the generated inputs independent of their configuration syntax.
+    prepends = [rnd.randrange(70000, 400000) for _ in range(rnd.randrange(1, 5))]
+    pairs = [(rnd.randrange(1, 65000), rnd.randrange(65000)) for _ in range(rnd.randrange(6))]
+    path = " ".join(f"bgp_path.prepend({asn});" for asn in prepends)
+    communities = " ".join(f"bgp_community.add(({a}, {b}));" for a, b in pairs)
+    return "{ " + path + " " + communities + more + " }", prepends, set(pairs)
+
+
 def attributes(rnd, more=""):
-    # Without the numbers of the tested daemon and its neighbors
-    path = " ".join(f"bgp_path.prepend({rnd.randrange(70000, 400000)});" for _ in range(rnd.randrange(1, 5)))
-    communities = " ".join(
-        f"bgp_community.add(({rnd.randrange(1, 65000)}, {rnd.randrange(65000)}));" for _ in range(rnd.randrange(6))
-    )
-    return "{ " + path + " " + communities + more + " }"
+    return route_attributes(rnd, more)[0]
 
 
-def static_routes(rnd, nets, more=""):
+def static_routes(rnd, nets, more="", *, observe=None):
     """Seven routes in a row share attributes on average."""
-    attrs = attributes(rnd, more)
+    attrs, prepends, pairs = route_attributes(rnd, more)
     for n in nets:
         if rnd.random() < 1 / 7:
-            attrs = attributes(rnd, more)
+            attrs, prepends, pairs = route_attributes(rnd, more)
+        if observe:
+            observe(n, prepends, pairs)
         yield f"route {n} blackhole {attrs};"
 
 
@@ -286,8 +292,7 @@ def finish(nodes, deadline, quiet=0.4, *, ready=None, wanted="idle daemons"):
 
 
 def run(args, impl, nets):
-    lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-    try:
+    with Lab.for_run(args) as lab:
         dut, receiver = lab.node("dut"), lab.node("receiver")
         link(lab, dut, receiver, 0, args.ipv6)
         senders = []
@@ -374,8 +379,6 @@ def run(args, impl, nets):
         report("all sessions lost", lambda: received() == 0, "removal of all routes")
         time.sleep(5)
         m.report("5 s later")
-    finally:
-        lab.close()
 
 
 def add_tables(parser):

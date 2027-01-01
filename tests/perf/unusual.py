@@ -8,6 +8,7 @@ tables, protocols and routes with the same key, long lists, unusual orders.
 The size is a multiple of the usual one in percents, so that growth of times can be seen.
 """
 
+import ipaddress
 import os
 import random
 
@@ -47,7 +48,9 @@ def kernel_tables(args, node, impl):
     meter.report("they are deleted")
     meter.commands("configure", "configure")
     meter.commands("show protocols all", *["show protocols all"] * 5)
-    meter.commands("show route table all", *["show route table all"] * 20)
+    keys = {"master4": set(), "master6": set()}
+    keys.update({f"t{i}": "192.0.2.0/24" for i in range(tables)})
+    meter.commands("show route table all", *["show route table all"] * 20, networks=keys, hops=1)
     return [meter]
 
 
@@ -106,9 +109,13 @@ def many_tables(args, node, impl):
     meter.report("start")
     check(count(node, table="t1") == routes + 1, "routes are missing")
     ip = nets[5].split("/")[0]
-    meter.commands("show route for, in all tables", *[f"show route for {ip} table all"] * 20)
-    names = ["master4", "master6", *(f"t{i}" for i in range(tables))]
-    meter.commands("show route count table all", *["show route count table all"] * 5, tables=names)
+    best = next(net for net in reversed(nets) if net.startswith(ip + "/"))
+    matches = {"master4": best, **{f"t{i}": best for i in range(tables)}}
+    meter.commands("show route for, in all tables", *[f"show route for {ip} table all"] * 20, networks=matches)
+    counts = {"master4": (routes,) * 3, "master6": (0, 0, 0)}
+    keys = len(set(nets) | {"192.0.2.0/24"})
+    counts.update({f"t{i}": (routes + 1, routes + 1, keys) for i in range(tables)})
+    meter.commands("show route count table all", *["show route count table all"] * 5, tables=counts)
     meter.commands("show protocols all", *["show protocols all"] * 5)
     meter.commands("configure", "configure")
     meter.commands("reload", "reload in static1", quiet=1.5)
@@ -126,7 +133,8 @@ def roas(args, node, impl, records, routes, family="4"):
     meter.wait_idle(1)
     meter.commands("records are added", "enable records", quiet=1)
     meter.commands("routes are checked", "enable routes", quiet=1)
-    meter.commands("show route of the ROA table", *[f"show route table r{family}"] * 3)
+    keys = {f"{ipaddress.ip_network(net)}-{limit} AS{asn}" for net, _, limit, _, asn in map(str.split, records)}
+    meter.commands("show route of the ROA table", *[f"show route table r{family}"] * 3, networks={f"r{family}": keys})
     meter.commands("records are removed", "disable records", quiet=1.5)
     return [meter]
 
@@ -175,7 +183,7 @@ def static_multipath(args, node, impl):
     meter = start_measured(node, impl, HEAD + "protocol static { ipv4;\n" + "\n".join(f"route {n}{hops(i)};" for i, n in enumerate(nets)) + "}\n")
     meter.wait_idle(1)
     meter.report("start")
-    meter.commands("show route all", "show route all")
+    meter.commands("show route all", "show route all", networks=set(nets), hops=32)
     meter.commands("show static", "show static")
     meter.commands("configure", "configure")
     meter.restart()
@@ -202,15 +210,12 @@ def definitions(args, node, impl):
     return config_phases(node, impl, "\n".join(text))
 
 
-def config_phases(node, impl, config, changed=None):
+def config_phases(node, impl, config):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1)
     meter.report("start")
     meter.commands("configure check", "configure check", quiet=1)
     meter.commands("configure without changes", "configure", quiet=1)
-    if changed:
-        node.write("bird.conf", f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n' + changed)
-        meter.commands("configure with a change", "configure", quiet=1)
     meter.commands("show symbols", *["show symbols"] * 5)
     return [meter]
 
@@ -273,9 +278,11 @@ def table_work(args, node, impl, routes):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
     meter.report("start")
-    meter.commands("show route", "show route")
-    meter.commands("show route all", "show route all")
-    meter.commands("show route count", *["show route count"] * 5, tables=("master4", "master6"))
+    keys = {route.split()[1] for route in routes}
+    meter.commands("show route", "show route", networks=keys, hops=1)
+    meter.commands("show route all", "show route all", networks=keys, hops=1)
+    counts = {"master4": (len(routes), len(routes), len(keys)), "master6": (0, 0, 0)}
+    meter.commands("show route count", *["show route count"] * 5, tables=counts)
     meter.commands("mrt dump", f'mrt dump table "master4" to "{dumps}/dump"', quiet=1.5)
     meter.commands("pipe is enabled", "enable p", quiet=1.5)
     meter.commands("reload of the static protocol", "reload in s", quiet=1.5)

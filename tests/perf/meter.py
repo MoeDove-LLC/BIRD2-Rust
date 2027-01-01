@@ -101,10 +101,7 @@ def main(parser, run):
 
     def run_one(impl):
         print(f"{name}, {impl}:", flush=True)
-        lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-        try:
+        with Lab.for_run(args) as lab:
             run(args, impl, lab)
-        finally:
-            lab.close()
 
     compare(args, run_one)

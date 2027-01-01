@@ -118,7 +118,14 @@ def main():
         "router id 192.0.2.1; protocol device {} ipv4 table t1; ipv4 table t2;"
         + definitions(rnd, some, args.size, length) + routes + "}\n"
     )
-    compare(args, lambda impl: run(args, impl, config, TESTS, workload="filter_shapes", has_pipe=False))
+    # Other expressions must agree across rounds and implementations of this input.
+    expected = dict.fromkeys(TESTS) | {
+        "true": len(nets),
+        "chain of conditions": 0,  # The largest return value is 149.
+        "many calls": len(nets),  # 35 - 5 * net.len wraps as an unsigned int.
+        "deep recursion": sum(int(n.split("/")[1]) > 20 for n in nets),
+    }
+    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filter_shapes"))
 
 
 if __name__ == "__main__":

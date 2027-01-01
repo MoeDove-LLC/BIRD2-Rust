@@ -196,32 +196,36 @@ class Node:
                 for c in cmds:
                     arm(20 if c.startswith("show route count") else 300)
                     s.sendall((c + "\n").encode())
-                    replies.append(read(c, f))
+                    reply = read(c, f)
+                    if reply is not None:
+                        replies.append(reply)
                     check(time.monotonic() < s.deadline, f"{c}: control reply timed out")
                 return replies
 
     @staticmethod
-    def _reply(f, *, discard=False):
-        out, code = [], 0
+    def _rows(f, *, discard=False):
+        """Yield the rows of a single reply, including the final status."""
+        code = 0
         while True:
             line = f.readline()
             if not line:
                 raise Failure("control connection closed")
             if not line.endswith("\n"):
                 raise Failure("incomplete control reply")
-            line = line[:-1]
-            m = re.match(r"(\d{4})([- ])(.*)", line)
-            if m:
-                code = int(m[1])
-                if not discard or m[2] == " " or not 0 < code < 8000:
-                    out.append((code, m[3]))
-                if m[2] == " ":
-                    return out
+            if code and line[0] == " ":
+                start, final = 1, False
+            elif m := re.match(r"(\d{4})([- ])", line):
+                code, start, final = int(m[1]), 5, m[2] == " "
             else:
-                if not code or not line.startswith(" "):
-                    raise Failure(f"malformed control reply: {line!r}")
-                if not discard:
-                    out.append((code, line[1:]))
+                raise Failure(f"malformed control reply: {line!r}")
+            if final or not discard or not 0 < code < 8000:
+                yield code, line[start:-1], final
+            if final:
+                return
+
+    @staticmethod
+    def _reply(f, *, discard=False):
+        return [(code, text) for code, text, _ in Node._rows(f, discard=discard)]
 
     def show(self, cmd):
         """Text of a reply without codes and the final status line."""

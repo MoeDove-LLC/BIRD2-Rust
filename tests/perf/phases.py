@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from benchmark import Lab, common_arguments, drain, enter_namespace, implementations, parse_loads, positive
 from netlab import Failure, check
@@ -157,11 +158,18 @@ class Meter(Process):
         self.end = self.cpu_time(), self.read()
         check(time.monotonic() < end, "the daemon is still busy")
 
-    def commands(self, what, *commands, quiet=0.5, tables=None):
-        """Run a batch and check each reply before reporting the phase."""
+    @contextmanager
+    def command_window(self, quiet, until_reply):
+        """Wall time includes the reader's streaming checks. Sample CPU after quiet."""
         self.restart()
-        drain(self.node, *commands, tables=tables)
+        yield
+        received = time.monotonic()
         self.wait_idle(quiet)
+        if until_reply:
+            self.last_activity = received
+
+    def commands(self, what, *commands, quiet=0.5, until_reply=False, **expected):
+        drain(self.node, *commands, window=self.command_window(quiet, until_reply), **expected)
         self.report(what)
 
     def wait_activity(self, timeout=900, restart=True):
@@ -316,8 +324,7 @@ def run_loads(args, loads):
 
     def measure(name, impl):
         print(f"{name}, {impl}:", flush=True)
-        lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-        try:
+        with Lab.for_run(args) as lab:
             meters = selected[name](args, lab.node("dut"), impl)
             if any(m.node.impl != impl for m in meters if not isinstance(m, Finished)):
                 raise ValueError(f"{name}: measured the wrong program for {impl}")
@@ -325,8 +332,6 @@ def run_loads(args, loads):
                 ("client" if isinstance(m, Finished) else m.node.name, phase, values)
                 for m in meters for phase, values in m.results
             ]
-        finally:
-            lab.close()
 
     run_series(args, selected, measure)
 

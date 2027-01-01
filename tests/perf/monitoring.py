@@ -110,14 +110,11 @@ def bmp(lab, m, n, p, count):
 
 
 def run(args, impl, test):
-    lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-    try:
+    with Lab.for_run(args) as lab:
         n, p = lab.node("dut"), lab.node("peer")
         lab.link(n, p, ("192.0.2.1/24", "192.0.2.2/24"))
         print(f"{test.__name__}, {impl}: {args.routes} routes", flush=True)
         test(lab, impl, n, p, args.routes)
-    finally:
-        lab.close()
 
 
 def main():

@@ -8,6 +8,8 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import closing, nullcontext
+from itertools import repeat
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interop"))
@@ -70,22 +72,24 @@ def enter_namespace():
 class MeasuredNode(netlab.Node):
     """A failed command invalidates a measurement, even while polling for convergence."""
 
-    def read(self, cmd, f, *, discard=False, tables=None):
+    def read(self, cmd, f, *, discard=False, count_reply=False, networks=None, hops=0):
         try:
-            reply = self._reply(f, discard=discard and not tables)
+            if networks is None:
+                reply = self._reply(f, discard=discard)
+            else:
+                check_listing(self._rows(f), cmd, networks, hops)
         except (OSError, netlab.Failure) as e:
             raise RuntimeError(f"{self.name} {cmd}: {e}") from e
         if not self.proc or self.proc.poll() is not None:
             raise RuntimeError(f"{self.name} stopped during {cmd}")
-        if tables:
-            counts(reply, tables, filtered="export" in cmd)
+        if networks is not None:
             return
         success = {
             "configure": (3, 4),
             "configure undo": (3, 4),
             "configure check": (20,),
             "show status": (13,),
-        }.get(cmd, (0,))
+        }.get(cmd, (0, 14) if count_reply else (0,))
         if reply[-1][0] not in success or any(not 0 < code < 8000 for code, _ in reply[:-1]):
             raise ValueError(f"{cmd}: invalid reply: {reply[-2:]!r}")
         return reply
@@ -94,15 +98,95 @@ class MeasuredNode(netlab.Node):
         return self.commands(cmds, self.read)
 
 
-def drain(node, *commands, tables=None):
-    """Validate each command while discarding bulk output."""
+def drain(node, *commands, tables=None, networks=None, lookups=None, hops=0, window=nullcontext()):
+    """Index expected keys before timing. Stream listings and keep only count replies."""
     if not commands:
         raise ValueError("no commands to measure")
-    node.commands(commands, lambda c, f: node.read(c, f, discard=True, tables=tables))
+
+    def index(keys):
+        return dict.fromkeys([keys] if isinstance(keys, str) else keys)
+
+    if lookups is not None:
+        if len(lookups) != len(commands) or not all(lookups):
+            raise ValueError("expected one key per lookup")
+        listings = iter([{"master4": {key: None}} for key in lookups])
+    elif isinstance(networks, dict):
+        listings = repeat({name: index(keys) for name, keys in networks.items()})
+    elif networks is not None:
+        keys = index(networks)
+        default = {"master4": keys} if keys else {}
+        listings = iter([{cmd.split()[3]: keys} if cmd.startswith("show route table ") else default for cmd in commands])
+    else:
+        listings = repeat(None)
+
+    def read(cmd, stream):
+        if tables is not None:
+            return node.read(cmd, stream, count_reply=True)
+        node.read(cmd, stream, discard=True, networks=next(listings), hops=hops)
+
+    with window:
+        replies = node.commands(commands, read)
+    if tables is not None:
+        for cmd, reply in zip(commands, replies, strict=True):
+            counts(reply, tables, filtered="export" in cmd)
+
+
+ROUTE = re.compile(r"(?:(\S+) +(blackhole|unicast)|(\S+-\d+ AS\d+) *) \[[^]]+\] \* \(\d+\)")
+HOP = re.compile(r"\tvia (\S+) on \S+(?: weight \d+)?")
+
+
+def check_listing(rows, cmd, expected, hops):
+    """Mark keys with a fresh token per command, reusing the index across replies."""
+    tables = expected.copy() or {"master4": {}}
+    token, remaining = object(), 0
+    verbose = cmd.endswith(" all") and not cmd.endswith(" table all")
+    keys, attributes, gateways = None, False, set()
+    for code, row, final in rows:
+        if final:
+            # A filter matching nothing may omit its heading.
+            if code or row or remaining or (tables and expected):
+                raise ValueError(f"{cmd}: incomplete listing or bad status: {code} {row}")
+            return
+        if code == 1012 and attributes and (row.startswith("\t\t") or row.startswith("\t") and ":" in row):
+            continue
+        if code != 1007:
+            raise ValueError(f"unexpected route data: {code} {row}")
+        if not row and keys is not None and not remaining and tables:
+            keys, attributes = None, False
+        elif row.startswith("Table ") and row.endswith(":"):
+            name = row[6:-1]
+            if remaining or name not in tables:
+                raise ValueError(f"missing routes or unexpected table {name}")
+            keys = tables.pop(name)
+            remaining = len(keys)
+            attributes = False
+        else:
+            match = ROUTE.fullmatch(row)
+            key = match and (match[1] or match[3])
+            if not match or not remaining or keys.get(key, token) is token or (match[2] == "unicast") != bool(hops):
+                raise ValueError(f"duplicate or unexpected route: {row}")
+            keys[key] = token
+            remaining -= 1
+            gateways.clear()
+            for _ in range(hops):
+                code, row, final = next(rows)
+                hop = HOP.fullmatch(row)
+                if final or code != 1007 or not hop or hop[1] in gateways:
+                    raise ValueError(f"expected a distinct next hop, got {code} {row}")
+                gateways.add(hop[1])
+            if verbose:
+                code, row, final = next(rows)
+                if final or code != 1008 or not row.startswith("\tType: "):
+                    raise ValueError(f"expected route type, got {code} {row}")
+                attributes = True
 
 
 class Lab(netlab.Lab):
     node_type = MeasuredNode
+
+    @classmethod
+    def for_run(cls, args):
+        return closing(cls({"ref": args.ref, "new": args.new}, args.ref_libs))
 
     def __init__(self, binaries, ref_libs=None):
         super().__init__(binaries, ref_libs)
@@ -141,8 +225,8 @@ class Lab(netlab.Lab):
             raise RuntimeError(f"processes stopped before the end of the run (pid, status): {exited}")
 
 
-def counts(reply, tables, *, filtered=False):
-    """Every requested table must have one count, even when it is empty."""
+def counts(reply, tables, *, filtered=False, population=None):
+    """A mapping also specifies (shown, total, networks) for each table."""
     rows = {}
     for code, text in reply[:-1]:
         row = re.fullmatch(r"(\d+) of (\d+) routes for (\d+) networks in table (\S+)", text)
@@ -151,9 +235,13 @@ def counts(reply, tables, *, filtered=False):
         shown, total, nets = map(int, row.groups()[:3])
         if shown > total or nets > total or (total and not nets) or (not filtered and shown != total):
             raise ValueError(f"inconsistent count: {text}")
+        if population is not None and (total, nets) != (population, population):
+            raise ValueError(f"expected {population} single-route networks, got {text}")
         rows[row[4]] = (shown, total, nets)
     if rows.keys() != set(tables):
         raise ValueError(f"expected counts for {tables}, got {rows}")
+    if isinstance(tables, dict) and rows != tables:
+        raise ValueError(f"expected (shown, total, networks) {tables}, got {rows}")
     end = (0, "")
     if len(rows) > 1:
         shown, total, nets = map(sum, zip(*rows.values()))
@@ -163,6 +251,6 @@ def counts(reply, tables, *, filtered=False):
     return {name: values[0] for name, values in rows.items()}
 
 
-def count(node, what="", *, table="master4"):
+def count(node, what="", *, table="master4", population=None):
     reply = node.cli(f"show route count table {table} {what}".rstrip())
-    return counts(reply, [table], filtered=bool(what))[table]
+    return counts(reply, [table], filtered=bool(what), population=population)[table]

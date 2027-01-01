@@ -6,7 +6,8 @@ protocol bridge, which passes ethernet addresses to the kernel.
                  [--routes 200000] [--instances 200] [--repeat 1] [load...]
 
 Static routes go through the measured protocols inside of one daemon. The loads `many_*`
-have many instances with a few routes each, as routers of providers do.
+have many instances with a few routes each, as routers of providers do. Only the
+`pipe` load checks the route keys in each listing.
 """
 
 import random
@@ -22,7 +23,7 @@ def static(name, channel, routes, options="disabled;"):
     return "\n".join([f"protocol static {name} {{ {options} {channel}", *routes, "}\n"])
 
 
-def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None):
+def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None, keys=None):
     """Load, changes and removal of routes, which come from the static protocols `names`.
     The protocol `changes` has better routes for a part of networks."""
     results = results or (lambda: count(node, table=tables[-1]))
@@ -51,17 +52,16 @@ def phases(args, node, impl, config, restarted, tables, expected, names=("s1",),
     node.write("bird.conf", HEAD + config)
     meter.commands("configure", "configure", quiet=quiet)
     has(expected)
-    meter.commands("show route", *[f"show route table {t}" for t in tables], quiet=0.7)
-    meter.commands("show route all", *[f"show route table {t} all" for t in tables], quiet=0.7)
+    for suffix in ("", " all"):
+        meter.commands("show route" + suffix, *(f"show route table {t}{suffix}" for t in tables), quiet=0.7, networks=keys)
     meter.commands("show protocols all", *["show protocols all"] * 5, quiet=0.7)
     meter.commands("removal", *[f"disable {p}" for p in names], quiet=quiet)
     has(0)
     return [meter]
 
 
-def ip_routes(routes, part=20):
+def ip_routes(nets, part=20):
     """Those of `s1`, and changes"""
-    nets = networks(routes)
     some = sorted(random.Random(2).sample(nets, max(1, len(nets) // part)))
     return [f"route {n} blackhole;" for n in nets], [f"route {n} prohibit;" for n in some]
 
@@ -78,7 +78,7 @@ def l3vpn_protocol(name, table, rd, imports, exports):
 
 def l3vpn(args, node, impl):
     """From one VRF to another one"""
-    routes, changes = ip_routes(args.routes)
+    routes, changes = ip_routes(networks(args.routes))
     config = (
         "ipv4 table t1; ipv4 table t2;"
         + L3VPN_TABLES
@@ -175,7 +175,7 @@ def aggregator(args, node, impl):
         " aggregate on net; merge by { for route r in routes do"
         " { if ! defined(bgp_med) || r.bgp_med < bgp_med then bgp_med = r.bgp_med; } accept; }; }\n"
     )
-    routes, changes = ip_routes(args.routes)
+    routes, changes = ip_routes(networks(args.routes))
     imported = lambda med: f"ipv4 {{ table t1; import filter {{ bgp_med = {med}; accept; }}; }};"
     config = protocol + "".join(static(f"s{i}", imported(10 - i), routes) for i in (1, 2, 3))
     config += static("changes", imported(1), changes)
@@ -184,7 +184,8 @@ def aggregator(args, node, impl):
 
 def pipe(args, node, impl):
     """A pipe with a filter which changes routes, and one without"""
-    routes, changes = ip_routes(args.routes)
+    nets = networks(args.routes)
+    routes, changes = ip_routes(nets)
     config = (
         "ipv4 table t1; ipv4 table t2; ipv4 table t3;"
         " protocol pipe p1 { table t1; peer table t2; import none; export all; }\n"
@@ -192,13 +193,13 @@ def pipe(args, node, impl):
         + static("s1", "ipv4 { table t1; };", routes)
         + static("changes", "ipv4 { table t1; preference 250; };", changes)
     )
-    return phases(args, node, impl, config, "p2", ["t1", "t2", "t3"], len(routes))
+    return phases(args, node, impl, config, "p2", ["t1", "t2", "t3"], len(routes), keys=nets)
 
 
 def many_pipes(args, node, impl):
     """A table whose routes go to many others"""
     n = args.instances
-    routes, _ = ip_routes(args.routes // 100)
+    routes, _ = ip_routes(networks(args.routes // 100))
     config = "ipv4 table c;\n" + "".join(
         f"ipv4 table t{i}; protocol pipe p{i} {{ table t{i}; peer table c; import all; export where source = RTS_STATIC; }}\n" for i in range(n)
     )
