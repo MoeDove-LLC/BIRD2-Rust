@@ -244,6 +244,100 @@ fn check_start() {
 }
 
 #[test]
+fn check_inputs_for_parse_only() {
+    let d = Daemon::new("parse-only");
+    d.configure("router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n");
+    std::fs::write(d.dir.join("a b.part"), "log \"missing/log\" all;\n").unwrap();
+    std::fs::write(d.dir.join("debug"), "keep").unwrap();
+    std::fs::hard_link(d.dir.join("a b.part"), d.dir.join("alias")).unwrap();
+    let check = || {
+        d.command(&["-p", "--check-inputs", "-D", "debug", "-s", "missing/ctl", "-P", "missing/pid"])
+            .output()
+            .unwrap()
+    };
+    let first = check();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(String::from_utf8_lossy(&first.stdout).contains("a b.part"));
+    assert!(!d.run(&["-p", "--check-start"]).0);
+    for debug in ["missing/debug", "bird.conf", "alias", "would-match.part"] {
+        assert!(!d.run(&["-p", "--check-inputs", "-D", debug]).0, "{debug}");
+    }
+    assert!(!d.dir.join("would-match.part").exists());
+    assert_eq!(d.read("alias"), "log \"missing/log\" all;\n");
+    let extra = d.dir.join("extra.part");
+    std::fs::write(&extra, "# more input\n").unwrap();
+    let next = check();
+    assert!(next.status.success());
+    assert_ne!(next.stdout, first.stdout);
+    std::fs::write(extra, "nonsense;\n").unwrap();
+    assert!(!check().status.success());
+    assert_eq!(d.read("debug"), "keep");
+    assert!(!d.dir.join("missing").exists());
+}
+
+#[test]
+fn check_unit_inputs() {
+    let d = Daemon::new("unit");
+    d.configure("router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n");
+    std::fs::write(d.dir.join("a b.part"), "# keep\n").unwrap();
+    std::fs::hard_link(d.dir.join("a b.part"), d.dir.join("alias")).unwrap();
+    std::fs::write(d.dir.join("main.conf"), CONFIG).unwrap();
+    let collect = |args: &[&str], file: &OsStr| {
+        let out = d.command(&["-p", "--check-unit=0"]).args(args).arg(file).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_owned()
+    };
+    let check = |mode: &str, list: &str, args: &[&str]| {
+        let input = d.dir.join("outputs");
+        std::fs::write(&input, list).unwrap();
+        d.command(&["-p", mode])
+            .args(args)
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let accepts = |list: &str, args: &[&str]| check("--check-unit=1", list, args);
+    let pre = ["--check-inputs"];
+    let main = ["--check-start", "-c", "main.conf", "-P"];
+    let valid = collect(&main, OsStr::new("main.pid"));
+    assert!(accepts(&valid, &pre));
+    for file in ["bird.conf", "alias", "future.part"] {
+        assert!(!accepts(&collect(&main, OsStr::new(file)), &pre), "{file}");
+    }
+    assert!(!accepts(&collect(&main, OsStr::from_bytes(b"\xff.part")), &pre));
+    let debug = collect(&["--check-inputs", "-D"], OsStr::new("main.conf"));
+    assert!(!accepts(&debug, &main[..3]));
+    for bad in ["", "@2 f:1:2", "@1 f:bad", "@1 s:1:2:xx", "@1 f:1:2:00", "@0\n@0"] {
+        assert!(!accepts(bad, &pre), "{bad:?}");
+    }
+    let retained = |list: &str| {
+        check("--check-unit=retained:1", list, &["--check-start", "-s", "live.ctl", "-P", "unused"])
+    };
+    assert!(retained(&valid));
+    for file in ["bird.conf", "alias", "future.part"] {
+        assert!(!retained(&collect(&main, OsStr::new(file))), "{file}");
+    }
+    // The retained listener is occupied. Its hypothetical PID file isn't.
+    std::fs::write(d.dir.join("main.conf"), format!("{CONFIG}cli \"./live.ctl\";")).unwrap();
+    assert!(!retained(&collect(&main, OsStr::new("main.pid"))));
+    std::fs::write(d.dir.join("main.conf"), format!("{CONFIG}cli \"unused\";")).unwrap();
+    assert!(retained(&collect(&main, OsStr::new("main.pid"))));
+    let shared = || {
+        let start = collect(&main, OsStr::new("main.pid"));
+        let debug = collect(&["--check-inputs", "-D"], OsStr::new("./log"));
+        check("--check-unit=2", &format!("{start}\n{debug}"), &pre)
+    };
+    assert!(!shared());
+    std::fs::write(d.dir.join("log"), "keep").unwrap();
+    assert!(shared());
+    assert_eq!(d.read("log"), "keep");
+    assert_eq!(d.read("alias"), "# keep\n");
+    assert!(!d.dir.join("future.part").exists());
+}
+
+#[test]
 fn check_start_protects_configuration_inputs() {
     let d = Daemon::new("check-inputs");
     let base = "router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n";
