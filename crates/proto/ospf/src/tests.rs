@@ -5,8 +5,8 @@
 use crate::body::ExtLsa;
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
-use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
-use crate::lsdb::{LsaId, LsaMode};
+use crate::lsa::{LsaHeader, LsaType, LSA_INITSEQNO, LSA_MAXAGE};
+use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::topology::NewLsa;
@@ -1376,4 +1376,33 @@ fn too_large_lsa() {
     assert!(log.iter().any(|m| m == what), "{log:#?}");
     let lsas = &mut net.proto(1).lsdb.iter();
     assert!(lsas.any(|(_, e)| e.lsa.length > 5000 && e.ret_count == 0));
+}
+
+/// Contents of router information LSAs are not checked, as in C. If such an LSA of any router was refused,
+/// it would be requested again and again, and the adjacency would never be complete.
+#[test]
+fn neighbor_with_broken_router_information() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp; retransmit 2;");
+        let key = LsaKey { domain: 0, ty: LsaType::RI_AREA, id: 4 << 24, rt: 0x0303_0303 };
+        // The TLV is longer than the LSA.
+        let body = [0, 1, 0, 80, 0, 0, 0, 0];
+        net.with(2, |p, core| {
+            let mut h = LsaHeader {
+                type_raw: if p.ospf2 { key.ty.to_v2() as u16 } else { key.ty.0 },
+                id: key.id,
+                rt: key.rt,
+                sn: LSA_INITSEQNO,
+                length: (LsaHeader::LEN + body.len()) as u16,
+                ..LsaHeader::default()
+            };
+            h.generate_checksum(&body);
+            let id = p.lsdb.insert(key);
+            p.install_lsa(core, id, &h, body[..].into());
+        });
+        net.until("the adjacency", |net| net.state(1, 2) == NeighState::Full);
+        net.converge();
+        let known = net.proto(1).lsdb.find(key).map(|en| net.proto(1).lsdb[en].body().to_vec());
+        assert_eq!(known.as_deref(), Some(&body[..]), "{version}");
+    }
 }

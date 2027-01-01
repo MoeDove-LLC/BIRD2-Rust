@@ -254,8 +254,12 @@ fn type_length_values() {
     assert_eq!(tlv_u32(&b, LSA_GR_REASON), 0); // wrong length
     assert_eq!(tlv_u32(&b, 9), 0);
     assert!(!lsa_validate(LsaType::GR, true, &b[..20]));
-    assert!(!lsa_validate(LsaType::RI_AREA, false, &b[..2]));
+    assert!(!lsa_validate(LsaType::GR, false, &b[..2]));
     assert!(lsa_validate(LsaType::GR, true, &[]));
+    // Contents of router information are not checked here.
+    for ty in [LsaType::RI_LINK, LsaType::RI_AREA, LsaType::RI_AS] {
+        assert!(lsa_validate(ty, true, &b[..20]) && lsa_validate(ty, false, &b[..2]));
+    }
 }
 
 /// Nothing panics on garbage, whatever passes the validation or not.
