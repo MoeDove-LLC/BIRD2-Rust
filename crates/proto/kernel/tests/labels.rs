@@ -4,7 +4,7 @@
 use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
-use bird_core::sys::testns::{cmd, has_mpls};
+use bird_core::sys::testns::{cmd, has_mpls, lock_settings};
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
@@ -275,8 +275,7 @@ bird_core::sys::netns_tests! {
         assert_eq!(mpls::get(LABEL_LIMIT), Some(300));
         // It has to be raised, but nobody may do that, as in containers.
         mpls::set(LABEL_LIMIT, 0).unwrap();
-        cmd("mount --bind /proc/sys /proc/sys");
-        cmd("mount -o remount,ro,bind /proc/sys");
+        lock_settings();
         l.command("enable k");
         assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
     }

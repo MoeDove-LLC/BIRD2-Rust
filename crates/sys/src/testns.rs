@@ -10,10 +10,10 @@ const INSIDE: &str = "BIRD_TEST_IN_NETNS";
 /// there, it is `-nm`: the root of a new user namespace has no access to files of the user.
 const OPTIONS: &str = "BIRD_TEST_UNSHARE";
 fn options() -> String {
-    std::env::var(OPTIONS).unwrap_or("-Urn".into())
+    std::env::var(OPTIONS).unwrap_or("-Urnm".into())
 }
 
-/// Define tests running inside a new network namespace, where they are root and
+/// Define tests running inside new namespaces for the network and for mounts, where they are root and
 /// may change anything. Each is executed in a separate process. They are
 /// skipped with a message when the system does not allow it.
 #[macro_export]
@@ -88,4 +88,11 @@ pub fn has_mpls() -> bool {
     // The route is refused, because its gateway is in the same network.
     LOAD.call_once(|| _ = try_cmd("ip route add 192.0.2.0/24 encap mpls 16 via 192.0.2.1"));
     mpls::get(LABEL_LIMIT).is_some()
+}
+
+/// Nobody can change settings of the kernel from now on, as in containers.
+pub fn lock_settings() {
+    // Other users than root may not hide that something is mounted below, nor take back options of `/proc`.
+    cmd("mount --rbind /proc/sys /proc/sys");
+    cmd("mount -o remount,bind,ro,nosuid,nodev,noexec /proc/sys");
 }
