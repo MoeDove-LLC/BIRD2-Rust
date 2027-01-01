@@ -67,6 +67,8 @@ pub struct Adjacency {
 struct Sender {
     times: HelloTimes,
     next: Btime,
+    /// Until then, a router without a Hello may still be a neighbor, as its first one may have been lost. `None` after that.
+    unsure_until: Option<Btime>,
     /// Otherwise it answers somebody who has asked for targeted Hellos.
     is_configured: bool,
 }
@@ -123,7 +125,9 @@ impl Discovery {
     pub fn set_sender(&mut self, now: Btime, place: Place, times: Option<HelloTimes>) -> Vec<u32> {
         match times {
             Some(times) => {
-                self.senders.insert(place, Sender { times, next: now, is_configured: true });
+                let wait = Btime::secs(times.hold.clamp(1, LINK_HOLD).into());
+                let unsure_until = self.senders.get(&place).map_or(Some(now + wait), |s| s.unsure_until);
+                self.senders.insert(place, Sender { times, next: now, unsure_until, is_configured: true });
                 vec![]
             }
             None => {
@@ -145,6 +149,18 @@ impl Discovery {
     /// Can packets be sent there now?
     pub fn is_usable(&self, place: Place) -> bool {
         self.senders.contains_key(&place)
+    }
+    /// Have we listened there only for a shorter time than neighbors may be silent?
+    pub fn is_unsure(&self, place: Place) -> bool {
+        self.senders.get(&place).is_some_and(|s| s.unsure_until.is_some())
+    }
+    /// Returns whether [`Self::is_unsure`] has ended somewhere.
+    pub fn make_sure(&mut self, now: Btime) -> bool {
+        let mut is_over = false;
+        for s in self.senders.values_mut() {
+            is_over |= s.unsure_until.take_if(|t| *t <= now).is_some();
+        }
+        is_over
     }
     /// Places which are there because others have asked.
     pub fn answered(&self) -> impl Iterator<Item = IpAddr> + '_ {
@@ -185,7 +201,8 @@ impl Discovery {
         };
         match self.senders.get(&place) {
             None if hello.request => {
-                self.senders.insert(place, Sender { times, next: now, is_configured: false });
+                self.senders
+                    .insert(place, Sender { times, next: now, unsure_until: None, is_configured: false });
             }
             // Nobody asks any more.
             Some(s) if !s.is_configured && !hello.request => drop(self.senders.remove(&place)),
@@ -243,9 +260,9 @@ impl Discovery {
         }
     }
 
-    /// Time of the next Hello or of the end of an adjacency.
+    /// Time of the next Hello, of the end of an adjacency or of [`Self::make_sure`].
     pub fn next_time(&self) -> Btime {
-        let send = self.senders.values().map(|s| s.next);
+        let send = self.senders.values().flat_map(|s| [s.next].into_iter().chain(s.unsure_until));
         let expire = self.adjacencies.values().map(|a| a.expires);
         send.chain(expire).min().unwrap_or(Btime::INFINITY)
     }

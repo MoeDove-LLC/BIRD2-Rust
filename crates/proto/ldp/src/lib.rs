@@ -46,17 +46,20 @@
 //!     last_label += 1;
 //!     Some(last_label)
 //! };
+//! // The first Hello is sent now.
+//! assert_eq!(speaker.next_time(), now);
+//! speaker.timeout(now + Btime::secs(15));
 //! while let Some(action) = speaker.next_action(now, &mut new_label) {
 //!     match action {
-//!         // The next hop does not speak LDP up to now, so packets leave without our label.
+//!         Action::SendHello { to, .. } => assert_eq!(to, Place::Link(2)),
+//!         // The next hop has sent no Hello for the time of `HelloTimes::LINK`, so it does not speak LDP, and packets leave
+//!         // without our label.
 //!         Action::Entry { label, entry: Some(Entry::Forward(hops)), .. } => {
 //!             assert_eq!((label, hops[0].to, hops[0].label), (100, hop, None));
 //!         }
 //!         other => panic!("{other:?}"),
 //!     }
 //! }
-//! // The first Hello is sent now.
-//! assert_eq!(speaker.next_time(), now);
 //! ```
 //!
 //! The order of actions matters. Changes of entries always come before [`Action::Write`], since a

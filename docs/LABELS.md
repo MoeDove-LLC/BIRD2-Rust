@@ -232,8 +232,8 @@ import MPLS routes by `rte_update_later`.
 - A returned label waits in every range which has it. Ranges of users are often inside of `dynamic`,
   without a warning, and LDP uses each label of `dynamic` once in a while.
 - A returned label can have a time of rest: 30 s for RSVP and adjacencies. LDP returns a label when all
-  neighbors have released it (RFC 5036 A.1.14). It rests for the largest sum of FT Reconnect Timeout and
-  Recovery Time of neighbors with graceful restart (RFC 3478 3.3).
+  neighbors have released it (RFC 5036 A.1.14), or when it ends. It rests for 5 s, as neighbors may hear of the end of a session
+  later, or for the largest sum of FT Reconnect Timeout and Recovery Time of neighbors with graceful restart (RFC 3478 3.3).
 - Leases belong to a channel and end with its cleanup, when its routes are gone. The cleanup knows no
   rest: who needs one returns the labels in the hook `shutdown`.
 - A protocol asks for its ranges again in `reconfigure`. Another `RangeId` than before means that
@@ -360,11 +360,13 @@ announces the host.
 |---|---|---|
 | some have one | route with these | swap or pop to these |
 | none, and no next hop is an LDP neighbor | none | we are the egress: pop |
-| none, but a next hop is a neighbor | none | none, packets are dropped (RFC 3031 3.22) |
+| none, but a next hop is a neighbor, or may be one | none | none, packets are dropped (RFC 3031 3.22) |
 | one has none of LDP, but a SID | as without it | swap to the SID (RFC 8661 3.1.1) |
 
 A neighbor counts as the next hop only on links where it sends Hellos: it does not switch labels on
-others (RFC 5036 2.5.5). There, and while its session is not up, it is a neighbor without a label.
+others (RFC 5036 2.5.5). There, and while its session is not up, it is a neighbor without a label. When we have just begun to
+listen on a link, a next hop without a Hello may be a neighbor as well, whose first one was lost. So it counts as one for the
+hold time, at most 15 s: packets of a service without our label could come to another customer.
 
 **Data:** classes have numbers. A neighbor has an array of labels by these numbers and bitmaps of what was
 sent, what waits for a release and what has to be sent. Messages are made when the socket can

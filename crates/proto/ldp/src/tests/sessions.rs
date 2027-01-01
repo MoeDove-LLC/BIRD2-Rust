@@ -1075,7 +1075,9 @@ fn adjacency_fails() {
     lab.hello(1);
     lab.route("192.0.2.77/32", Some(via(&[1])));
     assert_eq!(lab.entry("192.0.2.77/32"), None);
+    lab.pass(secs(14));
     lab.hear(1, hello(1), at(1, "10.0.1.3")).unwrap();
+    lab.pass(secs(1));
     assert_eq!(lab.outside.adjacencies, [((place, id(1)), ip("10.0.1.3"))].into());
     assert!(lab.entry("192.0.2.77/32").is_some(), "nobody at the old address speaks LDP");
 }

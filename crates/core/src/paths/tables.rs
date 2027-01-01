@@ -23,7 +23,7 @@ pub struct PathTables {
     /// There are changes since [`PathTables::finish`].
     has_changed: bool,
     /// The number of used labels has not changed since [`PathTables::check_labels`], which looked at them at that
-    /// time.
+    /// time, and none will be free without a change, as a resting one.
     is_counted: bool,
     counted_at: Btime,
     shortage: LabelShortage,
@@ -96,6 +96,7 @@ impl PathTables {
         (self.is_counted, self.counted_at) = (true, core.now());
         if let Some(range) = self.range {
             self.shortage.check(core, self.mpls, range);
+            self.is_counted = !core.mpls_range_rests(self.mpls, range);
         }
     }
 

@@ -91,8 +91,13 @@ fn addresses_of_neighbors() {
     };
     lab.route(N, at(1, "10.0.1.99"));
     lab.send_label(a, 1, mapping(N, 777));
-    // Nobody has this address.
+    // Nobody has this address. When we have just begun to listen, the Hello of a neighbor may still be missing. To send
+    // it packets without a label would be wrong then, as it might take what is below for a label of its own.
+    assert_eq!((lab.path(N), lab.entry(N)), (None, None));
+    assert_eq!(lab.speaker.class(&net(N)).unwrap().next_hops[0].1, HopState::Unknown);
+    lab.pass_with_hellos(16, &[1]);
     assert_eq!((lab.path(N), lab.entry(N).is_some()), (None, true));
+    assert_eq!(lab.speaker.class(&net(N)).unwrap().next_hops[0].1, HopState::NotNeighbor);
     // Twice is the same as once, and an unknown one can be withdrawn.
     lab.send(a, 1, addresses(false, &[ip("10.0.1.99")]));
     lab.send(a, 1, addresses(false, &[ip("10.0.1.99"), ip("10.0.8.1")]));
@@ -110,6 +115,7 @@ fn addresses_of_neighbors() {
     // The gateway of the Hello speaks LDP, but there is no session.
     let mut lab = Lab::new();
     lab.route(N, Some(via(&[1])));
+    lab.pass(secs(15));
     assert!(lab.entry(N).is_some());
     lab.hello(1);
     assert_eq!(lab.entry(N), None);

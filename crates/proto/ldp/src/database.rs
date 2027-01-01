@@ -78,6 +78,8 @@ impl Class {
 pub(crate) enum Way {
     /// It does not speak LDP.
     Foreign,
+    /// We have not listened long enough to say that it does not.
+    Unknown,
     /// It does, but labels cannot be used: there is no session, or it does not switch labels
     /// on this link.
     #[default]

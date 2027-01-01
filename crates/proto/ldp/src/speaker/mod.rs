@@ -346,6 +346,7 @@ impl Speaker {
         for (place, hold, is_configured) in self.discovery.due(now) {
             self.send_hello(place, hold, is_configured);
         }
+        self.links_changed |= self.discovery.make_sure(now);
         for (place, router) in self.discovery.expire(now) {
             self.adjacency_lost(now, place, router, Cause::Sent(Status::HOLD_EXPIRED));
         }
@@ -423,6 +424,8 @@ pub enum HopState {
     },
     /// The router speaks LDP, but there is no session, or no Hello on this link.
     NoSession,
+    /// Its first Hello may still come.
+    Unknown,
     NotNeighbor,
 }
 
@@ -499,6 +502,7 @@ impl Speaker {
             let to = self.db.gateways.route_hop(h);
             let state = match self.db.gateways.get(h).way {
                 Way::Foreign => HopState::NotNeighbor,
+                Way::Unknown => HopState::Unknown,
                 Way::Closed => HopState::NoSession,
                 Way::Open(n) => {
                     self.neighbors.get(n).map_or(HopState::NoSession, |n| match n.labels.learned(c) {

@@ -426,6 +426,12 @@ impl Core {
         let r = d.range(range)?;
         Some((r.label_count + d.leases.unavailable(r, self.now()), r.hi - r.lo))
     }
+    /// Are there some of them which will be free after a while?
+    pub fn mpls_range_rests(&self, ch: ChannelId, range: RangeId) -> bool {
+        let domain = self.mpls_active_channel(ch).map(|m| &self.mpls_domains[m.domain]);
+        let r = domain.and_then(|d| Some((d, d.range(range)?)));
+        r.is_some_and(|(d, r)| d.leases.unavailable(r, self.now()) > 0)
+    }
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken> {
         match self.mpls_lease(ch, range, Some(label)) {

@@ -6,7 +6,9 @@ use crate::exchange::{Extra, Learned};
 use crate::options::{Entry, Hop, Outside};
 use std::rc::Rc;
 
-/// Longest rest of a label for neighbors which restart. They could ask for weeks.
+/// Rest of a label whose neighbors may not have heard yet that a session has ended.
+const MIN_REST: Btime = Btime::secs(5);
+/// Longest rest for neighbors which restart. They could ask for weeks.
 const MAX_REST: Btime = Btime::secs(600);
 
 /// Next hops of a class by what is known about them.
@@ -43,6 +45,7 @@ impl Speaker {
             match owners.iter().find(|n| has_link(**n, iface)) {
                 Some(n) => Way::Open(*n),
                 None if !owners.is_empty() || says_hello() => Way::Closed,
+                None if discovery.is_unsure(Place::Link(iface)) => Way::Unknown,
                 None => Way::Foreign,
             }
         };
@@ -70,7 +73,7 @@ impl Speaker {
             let (to, way) = (self.db.gateways.route_hop(h), self.db.gateways.get(h).way);
             let neighbor = match way {
                 Way::Open(n) => self.neighbors.get(n).and_then(|x| Some((n, x.labels.learned(c)?))),
-                Way::Foreign | Way::Closed => None,
+                Way::Foreign | Way::Unknown | Way::Closed => None,
             };
             if let Some((n, learned)) = neighbor {
                 ways.labelled.push(Hop { to, label: on_packet(learned.label()) });
@@ -229,11 +232,12 @@ impl Speaker {
         }
     }
 
-    /// Neighbors which restart may use our labels for some time after their return (RFC 3478 3.3).
+    /// Neighbors may use our labels for a moment after the end of a session of which they have not heard yet, and those
+    /// which restart for some time after their return (RFC 3478 3.3).
     pub(super) fn label_rest(&self) -> Btime {
         let time = |r: Restart| Btime::millis(i64::from(r.reconnect) + i64::from(r.recovery));
         let restarts = self.neighbors.iter().filter_map(|n| n.restart).map(time);
-        restarts.max().unwrap_or(Btime::ZERO).min(MAX_REST)
+        restarts.max().unwrap_or(Btime::ZERO).clamp(MIN_REST, MAX_REST)
     }
 
     /// A class needs a label.

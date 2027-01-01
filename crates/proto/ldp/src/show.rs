@@ -207,6 +207,7 @@ impl Ldp {
                     format!("{iface} is not an interface of {}", self.name(core))
                 }
                 HopState::NotNeighbor => "no Hellos from this router".into(),
+                HopState::Unknown => "no Hellos from this router yet".into(),
             };
             let other = match state {
                 HopState::Labelled { .. } => None,

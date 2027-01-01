@@ -452,6 +452,7 @@ neighbor is another one than the common link, because of its cost. `ttl security
 | `has not announced a label` | The neighbor has a filter, or no route to this address itself |
 | `session with ... is ...` | See above |
 | `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP, see below |
+| `no Hellos from this router yet` | LDP has begun on this link less than `hold` ago, at most 15 s. Packets wait for the first Hello, as it is not clear yet whether the router has LDP |
 | `label ... of segment routing, for packets with labels` | The next hop has no label of LDP. Packets from others get the SID, and our own take the path of `sr` |
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
 | `the export filter refuses its routes in master4` | Our own option `export` |

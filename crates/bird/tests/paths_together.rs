@@ -910,8 +910,9 @@ fn random_ends() {
                 _ => {
                     let text = only_paths(random_config(&mut chance, &r.net, n).text())
                         .replace("index 77 ", &format!("index {} ", n + 1));
-                    // Labels which are short are used again before all neighbors have heard the end of a session.
-                    let text = match number("FEW", 0) {
+                    // In every other network, labels are short and would be used again before all neighbors have heard the
+                    // end of a session.
+                    let text = match seed % 2 {
                         0 => text
                             .replace("length 6;", "length 600;")
                             .replace("length 5;", "length 50;")
@@ -971,4 +972,43 @@ fn middle_without_ldp() {
     let text = net.cli(1, "show mpls path 192.0.2.4 table lsp4");
     let why = "via 10.0.1.3 on l1: label 25004 of segment routing, for packets with labels; no Hellos from this router";
     assert!(text.contains(why), "{text}");
+}
+
+/// A router whose LDP begins again has not heard all neighbors yet. Until it has, it must not take them for routers without
+/// LDP and send them packets without a label: they would take the label of a service for one of their own.
+#[test]
+fn beginning_of_ldp() {
+    // a - b - c - d
+    let mut net = Net::new(1);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(CLASSES)).collect();
+    nodes.windows(2).for_each(|w| _ = net.link(w));
+    for n in &nodes {
+        // Times of Hellos are those which the protocol has by itself.
+        let p = ldp("table lsp4;", "", "").replace("hello 1; hold 3;", "");
+        net.configure(*n, &Config { ranges: String::new(), protos: vec![p] }.text());
+    }
+    let to = net.addr(3);
+    let (mut times, mut longest, mut way) = (0, Btime::ZERO, String::new());
+    for _ in 0..20 {
+        net.run(Btime::millis(20_170));
+        assert_eq!(net.walk_path(0, "lsp4", to), Ok(4));
+        // The first packets between b and c get lost.
+        net.set_quality(1, Quality { loss: 100, ..Quality::default() });
+        net.lab_mut(1).command("restart l");
+        net.run(Btime::millis(50));
+        net.set_quality(1, Quality::default());
+        let mut wrong = Btime::ZERO;
+        for _ in 0..1000 {
+            net.run(Btime::millis(10));
+            let is_there = net.lab(0).table("lsp4").find_valid(&NetAddr::host(to)).is_some();
+            let fault = net.walk_path(0, "lsp4", to).err();
+            if let Some(f) = fault.filter(|f| is_there && f.kind == FaultKind::WrongEnd) {
+                wrong += Btime::millis(10);
+                way = f.to_string();
+            }
+        }
+        times += usize::from(wrong > Btime::ZERO);
+        longest = longest.max(wrong);
+    }
+    assert!(times == 0, "after {times} of 20 restarts, for {longest} s at most: {way}");
 }
