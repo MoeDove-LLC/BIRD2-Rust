@@ -62,4 +62,4 @@ debuggers: install it, then for example `coredumpctl gdb bird`.
 The first part is the version of the original which `bird --version` says, the number after it
 is ours. CI runs all checks, builds the packages for amd64 and arm64, each on a computer of GitHub
 with this architecture, installs them over `bird2` there (`tests/package.sh`) and publishes them
-only if everything has passed.
+only if everything has passed, except the job for the Nix package.
