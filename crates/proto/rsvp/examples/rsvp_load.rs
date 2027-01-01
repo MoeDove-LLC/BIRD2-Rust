@@ -1,5 +1,5 @@
 //! Time and memory of many LSPs which go through one router. `cargo run --release -p bird-proto-rsvp
-//! --example load -- 10000 20`
+//! --example rsvp_load -- 10000 20`
 //!
 //! Half of the neighbors are before us and half of them behind us. Each LSP has a recorded route with
 //! labels, an explicit route and a session of its own. Prints time and memory of each step.

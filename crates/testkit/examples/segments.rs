@@ -3,7 +3,7 @@
 //!
 //! Usage: `segments -f -c CONFIG -s SOCKET`
 
-use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
+use bird_core::conf::{CliConfig, CommitResult, Reconfig, SysdepHooks};
 use bird_core::lib::Btime;
 use bird_core::sys::signal;
 use bird_core::{log, Core, Params};
@@ -17,7 +17,7 @@ const CLASSES: &[&bird_core::proto::ProtoClass] = &[
     &SEGMENTS,
 ];
 
-fn main() {
+fn main() -> Result<(), String> {
     log::abort_on_panic();
     log::log_switch(true, &[], None).expect("the terminal can be used");
     let args: Vec<String> = std::env::args().collect();
@@ -33,13 +33,21 @@ fn main() {
         graceful_recovery: false,
         signals: true,
     };
-    core.sysdep =
-        SysdepHooks { commit: Some(Core::sysdep_commit), shutdown_done: Some(Core::sysdep_shutdown_done) };
+    core.sysdep = SysdepHooks::daemon();
     let control = CliConfig { name: socket.clone(), restricted: false, uid: 0, gid: 0, mode: 0o660 };
-    core.cli_init(control).expect("a control socket is needed");
-    let config = core.config_parse_file(config.as_ref()).unwrap_or_else(|e| panic!("{e}"));
-    signal::signal_init(core.waker()).expect("signals can be used");
-    core.config_commit(config, Reconfig::Hard, Btime::ZERO);
-    core.run();
+    core.cli_init(control)?;
+    let result = run(&mut core, config);
     core.cli_shutdown();
+    result
+}
+
+fn run(core: &mut Core, config: &str) -> Result<(), String> {
+    let config = core.config_parse_file(config.as_ref()).map_err(|e| e.to_string())?;
+    signal::signal_init(core.waker()).map_err(|e| e.to_string())?;
+    let result = core.config_commit(config, Reconfig::Hard, Btime::ZERO);
+    if result != CommitResult::Done {
+        return Err(format!("Initial configuration failed ({result:?})"));
+    }
+    core.run();
+    Ok(())
 }

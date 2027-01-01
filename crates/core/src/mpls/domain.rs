@@ -14,6 +14,7 @@ pub struct MplsDomain {
     pub cf: Rc<MplsDomainConfig>,
     /// Labels in use, reserved ones and those which wait in `leases`.
     pub(super) labels: Bmap,
+    pub(super) platform: Rc<RefCell<super::platform::Platform>>,
     pub(super) leases: Leases,
     /// Channels and maps of classes.
     use_count: u32,
@@ -64,6 +65,7 @@ impl MplsDomain {
         let mut d = MplsDomain {
             cf: cf.clone(),
             labels,
+            platform: Rc::default(),
             leases: Leases::default(),
             use_count: 0,
             removed: None,
@@ -170,29 +172,42 @@ impl MplsDomain {
     /// Allocate the given label or the lowest free one in the range
     /// (`mpls_new_label`). Those which wait in `leases` are the last ones.
     pub(super) fn new_label(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
-        self.new_label_for(range, wanted, None, now)
+        self.allocate(range, wanted, None, now, false)
     }
-    /// The same for a channel which leases the label.
-    pub(super) fn new_label_for(
+
+    /// The same owner and forwarding class may resume its former binding.
+    pub(super) fn allocate(
         &mut self,
         range: RangeId,
         wanted: Option<u32>,
         ch: Option<ChannelId>,
         now: Btime,
+        resuming: bool,
     ) -> Option<u32> {
+        let platform = self.platform.borrow();
+        if platform.blocked {
+            return None;
+        }
         let r = self.ranges.iter_mut().find(|r| r.id == range)?;
         if r.holder.is_some() && r.holder != ch {
             r.exhausted |= wanted.is_none();
             return None;
         }
         let label = match wanted {
-            Some(l) => l,
+            Some(l) if resuming && platform.unoccupied(l, now) => l,
+            Some(l) if platform.available(l, now) => l,
+            Some(_) => return None,
             None => {
                 r.first_free = self.labels.first_zero_in_range(r.first_free.max(r.lo), r.hi);
-                r.first_free
+                let mut next = r.first_free;
+                while next < r.hi && !platform.available(next, now) {
+                    next = self.labels.first_zero_in_range(platform.next_candidate(next, r.hi), r.hi);
+                }
+                next
             }
         };
         let is_free = r.contains(label) && !self.labels.test(label);
+        drop(platform);
         let label = if is_free { Some(label) } else { self.take_waiting(range, wanted, now) };
         let r = self.range_mut(range)?;
         let Some(label) = label else {
@@ -201,10 +216,12 @@ impl MplsDomain {
         };
         r.label_count += 1;
         self.labels.set(label);
+        self.platform.borrow_mut().claim(label);
         Some(label)
     }
     /// `mpls_free_label`. Where others may lease the label, it is given again as late as theirs.
     pub(super) fn free_label(&mut self, range: RangeId, label: u32, now: Btime) {
+        self.platform.borrow_mut().release(label, None);
         let is_shared = self.ranges.iter().any(|r| r.contains(label) && !r.lessees.is_empty());
         self.uncount(range);
         if is_shared {
@@ -287,7 +304,11 @@ impl Core {
                     self.mpls_domains[id].reconfigure(cf);
                     id
                 }
-                None => self.mpls_domains.insert(MplsDomain::new(cf)),
+                None => {
+                    let mut domain = MplsDomain::new(cf);
+                    domain.platform = self.mpls_setup.platform.clone();
+                    self.mpls_domains.insert(domain)
+                }
             };
             order.push(id);
         }
@@ -347,9 +368,11 @@ impl Core {
     pub(crate) fn mpls_channel_cleanup(&mut self, ch: ChannelId) {
         let Some(m) = self.channels[ch].mpls else { return };
         let now = self.now();
-        self.mpls_domains[m.domain].end_leases(ch, now);
+        let labels = self.mpls_domains[m.domain].end_leases(ch, now);
         self.mpls_domains[m.domain].unlock_range(m.range);
         self.mpls_unlock_domain(m.domain);
+        self.mpls_retry_direct();
+        self.mpls_retry_ranges(labels);
     }
     /// `mpls_channel_reconfigure`. A new range or policy is applied by a reload of
     /// all routes of the protocol.

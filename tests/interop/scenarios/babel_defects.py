@@ -59,7 +59,7 @@ def started(lab, impl, i=1, **kw):
     return n, u
 
 
-def test_updates(lab, a, b):
+def test_updates(lab, a):
     """Retractions, router IDs and host bits."""
     c = Checks(lab)
     n, u = started(lab, a, iface=QUIET + to_all_links(a))
@@ -93,7 +93,7 @@ def test_updates(lab, a, b):
     c.finish()
 
 
-def test_ip4_only(lab, a, b):
+def test_ip4_only(lab, a):
     """An instance without IPv6 and without extended next hops."""
     c = Checks(lab)
     conf = re.sub(r"ipv6 \{ import.*?\n", "\n", config(1, iface=QUIET + "extended next hop off;"))
@@ -108,7 +108,7 @@ def test_ip4_only(lab, a, b):
     c.finish()
 
 
-def test_source_prefix(lab, a, b):
+def test_source_prefix(lab, a):
     """Retraction of an unknown source-specific network has its source prefix."""
     c = Checks(lab)
     conf = config(1, iface=QUIET).replace("ipv6 { import all;", "ipv6 sadr { table specific; import all;").replace("protocol babel", "ipv6 sadr table specific;\nprotocol babel")
@@ -122,7 +122,7 @@ def test_source_prefix(lab, a, b):
     c.finish()
 
 
-def test_lengths(lab, a, b):
+def test_lengths(lab, a):
     """Messages which do not fit into a packet."""
     c = Checks(lab)
     keys = "".join(f'password "abcd{k}" {{ algorithm hmac sha512; }};' for k in range(9))
@@ -153,7 +153,7 @@ def test_lengths(lab, a, b):
     c.finish()
 
 
-def test_round_trip_time(lab, a, b):
+def test_round_trip_time(lab, a):
     """Large costs and limits."""
     c = Checks(lab)
     n, u = started(lab, a, iface=SLOW + "type tunnel; rtt cost 60000; rtt min 1 s; rtt max 101 s; rtt decay 256;")
@@ -173,7 +173,7 @@ def test_round_trip_time(lab, a, b):
     c.finish()
 
 
-def test_waiting_instance(lab, a, b):
+def test_waiting_instance(lab, a):
     """An instance waits for an interface used by another one, and it needs to ask for a new
     route meanwhile."""
     c = Checks(lab)
@@ -201,7 +201,7 @@ def test_waiting_instance(lab, a, b):
     c.finish()
 
 
-def test_late_interface(lab, a, b):
+def test_late_interface(lab, a):
     """A change while no interface is up does not block later triggered updates."""
     c = Checks(lab)
     n, u = started(lab, a, iface=QUIET)
@@ -217,7 +217,7 @@ def test_late_interface(lab, a, b):
     c.finish()
 
 
-def test_slow_link(lab, a, b):
+def test_slow_link(lab, a):
     """The kernel takes packets of a large table slowly. No packet is lost, not even when others
     have to be sent meanwhile."""
     c = Checks(lab)
@@ -278,7 +278,7 @@ class Signed:
         return self.send("fe80::1", tlv(19, nonce))
 
 
-def test_replay(lab, a, b):
+def test_replay(lab, a):
     """Recorded packets are refused, also the answer to a challenge. A new start of a neighbor
     is recognized by its index."""
     c = Checks(lab)
@@ -310,7 +310,7 @@ def test_replay(lab, a, b):
     c.finish()
 
 
-def test_new_start(lab, a, b):
+def test_new_start(lab, a):
     """The numbers of hellos of a neighbor which was started again are not related to previous
     ones (RFC 8966, A.1). It does not remember its old routes, and may have lost its first packets."""
     c = Checks(lab)

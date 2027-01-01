@@ -13,27 +13,27 @@ another daemon is the sender, their number depends on the speed of the tested on
 
 With `--filter`, routes are changed by an import filter, or there is also an export
 filter for every receiver, which looks for communities as those of route servers do.
-With `--check`, final states of tables of receivers are decoded and compared.
+After each phase receivers must have the expected prefixes. `--check` also compares
+their attributes between implementations. Socket reads do not identify delivery
+of a particular change, so there is no delivery time budget here.
 """
 
 import collections
 import contextlib
+import hashlib
 import random
 import socket
 import struct
 import threading
 import time
 
-from bgp_table import Meter, common_arguments, compare, count, networks
-from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
+from bgp_table import CHANGES, Meter, add_tables, changed_routes, check_channels, compare, finish, import_updates, networks
+from benchmark import Lab, common_arguments, count, enter_namespace, positive, scale
+from netlab import Failure, check, same_binary, sh
+from phases import plan
+from tools.bgp_wire import KEEPALIVE, OPEN, UPDATE, Wrong, attributes, header, message, messages, nlris, parts
 
-MARKER = b"\xff" * 16
-OPEN, UPDATE, NOTIFICATION, KEEPALIVE = 1, 2, 3, 4
 DUT_AS = 65000
-
-
-def message(kind, body=b""):
-    return MARKER + struct.pack("!HB", 19 + len(body), kind) + body
 
 
 def attribute(code, flags, data):
@@ -114,7 +114,7 @@ class Neighbor(threading.Thread):
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((family.address(i), 179))
         self.listener.listen(1)
-        self.sk, self.received, self.last, self.sessions = None, [], 0.0, 0
+        self.sk, self.received, self.sessions = None, [], 0
         self.start()
 
     def run(self):
@@ -138,7 +138,6 @@ class Neighbor(threading.Thread):
                     size = 0
                 if not size:
                     break
-                self.last = time.monotonic()
                 if self.keeps:
                     self.received.append(bytes(buffer[:size]))
             sk.close()
@@ -152,12 +151,11 @@ class Neighbor(threading.Thread):
             self.send(p)
             time.sleep(0.2)
 
-    def wait_for_new(self, restart):
+    def wait_for_new(self, lab, restart):
         """Wait for another session, whose first messages have come."""
         old = self.sessions
         restart()
-        while self.sessions == old or not self.received:
-            time.sleep(0.01)
+        lab.wait(lambda: self.sessions > old and self.received, 60, f"new session for receiver {self.i}")
 
     def close(self):
         """End the session at once."""
@@ -170,54 +168,93 @@ class Neighbor(threading.Thread):
             self.listener.shutdown(socket.SHUT_RDWR)
         self.listener.close()
 
-    def messages(self):
-        data, pos = b"".join(self.received), 0
-        while pos + 19 <= len(data):
-            size, kind = struct.unpack_from("!HB", data, pos + 16)
-            yield kind, data[pos + 19 : pos + size]
-            pos += size
-
     def state(self):
-        """Attributes of networks after all received messages, and numbers of messages
-        and networks in them."""
-        routes, counts = {}, collections.Counter()
+        return decode(self.received, self.family.afi)
 
-        def split(data):
+    def drain(self, session, complete, deadline):
+        """Consume this phase only. A message can span several TCP reads."""
+        chunks, cursor, tail = self.received, 0, b""
+        while True:
+            done = cursor == len(chunks) and not tail and complete()
+            check(time.monotonic() < deadline, f"incomplete delivery to receiver {self.i}")
+            check(self.sessions == session and chunks is self.received, f"receiver {self.i} restarted")
+            check(self.is_alive() and self.sk is not None and self.sk.fileno() >= 0, f"receiver {self.i} disconnected")
+            if cursor == len(chunks):
+                if done:
+                    del chunks[:cursor]
+                    return
+                time.sleep(0.01)
+                continue
+            data = tail + chunks[cursor]
+            cursor += 1
             pos = 0
-            while pos < len(data):
-                size = 1 + (data[pos] + 7) // 8
-                yield data[pos : pos + size]
-                pos += size
+            while len(data) - pos >= 19:
+                length, kind = header(data[pos : pos + 19], extended=False)
+                if pos + length > len(data):
+                    break
+                yield kind, data[pos + 19 : pos + length]
+                pos += length
+            tail = data[pos:]
 
-        for kind, body in self.messages():
+
+def decode(chunks, family):
+    """Final unicast routes and event counts for a single receiver session."""
+    return apply_updates(messages(b"".join(chunks)), family, ({}, collections.Counter()))
+
+
+def apply_updates(stream, family, state, *, allowed=None, pending=None):
+    routes, counts = state
+    try:
+        for kind, body in stream:
             check(kind in (OPEN, KEEPALIVE, UPDATE), f"message of type {kind}")
             if kind != UPDATE:
                 continue
-            (gone,) = struct.unpack_from("!H", body)
-            (size,) = struct.unpack_from("!H", body, 2 + gone)
-            attributes, nets, removed = body[4 + gone :][:size], body[4 + gone + size :], body[2 : 2 + gone]
-            rest, pos = [], 0
-            while pos < len(attributes):
-                flags, code = attributes[pos], attributes[pos + 1]
-                head = 4 if flags & 0x10 else 3
-                size = int.from_bytes(attributes[pos + 2 : pos + head], "big")
-                data = attributes[pos + head : pos + head + size]
+            removed, attrs, nets = parts(body)
+            if removed or nets:
+                check(family == b"\0\1\1", "IPv4 NLRI on a non-IPv4 receiver")
+            rest = []
+            for flags, code, data, _ in attributes(attrs):
                 if code == 14:
+                    check(len(data) >= 5 and 5 + data[3] <= len(data), "short MP_REACH")
+                    check(not nets and data[:3] == family, "unexpected MP_REACH family")
                     nets = data[5 + data[3] :]
+                    data = data[: 5 + data[3]]
                 elif code == 15:
+                    check(len(data) >= 3, "short MP_UNREACH")
+                    check(not removed and data[:3] == family, "unexpected MP_UNREACH family")
                     removed = data[3:]
-                else:
-                    rest.append((code, data))
-                pos += head + size
+                    continue
+                # Only the width of the length field may differ.
+                rest.append((code, flags & ~0x10, data))
             rest = tuple(rest)
             counts["messages"] += 1
-            for n in split(removed):
+            for _, n in nlris(removed):
+                if allowed is not None and n not in routes:
+                    raise Failure(f"withdrawal of unknown prefix {n.hex()}")
                 counts["withdrawn"] += 1
                 routes.pop(n, None)
-            for n in split(nets):
+            for _, n in nlris(nets):
+                if allowed is not None and n not in allowed:
+                    raise Failure(f"unexpected prefix {n.hex()}")
+                if pending is not None:
+                    pending.discard(n)
                 counts["announced"] += 1
                 routes[n] = rest
-        return routes, counts
+    except Wrong as error:
+        raise Failure(str(error)) from error
+    return routes, counts
+
+
+def fingerprint(routes, order):
+    """Prefixes were verified already. Stream attributes in the same input order."""
+    digest = hashlib.sha256()
+    for n in order:
+        attrs = routes[n]
+        digest.update(n)
+        digest.update(struct.pack("!H", len(attrs)))
+        for code, flags, data in attrs:
+            digest.update(attribute(code, flags, data))
+    return digest.digest()
 
 
 def config(args, family):
@@ -241,6 +278,23 @@ def config(args, family):
     return "\n".join(out)
 
 
+def change_phase(args, i, chunks):
+    return f"{len(chunks)} changes ({changed_routes(args.routes)} each) from n{i}"
+
+
+def withdrawal_phase(i, total):
+    return "withdrawal of all routes" + f" of sender {i}" * (total > 1)
+
+
+def phases(args, load):
+    rest = max(1, args.senders - 1)
+    names = [f"table {i} received and sent" for i in range(1, args.senders + 1)]
+    names.append(change_phase(args, args.senders, load.changes))
+    if args.senders > 1:
+        names += [change_phase(args, 1, load.other_changes), "last sender lost"]
+    return plan(*names, "table sent to a new session", *(withdrawal_phase(i, rest) for i in range(1, rest + 1)), "5 s later")
+
+
 def run(args, impl, load, results):
     family = Family(args.ipv6)
     lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
@@ -262,49 +316,72 @@ def run(args, impl, load, results):
         )
         m = Meter(lab, dut)
 
-        def step(what, action):
-            """Do something and wait until the daemon has nothing to do."""
+        sessions = {r: r.sessions for r in receivers}
+        states = {r: ({}, collections.Counter()) for r in receivers}
+        imports = {f"n{s.i}": 0 for s in senders}
+        # Plain path selection can prefer an earlier sender.
+        prefer_last = args.filter != "none" or len(senders) == 1
+
+        def step(what, action, replaced=(), updates=None):
+            def verify():
+                active = load.networks if any(imports.values()) else {}
+                expected = {k: None if v is None else (v, 0) for k, v in imports.items()}
+                expected.update({f"n{r.i}": (0, len(active)) for r in receivers})
+                check_channels(dut.cli("show protocols all"), expected)
+                if updates:
+                    peer, target = updates
+                    check(import_updates(dut, peer) >= target, f"missing input changes from {peer}")
+                delivery = min(deadline, time.monotonic() + 30)
+                for r in receivers:
+                    routes = states[r][0]
+                    pending = set(replaced) if prefer_last else set()
+                    stream = r.drain(sessions[r], lambda: not pending and routes.keys() == active.keys(), delivery)
+                    apply_updates(stream, family.afi, states[r], allowed=load.networks, pending=pending)
+                    check(time.monotonic() < delivery, f"incomplete delivery to receiver {r.i}")
+                if args.check:
+                    for r in receivers:
+                        results[impl].append((what, r.i, fingerprint(states[r][0], active)))
+
             m.restart()
-            begin = time.monotonic()
+            deadline = lab.phase_deadline
             action()
-            idle, last = 0, 0
-            while idle < 4:
-                time.sleep(0.05)
-                cpu = m.cpu_time()
-                idle, last = (idle + 1 if cpu - last < 0.002 else 0), cpu
-            # The time is that of the last message.
-            m.t += time.monotonic() - max([n.last for n in receivers] + [begin])
-            m.report(what)
+            finish([dut], deadline, quiet=0.2)
+            m.report(what, verify=verify)
             if args.later:
                 m.note_later_memory(what)
 
         for i, s in enumerate(senders):
-            step(f"table {i + 1} received and sent", lambda: s.send(load.tables[i]))
-        found = count(dut)
+            imports[f"n{s.i}"] = args.routes
+            step(f"table {i + 1} received and sent", lambda: s.send(load.tables[i]), load.networks if i else ())
+        table_name = "master6" if args.ipv6 else "master4"
+        found = count(dut, table=table_name)
         check(found == args.routes * len(senders), f"{found} routes instead of {args.routes * len(senders)}")
-        states = [r.state() for r in receivers]
-        check(all(len(s[0]) == args.routes for s in states), "networks were not sent to all receivers")
-        step("10 changes of 1/20 of the best", lambda: senders[-1].send_slowly(load.changes))
+
+        def change(s, chunks, replaced=()):
+            peer, batch = f"n{s.i}", changed_routes(args.routes)
+            target = import_updates(dut, peer) + len(chunks) * batch
+            label = change_phase(args, s.i, chunks)
+            step(label, lambda: s.send_slowly(chunks), replaced, (peer, target))
+
+        change(senders[-1], load.changes, load.changed)
         if len(senders) > 1:
-            step("10 changes of 1/20 of others", lambda: senders[0].send_slowly(load.other_changes))
-            step("best session lost", senders[-1].close)
-        states = [r.state() for r in receivers]
-        check(all(len(s[0]) == args.routes for s in states), "networks were lost")
-        step("table sent to a new session", lambda: receivers[0].wait_for_new(lambda: dut.cli(f"restart n{args.senders + 1}")))
-        if args.check:
-            results.setdefault(impl, []).append([r.state()[0] for r in receivers])
-            for r in receivers[:2]:
-                print("    received by a client:", dict(r.state()[1]), flush=True)
+            change(senders[0], load.other_changes)
+            imports[f"n{senders[-1].i}"] = None
+            senders[-1].stop()
+            step("last sender lost", senders[-1].close, load.networks)
+        first = receivers[0]
+        sessions[first] += 1
+        states[first] = ({}, collections.Counter())
+        step("table sent to a new session", lambda: first.wait_for_new(lab, lambda: dut.cli(f"restart n{first.i}")))
         # One after another: a withdrawal of the best route needs more work than of others.
         rest = senders[: max(1, len(senders) - 1)]
         for i, s in enumerate(rest):
-            step("withdrawal of all routes" + f" of sender {i + 1}" * (len(rest) > 1), lambda: s.send(load.withdrawal))
-        check(count(dut) == 0, "some routes are left")
-        check(all(not r.state()[0] for r in receivers), "networks were not withdrawn from receivers")
+            imports[f"n{s.i}"] = 0
+            step(withdrawal_phase(i + 1, len(rest)), lambda: s.send(load.withdrawal))
+        check(count(dut, table=table_name) == 0, "some routes are left")
+        m.restart()
         time.sleep(5)
         m.report("5 s later")
-        check(dut.proc.poll() is None, "the tested daemon has died")
-        m.counters.close()
     finally:
         for n in neighbors:
             n.stop()
@@ -333,10 +410,11 @@ class Load:
     def __init__(self, args):
         family = Family(args.ipv6)
         nets = [nlri(n) for n in networks(args.routes, args.ipv6)]
+        self.networks = dict.fromkeys(nets)
         self.tables = [table(family, i, nets, args.group) for i in range(1, args.senders + 1)]
-        # Ten times a twentieth of the table, at first there and then back
         rnd = random.Random(1)
-        parts = [sorted(rnd.sample(nets, len(nets) // 20)) for _ in range(5)]
+        parts = [sorted(rnd.sample(nets, changed_routes(len(nets)))) for _ in range(CHANGES // 2)]
+        self.changed = set().union(*parts)
         self.changes, self.other_changes = (
             [table(family, i, p, args.group, seed) for p in parts for seed in (1, 2)] for i in (args.senders, 1)
         )
@@ -346,28 +424,25 @@ class Load:
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=200_000)
-    p.add_argument("--group", type=float, default=5)
-    p.add_argument("--senders", type=int, default=2)
-    p.add_argument("--receivers", type=int, default=1)
+    p.add_argument("--routes", type=positive, default=200_000)
+    p.add_argument("--group", type=scale, default=5)
+    p.add_argument("--senders", type=positive, default=2)
+    p.add_argument("--receivers", type=positive, default=1)
     p.add_argument("--filter", choices=["none", "import", "clients"], default="import")
-    p.add_argument("--tables", default="", help="import, export or both, separated by a comma")
+    add_tables(p)
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--check", action="store_true")
     p.add_argument("--later", action="store_true", help="show also memory some time after each phase")
     args = p.parse_args()
+    if args.check and (not args.new or same_binary(args.new, args.ref)):
+        p.error("--check requires distinct --ref and --new daemons")
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
-    load, results = Load(args), {}
-    compare(args, lambda impl: run(args, impl, load, results))
-    if args.check and len(results) == 2:
-        for a, b in zip(results["ref"], results["new"]):
-            for i, (x, y) in enumerate(zip(a, b)):
-                differences = [n for n in x if x[n] != y.get(n)]
-                if differences:
-                    n = differences[0]
-                    print(f"  receiver {i}: {len(differences)} networks differ, {n.hex()}: {x[n]} {y.get(n)}")
-                check(x == y, "receivers have got different attributes")
+    load, results = Load(args), collections.defaultdict(list)
+    compare(args, lambda impl: run(args, impl, load, results), phases(args, load))
+    if args.check:
+        for a, b in zip(results["ref"], results["new"], strict=True):
+            check(a == b, f"{a[0]}: different attributes on receiver {a[1]}")
         print("  Receivers have got the same attributes from both programs.")
 
 

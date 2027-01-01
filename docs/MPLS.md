@@ -23,8 +23,11 @@ Protocol `ldp` puts its results in two tables:
 - **The MPLS table**, which protocol `kernel` installs. It says what to do with packets which have a label
   of ours.
 
-A path is there only when the next router has announced a label for it. Without a path a VPN route is
-unreachable, which is right: without a label its packets would come to a router which does not know the VPN.
+A path is there only when the next router has announced a label for it. An intermediate router needs
+the transport label to forward a VPN packet. A directly connected VPN endpoint can accept the VPN label alone.
+For example, a PE can use its loopback address for BGP and a different address on the link. An LDP
+mapping of implicit null for that loopback tells BIRD to send the VPN label alone. If the mapping
+goes away, an ordinary IP route through the same gateway does not give that assurance.
 
 ## Example: a VPN over three routers
 
@@ -42,12 +45,12 @@ router id 192.0.2.1;                            # also the address on lo
 ipv4 table lsp4;                                # paths to other routers
 ipv4 table red4;                                # routes of the customer
 vpn4 table vpntab;                              # routes of all VPNs
-mpls domain labels;
-mpls table labels_table;
+mpls domain core;
+mpls table labels;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels; export all; }; }
 protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
 
 protocol ospf v2 {
@@ -59,7 +62,7 @@ protocol ospf v2 {
 }
 protocol ldp {
         ipv4 { table lsp4; };
-        mpls { table labels_table; };
+        mpls { table labels; };
         interface "eth0";
 }
 
@@ -68,7 +71,7 @@ protocol l3vpn red {
         vrf "red";
         ipv4 { table red4; };
         vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
+        mpls { table labels; label policy vrf; };
         rd 65000:1;
         route target (rt, 65000, 1);
 }
@@ -76,7 +79,7 @@ protocol bgp pe2 {
         local 192.0.2.1 as 65000;
         neighbor 192.0.2.2 as 65000;
         vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
+        mpls { table labels; };
 }
 ```
 
@@ -86,12 +89,12 @@ Router `p`:
 router id 192.0.2.9;
 
 ipv4 table lsp4;
-mpls domain labels;
-mpls table labels_table;
+mpls domain core;
+mpls table labels;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels; export all; }; }
 
 protocol ospf v2 {
         ipv4 { import all; };
@@ -102,7 +105,7 @@ protocol ospf v2 {
 }
 protocol ldp {
         ipv4 { table lsp4; };
-        mpls { table labels_table; };
+        mpls { table labels; };
         interface "eth*";
 }
 ```
@@ -115,12 +118,12 @@ router id 192.0.2.2;
 ipv4 table lsp4;
 ipv4 table red4;
 vpn4 table vpntab;
-mpls domain labels;
-mpls table labels_table;
+mpls domain core;
+mpls table labels;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels; export all; }; }
 protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
 
 protocol ospf v2 {
@@ -132,7 +135,7 @@ protocol ospf v2 {
 }
 protocol ldp {
         ipv4 { table lsp4; };
-        mpls { table labels_table; };
+        mpls { table labels; };
         interface "eth0";
 }
 
@@ -141,7 +144,7 @@ protocol l3vpn red {
         vrf "red";
         ipv4 { table red4; };
         vpn4 { table vpntab; };
-        mpls { table labels_table; label policy vrf; };
+        mpls { table labels; label policy vrf; };
         rd 65000:2;
         route target (rt, 65000, 1);
 }
@@ -149,7 +152,7 @@ protocol bgp pe1 {
         local 192.0.2.2 as 65000;
         neighbor 192.0.2.1 as 65000;
         vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
-        mpls { table labels_table; };
+        mpls { table labels; };
 }
 ```
 
@@ -178,8 +181,8 @@ right number:
     sysctl -w net.mpls.platform_labels=10000        # zero by default: no labels at all
     sysctl -w net.mpls.conf.lo.input=1              # in addition, with `explicit null` of protocol ldp
 
-Routes with labels which the kernel did not take before are installed by the next scan of protocol `kernel`, up to a minute later, or
-at once by `birdc reload kernel2`, with the name of that protocol.
+After correcting the settings, wait for the next scan of protocol `kernel` or request a retry with
+`birdc reload kernel2`, using the name of that protocol.
 
 `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
 
@@ -252,8 +255,9 @@ password or `ttl security` just that of this neighbor. When some of the keys of 
 
 ### Not there yet
 
-- Labels do not survive a restart of this router, also with `birdc graceful restart` and `-R`: its neighbors take back all paths
-  through it until OSPF and the sessions are up again. Only neighbors which restart are helped.
+- LDP does not recover its own bindings across a restart, even with `birdc graceful restart` and `-R`.
+  Neighbors withdraw paths through this router until OSPF and the sessions are up again.
+  [Protection of old kernel labels](OPTIONS.md#mpls) does not keep the sessions or paths up.
 - OSPF uses a new link before LDP is ready there (no synchronization, RFC 5443). VPNs have no path for that time.
 - Ordered control, IPv6 and VRFs.
 
@@ -266,8 +270,8 @@ which goes to an address of another router uses them. Then:
 
 - Routes to these addresses come from LDP and not from OSPF. A filter with `source = RTS_OSPF` does not match
   them any more.
-- A VPN route without a path is resolved by the plain route of OSPF and its packets are lost. A pipe leaves the
-  choice: `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
+- A plain OSPF route via an intermediate router cannot carry the VPN label alone. To keep a separate
+  table of paths, `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
   `igp table lsp4;` still means only paths. `import none` is important, as routes of OSPF are no paths.
 
 OSPF, RIP and Babel never announce paths to others, whatever their export filter says.
@@ -334,15 +338,16 @@ When `show protocols` says `Waiting for address`, the transport address is missi
 | `the export filter refuses its routes in master4` | Our own option `export` |
 
 **A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP, and says in which tables it was looked for.
-`show mpls path <next hop> table lsp4` shows how far the way goes. There has to be a path in the table given by `igp
-table`. A route of OSPF is not enough.
+`show mpls path <next hop> table lsp4` shows how far the way goes. Check the table given by `igp table` for a
+labelled path or a direct hop to the VPN endpoint.
 
-**Everything looks right, but packets are lost.** Compare `ip -f mpls route` with `show route table labels_table`,
+**Everything looks right, but packets are lost.** Compare `ip -f mpls route` with `show route table labels`,
 and look at the settings of the kernel above: `net.mpls.conf.IFACE.input` is forgotten most often. `ping -M do -s
 1472` between customers finds links with a short MTU.
 
-**`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
-them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.
+**`No free labels`** or **`labels are used`** in the log. Check `show mpls ranges` and `show mpls labels <label>`.
+Include space for [old bindings after a restart](OPTIONS.md#mpls). The predefined range has 9000 labels.
+`mpls domain core { label range dynamic { start 1000; length 100000; }; }` makes it longer.
 
 ## Many routes over one path: `gateway indirect`
 

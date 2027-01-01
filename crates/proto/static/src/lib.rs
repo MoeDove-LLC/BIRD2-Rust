@@ -39,11 +39,8 @@ pub static STATIC: ProtoClass = ProtoClass {
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
         mergable: Some(|_, a, b| igp_metric(a) == igp_metric(b)),
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(route_info),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: &[CliCommand {
         path: "show static",
@@ -84,6 +81,8 @@ enum State {
     Clean,
     /// Something has changed since the last announcement.
     Dirty,
+    /// Only policy is being re-evaluated after a next hop change.
+    Recheck,
 }
 
 /// State of a route, at the same position as the route in the configuration.
@@ -142,11 +141,25 @@ fn igp_tables(cf: &ProtoConfig) -> Vias {
     cf.spec::<StaticConfig>().igp_tables.vias(false)
 }
 
+fn direct_labels(cf: &ProtoConfig) -> impl Iterator<Item = u32> + '_ {
+    let routes = &cf.spec::<StaticConfig>().routes;
+    let direct = if cf.net_type == Some(NetType::Mpls) { &routes[..] } else { &[] };
+    direct.iter().filter_map(|r| match r.net {
+        NetAddr::Mpls { label } if r.index == 0 => Some(label),
+        _ => None,
+    })
+}
+
 impl Static {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Static {
         for c in [cf.main_channel(), cf.mpls_channel()].into_iter().flatten() {
             let ch = core.proto_add_channel(id, c);
             core.channels[ch].reloadable = true;
+        }
+        if !cf.disabled {
+            for label in direct_labels(cf) {
+                core.mpls_reserve_direct(id, label);
+            }
         }
         core.protos[id].wants = Wants::empty();
         Static {
@@ -164,8 +177,8 @@ impl Static {
     // Changes of state
 
     /// Announce the route later (`static_mark_rte`).
-    fn mark(&mut self, core: &mut Core, i: usize) {
-        if std::mem::replace(&mut self.routes[i].state, State::Dirty) != State::Dirty {
+    fn mark(&mut self, core: &mut Core, i: usize, reason: State) {
+        if !matches!(std::mem::replace(&mut self.routes[i].state, reason), State::Dirty | State::Recheck) {
             self.marked.push(i);
             self.schedule(core);
         }
@@ -180,12 +193,25 @@ impl Static {
     /// `static_announce_marked`
     fn announce_marked(&mut self, core: &mut Core) {
         let mut marked = std::mem::take(&mut self.marked);
-        if std::mem::take(&mut self.marked_all) {
+        let all = std::mem::take(&mut self.marked_all);
+        if all {
             marked = (0..self.routes.len()).collect();
+        }
+        if all || marked.len() > 1 && marked.iter().any(|i| self.routes[*i].state == State::Recheck) {
+            let routes = &self.cf.spec::<StaticConfig>().routes;
+            let commands = routes.iter().filter_map(|r| r.cmds.as_ref());
+            if let Some(ch) =
+                core.protos[self.id].main_channel.filter(|ch| core.recheck_imports_first(*ch, commands))
+            {
+                core.order_imports(ch, &mut marked, |i| {
+                    let r = &routes[*i];
+                    Some((&r.net, r.index.into()))
+                });
+            }
         }
         for part in marked.chunks(TOGETHER) {
             for i in part {
-                if self.routes[*i].state == State::Dirty {
+                if matches!(self.routes[*i].state, State::Dirty | State::Recheck) {
                     self.announce(core, *i);
                 }
             }
@@ -258,7 +284,8 @@ impl Static {
             let mut flags = NeighFlags::STICKY;
             flags.set(NeighFlags::ONLINK, h.onlink || is_onlink);
             flags.set(NeighFlags::IFACE, h.via.is_zero());
-            let Some(n) = core.neigh_find(self.id, h.via, h.iface.as_ref(), flags) else {
+            let iface = h.iface.as_ref().map(|i| i.published());
+            let Some(n) = core.neigh_find(self.id, h.via, iface.as_ref(), flags) else {
                 log_warn!("Invalid next hop {} of static route {}", h.via, r.net);
                 continue;
             };
@@ -276,27 +303,44 @@ impl Static {
         }
         let cf = self.cf.clone();
         let r = &cf.spec::<StaticConfig>().routes[i];
+        // A route command can query a previous update before the next import.
+        // Drain it before taking references to the channel or its source.
+        if r.net.net_type().is_validation() && r.cmds.is_some() {
+            core.run_announcements();
+        }
         let Some(src) = self.source(core, r) else { return };
         let Some(ch) = core.protos[self.id].main_channel else { return };
+        if let NetAddr::Mpls { label } = r.net {
+            if !core.mpls_reserve_direct(self.id, label) {
+                log_warn!("{}: MPLS label {label} is already reserved", cf.name);
+                self.routes[i].state = State::Clean;
+                return;
+            }
+        }
         let attrs = self.shared_attributes(core, i, r);
         let state = &mut self.routes[i].state;
-        let new = match attrs {
+        if *state == State::Recheck {
+            core.damping_refresh_route(ch, &r.net, &src);
+        }
+        let (new, missing) = match attrs {
             Some(a) => {
                 *state = State::Clean;
-                run_commands(core, r, Rte::new(a, &src))
+                core.track_policy(|| run_commands(core, r, Rte::new(a, &src)))
             }
             None if *state == State::Down => return,
             None => {
                 *state = State::Down;
-                None
+                (None, None)
             }
         };
+        core.policy_wait(ch, &r.net, &src, missing);
         core.rte_update_later(ch, r.net.clone(), new, src);
     }
     /// `static_remove_rte`
     fn withdraw(&self, core: &mut Core, r: &StaticRoute) {
         let ch = core.protos[self.id].main_channel;
         if let (Some(ch), Some(src)) = (ch, self.source(core, r)) {
+            core.policy_wait(ch, &r.net, &src, None);
             core.rte_update_later(ch, r.net.clone(), None, src);
         }
     }
@@ -399,6 +443,7 @@ impl Static {
             onlink: h.onlink,
             weight: h.weight,
             labels_orig: 0,
+            implicit_null: false,
             labels: h.labels[..].into(),
         }))
     }
@@ -417,7 +462,7 @@ impl Static {
         self.find_neighbors(core, i);
         let new = &mut self.routes[i];
         new.state = old.state;
-        if old.state == State::Clean && !(is_same && new.is_same_active(old)) {
+        if matches!(old.state, State::Clean | State::Recheck) && !(is_same && new.is_same_active(old)) {
             new.state = State::Dirty;
         }
         self.announce(core, i);
@@ -489,6 +534,11 @@ impl Static {
             match (o, n) {
                 (Some(o), Some(n)) => self.replace(core, n, is_same_route(&old[o], &new[n]), &old_state[o]),
                 (Some(o), None) => {
+                    if let NetAddr::Mpls { label } = old[o].net {
+                        if old[o].index == 0 {
+                            core.mpls_release_direct(self.id, label);
+                        }
+                    }
                     if old_state[o].state != State::Down {
                         self.withdraw(core, &old[o]);
                     }
@@ -548,7 +598,7 @@ fn bfd_hook(pid: ProtoId, place: Place) -> bird_core::bfd::BfdHook {
     Rc::new(move |core, _| {
         core.with_proto(pid, |p: &mut Static, core| {
             if p.decide(core, place) {
-                p.mark(core, place.0 as usize);
+                p.mark(core, place.0 as usize, State::Dirty);
             }
         });
     })
@@ -597,6 +647,11 @@ fn show_hop(out: &mut String, h: &Hop, s: &HopState) {
 impl Proto for Static {
     proto_common!();
 
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        let routes = &self.cf.spec::<StaticConfig>().routes;
+        routes.iter().flat_map(StaticRoute::hops).filter_map(|h| h.iface.as_ref()).for_each(visit);
+    }
+
     fn start(&mut self, core: &mut Core) -> PState {
         igp_tables(&self.cf).tables().for_each(|t| core.rt_lock_table(t));
         self.event = core
@@ -626,6 +681,9 @@ impl Proto for Static {
         PState::Down
     }
     fn cleanup(&mut self, core: &mut Core) {
+        for label in direct_labels(&self.cf) {
+            core.mpls_release_direct(self.id, label);
+        }
         igp_tables(&self.cf).tables().for_each(|t| core.rt_unlock_table(t));
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
@@ -647,7 +705,15 @@ impl Proto for Static {
         for place in users.clone().into_iter().rev() {
             self.update_bfd(core, place);
             if self.decide(core, place) {
-                self.mark(core, place.0 as usize);
+                self.mark(core, place.0 as usize, State::Dirty);
+            }
+        }
+    }
+    fn retry_routes(&mut self, core: &mut Core, paths: &dyn Fn(&NetAddr, u64) -> bool) {
+        let cf = self.cf.clone();
+        for (i, r) in cf.spec::<StaticConfig>().routes.iter().enumerate() {
+            if self.routes[i].state == State::Clean && paths(&r.net, r.index.into()) {
+                self.mark(core, i, State::Recheck);
             }
         }
     }

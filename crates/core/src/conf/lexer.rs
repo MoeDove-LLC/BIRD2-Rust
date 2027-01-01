@@ -54,7 +54,8 @@ pub struct Pos {
 
 /// Source of tokens with a stack of included files.
 pub struct Lexer {
-    pub files: Vec<String>,
+    pub files: Vec<Rc<str>>,
+    pub(super) patterns: Option<Box<super::glob::Patterns>>,
     /// Length of all texts read so far.
     pub size: usize,
     /// The file being read.
@@ -452,7 +453,15 @@ impl Lexer {
     pub(super) fn of_source(name: &str, text: Rc<[u8]>, source: Source, cli: bool) -> Lexer {
         let size = text.len();
         let cur = Input::new(0, text, source, Pos::default(), vec![]);
-        Lexer { files: vec![name.into()], size, cur, outer: vec![], names: Default::default(), cli }
+        Lexer {
+            files: vec![name.into()],
+            patterns: None,
+            size,
+            cur,
+            outer: vec![],
+            names: Default::default(),
+            cli,
+        }
     }
     /// Go on with the next piece of a file which was read to its end; `false` when there
     /// is none.
@@ -574,7 +583,7 @@ impl Lexer {
     }
 
     fn error<T>(&self, pos: Pos, msg: impl Into<String>) -> CfResult<T> {
-        let file = self.files[pos.file as usize].clone();
+        let file = self.files[pos.file as usize].to_string();
         Err(Box::new(CfError { msg: msg.into(), file, line: pos.line, col: pos.col }))
     }
 
@@ -753,7 +762,7 @@ impl Lexer {
         if self.outer.len() as u32 + 1 >= MAX_INCLUDE_DEPTH {
             return self.error(pos, "Max include depth reached");
         }
-        let dir = Path::new(&self.files[pos.file as usize]).parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = Path::new(&*self.files[pos.file as usize]).parent().filter(|d| !d.as_os_str().is_empty());
         let path = if arg.starts_with('/') {
             arg.to_string()
         } else {
@@ -762,7 +771,7 @@ impl Lexer {
         if !arg.contains(['?', '*', '[']) {
             return self.open_include(path, vec![], pos);
         }
-        let found = super::glob::glob(&path)
+        let found = super::glob::glob(&path, self.patterns.as_deref_mut())
             .or_else(|e| self.error(pos, format!("Unable to match pattern {path}: {}", errno_text(&e))))?;
         let mut files = vec![];
         for f in found {
@@ -787,7 +796,7 @@ impl Lexer {
             Ok((text, source)) => {
                 self.size += text.len();
                 let new = Input::new(self.files.len(), text, source, pos, pending);
-                self.files.push(path);
+                self.files.push(path.into());
                 self.outer.push(std::mem::replace(&mut self.cur, new));
                 Ok(())
             }

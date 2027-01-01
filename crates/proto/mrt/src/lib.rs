@@ -34,15 +34,7 @@ pub static MRT: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |_, id, cf| Box::new(Mrt { id, cf: cf.clone(), timer: None, event: None, dump: None, log: None }),
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[CliCommand {
         path: "mrt dump",
         args: "[table <name>|\"<pattern>\"] [to \"<file>\"] [always add path] [multicast] [filter <filter>|where <where filter>]",
@@ -333,14 +325,20 @@ fn parse_command(p: &mut Parser<'_>) -> CfResult<CliAction> {
             return;
         }
         let Some(options) = c.options() else { return cli_msg!(cli, 9001, "File not specified") };
+        let dump = TableDump::new(core, options);
+        cli.set_locked_tables(dump.locked_tables().to_vec());
         // Shared by both functions, only one of them runs at a time.
-        let dump = Rc::new(RefCell::new(Some(TableDump::new(core, options))));
+        let dump = Rc::new(RefCell::new(Some(dump)));
         let step = {
             let dump = dump.clone();
             move |core: &mut Core, cli: &CliRef| {
                 let mut d = dump.borrow_mut();
                 let Some(d) = &mut *d else { return true };
+                let before = d.locked_tables().len();
                 let is_done = d.step(core);
+                if !is_done && d.locked_tables().len() != before {
+                    cli.set_locked_tables(d.locked_tables().to_vec());
+                }
                 for e in d.errors.drain(..) {
                     cli_msg!(cli, -8009, "{e}");
                 }

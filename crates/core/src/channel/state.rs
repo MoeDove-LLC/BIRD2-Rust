@@ -3,14 +3,15 @@
 //! The state changes at once, hooks of the protocol are called later. Events of
 //! a channel exist as long as the channel itself.
 
+use super::rpki::Direction::{Export, Import};
 use super::*;
 use crate::cli::CliRef;
-use bird_lib::digits::{pad, push_num};
-use crate::evloop::{Hook, Owner};
+use crate::evloop::Owner;
+use crate::log_err;
 use crate::mpls::MplsChannelSpec;
 use crate::proto::{ProtoClassId, Wants};
 use crate::table::TableOpts;
-use crate::{log_err, log_info, log_warn};
+use bird_lib::digits::{pad, push_num};
 use bird_lib::Btime;
 use std::cell::{Cell, RefCell};
 
@@ -56,11 +57,10 @@ impl Core {
             in_filter: cf.in_filter.clone(),
             out_filter: cf.out_filter.clone(),
             export_map: Bmap::new(),
-            rx_limit: cf.rx_limit,
-            in_limit: cf.in_limit,
-            out_limit: cf.out_limit,
+            rx_limit: cf.rx_limit.into(),
+            in_limit: cf.in_limit.into(),
+            out_limit: cf.out_limit.into(),
             stats: ChannelStats::default(),
-            refeed_count: 0,
             net_type: cf.net_type,
             ra_mode: cf.ra_mode,
             preference: cf.preference,
@@ -78,11 +78,8 @@ impl Core {
             gr_wait: false,
             last_state_change: now,
             in_table: None,
-            in_table_lacks: false,
-            in_table_is_late: false,
+            input_state: InputState::Retired,
             out_table: None,
-            reload_pending: false,
-            refeed_pending: false,
             rpki_reload: cf.rpki_reload,
             bmp_hack: cf.bmp_hack,
             export_wait: false,
@@ -94,8 +91,7 @@ impl Core {
             reload_event: EventId::NONE,
             reload_active: None,
             rt: Default::default(),
-            roa_subscriptions: vec![],
-            roa_delays: Default::default(),
+            rpki: Default::default(),
         });
         let feed = self.event_new(Owner::Core, Rc::new(move |core| core.channel_feed_loop(ch)));
         let reload = self.event_new(Owner::Core, Rc::new(move |core| core.channel_reload_loop(ch)));
@@ -120,6 +116,8 @@ impl Core {
     pub fn proto_remove_channel(&mut self, pid: ProtoId, ch: ChannelId) {
         debug_assert_eq!(self.channels[ch].state, ChState::Down);
         channel_trace!(self, ch, "Removed");
+        // A channel can hold a recovery lock before its first start.
+        self.channel_graceful_restart_unlock(ch);
         self.damping_configure(ch, None);
         let p = &mut self.protos[pid];
         p.channels.retain(|c| *c != ch);
@@ -176,6 +174,7 @@ impl Core {
         match state {
             ChState::Start => {}
             ChState::Up => {
+                self.channels[ch].rt.input_generation += 1;
                 self.channel_start_export(ch);
                 // After the hook `channel_start`, which may set up tables.
                 self.defer_for(self.channels[ch].proto, move |core| {
@@ -202,7 +201,6 @@ impl Core {
     fn channel_do_start(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.export_map.reset();
-        c.in_table_lacks = false;
         c.stats = ChannelStats::default();
         for l in [&mut c.rx_limit, &mut c.in_limit, &mut c.out_limit] {
             l.reset();
@@ -216,7 +214,7 @@ impl Core {
             self.channel_hook(ch, move |p, core| p.channel_start(core, ch));
         }
     }
-    /// Stop feeds, reloads and subscriptions.
+    /// A restart stops export, but the retained input still follows policy.
     fn channel_leave_up(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         if c.export_state != ExportState::Down {
@@ -226,25 +224,39 @@ impl Core {
             self.channel_set_export_state(ch, ExportState::Down);
         }
         let c = &mut self.channels[ch];
-        let (feed, reload) = (c.feed_event, c.reload_event);
-        c.reload_active = None;
-        (c.reload_pending, c.refeed_pending) = (false, false);
-        let tables = [c.in_table, c.out_table];
+        c.rt.feed_pass = None;
+        let (feed, out_table) = (c.feed_event, c.out_table);
         self.event_postpone(feed);
-        self.event_postpone(reload);
-        for t in tables.into_iter().flatten() {
+        if let Some(t) = out_table {
             self.rt_prune_sync(t, true);
         }
-        self.channel_roa_unsubscribe(ch);
+        if self.channels[ch].paused_with_input() {
+            self.channel_roa_stop_export(ch);
+        } else if self.channels[ch].state == ChState::Start {
+            self.channel_roa_unsubscribe(ch);
+        }
         self.damping_channel_down(ch);
     }
+    pub(crate) fn channel_discard_input(&mut self, ch: ChannelId) {
+        self.policy_wait_clear(ch);
+        self.channels[ch].input_state = InputState::Retired;
+        self.channel_abort_reload(ch);
+        self.channel_roa_unsubscribe(ch);
+        if let Some(t) = self.channels[ch].in_table {
+            self.rt_prune_sync(t, true);
+        }
+    }
     fn channel_do_flush(&mut self, ch: ChannelId) {
+        self.channel_discard_input(ch);
         let c = &self.channels[ch];
         if !c.bmp_hack {
             self.rt_schedule_prune(c.table);
         }
         self.channels[ch].gr_wait = false;
-        self.channel_graceful_restart_unlock(ch);
+        // Flushing routes on a local restart does not complete recovery.
+        if !self.protos[self.channels[ch].proto].is_restarting {
+            self.channel_graceful_restart_unlock(ch);
+        }
         if self.channels[ch].mpls.is_none() {
             self.channel_hook(ch, move |p, core| p.channel_shutdown(core, ch));
         }
@@ -334,7 +346,6 @@ impl Core {
         let c = &mut self.channels[ch];
         let (pid, event) = (c.proto, c.feed_event);
         if c.feed_active.is_none() {
-            c.refeed_pending = false;
             let initial = !c.refeeding;
             self.with_inst(pid, |p, core| p.feed_begin(core, ch, initial));
             if !self.channel_is_feeding(ch) {
@@ -346,36 +357,19 @@ impl Core {
         if !self.channel_is_feeding(ch) {
             return;
         }
-        if !done || self.channel_reset_export_limit(ch) {
+        if !done {
             self.event_schedule_work(event);
             return;
         }
         self.channel_set_export_state(ch, ExportState::Ready);
+        self.channel_verify_limits(ch);
+        if let Some(peer) = self.feed_destination(ch) {
+            self.channel_verify_limits(peer);
+        }
         self.channel_log_state_change(ch);
         // Consequences of the feed come before its end.
         self.channel_hook(ch, move |p, core| p.feed_end(core, ch));
-        self.defer_for(pid, move |core| {
-            if core.channels.get(ch).is_some_and(|c| c.refeed_pending) {
-                core.channel_request_feeding(ch);
-            }
-        });
-    }
-    /// A repeated feed may end with an acceptable number of routes. The limit is
-    /// reset then and everything is exported once again.
-    fn channel_reset_export_limit(&mut self, ch: ChannelId) -> bool {
-        let c = &mut self.channels[ch];
-        let l = &mut c.out_limit;
-        if !c.refeeding
-            || l.state != LimitState::Blocked
-            || c.refeed_count > l.limit
-            || c.stats.exp_routes > l.limit
-        {
-            return false;
-        }
-        l.reset();
-        c.refeed_count = 0;
-        log_info!("Protocol {} resets route export limit ({})", self.protos[c.proto].name, l.limit);
-        true
+        self.defer_for(pid, move |core| core.channel_roa_ready(ch, Export));
     }
     /// Export all routes again (`channel_request_feeding`). A feed which is
     /// running already starts from the beginning.
@@ -393,7 +387,7 @@ impl Core {
             _ => {}
         }
         c.feed_active = None;
-        c.refeed_count = 0;
+        c.rt.feed_pass = None;
         self.channel_schedule_feed(ch, false);
         self.channel_log_state_change(ch);
     }
@@ -424,14 +418,19 @@ impl Core {
 /// Import of routes.
 impl Core {
     /// Ask the protocol for all routes again (`channel_request_reload`). Only for
-    /// reloadable channels which are up.
+    /// reloadable channels which are up or have retained input.
     pub fn channel_request_reload(&mut self, ch: ChannelId) {
         let c = &self.channels[ch];
+        if c.paused_with_input() {
+            return self.channel_schedule_reload(ch);
+        }
         if c.state != ChState::Up || !c.reloadable {
             return;
         }
         channel_trace!(self, ch, "Reload requested");
         let (pid, is_mpls) = (c.proto, c.mpls.is_some());
+        self.channels[ch].rx_limit.reopen();
+        self.channels[ch].in_limit.reopen();
         if is_mpls {
             self.mpls_reload_begin(pid);
         }
@@ -443,43 +442,50 @@ impl Core {
         if is_mpls {
             self.defer_for(pid, move |core| core.mpls_reload_end(pid));
         }
-        // Routes come after the hook, so they are counted against fresh limits.
-        let c = &mut self.channels[ch];
-        c.rx_limit.reset();
-        c.in_limit.reset();
     }
     /// Import all routes from the import table again
     /// (`channel_schedule_reload`).
     pub fn channel_schedule_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
-        if c.state == ChState::Up && c.in_table.is_some() {
+        if c.can_replay() {
             c.reload_active = None;
             let event = c.reload_event;
             self.event_schedule_work(event);
         }
     }
-    /// Whether a reload from the import table is not enough, as some routes were refused by
-    /// the receive limit and there is space for them now. The protocol should get
-    /// them again then; this is told once.
-    pub fn channel_lacks_routes(&mut self, ch: ChannelId) -> bool {
-        let count = self.channels[ch].in_table.map_or(0, |t| self.tables[t].rt_count);
-        let c = &mut self.channels[ch];
-        let has_space = c.rx_limit.action == LimitAction::None || count < c.rx_limit.limit;
-        has_space && std::mem::take(&mut c.in_table_lacks)
+    /// A local replay cannot fill missing paths. Only ask for more if
+    /// we can accept them, and keep the gap until a whole feed succeeds.
+    pub fn channel_lacks_routes(&self, ch: ChannelId) -> bool {
+        let c = &self.channels[ch];
+        let count = c.in_table.map_or(0, |t| self.tables[t].rt_count);
+        matches!(c.input_state, InputState::Gap | InputState::Limited) && c.rx_limit.config.admits(count)
+    }
+    /// A gateway can recover or a receive limit can be relaxed during a
+    /// running refresh. The protocol checks the gap again before sending.
+    pub(crate) fn channel_request_refill(&mut self, ch: ChannelId) {
+        let c = &self.channels[ch];
+        if c.state != ChState::Up || self.protos[c.proto].class.id != ProtoClassId::Bgp {
+            return;
+        }
+        let (generation, input) = (c.rt.input_generation, c.in_table);
+        self.channel_hook(ch, move |p, core| {
+            let c = &core.channels[ch];
+            if c.rt.input_generation == generation && c.in_table == input && core.channel_recheck_refill(ch) {
+                p.refill_routes(core, ch);
+            }
+        });
     }
     /// Give up a running reload (`rt_reload_channel_abort`), also a scheduled one.
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.reload_active = None;
-        c.reload_pending = false;
+        c.rt.reload_pass = None;
+        c.rt.import_pending = false;
         let event = c.reload_event;
         self.event_postpone(event);
     }
     fn channel_reload_loop(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get_mut(ch).filter(|c| c.state == ChState::Up) else { return };
-        if c.reload_active.is_none() {
-            c.reload_pending = false;
-        }
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_replay()) else { return };
         let event = c.reload_event;
         if !self.rt_reload_channel(ch) {
             // One which was aborted meanwhile does not go on, and one which has to begin
@@ -487,8 +493,9 @@ impl Core {
             if self.channels.get(ch).is_some_and(|c| c.reload_active.is_some()) {
                 self.event_schedule_work(event);
             }
-        } else if self.channels.get(ch).is_some_and(|c| c.reload_pending) {
-            self.channel_request_reload(ch);
+        } else {
+            self.channel_verify_limits(ch);
+            self.channel_roa_ready(ch, Import);
         }
     }
     /// Keep all received routes in a private table. To be called before the
@@ -496,7 +503,7 @@ impl Core {
     pub fn channel_setup_in_table(&mut self, ch: ChannelId) {
         let t = self.channel_new_table(ch, "import");
         let c = &mut self.channels[ch];
-        (c.in_table, c.in_table_is_late) = (Some(t), false);
+        (c.in_table, c.input_state) = (Some(t), InputState::Complete);
     }
     /// The same for a channel which has routes already, unless they should be left alone
     /// (`configure soft`) or are being removed. The protocol has to get all routes again.
@@ -504,8 +511,13 @@ impl Core {
         if self.pstate.soft_reconfig || !self.channels[ch].is_active() {
             return false;
         }
+        // The old post-policy routes cannot be revalidated from their
+        // modified attributes. Retire them before attaching an empty input.
+        self.rt_refresh_begin(self.channels[ch].table, ch);
+        self.rt_discard_stale(ch, |_, _| true);
         self.channel_setup_in_table(ch);
-        self.channels[ch].in_table_is_late = true;
+        self.channel_mark_input_gap(ch, InputState::Gap);
+        self.channels[ch].reloadable = true;
         true
     }
     /// Keep all exported routes in a private table (`channel_setup_out_table`).
@@ -523,7 +535,7 @@ impl Core {
                 debug: 0,
                 sorted: false,
                 internal: true,
-                trie_used: false,
+                trie: None,
                 trie_needed: false,
                 min_settle_time: Btime::ZERO,
                 max_settle_time: Btime::ZERO,
@@ -531,111 +543,6 @@ impl Core {
             table: Cell::new(TableId::NONE),
             krt_attached: RefCell::default(),
         }))
-    }
-}
-
-/// Reload after changes of tables used by functions `roa_check` and
-/// `aspa_check`.
-impl Core {
-    /// Subscribe to tables used by filters, if it is not disabled by
-    /// `rpki reload off`.
-    pub(super) fn channel_roa_subscribe(&mut self, ch: ChannelId) {
-        if self.channels[ch].rpki_reload {
-            self.channel_roa_subscribe_filter(ch, true);
-            self.channel_roa_subscribe_filter(ch, false);
-        }
-    }
-    fn channel_roa_subscribe_filter(&mut self, ch: ChannelId, import: bool) {
-        let c = &self.channels[ch];
-        let p = &self.protos[c.proto];
-        let filter = if import { &c.in_filter } else { &c.out_filter };
-        let tables = filter.roa_tables();
-        if tables.is_empty() {
-            return;
-        }
-        // Neighbors should not be asked for all routes after each change of RPKI
-        // data (RFC 9324), and they should not get all of ours. So BGP needs its own
-        // copy of routes, or the consent of the user together with a limit.
-        let is_limited = c.cf.rpki_interval > Btime::ZERO;
-        let possible = match (p.class.id, import) {
-            (ProtoClassId::Bgp, true) => c.in_table.is_some() || (is_limited && c.reloadable),
-            (ProtoClassId::Bgp, false) => c.out_table.is_some() || is_limited,
-            (_, true) => c.reloadable,
-            (_, false) => true,
-        };
-        if !possible {
-            let dir = if import { "import" } else { "export" };
-            log_warn!("{}.{}: Automatic RPKI reload not active for {dir}", p.name, c.name);
-            return;
-        }
-        for t in tables.iter().map(|t| t.table.get()) {
-            if self.channels[ch].roa_subscriptions.iter().any(|s| (s.0, s.1) == (t, import)) {
-                continue;
-            }
-            let id = self.rt_subscribe(t, Owner::Core, Rc::new(move |core| core.channel_roa_changed(ch, import)));
-            self.channels[ch].roa_subscriptions.push((t, import, id));
-        }
-    }
-    pub(super) fn channel_roa_unsubscribe(&mut self, ch: ChannelId) {
-        for (t, _, id) in std::mem::take(&mut self.channels[ch].roa_subscriptions) {
-            self.rt_unsubscribe(t, id);
-        }
-        for d in std::mem::take(&mut self.channels[ch].roa_delays) {
-            d.timer.into_iter().for_each(|t| self.timer_free(t));
-        }
-    }
-    fn channel_roa_changed(&mut self, ch: ChannelId, import: bool) {
-        let now = self.now();
-        let Some(c) = self.channels.get_mut(ch) else { return };
-        let interval = c.cf.rpki_interval;
-        let delay = &mut c.roa_delays[usize::from(import)];
-        if delay.timer.is_some() {
-            return;
-        }
-        if now < delay.next {
-            let left = delay.next - now;
-            let hook: Hook = Rc::new(move |core| {
-                let delay = core.channels.get_mut(ch).map(|c| &mut c.roa_delays[usize::from(import)]);
-                if let Some(t) = delay.and_then(|d| d.timer.take()) {
-                    core.timer_free(t);
-                    core.channel_roa_changed(ch, import);
-                }
-            });
-            let timer = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook);
-            self.timer_start(timer, left);
-            self.channels[ch].roa_delays[usize::from(import)].timer = Some(timer);
-            return;
-        }
-        delay.next = now + interval;
-        if import {
-            self.channel_roa_in_changed(ch);
-        } else {
-            self.channel_roa_out_changed(ch);
-        }
-    }
-    fn channel_roa_in_changed(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get(ch) else { return };
-        let active = self.event_active(c.reload_event);
-        let note = if active { " - already active" } else { "" };
-        channel_trace!(self, ch, "Reload triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].reload_pending = true;
-        } else {
-            self.channel_request_reload(ch);
-        }
-    }
-    fn channel_roa_out_changed(&mut self, ch: ChannelId) {
-        if !self.channels.contains(ch) {
-            return;
-        }
-        let active = self.channel_is_feeding(ch);
-        let note = if active { " - already active" } else { "" };
-        channel_trace!(self, ch, "Feeding triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].refeed_pending = true;
-        } else {
-            self.channel_request_feeding(ch);
-        }
     }
 }
 
@@ -650,6 +557,7 @@ impl Core {
         cli_msg!(cli, -1006, "    Preference:     {}", c.preference);
         cli_msg!(cli, -1006, "    Input filter:   {}", c.in_filter.name());
         cli_msg!(cli, -1006, "    Output filter:  {}", c.out_filter.name());
+        self.show_gateway_gaps(cli, ch);
         if self.graceful_restart_is_active() {
             let opt = |f, text| if f { text } else { "" };
             cli_msg!(
@@ -664,7 +572,10 @@ impl Core {
         c.in_limit.show(cli, "Import limit:");
         c.out_limit.show(cli, "Export limit:");
         if c.state != ChState::Down {
-            c.show_stats(&self.channel_stats(ch), cli);
+            let policy = c.net_type.is_ip()
+                && c.in_table.is_none()
+                && self.protos[c.proto].class.id == ProtoClassId::Bgp;
+            c.show_stats(&self.channel_stats(ch), cli, policy);
         }
         self.damping_show_info(cli, ch);
     }
@@ -675,7 +586,13 @@ impl Channel {
     pub fn is_active(&self) -> bool {
         matches!(self.state, ChState::Start | ChState::Up)
     }
-    fn show_stats(&self, s: &ChannelStats, cli: &CliRef) {
+    pub(crate) fn can_replay(&self) -> bool {
+        self.is_active() && !self.disabled && self.in_table.is_some()
+    }
+    pub(crate) fn paused_with_input(&self) -> bool {
+        self.state == ChState::Start && self.can_replay()
+    }
+    fn show_stats(&self, s: &ChannelStats, cli: &CliRef, gateway_policy: bool) {
         let filtered =
             if self.in_keep_filtered { format!("{} filtered, ", s.filt_routes) } else { String::new() };
         cli_msg!(
@@ -687,7 +604,8 @@ impl Channel {
             s.pref_routes
         );
         if s.unresolved_routes > 0 {
-            cli_msg!(cli, -1006, "    Not used:       {} without a reachable next hop", s.unresolved_routes);
+            let reason = if gateway_policy { "an eligible" } else { "a reachable" };
+            cli_msg!(cli, -1006, "    Not used:       {} without {reason} next hop", s.unresolved_routes);
         }
         cli_msg!(
             cli,

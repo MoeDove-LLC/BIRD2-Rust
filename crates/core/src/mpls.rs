@@ -20,6 +20,7 @@ mod domain;
 mod fec;
 mod lease;
 mod path;
+mod platform;
 mod setup;
 mod show;
 

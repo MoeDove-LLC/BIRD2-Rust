@@ -23,15 +23,7 @@ pub static DEVICE: ProtoClass = ProtoClass {
         core.protos[id].wants = Wants::empty();
         Box::new(Device { id, cf: cf.clone(), timer: None, last_scan: Btime(0) })
     },
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: None,
@@ -107,8 +99,8 @@ pub(crate) fn force_scan(core: &mut Core) -> bool {
     let scan = |d: &mut Device, core: &mut Core| {
         let old = d.last_scan + FRESH < core.now();
         if old {
-            d.scan(core);
             d.restart_timer(core);
+            d.scan(core);
         }
         old
     };
@@ -141,31 +133,23 @@ impl Device {
     fn scan(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Scanning interfaces");
         self.last_scan = core.now();
+        // The event subscription may have succeeded without a dump socket.
+        if !core.krt_open() {
+            return self.rescan_soon(core);
+        }
         let mut links = vec![];
-        let mut complete = true;
         for req in [dump_links(), dump_addrs(true), dump_addrs(false)] {
             match core.krt_dump_all(&req) {
-                Ok((list, all)) => {
-                    links.extend(list);
-                    complete &= all;
-                }
-                // Interfaces have not disappeared just because of that.
-                Err(_) => return self.rescan_soon(core),
+                Ok((list, true)) => links.extend(list),
+                // Never combine a partial set of addresses with the new links.
+                _ => return self.rescan_soon(core),
             }
         }
-        if complete {
-            core.if_start_update();
-        }
-        let mut updated = vec![];
+        core.if_start_update();
         for e in &links {
-            updated.extend(update(core, e));
+            update(core, e);
         }
-        if complete {
-            core.if_end_update();
-        } else {
-            updated.iter().for_each(|i| core.if_end_partial_update(i));
-            self.rescan_soon(core);
-        }
+        core.if_end_update();
     }
 }
 
@@ -185,11 +169,12 @@ fn update_link(core: &mut Core, new: bool, l: &Link) -> Option<Rc<Iface>> {
         core.if_delete(&known?);
         return None;
     }
-    if let Some(i) = known.filter(|i| i.name != l.name) {
-        // Renamed, which is handled as another interface.
+    let renamed = known.filter(|i| i.name != l.name).map(|i| {
+        let generation = i.generation();
         core.if_delete(&i);
-    }
-    Some(core.if_update(IfaceUpdate {
+        generation
+    });
+    let iface = core.if_update(IfaceUpdate {
         name: l.name.clone(),
         index: l.index,
         flags: link_flags(l),
@@ -197,7 +182,11 @@ fn update_link(core: &mut Core, new: bool, l: &Link) -> Option<Rc<Iface>> {
         master_index: l.master,
         lladdr: l.mac.unwrap_or_default(),
         attrs: link_attrs(&l.kind),
-    }))
+    });
+    if let Some(previous) = renamed {
+        crate::mpls::follow_rename(core, previous, &iface);
+    }
+    Some(iface)
 }
 
 fn link_flags(l: &Link) -> IfFlags {
@@ -330,6 +319,7 @@ impl Proto for Device {
 
     /// `kif_start`
     fn start(&mut self, core: &mut Core) -> PState {
+        // Give the initial scan priority over notifications if descriptors are scarce.
         core.krt_open();
         let id = self.id;
         let watch = move |core: &mut Core, n: &KernelNotice| match n {

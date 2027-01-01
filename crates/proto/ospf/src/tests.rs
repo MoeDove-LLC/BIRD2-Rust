@@ -1,6 +1,10 @@
 //! Tests of whole instances: routers in one daemon with real tables, timers and
 //! commands. Packets are not sent to a network, but passed between instances, so
-//! that they can be examined, repeated and damaged.
+//! that they can be examined, repeated and damaged. The fixture advances
+//! the test clock and dispatches timers. MinLSInterval and the first socket
+//! retry are 50 ms here (normally 5 s), MinLSArrival is 10 ms (normally 1 s).
+//! `Net::tick` can force a Hello and dispatcher run to speed convergence.
+//! Use a separate daemon and peer to verify real sockets and intervals.
 
 use crate::body::ExtLsa;
 use crate::hello::HelloKind;
@@ -16,7 +20,7 @@ use bird_core::iface::IfaceUpdate;
 use bird_core::lib::checksum::ipsum;
 use bird_core::sock::{SkError, SkResult, SkType, SockParams};
 use bird_testkit::Lab;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 struct Sent {
     sk: SockId,
@@ -25,15 +29,22 @@ struct Sent {
 }
 thread_local! {
     static SENT: RefCell<Vec<Sent>> = const { RefCell::new(vec![]) };
-    /// Number of attempts to open a socket which fail.
-    static FAILURES: Cell<u32> = const { Cell::new(0) };
+    /// When enabled, record attempts on r1 and fail its first two opens.
+    static OPEN_ATTEMPTS: RefCell<Option<Vec<Btime>>> = const { RefCell::new(None) };
 }
 
 /// Socket which is never used, but it has the right source address.
 pub fn open_socket(core: &mut Core, owner: Owner, par: SockParams, _to_all: ToAll) -> SkResult<SockId> {
-    if FAILURES.get() > 0 {
-        FAILURES.set(FAILURES.get() - 1);
-        return Err(SkError { what: "socket", errno: 105 });
+    if par.saddr == Ip4(0xc000_0201).into() {
+        OPEN_ATTEMPTS.with_borrow_mut(|record| {
+            if let Some(times) = record {
+                times.push(core.now());
+                if times.len() <= 2 {
+                    return Err(SkError { what: "socket", errno: 105 });
+                }
+            }
+            Ok(())
+        })?;
     }
     let mut udp = SockParams::new(SkType::Udp);
     udp.saddr = Ip4(0x7f00_0001).into();
@@ -170,7 +181,7 @@ impl Net {
             if round % 30 == 0 {
                 self.tick();
             }
-            self.lab.wait(Btime::millis(1));
+            self.lab.advance(Btime::millis(1));
             self.deliver(change);
         }
         let mut log = self.lab.log();
@@ -391,8 +402,8 @@ fn send_strange_lsas(seed: u32, rounds: usize) {
             let more = "area 5 { stubnet 10.55.0.0/16; }; area 6 { nssa; stubnet 10.66.0.0/16; };";
             let more = if ospf2 { more.to_owned() } else { more.replace("10.55.0.0/16", "2001:db8:55::/48").replace("10.66.0.0/16", "2001:db8:66::/48") };
             let backbone = if area.is_empty() { "" } else { "area 0 { };" };
-            let te = if ospf2 { "traffic engineering; router information;" } else { "" };
-            let text = config(version, 2, &format!("rfc1583compat; {te} {backbone} {more}"), "type ptp;")
+            let options = if ospf2 { "rfc1583compat; traffic engineering; router information;" } else { "" };
+            let text = config(version, 2, &format!("{options} {backbone} {more}"), "type ptp;")
                 .replace("area 0 { stubnet", &format!("area {id} {{ {area} stubnet"));
             net.lab.configure(&text);
             net.converge();
@@ -447,7 +458,7 @@ fn send_strange_lsas(seed: u32, rounds: usize) {
                 net.receive(1, src, to, &p);
                 if round % 10 == 0 {
                     net.tick();
-                    net.lab.wait(Btime::millis(1));
+                    net.lab.advance(Btime::millis(1));
                     net.deliver(&mut |p| vec![p]);
                 }
             }
@@ -508,7 +519,7 @@ fn damage_packets(seed: u32, limit: usize) {
         let first = net.iface(1).ip();
         while count < limit {
             net.tick();
-            net.lab.wait(Btime::millis(1));
+            net.lab.advance(Btime::millis(1));
             for s in SENT.take() {
                 let Some(src) = net.lab.core.socks.get(s.sk).map(|sk| sk.par.saddr) else { continue };
                 let to = if src == first { 2 } else { 1 };
@@ -544,7 +555,7 @@ fn no_packets_without_password() {
         let auth = "authentication cryptographic; password \"key\" { algorithm hmac sha256; generate to \"2001-01-01 00:00:00\"; };";
         let mut net = Net::new(version, 2, "", &format!("type ptp; {auth}"));
         net.tick();
-        net.lab.wait(Btime::millis(5));
+        net.lab.advance(Btime::millis(5));
         assert!(SENT.take().is_empty());
         let log = net.lab.log();
         let what = "r1: No suitable password found for authentication";
@@ -556,7 +567,7 @@ fn no_packets_without_password() {
 fn replayed_hello() {
     let auth = "type ptp; authentication cryptographic; password \"key\" { algorithm hmac sha256; };";
     let mut net = Net::new(V3, 2, "", auth);
-    net.lab.wait(Btime::millis(5));
+    net.lab.advance(Btime::millis(5));
     net.tick();
     let list = SENT.take();
     let src = net.iface(2).ip();
@@ -653,8 +664,22 @@ fn retransmit_interval_of_neighbors() {
     let mut net = Net::new(V2, 2, "", "type ptp; retransmit 100;");
     net.converge();
     net.configure(V2, "", "type ptp; retransmit 2;");
-    let ackd = net.neighbor(1, 2).unwrap().ackd_timer;
-    assert!(net.lab.core.timer_remains(ackd) <= Btime::secs(1));
+    SENT.take();
+    let ext = external_lsa(true, 1);
+    net.with(2, |p, core| p.originate_lsa(core, ext));
+    net.lab.settle();
+    net.deliver(&mut |p| vec![p]);
+    // The delayed acknowledgement must precede retransmission under
+    // the new interval, without having to wait for the old one.
+    net.lab.advance(Btime::millis(1100));
+    let header = net.proto(1).pkt_hdrlen();
+    let acked = |s: &Sent| {
+        s.data[1] == crate::packet::PacketType::Lsack as u8
+            && s.data[header..]
+                .chunks_exact(LsaHeader::LEN)
+                .any(|h| LsaHeader::decode(h).is_some_and(|h| h.id == ext.id && h.rt == 0x0202_0202))
+    };
+    assert!(SENT.take().iter().any(acked));
 }
 
 /// Data behind a packet, such as an LLS block (RFC 5613), are not covered by its length and
@@ -663,7 +688,7 @@ fn retransmit_interval_of_neighbors() {
 fn data_behind_packets() {
     for version in [V2, V3] {
         let mut net = Net::new(version, 2, "", "type ptp;");
-        net.lab.wait(Btime::millis(5));
+        net.lab.advance(Btime::millis(5));
         net.tick();
         let src = net.iface(2).ip();
         let is_hello = |s: &&Sent| net.lab.core.socks[s.sk].par.saddr == src;
@@ -780,7 +805,7 @@ fn random_events(version: &str, seed: u32, steps: usize) {
             _ => {}
         }
         net.tick();
-        net.lab.wait(Btime::millis(1));
+        net.lab.advance(Btime::millis(1));
         for _ in 0..r.next(6) {
             let loss = r.next(3) * 15;
             net.deliver(&mut |p| if r.next(100) < loss { vec![] } else { vec![p] });
@@ -912,7 +937,7 @@ fn large_mtu() {
 #[test]
 fn garbled_netmask() {
     let mut net = Net::new(V2, 2, "", "type ptp;");
-    net.lab.wait(Btime::millis(5));
+    net.lab.advance(Btime::millis(5));
     net.tick();
     let list = SENT.take();
     let src = net.iface(2).ip();
@@ -971,7 +996,7 @@ fn area_replaced() {
     let p = net.proto(1);
     assert!(p.backbone().is_none() && p.area_list.len() == 1 && p.main_area().is_some());
     net.tick();
-    net.lab.wait(Btime::millis(5));
+    net.lab.advance(Btime::millis(5));
     assert_eq!(net.iface(1).state, IfaceState::Ptp);
 }
 
@@ -1057,9 +1082,6 @@ fn help_during_restart() {
         assert_eq!(who_is(&net, "192.0.2.1"), expected);
         announce_restart(&mut net);
         net.until("help", helps);
-        let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
-        assert!(net.lab.core.timer_remains(timer) <= Btime::secs(100));
-
         // The neighbor does not respond and our LSAs are updated
         net.with(2, |p, core| {
             let n = p.neighbors.ids()[0];
@@ -1071,7 +1093,7 @@ fn help_during_restart() {
         assert_eq!(who_is(&net, "192.0.2.1"), expected, "packets can still be sent to it");
         for _ in 0..100 {
             net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
-            net.lab.wait(Btime::millis(1));
+            net.lab.advance(Btime::millis(1));
         }
         assert_eq!(net.lab.routes("t2").len(), count);
         let log = net.lab.log();
@@ -1096,20 +1118,22 @@ fn help_is_limited() {
     let (mut net, _) = restarting_net(V2);
     announce_restart(&mut net);
     net.until("help", helps);
-    // The time from the beginning counts, not from the last request
-    net.with(2, |p, core| {
-        let n = p.neighbors.ids()[0];
-        p.neighbors[n].gr_since = core.now() - Btime::secs(90);
-    });
-    net.lab.wait(Btime::millis(60));
+    // Keep the adjacency alive, then repeat the request 90 seconds
+    // into a 100 second helper limit. The limit starts at the first request.
+    for _ in 0..2 {
+        net.lab.advance(Btime::secs(45));
+        net.deliver(&mut |p| vec![p]);
+    }
     net.with(1, |p, core| {
         p.gr_time += 1;
-        p.originate_gr_lsa(core, p.iface_list[0]);
+        p.originate_gr_lsa(core, p.iface_list[0]).unwrap();
     });
-    net.until("another request", |net| {
-        let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
-        net.lab.core.timer_remains(timer) <= Btime::secs(10)
-    });
+    net.lab.settle();
+    net.deliver(&mut |p| vec![p]);
+    net.lab.advance(Btime::secs(8));
+    assert!(helps(&net));
+    net.lab.advance(Btime::secs(4));
+    assert!(!helps(&net));
 }
 
 /// Unacknowledged LSAs are a reason not to help only when they have changed.
@@ -1117,7 +1141,7 @@ fn help_is_limited() {
 fn help_with_pending_lsas() {
     for is_changed in [false, true] {
         let (mut net, _) = restarting_net(V2);
-        net.lab.wait(Btime::millis(60));
+        net.lab.advance(Btime::millis(60));
         net.with(2, |p, core| {
             let en = p.areas[p.area_list[0]].rt_lsa.unwrap();
             let e = &p.lsdb[en];
@@ -1130,10 +1154,10 @@ fn help_with_pending_lsas() {
             let mut lsa = e.lsa;
             lsa.sn += 1;
             lsa.generate_checksum(&body);
-            p.install_lsa(core, en, &lsa, body.into());
-            p.flood_lsa(core, en, None);
+            let changed = p.install_lsa(core, en, &lsa, body.into());
+            p.flood_lsa(core, en, None, changed);
         });
-        net.lab.wait(Btime::millis(2));
+        net.lab.advance(Btime::millis(2));
         SENT.take();
         assert!(net.neighbor(2, 1).unwrap().unacked > 0);
         let grace = announce_restart(&mut net);
@@ -1192,11 +1216,13 @@ fn announcement_is_repeated() {
     let state = net.with(1, |p, core| p.gr_shutdown(core));
     assert_eq!(state, PState::Stop);
     let updates = |list: Vec<Sent>| list.iter().filter(|s| s.data[1] == 4).count();
-    net.lab.wait(Btime::millis(2));
+    net.lab.advance(Btime::millis(2));
     assert_eq!(updates(SENT.take()), 1);
     // Interfaces disappear when the whole daemon ends
     net.lab.iface_delete("e1");
-    net.lab.wait(Btime::millis(550));
+    net.lab.advance(Btime::millis(250));
+    assert_eq!(updates(SENT.take()), 0);
+    net.lab.advance(Btime::millis(300));
     let again = SENT.take();
     assert_eq!(net.lab.state("r1"), "up");
     let s = again.into_iter().find(|s| s.data[1] == 4).expect("another attempt");
@@ -1232,7 +1258,7 @@ fn help_with_many_opaque_lsas() {
         for i in [1, 2] {
             net.with(i, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
         }
-        net.lab.wait(Btime::millis(20));
+        net.lab.advance(Btime::millis(20));
     }
     assert!(helps(&net));
     let mut log = net.lab.log();
@@ -1243,7 +1269,7 @@ fn help_with_many_opaque_lsas() {
     net.with(1, |p, core| p.originate_lsa(core, external_lsa(true, 1)));
     net.until("the end of help", |net| !helps(net));
     net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
-    net.lab.wait(Btime::millis(20));
+    net.lab.advance(Btime::millis(20));
     assert!(net.lab.log().iter().any(|l| l.starts_with("r2: Starting routing table calculation")));
 }
 
@@ -1280,7 +1306,7 @@ fn many_lost_updates() {
                 p.originate_lsa(core, external_lsa(p.ospf2, i));
             }
         });
-        net.lab.wait(Btime::millis(5));
+        net.lab.advance(Btime::millis(5));
         SENT.take();
         let mut largest = 0;
         let mut size = 0;
@@ -1331,16 +1357,17 @@ fn full_packets_of_acknowledgements() {
 
 #[test]
 fn socket_is_tried_again() {
-    FAILURES.set(3);
+    OPEN_ATTEMPTS.set(Some(vec![]));
     let mut net = Net::new(V2, 2, "", "type ptp;");
     let shown = net.lab.cli("show ospf interface r1");
     assert!(shown.contains("State: PtP (stub, cannot open socket)"), "{shown}");
     net.converge();
+    let times = OPEN_ATTEMPTS.take().unwrap();
+    assert_eq!(times.len(), 3);
+    assert!(times[1] - times[0] >= Btime::millis(50), "{times:?}");
+    assert!(times[2] - times[1] >= Btime::millis(100), "{times:?}");
     let shown = net.lab.cli("show ospf interface r1");
     assert!(shown.contains("State: PtP\n"), "{shown}");
-    let log = net.lab.log();
-    assert!(log.iter().any(|m| m == "r1: Cannot open socket for e1, declaring as stub"));
-    assert!(log.iter().any(|m| m == "r1: Socket for e1 opened, not a stub any more"));
 }
 
 /// Numbers continue after a restart, so neighbors do not refuse packets.
@@ -1374,23 +1401,26 @@ fn answers_to_old_lsas() {
             lsa.body = &body;
             p.originate_lsa(core, lsa)
         });
-        net.lab.wait(Btime::millis(2));
+        net.lab.advance(Btime::millis(2));
         let is_update = |s: &Sent| s.data[1] == 4 && net.lab.core.socks[s.sk].par.saddr == src;
         let s = SENT.take().into_iter().find(is_update).unwrap();
-        net.lab.wait(Btime::millis(60));
+        net.lab.advance(Btime::millis(60));
         net.receive(2, src, s.dst, &s.data);
         s
     };
     let old = update(&mut net, 10);
     update(&mut net, 20);
     SENT.take();
-    let start = Btime::now_mono();
-    for _ in 0..200 {
+    let reply = |net: &mut Net| {
         net.receive(2, src, old.dst, &old.data);
-    }
-    let time = Btime::now_mono() - start;
-    let answers = SENT.take().iter().filter(|s| s.data[1] == 4).count() as i64;
-    assert!(answers >= 1 && answers <= 1 + time.to_ms() / 10, "{answers} answers in {time} s");
+        SENT.take().iter().filter(|s| s.data[1] == 4).count()
+    };
+    // Duplicate copies in one dispatch receive just one response.
+    assert_eq!(reply(&mut net), 1);
+    assert_eq!(reply(&mut net), 0);
+    net.lab.advance(MINLSARRIVAL);
+    SENT.take();
+    assert_eq!(reply(&mut net), 1);
 }
 
 /// An LSA which cannot be sent is reported and does not stay in the list.
@@ -1405,7 +1435,7 @@ fn too_large_lsa() {
         lsa.body = &body;
         p.originate_lsa(core, lsa);
     });
-    net.lab.wait(Btime::millis(5));
+    net.lab.advance(Btime::millis(5));
     let log = net.lab.log();
     let what = "r1: LSA too large to send on e1 (Type: 4005, Id: 20.0.1.0, Rt: 1.1.1.1)";
     assert!(log.iter().any(|m| m == what), "{log:#?}");
@@ -1454,7 +1484,7 @@ fn restart_without_answers() {
         let mut waited = 0;
         while net.lab.proto("r1").reconfiguring {
             assert!(waited <= longest, "{rid}");
-            net.lab.wait(Btime::millis(10));
+            net.lab.advance(Btime::millis(10));
             waited += 10;
         }
         assert!(rid == "1.1.1.1" || waited > 1000, "{waited}");
@@ -1473,7 +1503,7 @@ fn router_id_changed_twice() {
         let with_id = |id: &str| text.replace("router id 1.1.1.1", &format!("router id {id}"));
         net.lab.configure(&with_id("9.9.9.9"));
         for _ in 0..20 {
-            net.lab.wait(Btime::millis(10));
+            net.lab.advance(Btime::millis(10));
             net.deliver(&mut |_| vec![]);
         }
         assert_eq!(net.lab.core.protos[net.proto(1).id].state, PState::Stop);

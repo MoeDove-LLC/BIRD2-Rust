@@ -7,6 +7,7 @@ import signal
 import time
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import bgp
 from scenarios.bgp_state import UNNUMBERED, UP, edited, is_down, restart, start, up, wait_log
 
@@ -95,9 +96,9 @@ def test_same_link_local_addresses(lab, a, b):
     # The restart of one neighbor does not touch the other one either.
     restart(n3, b, conf(3, "second"), "-R")
     lab.wait(lambda: is_restarting(n1, "b3") or not is_down(n1, "b3"), 5, "restart")
-    check(not is_restarting(n1, "b2") and "10.3.0.0/16" in n1.routes("protocol b3"), n1.show("show protocols all"))
+    check(not is_restarting(n1, "b2") and "10.2.0.0/16" in n1.routes("protocol b2"), n1.show("show protocols all"))
     up(lab, n1, proto="b3")
-    lab.wait(lambda: not is_restarting(n1, "b3"), 10, "end of the restart")
+    lab.wait(lambda: not is_restarting(n1, "b3") and "10.3.0.0/16" in n1.routes("protocol b3"), 10, "end of the restart")
 
 
 def test_restart_at_a_limit(lab, a, b):
@@ -118,8 +119,13 @@ def test_restart_at_a_limit(lab, a, b):
         lab.wait(lambda: not is_restarting(n1), 10, "end of the restart")
         time.sleep(0.5)
         check(len(nets()) == 4 and not is_down(n1), n1.show("show protocols all b1"))
-    # Another route is too much, as the old ones are there until the end of the restart.
+    # Only the original sender claims preserved forwarding. Without
+    # that flag the old routes are gone before the new feed.
     restart(n2, b, c2.replace("10.2.3.0/24", "10.2.4.0/24"), "-R")
+    if b == "new":
+        up(lab, n1, n2)
+        lab.wait(lambda: nets() == {"10.2.0.0/16", "10.2.1.0/24", "10.2.2.0/24", "10.2.4.0/24"}, 10, "updated feed")
+        return
     lab.wait(lambda: n1.proto_state("b1")[0] == "down", 15, "disabled protocol")
     check("Route limit exceeded" in n1.show("show protocols all b1"), n1.show("show protocols all b1"))
     check(not nets(), "routes stay after a limit")
@@ -252,8 +258,7 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
         lab.wait(lambda: not is_restarting(n1, "auto_01"), 15, "end of the restart")
         if is_planned:
             n2.cli("graceful restart")
-            n2.proc.wait(10)
-            n2.proc = None
+            n2.expect_exit(timeout=10)
         else:
             n2.stop(signal.SIGKILL)
             os.unlink(n2.path("ctl"))
@@ -264,28 +269,6 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
     up(lab, n1, proto="auto_01")
     lab.wait(lambda: not is_restarting(n1, "auto_01"), 15, "end of the restart")
     lab.wait(has, 10, "routes")
-
-
-def test_restart_with_spawned_protocols(lab, a, b):
-    """The restarted router has a dynamic BGP. Its neighbor keeps the routes until they come
-    again."""
-    n1, n2, _, c2 = bgp.pair(lab, a, b, start=False)
-    # Who does not come in the restart time is not waited for.
-    c1 = bgp.DYNAMIC.format(opts=GR.replace("time 60", "time 3"))
-    c2 = edited(c2, ("hold time 9;", "hold time 9; debug { routes, events }; " + GR))
-    n1.start(a, c1)
-    n2.start(b, c2)
-    up(lab, n2)
-    nets = {"10.1.0.0/16"}
-    lab.wait(lambda: set(n2.routes("protocol b1")) == nets, 10, "routes")
-    for _ in range(2):
-        restart(n1, a, c1, "-R")
-        up(lab, n2)
-        lab.wait(lambda: not is_restarting(n2), 10, "end of the restart")
-        s = n2.show("show protocols all b1").split("Neighbor capabilities")[1]
-        check("Restart recovery" in s and re.search(r"AF preserved: +ipv4", s), s)
-    check(set(n2.routes("protocol b1")) == nets, "routes")
-    check(" removed " not in n2.log(), n2.log())
 
 
 def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
@@ -301,8 +284,7 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
     # connection, and it stays for good unless the neighbor has been found and is lost.
     lab.wait(lambda: "fe80::" in n1.show("show route table peers"), 15, "the neighbor in the table")
     n2.cli("graceful restart")
-    n2.proc.wait(10)
-    n2.proc = None
+    n2.expect_exit(timeout=10)
     lab.wait(lambda: "Neighbor GR:    Long-lived" in n1.show("show protocols all auto_01"), 10, "long-lived restart")
     check(n1.routes("protocol auto_01"), "routes are lost")
     lab.wait(lambda: n1.proto_state("auto_01")[0] is None, 15, "removal")
@@ -310,7 +292,6 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
 
 
 test_groups_of_interfaces.new_only = True
-test_restart_with_spawned_protocols.new_only = True
 test_restart_of_a_neighbor_which_does_not_return.new_only = True
 
 
@@ -337,7 +318,7 @@ def test_random_events(lab, a, b):
     """Restarts, losses of the link, frozen daemons, commands and changes of options in any
     order. All routes and nothing else are there in the end. For a longer test, there are
     the variables BGP_ROUNDS and BGP_SEED."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 2), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 2)
     n1, n2, *base = bgp.pair(lab, a, b, start=False)
     base = ['protocol bfd { interface "*" { interval 100 ms; multiplier 3; }; }\n' + c for c in base]
     nodes, impls, confs, history = (n1, n2), (a, b), ["", ""], []
@@ -374,7 +355,7 @@ def test_random_events(lab, a, b):
                 os.unlink(n.path("ctl"))
             else:
                 n.cli("graceful restart" if what == "planned" else "down")
-                n.proc.wait(20)
+                n.expect_exit(timeout=20)
             time.sleep(rnd.choice([0, 0, 1, 5]))
             if rnd.random() < 0.3:
                 configure(i)

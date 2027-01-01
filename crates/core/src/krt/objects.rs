@@ -15,6 +15,7 @@
 use super::{Accepted, KernelTable};
 use crate::iface::IfFlags;
 use crate::Core;
+use bird_lib::bits::Bmap;
 use bird_sys::netlink::route::{delete_nexthop, dump_nexthops, RTPROT_BIRD};
 use bird_sys::netlink::{DumpError, Event, Family, Nexthop, NexthopObject, NlError, RouteNexthop};
 use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
@@ -76,7 +77,7 @@ pub(super) struct Objects {
     free: Vec<u32>,
     /// Numbers above [`FIRST_ID`] which somebody else uses
     foreign: HashSet<u32>,
-    /// Unknown objects in routes of ours, left by a previous daemon
+    /// Unknown objects in routes of ours found by complete scans
     left: HashSet<u32>,
     /// Number of the last scan of any table
     scan: u32,
@@ -333,14 +334,16 @@ impl Core {
     /// Read the list of the kernel.
     fn krt_read_objects(&mut self) -> Result<(), NlError> {
         let mut listed = vec![];
-        for _ in 0..DUMP_ATTEMPTS {
+        for attempt in 1..=DUMP_ATTEMPTS {
             listed.clear();
             let result = self.krt_try_dump(dump_nexthops(), |_, m| {
-                listed.extend(Nexthop::parse(m.data).ok().flatten());
+                listed.extend(Nexthop::parse(m.data)?);
+                Ok(())
             });
             match result {
                 Ok(()) => break,
-                Err(DumpError::Interrupted) => {}
+                Err(DumpError::Interrupted) if attempt < DUMP_ATTEMPTS => {}
+                Err(DumpError::Interrupted) => return Err(NlError::new(libc::EINTR)),
                 Err(DumpError::Failed(e)) => return Err(e),
             }
         }
@@ -395,18 +398,31 @@ impl Core {
         o.scan += 1;
         o.users.iter_mut().filter(|u| u.table == table).for_each(|u| u.started = o.scan);
     }
-    /// The scan has found a route with an object.
-    pub fn krt_object_seen(&mut self, id: u32, is_ours: bool) {
+    /// Even a partial scan can protect a known object. Keep possible claims
+    /// on unknown objects with the other changes of this scan.
+    pub fn krt_object_seen(&mut self, id: u32, is_ours: bool, unknown: &mut Bmap) {
         let o = &mut self.krt.objects;
         let (i, now) = (id.wrapping_sub(FIRST_ID), o.scan);
         if let Some(o) = o.get_mut(id) {
             o.used = now;
         } else if is_ours && (i as usize) < MAX_OBJECTS {
-            // It will be removed when no route has it any more.
+            unknown.set(i);
+        }
+    }
+    /// Only a complete route dump identifies objects left by a previous daemon.
+    pub fn krt_finish_route_scan(
+        &mut self,
+        unknown: Bmap,
+        result: Result<(), DumpError>,
+    ) -> Result<(), DumpError> {
+        result?;
+        let o = &mut self.krt.objects;
+        for i in unknown.iter() {
             o.left.insert(i);
             o.foreign.remove(&i);
             o.knowledge = Knowledge::Doubtful;
         }
+        Ok(())
     }
     /// The scan has seen all routes. Remove objects which have none.
     pub fn krt_objects_scanned(&mut self, table: KernelTable) {
@@ -456,10 +472,80 @@ mod tests {
         core.krt.batch = Default::default();
         count
     }
+    fn dump(core: &mut Core, seen: impl IntoIterator<Item = (u32, bool)>, result: Result<(), DumpError>) {
+        let mut unknown = Bmap::new();
+        for (id, ours) in seen {
+            core.krt_object_seen(id, ours, &mut unknown);
+        }
+        assert_eq!(core.krt_finish_route_scan(unknown, result.clone()), result);
+    }
     fn scan(core: &mut Core, table: KernelTable, seen: &[u32]) {
         core.krt_objects_scan(table);
-        seen.iter().for_each(|id| core.krt_object_seen(*id, true));
+        dump(core, seen.iter().map(|&id| (id, true)), Ok(()));
         core.krt_objects_scanned(table);
+    }
+
+    fn listed(id: u32) -> Nexthop {
+        Nexthop {
+            id,
+            family: Some(Family::Ip4),
+            protocol: libc::RTPROT_STATIC,
+            object: NexthopObject::Single(hop(&[])),
+        }
+    }
+
+    #[test]
+    fn incomplete_scan_cannot_claim_objects() {
+        let table = TABLES[0];
+        let failed = DumpError::Failed(NlError::new(libc::EIO));
+        for (error, retry) in [(DumpError::Interrupted, Ok(())), (failed, Err(DumpError::Interrupted))] {
+            let mut core = Core::new(vec![]);
+            core.krt_objects_join(table);
+            core.krt_objects_scan(table);
+            dump(&mut core, [(FIRST_ID, true)], Err(error));
+            // The route dump failed. The next object dump succeeded.
+            core.krt.objects.learn(vec![listed(FIRST_ID)], |_| false);
+            core.krt_objects_scan(table);
+            dump(&mut core, [], retry.clone());
+            if retry.is_ok() {
+                core.krt_objects_scanned(table);
+            } else {
+                // The last user leaves after a second failed dump.
+                core.krt_objects_leave(table, true);
+            }
+            assert_eq!(requests(&mut core), 0);
+            assert!(core.krt.objects.foreign.contains(&0));
+        }
+    }
+
+    #[test]
+    fn object_claims_are_per_scan() {
+        let (a, b) = (TABLES[0], (Family::Ip4, 253));
+        let mut core = Core::new(vec![]);
+        let list = || vec![listed(FIRST_ID), listed(FIRST_ID + 1), listed(FIRST_ID + 2)];
+        core.krt.objects.learn(list(), |_| false);
+        for table in [a, b] {
+            core.krt_objects_join(table);
+            core.krt_objects_scan(table);
+        }
+        dump(&mut core, [(FIRST_ID, true), (FIRST_ID + 1, true), (FIRST_ID + 2, false)], Ok(()));
+        core.krt_objects_scanned(a);
+        core.krt_objects_scanned(b);
+        // Neither a failed object dump (no socket) nor a partial route
+        // dump may replace either table's earlier claims.
+        core.krt_objects_scan(a);
+        dump(&mut core, [(FIRST_ID + 2, true)], Err(DumpError::Interrupted));
+        core.krt.objects.learn(list(), |_| false);
+        assert_eq!(core.krt.objects.all(), [0, 1]);
+        scan(&mut core, a, &[]);
+        // Even a partial scan of B protects a known object in somebody else's route.
+        core.krt_objects_scan(b);
+        dump(&mut core, [(FIRST_ID, false)], Err(DumpError::Interrupted));
+        scan(&mut core, b, &[]);
+        assert_eq!(core.krt.objects.all(), [0]);
+        assert_eq!(requests(&mut core), 1);
+        scan(&mut core, a, &[]);
+        assert_eq!(requests(&mut core), 1);
     }
 
     #[test]

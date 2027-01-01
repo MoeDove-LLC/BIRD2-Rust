@@ -63,19 +63,30 @@ protocol bgp second from first { neighbor as 65000; }
 protocol bgp sender from t { neighbor 10.0.0.3 as 65001; flow4 { import none; }; }
 << t.conf:3:25: Symbol 'first' overrides existing keyword
 >> t.conf:3:25: Symbol 'first' overrides existing keyword
->> t.conf:3:57: first.flow4: Flow specifications are valid only for networks of the neighbor in table master4, see option validate
+>> t.conf:3:57: first.flow4: No matching unicast channel, validating flow specifications against table master4
 == flow specifications with a base table without a trie
 flow4 table f4; ipv4 table t4;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001;
   ipv4 { import all; export all; }; flow4 { table f4; import all; export all; base table t4; }; }
 << t.conf:3:97 Flowspec validation requires base table (t4) with trie
 >>
+== unspecified neighbor in a BGP template
+template bgp UplinkTemplate { local as 65001; neighbor :: as 65002; }
+protocol bgp uplink from UplinkTemplate { neighbor 192.0.2.2; ipv4 { import all; export none; }; }
+>> t.conf:1:56 Unspecified neighbor address
+== neighbor AS only in a BGP template
+template bgp UplinkTemplate { local as 65001; neighbor as 65002; }
+protocol bgp uplink from UplinkTemplate { neighbor 192.0.2.2; ipv4 { import all; export none; }; }
 == received routes are kept when the import filter uses RPKI
 roa4 table r; aspa table a;
 filter checked { if roa_check(r, net, bgp_path.last) = ROA_INVALID then reject; accept; }
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter checked; export all; }; }
-protocol bgp { local as 65000; neighbor 10.0.0.3 as 65001; ipv4 { import filter checked; export all; import table off; }; }
 protocol bgp { local as 65000; neighbor 10.0.0.4 as 65001; ipv4 { export all; import where aspa_check_upstream(a) != ASPA_INVALID; }; }
+== explicit import table off with inbound validation
+roa4 table r; aspa table a;
+filter checked { if roa_check(r, net, bgp_path.last) = ROA_INVALID then reject; accept; }
+protocol bgp { local as 65000; neighbor 10.0.0.3 as 65001; ipv4 { import filter checked; export all; import table off; }; }
+>> t.conf:3:123 bgp1.ipv4: import table off conflicts with inbound validation, remove import table off
 == multiple labels
 mpls domain labels; mpls table m; ipv4 table m4; ipv6 table m6; vpn4 table v4; vpn6 table v6;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; mpls { label policy prefix; };

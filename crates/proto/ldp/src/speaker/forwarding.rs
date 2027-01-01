@@ -1,7 +1,7 @@
 //! From routes and labels of neighbors to entries, and to what we announce.
 
 use super::*;
-use crate::database::Attributes;
+use crate::database::{Attributes, Class};
 use crate::exchange::{Extra, Learned};
 use crate::options::{Entry, Hop};
 use std::rc::Rc;
@@ -24,6 +24,39 @@ impl Ways {
     /// Our labels end here: packets leave as they came to the network of labels.
     fn is_egress(&self) -> bool {
         self.labelled.is_empty() && !self.is_blocked
+    }
+    /// Next hops without a label are left out: they would get packets with labels which are meant
+    /// for somebody behind them. Without any label, packets are dropped (RFC 3031 3.22) unless none of
+    /// the next hops speaks LDP.
+    fn entry(&self, class: &mut Class) -> Option<Action> {
+        let label = class.label?;
+        let entry = match &class.route {
+            ClassRoute::None => None,
+            ClassRoute::Local => Some(Entry::Local),
+            ClassRoute::Via { .. } => {
+                let hops = if self.is_egress() { &self.foreign } else { &self.labelled };
+                (!hops.is_empty()).then(|| Entry::Forward(hops.clone()))
+            }
+        };
+        if entry.is_none() && !class.has_entry {
+            return None;
+        }
+        class.has_entry = entry.is_some();
+        Some(Action::Entry { label, net: class.net.clone(), entry })
+    }
+    fn path(&self, class: &mut Class) -> Option<Action> {
+        let net = &class.net;
+        let is_host = net.pxlen() == net.prefix().max_pxlen();
+        let has_path = is_host && !self.labelled.is_empty();
+        if !has_path && !class.has_path {
+            return None;
+        }
+        class.has_path = has_path;
+        let metric = match class.route {
+            ClassRoute::Via { metric, .. } => metric,
+            _ => 0,
+        };
+        Some(Action::Path { net: net.clone(), metric, label: class.label, hops: self.labelled.clone() })
     }
 }
 
@@ -96,32 +129,35 @@ impl Speaker {
         ways
     }
 
-    /// Next hops without a label are left out: they would get packets with labels which are meant
-    /// for somebody behind them. Without any label, packets are dropped (RFC 3031 3.22) unless none of
-    /// the next hops speaks LDP.
     fn update_entries(&mut self, c: u32, ways: &Ways) {
         let Some(class) = self.db.get_mut(c) else { return };
-        let net = class.net.clone();
-        let is_host = net.pxlen() == net.prefix().max_pxlen();
-        let (entry, metric) = match &class.route {
-            ClassRoute::None => (None, 0),
-            ClassRoute::Local => (Some(Entry::Local), 0),
-            ClassRoute::Via { metric, .. } => {
-                let hops = if ways.is_egress() { &ways.foreign } else { &ways.labelled };
-                ((!hops.is_empty()).then(|| Entry::Forward(hops.clone())), *metric)
-            }
-        };
-        if let Some(label) = class.label {
-            if entry.is_some() || class.has_entry {
-                class.has_entry = entry.is_some();
-                self.actions.push_back(Action::Entry { label, net: net.clone(), entry });
-            }
+        if let Some(action) = ways.entry(class) {
+            self.actions.push_back(action);
         }
-        let has_path = is_host && !ways.labelled.is_empty();
-        if has_path || class.has_path {
-            class.has_path = has_path;
-            let hops = if has_path { ways.labelled.clone() } else { vec![] };
-            self.actions.push_back(Action::Path { net, metric, label: class.label, hops });
+        if let Some(action) = ways.path(class) {
+            self.actions.push_back(action);
+        }
+    }
+
+    /// A policy replay needs no new label or announcement to neighbors.
+    pub(crate) fn replay_ids(&self, mpls: bool) -> Vec<u32> {
+        self.db
+            .iter()
+            .filter(|(_, c)| if mpls { c.has_entry } else { c.has_path })
+            .map(|(id, _)| id)
+            .collect()
+    }
+    pub(crate) fn replay_key(&self, id: u32, mpls: bool) -> Option<NetAddr> {
+        let class = self.db.get(id)?;
+        Some(if mpls { NetAddr::Mpls { label: class.label? } } else { class.net.clone() })
+    }
+    pub(crate) fn replay_action(&mut self, id: u32, mpls: bool) -> Option<Action> {
+        let ways = self.ways(id);
+        let class = self.db.get_mut(id)?;
+        if mpls {
+            ways.entry(class)
+        } else {
+            ways.path(class)
         }
     }
 

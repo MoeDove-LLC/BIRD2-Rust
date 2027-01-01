@@ -21,7 +21,9 @@ import struct
 import threading
 import time
 
+from benchmark import count as route_count
 from meter import Meter, check, common_arguments, main
+from phases import plan
 
 HELLO, DBDES, REQUEST, UPDATE, ACK = 1, 2, 3, 4, 5
 MORE, MASTER = 2, 1
@@ -297,6 +299,7 @@ class Grid:
 
     def __init__(self, speaker, side, external):
         self.speaker, self.side, self.v3 = speaker, side, speaker.fmt is V3
+        self.boundary_step = max(1, side * side // 10)
         self.rnd = random.Random(1)
         for i in range(side * side):
             self.router(i)
@@ -318,7 +321,7 @@ class Grid:
             for n, (a, b) in enumerate(near)
             if 0 <= a < side and 0 <= b < side
         ]
-        is_boundary = i % (side * side // 10) == 0
+        is_boundary = i % self.boundary_step == 0
         s = self.speaker
         if self.v3:
             if i == 0:
@@ -340,7 +343,7 @@ class Grid:
         return self.speaker.add(V3.PREFIX, 0, self.id(i), body)
 
     def external(self, i, metric):
-        router = self.id(i % 10 * (self.side * self.side // 10))
+        router = self.id(i % min(10, self.side * self.side) * self.boundary_step)
         if self.v3:
             body = struct.pack("!IBBHII", 4 << 24 | metric, 64, 0, 0, 0x20020000 + (i >> 16), i << 16 & 0xFFFFFFFF)
             return self.speaker.add(V3.EXTERNAL, i, router, body)
@@ -364,11 +367,9 @@ protocol ospf v{version} o {{ {af} {{ import all; export all; }};
 """
 
 
-def count(node):
-    return int(node.show("show route count protocol o").split()[0])
-
-
 def run(args, impl, lab):
+    check(args.side >= 1, "a grid needs at least one router")
+    check(args.neighbors >= 3, "the test needs a sender, a receiver and a late neighbor")
     dut = lab.node("dut")
     # Speakers run in this namespace.
     os.system("echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad")
@@ -408,16 +409,21 @@ def load(args, impl, lab, dut, speakers):
     is_flooded = lambda s: len(s.received) >= len(first.db) and s.sees_link_to(first.rid)
     done = m.settle(lambda: all(is_flooded(s) for s in others))
     m.report("database learned and flooded", max(s.last_change for s in others), done)
-    n, expected = count(dut), size + args.external + (0 if args.v3 else len(speakers))
+    table = "master6" if args.v3 else "master4"
+    n, expected = route_count(dut, "protocol o", table=table), size + args.external + (0 if args.v3 else len(speakers))
     check(n == expected, f"{n} routes instead of {expected}")
 
-    def one_by_one(change):
-        for i in range(args.changes):
+    def one_by_one(count, change):
+        for i in range(count):
             first.flood([change(i)])
             time.sleep(1.1)
 
-    m.measure(f"{args.changes} changes of links", lambda: one_by_one(lambda i: grid.router(size // 2 + i)))
-    m.measure(f"{args.changes} changes of external routes", lambda: one_by_one(lambda i: grid.external(i, 200)))
+    def change_link(i):
+        return grid.router((size // 2 + i) % size)
+
+    external = min(args.changes, args.external)
+    m.measure(f"{args.changes} changes of links", lambda: one_by_one(args.changes, change_link))
+    m.measure(f"{external} changes of external routes", lambda: one_by_one(external, lambda i: grid.external(i, 200)))
     changed = [grid.external(i, 300) for i in range(args.external)]
     m.begin()
     first.flood(changed, True)
@@ -442,7 +448,7 @@ def load(args, impl, lab, dut, speakers):
     m.report("static routes withdrawn", max(s.last_change for s in speakers))
     m.measure("nothing for 10 s", lambda: time.sleep(10))
     m.measure("protocol disabled", lambda: dut.cli("disable o"))
-    check(count(dut) == 0, "removal of all routes")
+    check(route_count(dut, "protocol o", table=table) == 0, "removal of all routes")
 
 
 if __name__ == "__main__":
@@ -453,4 +459,10 @@ if __name__ == "__main__":
     p.add_argument("--static", type=int, default=20_000)
     p.add_argument("--neighbors", type=int, default=3)
     p.add_argument("--changes", type=int, default=20)
-    main(p, run)
+    main(p, run, lambda a: (
+        plan("database learned and flooded", "database sent to a new neighbor", delivery=True)
+        + plan(f"{a.changes} changes of links", f"{min(a.changes, a.external)} changes of external routes")
+        + plan("all external routes changed", delivery=a.external > 0)
+        + plan("static routes exported", "static routes withdrawn", delivery=a.static > 0)
+        + plan("nothing for 10 s", "protocol disabled")
+    ))

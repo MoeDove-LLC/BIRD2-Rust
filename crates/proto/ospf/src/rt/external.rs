@@ -250,10 +250,12 @@ impl OspfProto {
                 // It has to be worse than that of any network inside.
                 _ => (route.metric2 + 1).min(LSINFINITY - 1) | LSA_EXT3_EBIT,
             };
-            self.areas[route.oa].rt.ext_nets.include(&r.net, metric);
+            self.areas[route.oa].rt.ext_nets.include(&r.net, metric, false);
         }
-        for net in self.active_aggregates(|a| &a.rt.ext_nets) {
-            self.rt.entry(&net).is_aggregate = true;
+        for (_, area) in self.areas.iter() {
+            for range in area.rt.ext_nets.iter().filter(|a| a.is_active()) {
+                self.rt.entry(&range.net).is_aggregate = true;
+            }
         }
     }
     /// Translate NSSA-LSAs to external LSAs (RFC 3101 3.2, `check_nssa_lsa`).

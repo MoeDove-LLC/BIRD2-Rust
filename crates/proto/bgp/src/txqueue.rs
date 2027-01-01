@@ -14,8 +14,8 @@
 //! network, is just marked as done; such items are forgotten together. Usually everything
 //! is sent soon.
 
-use bird_core::prelude::{EaList, Ip4, NetAddr, Rta};
-use hashbrown::{DefaultHashBuilder, HashTable};
+use bird_core::prelude::{EaList, Ip4, NetAddr, Rta, RteSrc};
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::rc::Rc;
@@ -177,9 +177,19 @@ impl Bucket {
     }
 }
 
+/// A queued ADD-PATH change may outlive the route. Keep its global ID
+/// allocated until the last network using it leaves this queue. A raw ID
+/// supplied by the caller has no route source of its own.
+#[derive(Default)]
+struct PendingPath {
+    source: Option<Rc<RteSrc>>,
+    waiting: u32,
+}
+
 /// Queue of networks in the form `N`.
 struct Queue<N> {
     items: Items<N>,
+    paths: HashMap<u32, PendingPath>,
     /// Number of waiting networks
     waiting: usize,
     /// The newest items by hashes of their networks. The length is a power of two, or zero.
@@ -205,6 +215,7 @@ impl<N: Stored> Queue<N> {
     fn new() -> Queue<N> {
         Queue {
             items: Items::new(),
+            paths: HashMap::new(),
             waiting: 0,
             by_net: vec![],
             buckets: vec![Bucket::new(EaList::new(), 0)],
@@ -216,13 +227,14 @@ impl<N: Stored> Queue<N> {
         }
     }
 
-    fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
+    fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index, source: Option<&Rc<RteSrc>>) {
         if self.items.len >= self.by_net.len() {
             self.make_space(bucket);
         }
         let place = N::hash(net, path_id, &self.hasher) as usize & (self.by_net.len() - 1);
         let newest = &mut self.by_net[place];
         let mut i = *newest;
+        let mut replaced = false;
         while i != NIL {
             let p = &mut self.items[i];
             if p.path_id == path_id && p.net.is(net) {
@@ -230,11 +242,21 @@ impl<N: Stored> Queue<N> {
                 if old != NIL {
                     self.buckets[old as usize].waiting -= 1;
                     self.waiting -= 1;
+                    replaced = true;
                 }
                 // Older ones are done.
                 break;
             }
             i = p.chain;
+        }
+        if path_id != 0 {
+            // Replacing an announcement by a withdrawal during encoding
+            // supplies only the ID. Keep the source of the original item.
+            let path = self.paths.entry(path_id).or_default();
+            if let Some(src) = source {
+                path.source.get_or_insert_with(|| src.clone());
+            }
+            path.waiting += u32::from(!replaced);
         }
         let chain = std::mem::replace(newest, self.items.len as Index);
         self.push(Item { net: N::new(net), path_id, bucket, next: NIL, chain });
@@ -359,6 +381,13 @@ impl<N: Stored> Queue<N> {
                 if !write(&p.net.get(), p.path_id) {
                     break;
                 }
+                if p.path_id != 0 {
+                    let path = self.paths.get_mut(&p.path_id).unwrap();
+                    path.waiting -= 1;
+                    if path.waiting == 0 {
+                        self.paths.remove(&p.path_id);
+                    }
+                }
                 p.bucket = NIL;
                 count += 1;
             }
@@ -376,7 +405,7 @@ impl<N: Stored> Queue<N> {
     fn reset(&mut self) {
         /// Memory for that many items is kept.
         const KEPT: usize = 32;
-        if self.items.len > KEPT {
+        if self.items.len > KEPT || self.paths.capacity() > KEPT {
             *self = Queue::new();
         } else if let Some(chunk) = self.items.chunks.first_mut() {
             chunk.clear();
@@ -485,7 +514,14 @@ impl TxQueue {
     /// Like [`TxQueue::set`]. The bucket must be a result of the last call of the
     /// functions above, as empty ones are forgotten.
     pub fn announce(&mut self, net: &NetAddr, path_id: u32, bucket: BucketId) {
-        with!(mut self, q => q.put(net, path_id, bucket.0))
+        with!(mut self, q => q.put(net, path_id, bucket.0, None))
+    }
+
+    /// Queue an announcement or withdrawal, using the source for ADD-PATH.
+    pub(crate) fn export(&mut self, net: &NetAddr, path: Option<&Rc<RteSrc>>, bucket: Option<BucketId>) {
+        let id = path.map_or(0, |src| src.global_id);
+        let bucket = bucket.map_or(WITHDRAW, |b| b.0);
+        with!(mut self, q => q.put(net, id, bucket, path))
     }
 
     /// Which bucket is the next one to be sent? Withdraws are the first.
@@ -592,6 +628,39 @@ mod tests {
                 assert_eq!((q.free_buckets.len(), q.buckets.len()), (2, 3));
             });
         }
+    }
+
+    #[test]
+    fn path_id_on_two_queues() {
+        use bird_testkit::{Lab, DUMMY};
+        let mut lab = Lab::new(&[&DUMMY]);
+        lab.configure("protocol dummy d {}");
+        let pid = lab.proto("d").id;
+        let src = lab.core.rt_get_source(pid, 7);
+        let id = src.global_id;
+        let (mut fast, mut slow) = (TxQueue::new(true), TxQueue::new(false));
+
+        // The sender can still turn a queued announcement into a withdrawal.
+        slow.export(&net6(2), Some(&src), None);
+        let bucket = slow.bucket(med(1), None);
+        slow.export(&net6(1), Some(&src), Some(bucket));
+        slow.set(&net6(1), id, None);
+
+        // Replacing the same withdrawal repeatedly may compact the queue.
+        for value in 1..=16 {
+            fast.export(&net(1), Some(&src), None);
+            let bucket = fast.bucket(med(value), None);
+            fast.export(&net(1), Some(&src), Some(bucket));
+        }
+        drop(src);
+        assert_eq!(pop(&mut fast), Some((Some(16), net(1), id)));
+        assert_eq!(slow.send(Next::Withdraw, |n, _| *n == net6(2)), 1);
+        assert_eq!(slow.peek(Next::Withdraw), Some((net6(1), id)));
+        lab.core.rt_prune_sources();
+        assert!(lab.core.rt_find_source(pid, 7).is_some());
+        slow.clear();
+        lab.core.rt_prune_sources();
+        assert!(lab.core.rt_find_source(pid, 7).is_none());
     }
 
     #[test]

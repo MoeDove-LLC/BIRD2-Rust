@@ -2,27 +2,35 @@
 //! and export tables.
 
 use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
-use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
-use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
+use crate::channel::{
+    ChState, ChannelId, ChannelLimit, ChannelStats, InputState, LimitAction, LimitDir, LimitState,
+};
+use crate::damping::FlapEvent;
+use crate::fib::Vacancy;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{
-    rte_better, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS, D_ROUTES,
+    rte_better, GroupSelection, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS,
+    D_ROUTES,
 };
 use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
 use bird_lib::{NetAddr, NetMask, NetType, Scope};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-/// Why a route is changed; decides about statistics only.
+/// Why a route is changed and whether its original input is still usable.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reason {
     /// An update by the protocol, even when it was rejected and removes the
     /// previous version of the route.
     Update,
+    /// An update whose watched next hop or other attributes were changed
+    /// by policy without retaining a pre-policy copy.
+    Rewritten,
     Withdraw,
     /// Removal by the table, as after the end of a refresh cycle.
     Discard,
@@ -45,11 +53,33 @@ fn rte_same(a: &Rte, b: &Rte) -> bool {
 }
 
 impl Rte {
+    /// Same path as the winner before the update, possibly with new attributes.
+    pub(crate) fn is_incumbent(&self, before: Option<&Rte>) -> bool {
+        before.is_some_and(|r| r.is_valid() && self.id == r.id && Rc::ptr_eq(&self.src, &r.src))
+    }
+
+    /// The protocol may preserve the current winner on a tie. A temporary
+    /// leader during a selection has no such privilege.
+    pub(crate) fn retain_over(&self, better: &Rte) -> bool {
+        self.src.class.rte.retain_best.is_some_and(|retain| {
+            self.is_valid()
+                && better.is_valid()
+                && self.src.class.id == better.src.class.id
+                && self.attrs.pref == better.attrs.pref
+                && retain(self, better)
+        })
+    }
+
     fn is_same_validity(&self, o: &Rte) -> bool {
         const FLAGS: RteFlags = RteFlags::INVALID.union(RteFlags::WATCHED);
         self.flags & FLAGS == o.flags & FLAGS
     }
     const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
+
+    /// Subscribers already lost this authorization at the end of refresh.
+    pub(super) fn discarded_authorization(&self, n: &NetAddr) -> bool {
+        self.flags.contains(RteFlags::DISCARD) && n.net_type().is_validation()
+    }
 }
 
 /// Changes for [`Core::rte_update_after_hook`], `None` for a withdrawn route.
@@ -127,14 +157,42 @@ impl Core {
         src: &Rc<RteSrc>,
         in_table: Option<TableId>,
     ) {
-        let new = match in_table {
-            None => new,
-            Some(t) => match self.rte_update_in(ch, t, n, new, src) {
-                Ok(new) => new,
-                Err(Unchanged) => return,
-            },
+        if let Ok(new) = self.receive_input(ch, n, new, src, in_table) {
+            self.rte_update2(ch, n, new, src)
+        }
+    }
+
+    /// Both import paths reach this point, but local replays do not. A
+    /// withdrawal can cover a gap even when there is no route to remove.
+    pub(super) fn receive_input(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        in_table: Option<TableId>,
+    ) -> Result<Option<Rte>, Unchanged> {
+        let withdrawal = new.is_none();
+        let result = match in_table {
+            None => {
+                self.cancel_filtered_retry(ch, n, src);
+                Ok(new)
+            }
+            Some(t) => self.rte_update_in(ch, t, n, new, src),
         };
-        self.rte_update2(ch, n, new, src)
+        if self.channels.get(ch).is_some_and(|c| c.rt.gateway_gaps.is_some()) {
+            // The import table may refuse a new path before policy sees it.
+            // An unchanged stored input counts. Without an import table,
+            // policy sees the input before the independent admission checks.
+            if withdrawal
+                || result.is_ok()
+                || in_table
+                    .is_some_and(|t| self.tables[t].fib.find(n).and_then(|net| net.find_src(src)).is_some())
+            {
+                self.cover_gateway_gap(ch, n, src);
+            }
+        }
+        result
     }
 
     /// The part of an update after the import table (`rte_update2`).
@@ -146,51 +204,111 @@ impl Core {
         };
         self.channels[ch].stats.imp_updates_received += 1;
         // A rejected update removes the previous version of the route.
-        let new = self.rte_process(ch, n, new);
-        self.rte_recalculate(ch, n, new, src, Reason::Update)
+        let (new, reason) = self.rte_process(ch, n, new);
+        self.rte_recalculate(ch, n, new, src, reason)
     }
 
     /// Check a received route, run the import filter and account flaps.
-    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
+    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, new: Rte) -> (Option<Rte>, Reason) {
+        let event = self.damping_event(ch, &new);
+        self.filter_input(ch, n, new, event)
+    }
+
+    fn filter_input(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        mut new: Rte,
+        event: Option<FlapEvent>,
+    ) -> (Option<Rte>, Reason) {
         new.sender = ch.into();
 
+        let c = &self.channels[ch];
+        let replayable = match self.protos[c.proto].class.id {
+            ProtoClassId::Static => true,
+            ProtoClassId::Bgp => c.can_replay(),
+            _ => false,
+        };
+        let track_gap = c.in_table.is_none()
+            && c.proto == new.src.proto
+            && matches!(c.in_filter, FilterRef::Filter(_))
+            && super::policy::unicast_input(n, &new.src);
+        // Compare only across this invocation of the filter. An existing
+        // third-party hop or a kept rejection may still carry the input.
+        let flags = new.flags;
+        let was_watched = flags.contains(RteFlags::WATCHED);
+        let retry_filtered = c.in_keep_filtered && !c.disabled;
+        let original = (track_gap && (was_watched || retry_filtered) && c.in_filter.changes_routes())
+            .then(|| new.attrs.clone());
         if !self.rte_validate(n, &new) {
+            if replayable {
+                self.policy_wait(ch, n, &new.src, None);
+            }
             self.channels[ch].stats.imp_updates_invalid += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "invalid");
-            return None;
+            return (None, Reason::Update);
         }
 
-        let event = self.damping_event(ch, n, &new);
-        let accepted = match &self.channels[ch].in_filter {
+        // Evaluate the received rule on import and on local replay, before policy.
+        if n.net_type().is_flow() && self.rt_flowspec_invalid(self.channels[ch].table, n, &new) {
+            new.flags.insert(RteFlags::FLOW_INVALID);
+        }
+        let mut run = || match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run(f, n, &mut new, false) == FilterResult::Accept,
+            FilterRef::Filter(f) => {
+                let protected = new.attrs.is_vpn_protection();
+                let result = self.f_run_import(ch, f, n, &mut new);
+                if protected {
+                    new.protect_vpn();
+                }
+                result == FilterResult::Accept
+            }
         };
+        let (accepted, missing) =
+            if replayable || track_gap { self.track_policy(run) } else { (run(), None) };
+        let watched = track_gap && new.flags.contains(RteFlags::WATCHED);
+        let kept_failure = retry_filtered && missing.is_some() && original.is_some();
+        let rewritten = (watched || kept_failure)
+            && (new.flags != flags || original.is_some_and(|a| new.policy_rewritten(a)));
+        if replayable || kept_failure && !rewritten {
+            self.policy_wait(ch, n, &new.src, missing);
+        } else if let Some(hop) = missing {
+            self.missing_gateway_input(ch, n, &new.src, hop);
+        }
         if !accepted {
             new.flags |= RteFlags::FILTERED;
             self.channels[ch].stats.imp_updates_filtered += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "filtered out");
         }
-        if let Some(event) = event {
+        if self.channels[ch].damping.is_some() {
             self.damping_import(ch, n, &mut new, event);
             if new.is_damped() {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }
         }
-        let is_lacking = if new.flags.contains(RteFlags::WATCHED) {
-            let (attrs, is_usable) = self.watch_next_hops(self.channels[ch].table, &new);
-            new.attrs = attrs.unwrap_or(new.attrs);
-            !is_usable
+        if self.resolve_import(ch, &mut new) && new.is_unresolved() {
+            self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
+        }
+        let reason = if watched && rewritten { Reason::Rewritten } else { Reason::Update };
+        ((accepted || self.channels[ch].in_keep_filtered).then_some(new), reason)
+    }
+
+    /// Resolve and subscribe to the final next hop. Report a missing hop.
+    pub(super) fn resolve_import(&mut self, ch: ChannelId, new: &mut Rte) -> bool {
+        let lacking = if new.flags.contains(RteFlags::WATCHED) {
+            let (attrs, usable) = self.watch_next_hops(self.channels[ch].table, new);
+            if let Some(a) = attrs {
+                new.attrs = a;
+            }
+            !usable
         } else {
             self.lacks_next_hop(ch, &new.attrs)
         };
-        if is_lacking {
-            new.flags |= RteFlags::UNRESOLVED;
-            if new.is_unresolved() {
-                self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
-            }
+        if lacking {
+            new.flags.insert(RteFlags::UNRESOLVED);
         }
-        (accepted || self.channels[ch].in_keep_filtered).then_some(new)
+        lacking
     }
 
     /// Basic checks of a route (`rte_validate`).
@@ -200,7 +318,7 @@ impl Core {
         // Scope of a flow specification does not matter.
         let is_usable =
             ty.is_flow() || matches!(n.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link);
-        // Flowspec which has failed validation is unreachable. Destinations in EVPN
+        // Flow rules may have an explicit discard destination. Destinations in EVPN
         // depend on the type of the route.
         let is_dest_valid = match a.dest {
             Rtd::Unreachable if ty.is_flow() => true,
@@ -307,7 +425,7 @@ impl Core {
     ) -> Option<Selection> {
         let c = &self.channels[ch];
         let (t, pid) = (c.table, c.proto);
-        let is_limited = |l: &Limit| l.action != LimitAction::None;
+        let is_limited = |l: &ChannelLimit| l.config.action != LimitAction::None;
         let (has_rx_limit, has_in_limit) = (is_limited(&c.rx_limit), is_limited(&c.in_limit));
         let tab = &self.tables[t];
         let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map(|net| &net.routes);
@@ -321,17 +439,21 @@ impl Core {
             // concern a route refused earlier.
             if old.sender != ch && old.sender_proto(self) != pid {
                 if new.is_some() {
+                    self.filtered_input_refused(ch, n, src);
                     self.report_collision(t, ch, n);
                 }
                 return None;
             }
-            if new.as_ref().is_some_and(|new| rte_same(old, new)) {
+            if let Some(new) = new.as_ref().filter(|new| rte_same(old, new)) {
                 if let (Ok(slot), Some(i)) = (slot, old_place) {
-                    self.rte_refresh(ch, n, (slot, i));
+                    let id = old.id;
+                    self.tables[t].watched.received(id, reason, new);
+                    self.rte_refresh(ch, n, (slot, i), new);
                 }
                 return None;
             }
         } else if has_rx_limit && !self.check_rx_limit(ch, n, new.as_ref()) {
+            self.filtered_input_refused(ch, n, src);
             self.damping_refused(ch, n, src);
             return None;
         }
@@ -348,6 +470,7 @@ impl Core {
         let now = self.now();
         if let Some(new) = &mut new {
             new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
+            self.tables[t].watched.received(new.id, reason, new);
             (new.sender, new.lastmod, new.pflags) = (ch.into(), now.into(), 0);
         }
 
@@ -376,6 +499,9 @@ impl Core {
             self.rt_net_removed(t);
             (net.addr, Selection { old: net.routes.take_first(), ..Selection::default() })
         };
+        if let Some(r) = change.old.as_ref().filter(|r| r.is_filtered()) {
+            self.cancel_filtered_retry(ch, &n, &r.src);
+        }
         if is_recording && !is_labelled {
             self.record_change(ch, t, n, change, Reason::Discard);
         } else {
@@ -433,8 +559,8 @@ impl Core {
             (Err(_), None) => None,
         }
     }
-    /// Add a route, or change one which is not the best route of the network. One comparison
-    /// with the best one is enough then, and routes are changed at their place in the table.
+    /// Add a route or change one that is neither the current winner nor the
+    /// ordinary winner. Only these leaders need to be considered.
     /// Does nothing and returns `None` in other cases.
     fn store_beside_best(
         &mut self,
@@ -449,11 +575,21 @@ impl Core {
         let tab = &self.tables[t];
         let routes = &tab.fib.slot(slot)?.routes;
         let old = old_place.map(|i| &routes[i]);
-        if tab.sorted || old_place == Some(0) || select.is_some() || !old.is_none_or(Rte::is_valid) {
+        if tab.sorted
+            || old_place == Some(0)
+            || select.is_some()
+            || orders_set(new)
+            || !old.is_none_or(Rte::is_valid)
+        {
             return None;
         }
         let best = routes.first().filter(|r| r.is_valid())?;
-        let is_better = rte_better(self, n, new, Some(best));
+        let ordinary = ordinary_winner(routes);
+        if old_place == Some(ordinary) {
+            return None;
+        }
+        let rank = self.challenge(n, new, routes, ordinary);
+        let is_better = rank == Some(0);
         let best = best.clone();
         if is_better {
             changed.as_mut()?.set_net_flags(best.pflags);
@@ -463,22 +599,21 @@ impl Core {
         let old = match old_place {
             Some(i) => {
                 let old = std::mem::replace(&mut routes[i], new.clone());
-                if is_better {
-                    routes.move_up(i, 0);
+                if let Some(rank) = rank {
+                    routes.move_up(i, rank);
                 }
                 Some(old)
             }
-            None if is_better => {
-                routes.insert(0, new.clone());
-                None
-            }
             None => {
-                routes.insert_behind_valid(new.clone());
+                match rank {
+                    Some(i) => routes.insert(i, new.clone()),
+                    None => routes.insert_behind_valid(new.clone()),
+                }
                 None
             }
         };
         let new_best = (!is_better).then(|| best.clone());
-        Some(Selection { new: changed.take(), old, new_best, old_best: Some(best) })
+        Some(Selection { new: changed.take(), old, new_best, old_best: Some(best), before: None })
     }
     /// Change one of several routes of a network and select the best one.
     fn select_best(
@@ -491,7 +626,15 @@ impl Core {
         select: Option<SelectInGroups>,
     ) -> Selection {
         let mut routes = self.take_routes(t, &slot);
+        // Group selection can suppress or restore a third route even when neither
+        // the best nor the changed route contributes a different next hop. A merged
+        // export must see both sets of candidates with their original eligibility.
+        let before = (select.is_some()
+            && routes.len() > 1
+            && self.rt_listeners(t).items.iter().any(|l| l.mode == RaMode::Merged))
+        .then(|| Box::new(routes.clone()));
         let is_sorted = self.tables[t].sorted;
+        let ordinary = if is_sorted { 0 } else { ordinary_winner(&routes) };
         let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
         let net_flags = routes.first().map_or(0, |r| r.pflags);
         // A new version usually gets the place of the old one, so others do not move.
@@ -504,7 +647,7 @@ impl Core {
             }
             None => routes.remove(i),
         });
-        let place = Place { old_best: old_best.as_ref().or(old.as_ref()), old_place, select };
+        let place = Place { old_best: old_best.as_ref().or(old.as_ref()), old_place, ordinary, select };
         let new = match new {
             None if is_placed => Some(self.select_new(n, &mut routes, old_place.unwrap_or(0), place)),
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
@@ -516,21 +659,55 @@ impl Core {
                     let valid = routes.valid().count();
                     routes.insert(if valid == 0 || is_sorted { valid } else { routes.len() }, r);
                 }
-                // The next one in a sorted table is the best one.
-                if !is_sorted && (select.is_some_and(|s| s(&mut routes, None)) || old_place == Some(0)) {
-                    self.elect_best(n, &mut routes);
+                if is_sorted {
+                    if old_place == Some(1) {
+                        self.check_sorted_winner(n, &mut routes, None);
+                    }
+                } else if select.is_some_and(|s| s(&mut routes, None))
+                    || old_place == Some(0)
+                    || old_place == Some(ordinary)
+                {
+                    self.elect_best(n, &mut routes, place.old_best);
                 }
                 invalid
             }
         };
+        Self::order_candidates(&mut routes, is_sorted, new.iter().chain(&old));
         if let Some(first) = routes.first_mut().filter(|_| select.is_none()) {
             first.set_net_flags(net_flags);
         }
         let is_new = |r: &Rte| new.as_ref().is_some_and(|new| new.id == r.id);
         let new_best = routes.first().filter(|r| !is_new(r)).cloned();
         self.store_routes(t, slot, n, routes);
-        Selection { new, old, new_best, old_best }
+        Selection { new, old, new_best, old_best, before }
     }
+
+    /// The core has ranked classes and preferences. Within a class, removing
+    /// even a non-winning route can change which of the others wins.
+    pub(crate) fn order_candidates<'a>(
+        routes: &mut Routes,
+        sorted: bool,
+        changed: impl Iterator<Item = &'a Rte>,
+    ) {
+        let mut seen = SmallVec::<[_; 2]>::new();
+        for r in changed {
+            let Some(Recalculate::Order(order)) = r.src.class.rte.recalculate else { continue };
+            let key = (r.src.class.id, r.attrs.pref);
+            if !r.is_valid() || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let included = |r: &Rte| (r.src.class.id, r.attrs.pref) == key;
+            // Leave a shared array alone if the group needs no ordering.
+            let count = routes.valid().filter(|r| included(r)).count();
+            if count > 1 {
+                let mut slots = SmallVec::<[_; 8]>::with_capacity(count);
+                slots.extend(routes.iter_mut().take_while(|r| r.is_valid()).filter(|r| included(r)));
+                order(&mut slots, sorted);
+            }
+        }
+    }
+
     #[cold]
     fn report_collision(&mut self, t: TableId, ch: ChannelId, n: &NetAddr) {
         let tab = &mut self.tables[t];
@@ -602,14 +779,27 @@ impl Core {
         }
     }
 
-    /// The same route was received again.
-    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize)) {
-        let r = self.stored_route_mut(self.channels[ch].table, pos);
+    /// A confirmation can restore an authorization before pruning removes it.
+    fn confirm_route(&mut self, t: TableId, n: &NetAddr, pos: (u32, usize)) {
+        let r = self.stored_route_mut(t, pos);
+        let restored = r.discarded_authorization(n) && r.is_valid();
         r.flags -= Rte::REFRESH;
-        if !r.is_filtered() {
-            let r = r.clone();
+        if restored {
+            self.rt_validation_changed(t);
+        }
+    }
+
+    /// An identical route may also be a replay of a still unconfirmed input.
+    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize), new: &Rte) {
+        let t = self.channels[ch].table;
+        if new.flags.contains(RteFlags::STALE) {
+            self.stored_route_mut(t, pos).flags |= RteFlags::STALE;
+        } else {
+            self.confirm_route(t, n, pos);
+        }
+        if !new.is_filtered() {
             self.channels[ch].stats.imp_updates_ignored += 1;
-            self.rte_trace_in(D_ROUTES, ch, n, &r, "ignored");
+            self.rte_trace_in(D_ROUTES, ch, n, new, "ignored");
         }
     }
 
@@ -618,7 +808,7 @@ impl Core {
     fn check_rx_limit(&mut self, ch: ChannelId, n: &NetAddr, new: Option<&Rte>) -> bool {
         let c = &self.channels[ch];
         let Some(new) = new.filter(|_| c.in_table.is_none()) else { return true };
-        let count = c.stats.imp_routes + c.stats.filt_routes + c.stats.damp_routes;
+        let count = c.receive_limit_count(self);
         if self.is_within_limit(ch, LimitDir::Rx, count) {
             return true;
         }
@@ -648,19 +838,18 @@ impl Core {
     /// triggers its action.
     #[inline]
     pub(super) fn is_within_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
-        let action = |c: &Channel| match dir {
-            LimitDir::Rx => c.rx_limit.action,
-            LimitDir::In => c.in_limit.action,
-            LimitDir::Out => c.out_limit.action,
-        };
-        action(&self.channels[ch]) == LimitAction::None || self.check_limit(ch, dir, count)
-    }
-    #[inline(never)]
-    fn check_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
-        if count >= self.channels[ch].limit_mut(dir).limit {
+        let limit = self.channels[ch].limit_mut(dir);
+        if limit.config.action == LimitAction::None {
+            return true;
+        }
+        let config = limit.config;
+        if count >= config.limit {
             self.channel_notify_limit(ch, dir, count);
         }
-        self.channels[ch].limit_mut(dir).state != LimitState::Blocked
+        let limit = self.channels[ch].limit_mut(dir);
+        let admitted = config.admits(count) && limit.state != LimitState::Blocked;
+        limit.has_refused |= !admitted;
+        admitted
     }
 
     pub(super) fn count_change(
@@ -677,7 +866,7 @@ impl Core {
         match reason {
             _ if is_ok(new) => c.stats.imp_updates_accepted += 1,
             // A rejected update is not a withdraw, even if it removes the route.
-            Reason::Update => {}
+            Reason::Update | Reason::Rewritten => {}
             _ if is_ok(old) => c.stats.imp_withdraws_accepted += 1,
             Reason::Withdraw => c.stats.imp_withdraws_ignored += 1,
             Reason::Discard => {}
@@ -690,11 +879,17 @@ impl Core {
             *counter = counter.saturating_sub(1);
         }
         let t = &mut self.tables[c.table];
-        if is_ok(new) || is_ok(old) {
+        if is_ok(new) || old.is_some_and(|r| r.is_imported() && !r.discarded_authorization(n)) {
             t.last_rt_change = now;
         }
         t.rt_count = t.rt_count + new.is_some() as u32 - old.is_some() as u32;
         self.count_unresolved(n, new, old);
+    }
+
+    /// A new ordinary winner either takes first place or sits immediately
+    /// behind the incumbent. Nothing else can displace the incumbent.
+    fn challenge(&self, n: &NetAddr, new: &Rte, routes: &Routes, ordinary: usize) -> Option<usize> {
+        rte_better(self, n, new, Some(&routes[ordinary])).then(|| usize::from(routes[0].retain_over(new)))
     }
 
     /// Index of the first route in the range which is worse than the given one, or the end of
@@ -728,13 +923,24 @@ impl Core {
     fn insert_route(&self, t: TableId, n: &NetAddr, routes: &mut Routes, new: Rte, place: Place<'_>) -> Rte {
         let valid = routes.valid().count();
         if self.tables[t].sorted {
+            // Only the incumbent can be out of the ordinary sort order.
+            let incumbent =
+                place.old_place != Some(0) && valid > 0 && routes[0].src.class.rte.retain_best.is_some();
+            let mut start = usize::from(incumbent);
             // An update usually does not move the route towards the best one.
-            let start = match place.old_place {
-                Some(i) if (1..=valid).contains(&i) && !rte_better(self, n, &new, Some(&routes[i - 1])) => i,
-                _ => 0,
-            };
-            let i = self.place_in_sorted(n, routes, start..valid, &new);
+            if let Some(i) = place.old_place.filter(|&i| start < i && i <= valid) {
+                if !rte_better(self, n, &new, Some(&routes[i - 1])) {
+                    start = i;
+                }
+            }
+            let mut i = self.place_in_sorted(n, routes, start..valid, &new);
+            if i != 0 && new.is_incumbent(place.old_best) && new.retain_over(&routes[0]) {
+                i = 0;
+            }
             routes.insert(i, new.clone());
+            if incumbent && (i == 1 || place.old_place == Some(1)) {
+                self.check_sorted_winner(n, routes, Some(valid + 1));
+            }
             return new;
         }
 
@@ -742,19 +948,42 @@ impl Core {
         routes.insert(i, new);
         self.select_new(n, routes, i, place)
     }
+
+    /// The ordinary best alternative has changed. If it displaces the
+    /// incumbent, restore the incumbent's ordinary rank without reallocating.
+    fn check_sorted_winner(&self, n: &NetAddr, routes: &mut Routes, valid: Option<usize>) {
+        let Some(next) = routes.get(1) else { return };
+        let best = &routes[0];
+        if best.src.class.rte.retain_best.is_none()
+            || !rte_better(self, n, next, Some(best))
+            || best.retain_over(next)
+        {
+            return;
+        }
+        let valid = valid.unwrap_or_else(|| routes.valid().count());
+        let end = self.place_in_sorted(n, routes, 2..valid, best);
+        let mut moved = routes.iter_mut().take(end);
+        let mut prior = moved.next().expect("the incumbent");
+        for next in moved {
+            std::mem::swap(prior, next);
+            prior = next;
+        }
+    }
     /// Select the best route after a change of the one with the given index.
     fn select_new(&self, n: &NetAddr, routes: &mut Routes, i: usize, place: Place<'_>) -> Rte {
         // With groups, the comparison with the old version of the best route is not enough.
         let forced = place.select.is_some_and(|s| s(routes, Some(i)) || place.old_place == Some(0));
         let new = routes[i].clone();
-        let old_best = match place.old_place {
-            Some(0) => place.old_best,
-            _ => routes.get(if i == 0 { 1 } else { 0 }),
-        };
-        if !forced && rte_better(self, n, &new, old_best) {
-            routes.move_up(i, 0);
-        } else if forced || place.old_place == Some(0) {
-            self.elect_best(n, routes);
+        let changed_leader = place.ordinary == 1 && matches!(place.old_place, Some(0 | 1));
+        if forced
+            || changed_leader
+            || (place.old_place == Some(0) && !rte_better(self, n, &new, place.old_best))
+        {
+            self.elect_best(n, routes, place.old_best);
+        } else if i > 0 {
+            if let Some(rank) = self.challenge(n, &new, routes, place.ordinary) {
+                routes.move_up(i, rank);
+            }
         }
         new
     }
@@ -774,8 +1003,8 @@ impl Core {
         (groups.is_needed)(routes, old_place, new).then_some(groups.select)
     }
 
-    /// The best route before a change of one route, given the present `routes`
-    /// (`rte_find_old_best`).
+    /// Reconstruct the ordinary ranking before a change (`rte_find_old_best`).
+    /// The changed route alone cannot identify a previous incumbent.
     pub fn rte_find_old_best<'a>(
         &self,
         n: &NetAddr,
@@ -784,16 +1013,64 @@ impl Core {
         old: Option<&'a Rte>,
     ) -> Option<&'a Rte> {
         let others = routes.iter().filter(|r| new.is_none_or(|new| new.id != r.id));
-        let best = others.fold(old, |best, r| if rte_better(self, n, r, best) { Some(r) } else { best });
-        best.filter(|r| r.is_valid())
+        self.best_in_subset(n, old.into_iter().chain(others).filter(|r| r.is_valid()), Cow::Borrowed, None)
+    }
+
+    /// Re-elect among the remaining paths. The previous order can depend
+    /// on a route which is no longer eligible, even if it was not first.
+    pub(crate) fn best_in_subset<'a>(
+        &self,
+        n: &NetAddr,
+        paths: impl Iterator<Item = &'a Rte> + Clone,
+        present: fn(&'a Rte) -> Cow<'a, Rte>,
+        before: Option<&'a Rte>,
+    ) -> Option<&'a Rte> {
+        let best = self.election(n, paths.clone(), present, before)?.winner;
+        let Some(Recalculate::Order(order)) = best.src.class.rte.recalculate else { return Some(best) };
+        let mut group =
+            paths.filter(|r| r.src.class.id == best.src.class.id && r.attrs.pref == best.attrs.pref);
+        let mut copies: SmallVec<[_; 4]> = group.clone().map(|r| present(r).into_owned()).collect();
+        let mut slots: SmallVec<[_; 4]> = copies.iter_mut().collect();
+        order(&mut slots, false);
+        group.find(|r| r.id == slots[0].id)
     }
 
     /// Find the best route and move it to the first place.
-    pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes) {
-        let better = |a: (usize, _), b: (usize, _)| if rte_better(self, n, b.1, Some(a.1)) { b } else { a };
-        if let Some((best, _)) = routes.valid().enumerate().reduce(better) {
-            routes.move_up(best, 0);
+    pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes, before: Option<&Rte>) {
+        if let Some(e) = self.election(n, routes.valid(), Cow::Borrowed, before) {
+            routes.move_up(e.ordinary, usize::from(e.retained));
         }
+    }
+
+    /// Select by ordinary rank first. Only the final challenger can decide
+    /// whether to retain the incumbent, if it is still present and valid.
+    /// The input preserves table order, so the incumbent is first or absent.
+    fn election<'a>(
+        &self,
+        n: &NetAddr,
+        paths: impl Iterator<Item = &'a Rte>,
+        present: fn(&'a Rte) -> Cow<'a, Rte>,
+        before: Option<&Rte>,
+    ) -> Option<Election<'a>> {
+        let mut paths = paths.enumerate().peekable();
+        let (_, first) = paths.next()?;
+        let mut e = Election { ordinary: 0, winner: first, retained: false };
+        if paths.peek().is_none() {
+            return Some(e);
+        }
+        let initial = present(first);
+        let mut leader = Cow::Borrowed(initial.as_ref());
+        for (i, r) in paths {
+            let candidate = present(r);
+            if rte_better(self, n, &candidate, Some(&leader)) {
+                (e.ordinary, e.winner, leader) = (i, r, candidate);
+            }
+        }
+        if e.ordinary != 0 && first.is_incumbent(before) && initial.retain_over(&leader) {
+            e.winner = first;
+            e.retained = true;
+        }
+        Some(e)
     }
 
     /// Account routes without a next hop, about which nobody else is told.
@@ -868,7 +1145,7 @@ impl Core {
     #[cold]
     fn rte_trace(&self, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
         let c = &self.channels[ch];
-        let ids = format_args!("{}L {}G", r.src.private_id, r.src.global_id);
+        let ids = format_args!("{}L {}G", r.src.local_id(), r.src.global_id);
         let (proto, dest) = (&self.protos[c.proto].name, r.attrs.dest.name());
         log_trace!("{proto}.{} {dir} {msg} {n} {ids} {dest}", c.name);
     }
@@ -929,9 +1206,6 @@ impl Core {
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
         let Some(new) = new else {
-            if pos.is_none() && self.channels[ch].in_table_is_late {
-                return Ok(None);
-            }
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
                 s.imp_withdraws_received += 1;
@@ -954,11 +1228,34 @@ impl Core {
                 // A route confirmed in a refresh cycle has to be refreshed in the
                 // main table too.
                 let was_stale = old.flags.intersects(Rte::REFRESH);
+                let confirmation = was_stale && !old.flags.contains(RteFlags::MODIFY);
                 old.flags -= Rte::REFRESH;
+                let id = old.id;
+                // An identical confirmation during a limited replay is not a
+                // new candidate. Confirm liveness now and leave admission to
+                // the walk. Removing LLGR depreference is a real change.
+                if confirmation && self.defer_confirmation(ch, id) {
+                    let main = self.channels[ch].table;
+                    let same = |r: &Rte| r.sender == ch && Rc::ptr_eq(&r.src, src);
+                    if let Some(place) = self.find_route(main, n, same) {
+                        self.confirm_route(main, n, place);
+                    }
+                    // The first real announcement still starts the comparison
+                    // for damping. Import policy may exempt this path.
+                    if self.channels[ch].damping.is_some() {
+                        let (result, reason) = self.rte_process(ch, n, new);
+                        if !result.as_ref().is_some_and(Rte::is_imported) {
+                            self.channels[ch].stats.imp_updates_received += 1;
+                            self.rte_recalculate(ch, n, result, src, reason);
+                            return Err(Unchanged);
+                        }
+                    }
+                    return ignore(self);
+                }
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
         } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
-            self.channels[ch].in_table_lacks = true;
+            self.channel_mark_input_gap(ch, InputState::Limited);
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }
@@ -995,11 +1292,62 @@ impl Core {
             (None, _) => {}
         }
         self.store_routes(t, slot, n, routes);
-        let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
+        let released = old.as_ref().filter(|_| new.is_none());
+        if let Some(r) = released {
+            // A pending retry belongs to the raw path, even when the
+            // policy result disappeared while its gateway was unavailable.
+            let ch = r.sender(self);
+            if self.channels.get(ch).is_some_and(|c| c.in_table == Some(t)) {
+                self.policy_wait(ch, n, &r.src, None);
+            }
+        }
         let change = Change { new: new.as_ref(), old: old.as_ref(), ..Change::default() };
         self.rte_announce(t, RaMode::Any, n, &change);
-        if let Some(id) = released {
-            self.tables[t].release_id(id);
+        if let Some(r) = released {
+            self.tables[t].release_id(r.id);
+        }
+    }
+
+    /// Expire unconfirmed paths immediately in the import and main tables.
+    /// The predicate sees the received path and, if available, its policy result.
+    /// Without an import table only the latter is available.
+    pub fn rt_discard_stale(&mut self, ch: ChannelId, discard: impl Fn(&Rte, Option<&Rte>) -> bool) {
+        self.rte_updates_done();
+        let Some(c) = self.channels.get(ch) else { return };
+        let (main, input) = (c.table, c.in_table);
+        let stale = |r: &Rte| r.sender == ch && r.flags.contains(RteFlags::STALE);
+        let current =
+            |core: &Self| core.channels.get(ch).is_some_and(|c| c.table == main && c.in_table == input);
+        let t = input.unwrap_or(main);
+        let mut cursor = super::FibCursor::default();
+        while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
+            // Discard from the end. Each announcement may change this network.
+            while let Some(net) = self.tables[t].fib.slot(slot) {
+                let remove = |r: &Rte| {
+                    if !stale(r) {
+                        return false;
+                    }
+                    let imported = || self.tables[main].fib.find(&net.addr)?.find_src(&r.src);
+                    discard(r, (t != main).then(imported).flatten().filter(|r| stale(r)))
+                };
+                let Some(i) = net.routes.last_position(remove) else { break };
+                if t == main {
+                    self.rte_discard_at(t, slot, i, false);
+                } else {
+                    let (n, src) = (net.addr.clone(), net.routes[i].src.clone());
+                    self.replace_simple(t, &n, None, Ok(slot), Some(i));
+                    if !current(self) {
+                        return;
+                    }
+                    let same = |r: &Rte| stale(r) && Rc::ptr_eq(&r.src, &src);
+                    if let Some((slot, i)) = self.find_route(main, &n, same) {
+                        self.rte_discard_at(main, slot, i, false);
+                    }
+                }
+                if !current(self) {
+                    return;
+                }
+            }
         }
     }
 
@@ -1010,8 +1358,11 @@ impl Core {
         if !self.tables.contains(t) {
             return;
         }
-        if all && self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
-            return;
+        if all {
+            self.tables[t].clear_seq += 1;
+            if self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
+                return;
+            }
         }
         let tab = &self.tables[t];
         let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
@@ -1031,60 +1382,84 @@ impl Core {
         self.tables[t].fib.compact();
     }
 
+    pub(super) fn replay_import(&mut self, ch: ChannelId, n: &NetAddr, mut r: Rte) {
+        // The next hop follows current reachability. Only a peer update can
+        // confirm a retained path or remove its long-lived restart status.
+        if let Some(a) = self.rte_updated_attrs(self.channels[ch].table, &r) {
+            r.attrs = a;
+        }
+        // A directly connected third-party gateway can move to a new
+        // interface. A policy reading ifname must see that move too.
+        if r.flags.contains(RteFlags::WATCHED) && matches!(self.channels[ch].in_filter, FilterRef::Filter(_))
+        {
+            if let (Some(a), _) = self.resolve_watched(&r) {
+                r.attrs = a;
+            }
+        }
+        let modified = r.flags.contains(RteFlags::MODIFY);
+        r.flags &= RteFlags::WATCHED | RteFlags::STALE;
+        let src = r.src.clone();
+        self.channels[ch].stats.imp_updates_received += 1;
+        let (mut new, reason) = self.filter_input(ch, n, r, None);
+        // Reapply LLGR after policy, even on first admission. Discarding the
+        // path here also invalidates its input for any subsequent replay.
+        let eligible = new.as_ref().filter(|r| modified && !r.is_filtered());
+        if let (Some(modify), Some(r)) = (src.class.rte.modify, eligible) {
+            new = modify(self, r);
+            if new.is_none() {
+                if let Some(t) = self.channels[ch].in_table {
+                    let _ = self.rte_update_in(ch, t, n, None, &src);
+                }
+            }
+        }
+        self.rte_recalculate(ch, n, new, &src, reason);
+    }
+
     /// Reload a part of the import table, returning `true` at the end. The
     /// position is in `Channel::reload_active`.
     pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
         const ROUTES_PER_RUN: usize = 64;
-        let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return true };
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_replay()) else { return true };
         let (main, Some(t)) = (c.table, c.in_table) else { return true };
-        let mut cursor = c.reload_active.unwrap_or_else(|| self.rt_begin_walk(main, t));
+        let mut cursor = c.reload_active.unwrap_or_else(|| {
+            self.begin_replay(ch);
+            self.rt_begin_walk(main, t)
+        });
         let mut count = 0;
         while count < ROUTES_PER_RUN {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+                if super::replay::Replay::next_pass(&mut self.channels[ch].rt.reload_pass) {
+                    cursor = self.rt_begin_walk(main, t);
+                    continue;
+                }
                 self.channels[ch].reload_active = None;
                 return true;
             };
             self.channels[ch].reload_active = Some(cursor);
             let Some(net) = self.tables[t].fib.slot(slot) else { continue };
-            let ids: SmallVec<[u32; 4]> = net.routes.iter().map(|r| r.id).collect();
-            count += ids.len();
-            for id in ids {
-                // Others may react by a change of the next one, or stop the reload.
-                let Some((n, mut r)) = self.reloaded_route(ch, t, cursor, slot, id) else { continue };
-                // Its next hop or validity may have changed since it was received.
-                if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
-                    r.attrs = a;
+            // A response to one path may remove the next and reuse its id or slot.
+            let n = net.addr.clone();
+            let paths: SmallVec<[_; 4]> = net.routes.iter().map(|r| (r.id, r.src.clone())).collect();
+            count += paths.len();
+            for (id, src) in paths {
+                let Some(net) = self.tables[t].fib.slot(slot).filter(|net| net.addr == n) else { break };
+                let same_path = |r: &&Rte| r.id == id && Rc::ptr_eq(&r.src, &src);
+                let Some(r) = net.routes.iter().find(same_path).cloned() else { continue };
+                if !self.replay_input(ch, &n, id, &src) {
+                    continue;
                 }
-                r.flags &= RteFlags::WATCHED;
-                let src = r.src.clone();
-                self.rte_update2(ch, &n, Some(r), &src);
-            }
-            self.run_deferred();
-            match self.channels.get(ch).filter(|c| c.state == ChState::Up && c.in_table == Some(t)) {
-                None => return true,
-                // It has to begin again.
-                Some(c) if c.reload_active != Some(cursor) => return false,
-                Some(_) => {}
+                self.replay_import(ch, &n, r);
+                self.run_deferred();
+                let Some(c) = self.channels.get(ch) else { return true };
+                if !c.can_replay() || c.table != main || c.in_table != Some(t) {
+                    return true;
+                }
+                if c.reload_active != Some(cursor) {
+                    return false;
+                }
             }
         }
         false
-    }
-
-    /// Route of the import table which has its turn, if the reload still goes on.
-    fn reloaded_route(
-        &self,
-        ch: ChannelId,
-        t: TableId,
-        cursor: super::FibCursor,
-        slot: u32,
-        id: u32,
-    ) -> Option<(NetAddr, Rte)> {
-        let c = self.channels.get(ch)?;
-        if c.state != ChState::Up || c.in_table != Some(t) || c.reload_active != Some(cursor) {
-            return None;
-        }
-        let net = self.tables[t].fib.slot(slot)?;
-        Some((net.addr.clone(), net.routes.iter().find(|r| r.id == id)?.clone()))
     }
 
     // Export table
@@ -1100,13 +1475,23 @@ impl Core {
         old: Option<&Rte>,
         refeed: bool,
     ) -> bool {
+        self.store_export(ch, n, new.cloned(), old, refeed)
+    }
+
+    pub(super) fn store_export(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        old: Option<&Rte>,
+        refeed: bool,
+    ) -> bool {
         let c = &self.channels[ch];
         let any = c.ra_mode.for_net(n) == RaMode::Any;
         let Some(t) = c.out_table else { return true };
-        let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
+        let Some(src) = new.as_ref().or(old).map(|r| r.src.clone()) else { return false };
         let (slot, pos) = self.probe_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
-        let new = new.map(|r| {
-            let mut r = r.clone();
+        let new = new.map(|mut r| {
             r.attrs = self.rta_lookup(r.attrs);
             (r.sender, r.flags) = (ch.into(), RteFlags::empty());
             r
@@ -1134,26 +1519,48 @@ pub(super) struct Selection {
     /// These are copies, as the table may change during the announcement.
     pub(super) new_best: Option<Rte>,
     pub(super) old_best: Option<Rte>,
+    before: Option<Box<Routes>>,
 }
 impl Selection {
     pub(super) fn change(&self) -> Change<'_> {
         let (new, old) = (self.new.as_ref(), self.old.as_ref());
         let (new_best, old_best) = (self.new_best.as_ref().or(new), self.old_best.as_ref().or(old));
-        Change { new, old, new_best, old_best, before: None }
+        Change { new, old, new_best, old_best, before: self.before.as_deref() }
     }
 }
 
 /// How to select the best route when some are chosen from groups.
-pub(crate) fn groups_of(r: &Rte) -> Option<Recalculate> {
-    r.src.class.rte.recalculate
+pub(crate) fn groups_of(r: &Rte) -> Option<GroupSelection> {
+    match r.src.class.rte.recalculate? {
+        Recalculate::Groups(groups) => Some(groups),
+        Recalculate::Order(_) => None,
+    }
+}
+
+pub(super) fn orders_set(r: &Rte) -> bool {
+    matches!(r.src.class.rte.recalculate, Some(Recalculate::Order(_)))
+}
+
+struct Election<'a> {
+    ordinary: usize,
+    winner: &'a Rte,
+    retained: bool,
 }
 
 /// Where and among what a changed route has been.
 #[derive(Clone, Copy)]
 struct Place<'a> {
     old_best: Option<&'a Rte>,
+    /// Index of the winner without the incumbent exception.
+    ordinary: usize,
     /// Index of the old version, which is not there any more.
     old_place: Option<usize>,
     /// Set when groups of routes are needed.
     select: Option<SelectInGroups>,
+}
+
+/// An unsorted table keeps the ordinary winner second whenever a tie
+/// exception keeps the previous winner first.
+fn ordinary_winner(routes: &Routes) -> usize {
+    usize::from(routes.get(1).is_some_and(|r| routes[0].retain_over(r)))
 }

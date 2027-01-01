@@ -10,9 +10,9 @@ sizes of sets are multiplied by `--size`, so two runs show what grows faster tha
 
 import random
 
-from bgp_table import common_arguments, compare, networks
-from filters import run, wrapped
-from netlab import enter_namespace  # found by bgp_table
+from bgp_table import compare, networks
+from filters import filter_plan, run, wrapped
+from benchmark import common_arguments, enter_namespace, parse_loads, positive, scale
 
 TESTS = {
     "true": "true",
@@ -102,11 +102,10 @@ function choose(int x) -> int {{
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=5_000)
-    p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("--size", type=float, default=1)
-    p.add_argument("names", nargs="*")
-    args = p.parse_args()
+    p.add_argument("--routes", type=positive, default=5_000)
+    p.add_argument("--rounds", type=positive, default=5)
+    p.add_argument("--size", type=scale, default=1)
+    args = parse_loads(p, TESTS)
     enter_namespace()
     rnd, nets, length = random.Random(1), networks(args.routes), round(100 * args.size)
     routes = "".join(
@@ -119,7 +118,15 @@ def main():
         "router id 192.0.2.1; protocol device {} ipv4 table t1; ipv4 table t2;"
         + definitions(rnd, some, args.size, length) + routes + "}\n"
     )
-    compare(args, lambda impl: run(args, impl, config, TESTS, has_pipe=False))
+    # Other expressions must agree across rounds and implementations of this input.
+    expected = dict.fromkeys(TESTS) | {
+        "true": len(nets),
+        "chain of conditions": 0,  # The largest return value is 149.
+        "many calls": len(nets),  # 35 - 5 * net.len wraps as an unsigned int.
+        "deep recursion": sum(int(n.split("/")[1]) > 20 for n in nets),
+    }
+    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filter_shapes"),
+            filter_plan(args, TESTS))
 
 
 if __name__ == "__main__":

@@ -27,39 +27,53 @@ impl LsaKey {
     }
 }
 
-/// Set of neighbors, which are given by indices of their identifiers.
+/// Each neighbor has a bit for an outstanding acknowledgement and a bit
+/// for a pending change of content. A refresh preserves the latter until
+/// the neighbor acknowledges the LSA or its retransmission list is cleared.
 #[derive(Default)]
 pub struct NeighborSet {
-    /// The first 64 of them, few routers have more.
+    /// The first 32 neighbors.
     low: u64,
     high: CompactVec<u64>,
 }
 impl NeighborSet {
+    const WAITING: u64 = 1;
+    const CHANGE: u64 = 2;
+
     fn word(&mut self, i: u32) -> &mut u64 {
-        let Some(at) = (i as usize / 64).checked_sub(1) else { return &mut self.low };
+        let Some(at) = (i as usize / 32).checked_sub(1) else { return &mut self.low };
         while self.high.len() <= at {
             self.high.push(0);
         }
         &mut self.high[at]
     }
-    pub fn contains(&self, i: u32) -> bool {
-        let at = (i as usize / 64).checked_sub(1);
+    fn bits(&self, i: u32) -> u64 {
+        let at = (i as usize / 32).checked_sub(1);
         let word = at.map_or(self.low, |at| self.high.get(at).copied().unwrap_or(0));
-        word >> (i % 64) & 1 != 0
+        word >> (2 * (i % 32))
+    }
+    pub fn contains(&self, i: u32) -> bool {
+        self.bits(i) & Self::WAITING != 0
+    }
+    pub fn has_change(&self, i: u32) -> bool {
+        self.bits(i) & Self::CHANGE != 0
     }
     /// Returns whether it was not there.
-    pub fn insert(&mut self, i: u32) -> bool {
-        let bit = 1 << (i % 64);
+    pub fn insert(&mut self, i: u32, changed: bool) -> bool {
+        let bit = Self::WAITING << (2 * (i % 32));
         let word = self.word(i);
         let is_new = *word & bit == 0;
         *word |= bit;
+        if changed {
+            *word |= Self::CHANGE << (2 * (i % 32));
+        }
         is_new
     }
     /// Returns whether it was there.
     pub fn remove(&mut self, i: u32) -> bool {
         let was_there = self.contains(i);
         if was_there {
-            *self.word(i) &= !(1 << (i % 64));
+            *self.word(i) &= !((Self::WAITING | Self::CHANGE) << (2 * (i % 32)));
         }
         was_there
     }
@@ -114,8 +128,6 @@ pub struct LsaEntry {
     check_at: Btime,
     /// Neighbors which have not acknowledged the LSA yet.
     pub waiting: NeighborSet,
-    /// Its content differs from what some of them had before.
-    pub is_change_waiting: bool,
     /// Number of waiting neighbors and flood queues with this entry. The body is not
     /// removed until it is zero.
     pub ret_count: u32,
@@ -162,7 +174,6 @@ impl LsaEntry {
     /// One of the reasons counted in `ret_count` is over.
     pub fn release(&mut self) {
         self.ret_count = self.ret_count.saturating_sub(1);
-        self.is_change_waiting &= self.ret_count > 0;
     }
     /// Time when the age will have the given value.
     pub fn time_of_age(&self, age: u16) -> Btime {
@@ -306,7 +317,6 @@ impl Lsdb {
             inst_time: Btime(0),
             check_at: Btime(0),
             waiting: NeighborSet::default(),
-            is_change_waiting: false,
             ret_count: 0,
             answered: Btime(0),
             gr_dirty: false,
@@ -500,13 +510,14 @@ mod tests {
     #[test]
     fn many_neighbors() {
         let mut s = NeighborSet::default();
-        let all = [0, 5, 63, 64, 130, 300];
+        let all = [0, 5, 31, 32, 63, 64, 130, 300];
         for i in all {
-            assert!(!s.contains(i) && !s.remove(i) && s.insert(i) && !s.insert(i));
+            assert!(!s.contains(i) && !s.remove(i) && s.insert(i, false));
+            assert!(!s.has_change(i) && !s.insert(i, true) && s.has_change(i));
         }
         assert!((0..400).all(|i| s.contains(i) == all.contains(&i)));
         assert!(s.remove(64) && !s.contains(64) && s.contains(0) && s.contains(130));
-        assert!(s.remove(5) && !s.remove(5) && s.insert(5));
+        assert!(s.remove(5) && !s.remove(5) && s.insert(5, false) && !s.has_change(5));
     }
 
     /// Any change makes the dispatcher look at the entry.

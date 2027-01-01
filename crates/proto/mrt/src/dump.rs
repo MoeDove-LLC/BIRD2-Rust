@@ -2,7 +2,7 @@
 //! (`mrt_table_dump_step`).
 
 use crate::file::DumpFile;
-use bird_core::bgpwatch::{mrt_finish, mrt_record, MRT_HEADER};
+use bird_core::bgpwatch::{mrt_error, mrt_finish, mrt_record, MRT_HEADER};
 use bird_core::fib::{Depth, FibCursor};
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::lib::patmatch::patmatch;
@@ -89,41 +89,44 @@ struct Peers {
     by_proto: HashMap<ProtoId, u16>,
 }
 impl Peers {
-    fn new(core: &Core) -> Peers {
-        let mut peers = Peers { list: vec![Peer::FAKE], by_proto: HashMap::new() };
+    fn new(core: &Core) -> io::Result<Peers> {
         // This is done for every table, and there may be a lot of both.
         let is_active = |s: &&ProtoSlot| s.class.id == ProtoClassId::Bgp && s.state != PState::Down;
-        for s in core.protos_iter().filter(is_active) {
-            if let Some(p) = core.proto_ref::<BgpProto>(s.id) {
-                peers.add(s.id, Peer { id: p.remote_id, asn: p.remote_as, ip: p.remote_ip });
-            }
-        }
-        peers
+        Self::collect(core.protos_iter().filter(is_active).filter_map(|s| {
+            let p = core.proto_ref::<BgpProto>(s.id)?;
+            Some((s.id, Peer { id: p.remote_id, asn: p.remote_as, ip: p.remote_ip }))
+        }))
     }
-    /// Without a place in the index, routes belong to the first item.
-    fn add(&mut self, pid: ProtoId, peer: Peer) {
-        let index = u16::try_from(self.list.len()).unwrap_or(0);
-        if index != 0 {
-            self.list.push(peer);
+    fn collect(iter: impl IntoIterator<Item = (ProtoId, Peer)>) -> io::Result<Peers> {
+        let mut peers = Peers { list: vec![Peer::FAKE], by_proto: HashMap::new() };
+        for (pid, peer) in iter {
+            peers.add(pid, peer)?;
         }
+        Ok(peers)
+    }
+    fn add(&mut self, pid: ProtoId, peer: Peer) -> io::Result<u16> {
+        // The count, not just the individual index, must fit in two octets.
+        if self.list.len() >= usize::from(u16::MAX) {
+            return Err(io::Error::other("MRT peer count exceeds 65535"));
+        }
+        let index = self.list.len() as u16;
+        self.list.push(peer);
         self.by_proto.insert(pid, index);
+        Ok(index)
     }
-    /// Index of the peer from which a route comes. The flag tells that the index of
-    /// peers has changed: the session was established after the beginning.
-    fn find(&mut self, src: &RteSrc) -> (u16, bool) {
+    /// Return the index and whether the reader needs an updated peer table.
+    fn find(&mut self, src: &RteSrc) -> io::Result<(u16, bool)> {
         if src.class.id != ProtoClassId::Bgp {
-            return (0, false);
+            return Ok((0, false));
         }
         let known = self.by_proto.get(&src.proto).copied();
-        let Some(info) = SessionInfo::of(src) else { return (known.unwrap_or(0), false) };
+        let Some(info) = SessionInfo::of(src) else {
+            return known.map(|i| (i, false)).ok_or_else(|| io::Error::other("Missing BGP peer for MRT"));
+        };
         let peer = Peer { id: info.remote_id, asn: info.remote_as, ip: info.remote_ip };
         match known {
-            Some(0) => (0, false),
-            Some(i) if self.list.get(i as usize) == Some(&peer) => (i, false),
-            _ => {
-                self.add(src.proto, peer);
-                (self.by_proto.get(&src.proto).copied().unwrap_or(0), true)
-            }
+            Some(i) if self.list[usize::from(i)] == peer => Ok((i, false)),
+            _ => Ok((self.add(src.proto, peer)?, true)),
         }
     }
     /// `mrt_peer_table_dump`
@@ -169,6 +172,7 @@ pub struct TableDump {
     /// Tables which are not finished in the reverse order. They are locked.
     tables: Vec<TableId>,
     current: Option<Current>,
+    publishing: Option<DumpFile>,
     /// Number of the next record, common to all tables as they may share a file.
     seqnum: u32,
     /// Errors for the user.
@@ -199,7 +203,10 @@ impl TableDump {
         tables.retain(|t| core.tables.get(*t).is_some());
         tables.iter().for_each(|t| core.rt_lock_table(*t));
         tables.reverse();
-        TableDump { options, tables, current: None, seqnum: 0, errors: vec![] }
+        TableDump { options, tables, current: None, publishing: None, seqnum: 0, errors: vec![] }
+    }
+    pub(super) fn locked_tables(&self) -> &[TableId] {
+        &self.tables
     }
     pub fn free(mut self, core: &mut Core) {
         // An unfinished file is removed.
@@ -211,6 +218,21 @@ impl TableDump {
     pub fn step(&mut self, core: &mut Core) -> bool {
         let mut rest = STEP_SIZE;
         while rest > 0 {
+            if let Some(file) = &mut self.publishing {
+                match file.publish() {
+                    Ok(false) => return false,
+                    Ok(true) => {
+                        // The last table lock also keeps shutdown from interrupting an append.
+                        self.publishing = None;
+                        self.table_done(core);
+                    }
+                    Err(e) => {
+                        let name = file.name();
+                        self.errors.push(format!("Write to MRT file '{name}' failed: {}", mrt_error(&e)));
+                        return true;
+                    }
+                }
+            }
             let r = match &mut self.current {
                 None => {
                     let Some(t) = self.tables.last().copied() else { return true };
@@ -224,22 +246,19 @@ impl TableDump {
                     }
                     continue;
                 }
-                Some(c) => c.dump(core, &self.options, &mut rest, &mut self.errors),
+                Some(c) => c.dump(core, &self.options, &mut rest),
             };
-            let r = match r {
-                Ok(false) => continue,
-                Ok(true) => self.current.take().map_or(Ok(()), |c| {
-                    self.seqnum = c.seqnum;
-                    let name = c.file.name().to_owned();
-                    c.file.finish().map_err(|e| (name, e))
-                }),
-                Err(e) => Err((self.current.take().map_or(String::new(), |c| c.file.name().into()), e)),
-            };
-            if let Err((name, e)) = r {
-                self.errors.push(format!("Write to MRT file '{name}' failed: {}", describe(&e)));
+            if matches!(r, Ok(false)) {
+                continue;
+            }
+            let c = self.current.take().unwrap();
+            if let Err(e) = r {
+                let name = c.file.name();
+                self.errors.push(format!("Write to MRT file '{name}' failed: {}", mrt_error(&e)));
                 return true;
             }
-            self.table_done(core);
+            self.seqnum = c.seqnum;
+            self.publishing = Some(c.file);
         }
         false
     }
@@ -263,13 +282,13 @@ impl TableDump {
         };
         let unique = UNIQUE.fetch_add(1, Ordering::Relaxed);
         let file = DumpFile::open(&name, unique)
-            .map_err(|e| format!("Unable to open MRT file '{name}': {}", describe(&e)))?;
+            .map_err(|e| format!("Unable to open MRT file '{name}': {}", mrt_error(&e)))?;
         let mut c = Current {
             table,
             af,
             file,
             cursor: FibCursor::default(),
-            peers: Peers::new(core),
+            peers: Peers::new(core).map_err(|e| format!("Cannot dump table {}: {e}", t.name))?,
             seqnum: self.seqnum,
             time_offset: now - core.now(),
             entries: Default::default(),
@@ -279,9 +298,6 @@ impl TableDump {
     }
 }
 
-fn describe(e: &io::Error) -> String {
-    bird_sys::strerror(bird_sys::errno_of(e))
-}
 pub fn unsupported(name: &str, ty: NetType) -> String {
     format!("Table {name} cannot be dumped, MRT has no format for {} routes", ty.label())
 }
@@ -299,13 +315,7 @@ impl Current {
     }
 
     /// Write some networks. Returns `true` at the end of the table.
-    fn dump(
-        &mut self,
-        core: &Core,
-        o: &Options,
-        rest: &mut usize,
-        errors: &mut Vec<String>,
-    ) -> io::Result<bool> {
+    fn dump(&mut self, core: &Core, o: &Options, rest: &mut usize) -> io::Result<bool> {
         let fib = &core.tables[self.table].fib;
         while *rest > 0 {
             let batch = fib.next_batch(&mut self.cursor, Depth::Attributes);
@@ -314,25 +324,24 @@ impl Current {
             }
             for net in batch.iter().filter_map(|i| fib.slot(*i)) {
                 *rest = rest.saturating_sub(1 + net.routes.len());
-                self.dump_net(core, o, net, errors);
-                self.file.write_some()?;
+                self.dump_net(core, o, net)?;
             }
         }
         Ok(false)
     }
 
     /// Networks without routes chosen by the filter are left out.
-    fn dump_net(&mut self, core: &Core, o: &Options, net: &Net, errors: &mut Vec<String>) {
+    fn dump_net(&mut self, core: &Core, o: &Options, net: &Net) -> io::Result<()> {
         // Routes with a path identifier go to another record.
         let mut entries = std::mem::take(&mut self.entries);
         let mut has_new_peer = false;
         for r in net.routes.iter().filter(|r| !r.flags.contains(RteFlags::FILTERED)) {
-            let add_path = o.always_add_path || r.src.private_id != 0;
+            let add_path = o.always_add_path || r.src.bgp_path_id().is_some();
             let mut route = Cow::Borrowed(r);
             if core.f_run_shared(&o.filter, &net.addr, &mut route, false) != FilterResult::Accept {
                 continue;
             }
-            let (peer, is_new) = self.peers.find(&r.src);
+            let (peer, is_new) = self.peers.find(&r.src)?;
             has_new_peer |= is_new;
             entries[usize::from(add_path)].push(Entry { peer, route: route.into_owned() });
         }
@@ -340,26 +349,30 @@ impl Current {
             // Readers use the last index. Old numbers have the same meaning.
             self.write_peers(core);
         }
-        // Labels are a part of the network, so each route has a record of its own.
-        let max = if self.af.mpls { 1 } else { u16::MAX as usize };
-        for (add_path, list) in [false, true].into_iter().zip(&entries) {
-            for part in list.chunks(max) {
-                self.write_record(core, &net.addr, add_path, part, errors);
+        for (add_path, list) in [false, true].into_iter().zip(&mut entries) {
+            let mut rest = list.as_slice();
+            while !rest.is_empty() {
+                let count = self.write_record(core, &net.addr, add_path, rest)?;
+                self.file.write_some()?;
+                rest = &rest[count..];
             }
+            list.clear();
         }
-        entries.iter_mut().for_each(Vec::clear);
         self.entries = entries;
+        Ok(())
     }
 
-    /// `mrt_rib_table_dump`
+    /// Write the next non-empty RIB record and return how many entries fit.
     fn write_record(
         &mut self,
         core: &Core,
         net: &NetAddr,
         add_path: bool,
         entries: &[Entry],
-        errors: &mut Vec<String>,
-    ) {
+    ) -> io::Result<usize> {
+        // The MRT body length is u32. Split sooner so an unusually large
+        // prefix cannot require buffering almost 4 GiB before a flush.
+        const MAX_BODY: u32 = 1 << 20;
         let afi = self.af.afi;
         let multicast = (afi == Afi::IPV4_MC || afi == Afi::IPV6_MC) as u16;
         let (subtype, is_generic) = match net {
@@ -382,31 +395,38 @@ impl Current {
         if is_generic {
             b.put(&afi.to_bytes3());
         }
-        let none = EaList::new();
-        let ea = entries.first().map_or(&none, |e| &e.route.attrs.eattrs);
+        let ea = &entries[0].route.attrs.eattrs;
         // The label is not optional there, C writes zero, too.
         let labels = self.af.mpls.then(|| ea.get_data(EA_LABEL_STACK).map_or(vec![0], |d| label_stack(d)));
         let labels = labels.as_deref().map_or(LabelField::None, LabelField::Stack);
         write_nlri(b, net, None, labels, ea, usize::MAX);
-        b.p16(entries.len() as u16);
-        for e in entries {
+        let count_at = b.len();
+        b.p16(0);
+        let mut count = 0;
+        // With MPLS the NLRI itself carries each route's label.
+        let max = if self.af.mpls { 1 } else { usize::from(u16::MAX) };
+        for e in entries.iter().take(max) {
+            let entry = b.len();
             b.p16(e.peer);
             b.p32(((e.route.lastmod() + self.time_offset).0 / 1_000_000) as u32);
             if add_path {
-                b.p32(e.route.src.private_id as u32);
+                b.p32(e.route.src.bgp_path_id().unwrap_or(0));
             }
             let pos = b.len();
             b.p16(0);
             write_attrs(b, self.af, &e.route.attrs.eattrs);
-            match u16::try_from(b.len() - pos - 2) {
-                Ok(len) => put_u16(&mut b[pos..], len),
-                Err(_) => {
-                    b.truncate(pos + 2);
-                    errors.push(format!("Attribute list too long for {net}"));
-                }
+            let len = u16::try_from(b.len() - pos - 2)
+                .map_err(|_| io::Error::other(format!("Attribute list too long for {net}")))?;
+            if count != 0 && b.len() - start - MRT_HEADER > MAX_BODY as usize {
+                b.truncate(entry);
+                break;
             }
+            put_u16(&mut b[pos..], len);
+            count += 1;
         }
+        put_u16(&mut b[count_at..], count);
         mrt_finish(&mut b[start..]);
+        Ok(usize::from(count))
     }
 }
 
@@ -425,4 +445,55 @@ fn write_attrs(b: &mut Vec<u8>, af: &AfDesc, ea: &EaList) {
     let len = b.len() - pos;
     b[pos - 2] = len as u8 + 1;
     b[pos - 1] = len as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_count_includes_the_reserved_index_on_initial_and_late_addition() {
+        let peer = |id| Peer { id, asn: 65001, ip: IpAddr::NONE };
+        let peers = |n| Peers::collect((1..=n).map(|id| (ProtoId::NONE, peer(id))));
+        assert!(peers(65535).is_err());
+        let mut full = peers(65534).unwrap();
+        assert!(full.add(ProtoId::NONE, peer(65535)).is_err());
+
+        let mut bytes = vec![];
+        full.write(&mut bytes, 1, "", Btime::ZERO);
+        let size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(size, bytes.len() - 12);
+        let count = u16::from_be_bytes(bytes[18..20].try_into().unwrap());
+        assert_eq!(count, 65535);
+        let entries = &bytes[20..];
+        assert_eq!(entries.len(), usize::from(count) * 25);
+        for (i, entry) in entries.chunks_exact(25).enumerate() {
+            assert_eq!(u32::from_be_bytes(entry[1..5].try_into().unwrap()), i as u32);
+        }
+    }
+
+    #[test]
+    fn a_changed_session_extends_the_index_without_rewriting_old_peers() {
+        let mut l = bird_testkit::Lab::new(&[&bird_proto_bgp::BGP]);
+        l.configure(
+            "protocol bgp peer1 { disabled; local as 65001; neighbor 10.0.0.1 as 65002;
+            ipv4 { import all; export none; }; }",
+        );
+        let id = l.proto("peer1").id;
+        let info = l.core.proto_ref::<BgpProto>(id).unwrap().info.clone();
+        let src = l.core.rt_get_source(id, 0);
+        let mut peers = Peers::new(&l.core).unwrap();
+        let mut previous = vec![];
+        for index in 1..=2 {
+            let mut session = (*info).clone();
+            session.remote_id = u32::from(index);
+            l.core.rt_publish_info(id, Rc::new(session));
+            assert_eq!(peers.find(&src).unwrap(), (index, true));
+            assert_eq!(peers.find(&src).unwrap(), (index, false));
+            let mut bytes = vec![];
+            peers.write(&mut bytes, 1, "", Btime::ZERO);
+            assert!(bytes[20..].starts_with(&previous));
+            previous = bytes.split_off(20);
+        }
+    }
 }

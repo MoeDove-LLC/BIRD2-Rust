@@ -98,6 +98,14 @@ pub struct Block6 {
     pub metric: u8,
 }
 
+/// How to interpret a missing IPv4 mask in this packet.
+#[derive(Clone, Copy)]
+pub enum Masks {
+    V1,
+    /// Local address and prefix length on the link to the sender, if known.
+    V2(Option<(Ip4, u8)>),
+}
+
 impl Block4 {
     fn parse(b: &[u8; BLOCK_LENGTH]) -> Block4 {
         let word = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
@@ -123,13 +131,29 @@ impl Block4 {
     pub fn class_length(&self) -> u8 {
         self.network.class_mask().masklen().unwrap_or(32)
     }
-    /// Length of the prefix, `None` for an invalid mask. A mask of zero means that there is none
-    /// (RFC 2453, section 4.3), so the entry is understood as in RIPv1.
-    fn length(&self) -> Option<u8> {
-        if self.netmask.is_zero() {
-            Some(self.class_length())
+    /// Zero means no mask in RIPv2 (RFC 2453 section 4.3). Infer the
+    /// prefix before normalization, using the same rules for queries.
+    fn length(&self, masks: Masks) -> Result<u8, &'static str> {
+        const AMBIGUOUS: &str = "cannot infer subnet mask";
+        if !self.netmask.is_zero() || self.network.is_zero() {
+            return self.netmask.masklen().ok_or("invalid prefix length");
+        }
+        let Masks::V2(subnet) = masks else { return Ok(self.class_length()) };
+        let (local, length) = subnet.ok_or(AMBIGUOUS)?;
+        if !self.network.is_unicast() {
+            return Err(AMBIGUOUS);
+        }
+        // Only within our own subnetted network can we distinguish hosts
+        // from subnets. Elsewhere accept only aligned classful networks.
+        let class = self.network.natural_len();
+        let subnetted = length > class && self.network.in_net(local, class);
+        let len = if subnetted { length } else { class };
+        if self.network.and(Ip4::mkmask(len)) == self.network {
+            Ok(len)
+        } else if subnetted {
+            Ok(32)
         } else {
-            self.netmask.masklen()
+            Err(AMBIGUOUS)
         }
     }
     /// Without fields missing in RIPv1.
@@ -206,10 +230,10 @@ impl Block {
         }
     }
     /// Network of a valid route.
-    pub fn network(&self) -> Option<NetAddr> {
+    pub fn network(&self, masks: Masks) -> Option<NetAddr> {
         let mut net = match self {
             _ if !self.is_route() => return None,
-            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length()? },
+            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length(masks).ok()? },
             Block::V6(b) if b.pxlen > IP6_MAX_PREFIX_LENGTH => return None,
             Block::V6(b) => NetAddr::Ip6 { prefix: b.prefix, pxlen: b.pxlen },
         };
@@ -283,8 +307,7 @@ pub struct RxRoute {
 
 /// Decoder of routes in a response, which remembers the next hop of RIPng.
 pub struct RouteReader {
-    /// Interpret routes according to RIPv1.
-    pub v1: bool,
+    pub masks: Masks,
     /// Refuse nonzero values in fields which RIPv1 does not have.
     pub check_zero: bool,
     pub infinity: u32,
@@ -308,7 +331,11 @@ impl RouteReader {
         let (mut net, mut tag, mut next_hop, metric) = match b {
             Block::V4(b) => {
                 // RIPv1 has no mask, which is checked below.
-                let pxlen = if self.v1 { b.netmask.masklen() } else { b.length() }.unwrap_or(INVALID);
+                let pxlen = if matches!(self.masks, Masks::V1) {
+                    b.netmask.masklen().unwrap_or(INVALID)
+                } else {
+                    b.length(self.masks).map_err(|why| (NetAddr::ip4(b.network, INVALID), why))?
+                };
                 (NetAddr::Ip4 { prefix: b.network, pxlen }, b.tag, IpAddr::from_ip4(b.next_hop), b.metric)
             }
             Block::V6(b) => {
@@ -319,7 +346,7 @@ impl RouteReader {
         if next_hop.is_zero2() {
             next_hop = IpAddr::NONE;
         }
-        if let (true, Block::V4(b)) = (self.v1, b) {
+        if let (Masks::V1, Block::V4(b)) = (self.masks, b) {
             if self.check_zero && (tag != 0 || !b.netmask.is_zero() || !next_hop.is_zero()) {
                 return Err((net, "RIPv1 reserved field is nonzero"));
             }
@@ -362,7 +389,8 @@ mod tests {
         IpAddr::parse(s).unwrap()
     }
     fn reader(v1: bool) -> RouteReader {
-        RouteReader { v1, check_zero: true, infinity: 16, next_hop: IpAddr::NONE }
+        let masks = if v1 { Masks::V1 } else { Masks::V2(Some((ip("10.0.1.1").to_ip4(), 24))) };
+        RouteReader { masks, check_zero: true, infinity: 16, next_hop: IpAddr::NONE }
     }
     fn read(r: &mut RouteReader, pkt: &[u8], ng: bool) -> Vec<String> {
         let h = Header::parse(pkt, None).unwrap();
@@ -453,7 +481,7 @@ mod tests {
         };
         for (a, mask, want) in [
             // The mask is not zero but missing (RFC 2453 4.3).
-            ("10.0.0.0", "0.0.0.0", "10.0.0.0/8 tag 7 via 10.0.0.1"),
+            ("10.0.0.0", "0.0.0.0", "10.0.0.0/24 tag 7 via 10.0.0.1"),
             ("172.16.0.0", "0.0.0.0", "172.16.0.0/16 tag 7 via 10.0.0.1"),
             ("10.1.2.3", "0.0.0.0", "10.1.2.3/32 tag 7 via 10.0.0.1"),
             ("127.0.0.0", "0.0.0.0", "127.0.0.0/8 invalid prefix"),
@@ -467,9 +495,11 @@ mod tests {
         let mut r = reader(true);
         r.check_zero = false;
         assert_eq!(check(&mut r, route("10.0.0.0", "255.255.0.0", 1)), "10.0.0.0/8 tag 0 via ::");
-        // It is the same in a request.
-        assert_eq!(route("10.0.0.0", "0.0.0.0", 0).network(), Some(net("10.0.0.0/8")));
-        assert_eq!(route("0.0.0.0", "0.0.0.0", 0).network(), Some(net("0.0.0.0/0")));
+        // Without a matching local address, only defaults and explicit masks are safe.
+        let masks = Masks::V2(None);
+        assert_eq!(route("10.0.0.0", "0.0.0.0", 0).network(masks), None);
+        assert_eq!(route("0.0.0.0", "0.0.0.0", 0).network(masks), Some(net("0.0.0.0/0")));
+        assert_eq!(route("10.0.0.0", "255.0.0.0", 0).network(masks), Some(net("10.0.0.0/8")));
 
         for n in ["10.7.0.0/16", "2001:db8::/32"] {
             for (metric, is_valid) in [(0, false), (1, true), (16, true), (17, false)] {

@@ -112,7 +112,7 @@ fn random_changes(sorted: bool, seed: u64) {
     let mut w = World::new();
     let t = w.table("master4", NetType::Ip4, |o| {
         o.sorted = sorted;
-        o.trie_used = true;
+        o.trie = Some(true);
     });
     let sources: Vec<ChannelId> = (0..4).map(|i| w.source(t, &format!("source{i}"))).collect();
     for ch in &sources {

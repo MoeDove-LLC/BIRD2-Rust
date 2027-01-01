@@ -25,13 +25,12 @@ use crate::dump::Dump;
 use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
 use crate::channel::ChannelId;
 use crate::conf::{Config, SymClass, SymRef};
-use crate::proto::ProtoId;
 use crate::sets::Lc;
-use crate::table::Rte;
+use crate::table::{Rte, TableConfig};
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
-use interp::RouteArg;
+use interp::{EvalMode, RouteArg};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -221,6 +220,16 @@ impl FilterId {
     }
 }
 
+bitflags::bitflags! {
+    /// Checks sharing one authorization table. A session check also reads
+    /// the original path and receiving peer, independent of policy edits.
+    #[derive(Clone, Copy)]
+    pub struct RpkiChecks: u8 {
+        const QUERY = 1;
+        const SESSION = 2;
+    }
+}
+
 /// Filter of a channel.
 #[derive(Clone, Debug, Default)]
 pub enum FilterRef {
@@ -253,9 +262,16 @@ impl FilterRef {
         matches!(self, FilterRef::Filter(f) if f.root.uses_rpki())
     }
     /// ROA and ASPA tables used by the filter.
-    pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
+    pub fn roa_tables(&self) -> Vec<Rc<TableConfig>> {
         match self {
             FilterRef::Filter(f) => f.root.roa_tables(),
+            _ => vec![],
+        }
+    }
+    /// One subscription per table, including all kinds of validation using it.
+    pub fn rpki_sources(&self) -> Vec<(Rc<TableConfig>, RpkiChecks)> {
+        match self {
+            FilterRef::Filter(f) => f.root.rpki_sources(),
             _ => vec![],
         }
     }
@@ -285,6 +301,18 @@ pub enum FilterResult {
 }
 
 impl Core {
+    /// Run policy on an input or its local replay. A pipe can carry the same
+    /// attributes but is not the receiving BGP channel.
+    pub(crate) fn f_run_import(&self, ch: ChannelId, f: &Filter, n: &NetAddr, r: &mut Rte) -> FilterResult {
+        if f.root.uses_aspa_session() && self.channels[ch].proto == r.src.proto && r.attrs.source == Rts::Bgp
+        {
+            if let Some(input) = interp::Received::new(r) {
+                return self.f_run_route(f, (n, RouteArg::Import(r, &input)), &[], false);
+            }
+        }
+        self.f_run_args(f, n, r, &[], false)
+    }
+
     /// Run a filter on a route, which it may modify (`f_run`). `silent`
     /// suppresses messages, as for repeated evaluation.
     pub fn f_run(&self, f: &FilterRef, n: &NetAddr, r: &mut Rte, silent: bool) -> FilterResult {
@@ -311,24 +339,14 @@ impl Core {
         self.rt.export_to.set(previous);
         r
     }
-    /// The AS from which a route comes whose path does not leave our AS, or which has no path as it
-    /// is from another protocol. `None` when it is not known.
-    fn own_origin_as(&self, r: &Rte) -> Option<u32> {
-        let of_proto = |pid: ProtoId| self.protos.get(pid).map(|p| p.own_as).filter(|a| a.asn != 0);
-        match of_proto(r.src.proto) {
-            Some(from) => from.is_interior.then_some(from.asn),
-            // It originates in the AS of the session to which it is exported.
-            None => Some(of_proto(self.channels.get(self.rt.export_to.get())?.proto)?.asn),
-        }
-    }
-
     /// Run a filter with arguments in its first variables. A block of routes is also
     /// available as `routes` in called functions and filters defined elsewhere.
     pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
         self.f_run_route(f, (n, RouteArg::Own(r)), args, silent)
     }
     fn f_run_route(&self, f: &Filter, r: (&NetAddr, RouteArg), args: &[Val], silent: bool) -> FilterResult {
-        match interp::run(self, &f.root, Some(r), args, silent) {
+        let mode = if silent { EvalMode::Silent } else { EvalMode::Runtime };
+        match interp::run(self, &f.root, Some(r), args, mode) {
             Err(res) => res,
             Ok(_) => {
                 if !silent {
@@ -349,7 +367,7 @@ impl Core {
         r: Option<(&NetAddr, &mut Rte)>,
         args: &[Val],
     ) -> Result<Val, FilterResult> {
-        interp::run(self, l, r.map(|(n, r)| (n, RouteArg::Own(r))), args, false)
+        interp::run(self, l, r.map(|(n, r)| (n, RouteArg::Own(r))), args, EvalMode::Runtime)
     }
 
     /// Evaluate a constant expression (`f_eval`).

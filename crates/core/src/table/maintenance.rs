@@ -4,7 +4,7 @@ use super::{table_trace, RteFlags, SubscriptionId, TableId, Walk};
 use crate::arena::ShortId;
 use crate::channel::{ChState, ChannelId};
 use crate::evloop::{Hook, Owner};
-use crate::fib::{Depth, FibCursor};
+use crate::fib::{Depth, FibBatch, FibCursor};
 use crate::proto::D_EVENTS;
 use crate::{log_trace, Core};
 use bird_lib::Btime;
@@ -28,6 +28,16 @@ impl Walk {
 }
 
 impl super::Table {
+    /// A validation update can cause a policy response which removes and reuses
+    /// the next slot. Resume by key after propagating each such update.
+    pub(super) fn walk_batch(&self, cursor: &mut FibCursor, depth: Depth) -> FibBatch {
+        if self.addr_type.is_validation() {
+            FibBatch::single(self.fib.next(cursor))
+        } else {
+            self.fib.next_batch(cursor, depth)
+        }
+    }
+
     /// The first of the networks which has a route to be removed or modified by a prune. Most
     /// of them have none, so this decides how much time the prune takes.
     fn position_to_prune(&self, slots: &[u32]) -> Option<usize> {
@@ -45,12 +55,20 @@ impl Core {
     /// Set flags of routes imported by a channel; tells whether there were any.
     fn flag_routes(&mut self, t: TableId, ch: ChannelId, on: RteFlags, off: RteFlags, set: RteFlags) -> bool {
         let mut found = false;
+        let discarding = set == RteFlags::DISCARD && self.tables[t].addr_type.is_validation();
+        let mut lost = false;
         let ch = ShortId::from(ch);
         for r in self.tables[t].fib.iter_mut().flat_map(|n| n.routes.iter_mut()) {
             if r.sender == ch && r.flags.contains(on) && !r.flags.intersects(off) {
+                if discarding && !lost {
+                    lost = r.is_valid() && !r.flags.contains(RteFlags::DISCARD);
+                }
                 r.flags |= set;
                 found = true;
             }
+        }
+        if lost {
+            self.rt_validation_changed(t);
         }
         found
     }
@@ -77,9 +95,22 @@ impl Core {
             self.rt_schedule_prune(t);
         }
     }
+    /// Invalidate an expired cache in one pass. The ensuing channel flush
+    /// removes the routes and announces their withdrawals.
+    pub fn rt_expire_authorizations(&mut self, t: TableId, ch: ChannelId) {
+        self.rte_updates_done();
+        debug_assert!(self.tables[t].addr_type.is_validation());
+        if self.channels[ch].stats.imp_routes != 0 {
+            self.flag_routes(t, ch, RteFlags::empty(), RteFlags::DISCARD, RteFlags::DISCARD);
+        }
+    }
     /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
     pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
         self.rte_updates_done();
+        if let Some(input) = self.channels[ch].in_table {
+            // Preserve the original attributes, but reapply the hook on replay.
+            self.flag_routes(input, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::MODIFY);
+        }
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::FILTERED, RteFlags::MODIFY) {
             self.rt_schedule_prune(t);
         }
@@ -138,7 +169,7 @@ impl Core {
 
         let (mut visited, mut changed) = (0, 0);
         while visited < NETS_PER_RUN && changed < ROUTES_PER_RUN {
-            let batch = self.tables[t].fib.next_batch(&mut cursor, Depth::Routes);
+            let batch = self.tables[t].walk_batch(&mut cursor, Depth::Routes);
             if batch.is_empty() {
                 self.tables[t].prune.changed += changed;
                 return self.finish_prune(t);
@@ -183,7 +214,9 @@ impl Core {
     /// Changes caused by it are announced from `t`.
     pub(super) fn rt_begin_walk(&mut self, t: TableId, walked: TableId) -> FibCursor {
         let listeners = self.rt_listeners(t);
-        if listeners.items.iter().all(|l| self.takes_any_order(l.ch)) {
+        if !self.tables[t].addr_type.is_validation()
+            && listeners.items.iter().all(|l| self.takes_any_order(l.ch))
+        {
             self.tables[walked].fib.cursor_of_slots()
         } else {
             FibCursor::default()
@@ -238,9 +271,11 @@ impl Core {
     /// announced later.
     fn prune_net(&mut self, t: TableId, slot: u32, is_recording: bool) -> usize {
         let mut count = 0;
+        let ordered = !is_recording && self.tables[t].addr_type.is_validation();
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
         while let Some(net) = self.tables[t].fib.slot(slot) {
+            let addr = ordered.then(|| net.addr.clone());
             let flushing = &self.tables[t].flushing;
             let is_removable = |r: &super::Rte| {
                 let ch = r.sender(self);
@@ -258,6 +293,12 @@ impl Core {
                 break;
             }
             count += 1;
+            if let Some(addr) = addr {
+                self.run_deferred();
+                if self.tables[t].fib.slot(slot).is_none_or(|net| net.addr != addr) {
+                    break;
+                }
+            }
         }
         count
     }
@@ -336,6 +377,13 @@ impl Core {
     }
 
     // Subscriptions
+
+    /// Marking or clearing DISCARD can change a validation lookup without
+    /// replacing the route. Use the same settling window as for an update.
+    pub(super) fn rt_validation_changed(&mut self, t: TableId) {
+        self.tables[t].last_rt_change = self.now();
+        self.rt_schedule_notify(t);
+    }
 
     /// Get notified after changes, once they settle down (`rt_subscribe`).
     pub fn rt_subscribe(&mut self, t: TableId, owner: Owner, hook: Hook) -> SubscriptionId {

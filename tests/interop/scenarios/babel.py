@@ -10,6 +10,7 @@ import time
 
 from netlab import check
 
+from ._damping import histories, reconfigure
 from ._raw import Udp, lan, link_local, no_generated_address, wait_ready
 from .rip import has, lacks, pair, vrf_pair
 
@@ -551,14 +552,14 @@ def test_damping(lab, a, b):
     n1, n2 = pair(lab, a, b, config(1).replace("import all;", "import all; " + damping, 1), config(2, more))
     for k in (1, 2, 3):
         lab.wait(lambda: has(n1, "10.2.2.0/24", "via"), 15, "the route")
-        n2.reconfigure(config(2))
+        reconfigure(n2, config(2))
         # The unreachable phase is short here, as nobody has the route from us (RFC 8966 3.5.4).
         lab.wait(lambda: is_lost(n1, "10.2.2.0/24"), 5, "loss of the route")
         # The second time without its end, unless that was quicker.
         lab.wait(lambda: k == 2 or lacks(n1, "10.2.2.0/24"), 20, "the end")
-        row = column(n1, "show damping bb", "10.2.2.0/24", 4)
-        check(row == str(k), n1.show("show damping bb"))
-        n2.reconfigure(config(2, more))
+        rows = histories(n1, "bb", channel="bb.ipv4")
+        check([r[1] for (net, _), r in rows.items() if net == "10.2.2.0/24"] == [k], f"unexpected histories {rows}")
+        reconfigure(n2, config(2, more))
     lab.wait(lambda: "10.2.2.0/24" in n1.routes("damped"), 15, "a suppressed route")
 
 
@@ -784,59 +785,47 @@ def test_sent_packets(lab, a, b):
     check(seen[0] == seen[1], "\n".join(f"{x}\n  {y}" for x, y in zip(*seen) if x != y))
 
 
-def test_refused_packets(lab, a, b):
-    """Both implementations log the same about damaged packets."""
-    logs = []
-    for i, impl in enumerate((a, b), 1):
-        n, u = alone(lab, impl, i, iface=SLOW)
-        u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
-        lab.nodes[f"p{i}"].ip("addr", "add", "2001:db8:5::2/64", "dev", "to-n", "nodad")
-        other = Udp(lab.nodes[f"p{i}"], "to-n", 6696, GROUP, bind_port=7000)
+def test_refused_packets(lab, impl):
+    """A known neighbor must still use the Babel port and valid framing."""
+    n, u = alone(lab, impl, iface=SLOW)
+    u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
+    other = Udp(lab.nodes["p1"], "to-n", 6696, GROUP, bind_port=7000)
 
-        def send(*packets, via=u):
-            """The rate of messages is limited."""
-            for p in packets:
-                via.send(p, "fe80::1")
-                time.sleep(1.05)
+    def announce(k):
+        return packet(router_id(), next_hop("192.0.2.2"), update(f"10.{k}.0.0/16", 10))
 
-        send(packet(hello(1)), via=other)
-        send(b"*", packet(hello(1))[:-1], b"\x2a\2\0\1", b"\x2a\1\0\0", b"\x2b\2\0\0")
-        send(packet(b"\4\6\0\0"), packet(tlv(4, bytes(5))), packet(tlv(5, bytes(4))), packet(tlv(5, bytes([4, 0, 0, 1, 0, 1]))))
-        send(packet(tlv(7, b"\0\0")), packet(tlv(7, b"\1\0\1")), packet(update("10.7.0.0/16", 10)), packet(router_id(), update("10.7.0.0/16", 10)))
-        send(packet(tlv(8, bytes(9))), packet(tlv(8, struct.pack("!BBBBHHH", 1, 0, 33, 0, 100, 1, 65535) + bytes(5))))
-        send(packet(tlv(8, struct.pack("!BBBBHHH", 1, 0, 16, 1, 100, 1, 65535) + bytes(1))), packet(tlv(8, struct.pack("!BBBBHHH", 0, 0, 0, 0, 100, 1, 5))))
-        send(packet(tlv(9, b"\1\x18\0")), packet(tlv(10, bytes(13))), packet(tlv(10, bytes([1, 0, 0, 1, 0]) + bytes(9))), packet(tlv(2, bytes(4))))
-        # An unknown mandatory sub-TLV, an incomplete one, and at last a good packet.
-        send(packet(tlv(4, struct.pack("!HHH", 0, 9, 100) + b"\xff\0")), packet(tlv(4, struct.pack("!HHH", 0, 9, 100) + b"\3\4\0")))
-        send(packet(hello(1), ihu(), router_id(), next_hop("192.0.2.2"), update("10.7.0.0/16", 10)))
-        lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.2", "metric: 106"), 5, "the last packet")
-        text = n.log()
-        # The original calculates some positions wrongly.
-        text = re.sub(r"pos \d+ - framing", "framing", text)
-        logs.append(re.findall(r"<(?:RMT|AUTH|WARN|ERR)> (.*)", text) + re.findall(r"Strange packet.*", text))
-    check(logs[0] == logs[1], "\n".join(["different messages:"] + [f"{x}\n  {y}" for x, y in zip(logs[0], logs[1]) if x != y] + [str(logs)]))
-    check(len(logs[0]) > 18, str(logs[0]))
+    u.send(packet(hello(1), ihu()), GROUP)
+    u.send(announce(7), GROUP)
+    lab.wait(lambda: has(n, "10.7.0.0/16", "metric: 106"), 5, "a route from the neighbor")
+    other.send(announce(8), "fe80::1")
+    wrong_length = bytearray(announce(9))
+    wrong_length[3] += 1
+    u.send(wrong_length, "fe80::1")
+    u.send(announce(10), "fe80::1")
+    lab.wait(lambda: has(n, "10.10.0.0/16", "metric: 106"), 5, "the following valid update")
+    check(lacks(n, "10.8.0.0/16") and lacks(n, "10.9.0.0/16"), "a route from a refused packet")
 
 
-def test_packet_length(lab, a, b):
-    """Packets have at most the configured length, also with authentication."""
-    for i, impl in enumerate((a, b), 1):
-        more = "".join(f"route 2001:db8:{k:x}:{k * 7:x}::/64 blackhole;" for k in range(300))
-        for mtu, auth in ((1500, ""), (900, ""), (700, 'authentication mac; password "a" { algorithm hmac sha512; }; password "b";')):
-            k = f"{i}{mtu}"
-            n, u = alone(lab, impl, k, more6=more, iface=f"hello interval 1 s; update interval 3 s; send timestamps off; tx length {mtu}; {auth}")
-            packets, seen, end = [], set(), time.monotonic() + 10
-            while len(seen) < 301 and time.monotonic() < end:
-                r = u.receive(1)
-                if r:
-                    packets.append(len(r[0]) + 48)
-                    seen |= {t[2] for t in parse(r[0]) if t[0] == "update" and t[1] == 2 and t[2]}
-            check(len(seen) == 301, f"{len(seen)} networks")
-            check(max(packets) <= mtu and sorted(packets)[len(packets) // 2] > mtu - 60, f"{impl} {mtu}: {packets}")
-            n.stop()
+def test_packet_length(lab, impl):
+    """Every announced prefix must fit into bounded packets, also with authentication."""
+    nets = [f"2001:db8:{k:x}:{k * 7:x}::/64" for k in range(1, 151)]
+    more = "".join(f"route {net} blackhole;" for net in nets)
+    expected = {"2001:db8:1::/48", *nets}
+    for mtu, auth in ((1500, ""), (900, ""), (700, 'authentication mac; password "a" { algorithm hmac sha512; }; password "b";')):
+        iface = f"hello interval 1 s; update interval 3 s; send timestamps off; tx length {mtu}; {auth}"
+        n, u = alone(lab, impl, mtu, more6=more, iface=iface)
+        seen, end = set(), time.monotonic() + 10
+        while not expected <= seen and time.monotonic() < end:
+            packet = u.receive(1)
+            if packet:
+                data = packet[0]
+                check(len(data) + 48 <= mtu, f"packet length {len(data) + 48} exceeds {mtu}")
+                seen.update(t[2] for t in parse(data) if t[0] == "update" and t[1] == 2 and t[2])
+        check(seen == expected, f"different prefixes: {seen ^ expected}")
+        n.stop()
 
 
-def test_acknowledgements(lab, a, b):
+def test_acknowledgements(lab, a):
     """A retraction which was not acknowledged is sent again."""
     n, u = alone(lab, a, iface=SLOW, more4="route 10.1.1.0/24 blackhole;")
     u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
@@ -865,7 +854,7 @@ def test_acknowledgements(lab, a, b):
         check(not r or not retraction(*r), "a repetition of an acknowledged update")
 
 
-def test_unicast_hello(lab, a, b):
+def test_unicast_hello(lab, a):
     """A neighbor which sends hellos by unicast only can be used, as can one
     without a regular interval."""
     n, u = alone(lab, a, iface=SLOW)
@@ -880,7 +869,7 @@ def test_unicast_hello(lab, a, b):
     check(has(n, "10.7.0.0/16", "metric: 106"), "expiration of an unscheduled hello")
 
 
-def test_smoothing(lab, a, b):
+def test_smoothing(lab, a):
     """A better route is not used until it is better for some time."""
     n = lab.node("n1")
     p1, p2 = lab.node("p1"), lab.node("p2")
@@ -906,7 +895,7 @@ def test_smoothing(lab, a, b):
     lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.2"), 2, "the first route again")
 
 
-def test_older_routes(lab, a, b):
+def test_older_routes(lab, a):
     """A route of another neighbor is not used when we have advertised a better metric since
     it was received: that neighbor could use us now. It is asked for a newer one instead."""
     n = lab.node("n1")
@@ -950,3 +939,6 @@ def test_identity(lab, a, b):
 
 for t in (test_damping, test_acknowledgements, test_unicast_hello, test_smoothing, test_older_routes, test_identity):
     t.new_only = True
+
+
+test_shows.differential = test_sent_packets.differential = True

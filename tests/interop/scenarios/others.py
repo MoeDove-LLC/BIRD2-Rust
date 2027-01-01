@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess
 import time
+from unittest import SkipTest
 
 from netlab import Failure, check, sh
 from scenarios import vpn
@@ -23,12 +24,20 @@ STAYRTR = ROOT + "/usr/bin/stayrtr"
 SSHD = ROOT + "/usr/sbin/sshd"
 
 
-def requires(path):
+def requires(path, *, example=None):
     def decorate(f):
-        def run(lab, a, b):
-            return f(lab, a) if ROOT and os.path.exists(path) else f"skipped, {os.path.basename(path)} is not there"
+        def run(lab, a):
+            if not ROOT or not os.path.exists(path):
+                raise SkipTest(f"{os.path.basename(path)} is not there")
+            if example:
+                program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples", example)
+                if not os.path.exists(program):
+                    raise SkipTest(f"it needs cargo build -p bird-testkit --example {example}")
+                lab.binaries[example] = program
+            return f(lab, a)
 
         run.new_only = True
+        run.example = example
         return run
 
     return decorate
@@ -91,8 +100,7 @@ class Frr:
 
     def stop(self, name):
         """End a daemon. Another one cannot start as long as this one is there."""
-        self.procs[name].terminate()
-        self.procs[name].wait(10)
+        self.lab.stop_helper(self.procs[name], timeout=10)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(f"{self.dir}/{name}.vty")
 
@@ -461,9 +469,6 @@ def as_in_lsas(links, others):
     return result
 
 
-NO_SEGMENTS = "skipped, it needs cargo build -p bird-testkit --example segments"
-
-
 def segments_conf(i, bandwidth=125000000, reader="segments"):
     return SEGMENTS.format(i=i, reader=READERS[reader].format(i=i, bandwidth=bandwidth))
 
@@ -482,7 +487,7 @@ def check_no_mistakes(*nodes):
     check(not mistakes, "\n".join(mistakes))
 
 
-@requires(FRR + "ospfd")
+@requires(FRR + "ospfd", example="segments")
 def test_frr_ospf_segments(lab, a):
     """Links for traffic engineering and segments: ospfd between two of our routers has the same as they."""
     n1, n2, n3 = (lab.node(f"n{i}") for i in (1, 2, 3))
@@ -491,13 +496,10 @@ def test_frr_ospf_segments(lab, a):
     lab.link(n1, n2, ("10.1.0.1/24", "10.1.0.2/24"), names=("p1", "p1"))
     lab.link(n1, n2, ("10.2.0.1/24", "10.2.0.2/24"), names=("b1", "b1"))
     lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
-    lab.binaries["segments"] = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
-    if not os.path.exists(lab.binaries["segments"]):
-        return NO_SEGMENTS
     conf = segments_conf
     ospfd = start_ospfd(lab, n2, OSPFD_SEGMENTS)
     for i, n in ((1, n1), (3, n3)):
-        n.start("segments", conf(i))
+        n.start(a, conf(i))
 
     def is_same(count):
         theirs, ours = frr_topology(ospfd), our_topology(n1)
@@ -843,7 +845,7 @@ def test_openssh(lab, a):
     """The subsystem is a program which connects to the cache. Keys of the connection change
     often."""
     if not os.path.exists(STAYRTR):
-        return "skipped, stayrtr is not there"
+        raise SkipTest("stayrtr is not there")
     c = Cache(lab, a)
     n = c.node
     host, known = c.key(n, "host")

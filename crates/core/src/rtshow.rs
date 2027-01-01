@@ -2,11 +2,10 @@
 
 use crate::channel::{ChannelId, ExportState};
 use crate::cli::CliRef;
-use crate::conf::Config;
 use crate::fib::{FibCursor, FibWalk};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, ProtoId};
-use crate::table::{Net, RaMode, Routes, Rte, TableId};
+use crate::table::{Net, RaMode, Routes, Rte, RteFlags, TableId};
 use crate::trie::TrieWalk;
 use crate::{attrs, cli_msg, Core};
 use bird_lib::digits::{pad, push_num};
@@ -87,6 +86,7 @@ impl Default for RtShow {
 struct ShownTable {
     table: TableId,
     export_channel: Option<ChannelId>,
+    clear_seq: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -157,7 +157,7 @@ struct Show {
     /// Counters at the beginning of the current table.
     before: Counters,
     tables_done: u32,
-    config: Option<Rc<Config>>,
+    config_generation: u64,
     /// Made when it is needed.
     times: Option<Rc<RefCell<TimeFormatter>>>,
 }
@@ -184,7 +184,7 @@ impl Core {
             total: Counters::default(),
             before: Counters::default(),
             tables_done: 0,
-            config: self.config.clone(),
+            config_generation: self.config_generation(),
             times: None,
         };
         // Results of requests to the kernel are shown, too.
@@ -241,8 +241,10 @@ impl Core {
     }
     /// `rt_show_get_default_tables`
     fn rt_show_candidates(&self, d: &RtShow) -> Vec<ShownTable> {
-        let plain = |table| ShownTable { table, export_channel: None };
-        let of_channel = |c: ChannelId| ShownTable { table: self.channels[c].table, export_channel: Some(c) };
+        let plain =
+            |table| ShownTable { table, export_channel: None, clear_seq: self.tables[table].clear_seq };
+        let of_channel =
+            |c: ChannelId| ShownTable { export_channel: Some(c), ..plain(self.channels[c].table) };
         if !d.tables.is_empty() {
             d.tables.iter().copied().map(plain).collect()
         } else if let Some(c) = d.export_channel {
@@ -289,15 +291,26 @@ impl Show {
     /// Continue with a part of the listing; returns `true` at the end
     /// (`rt_show_cont`).
     fn step(&mut self, core: &mut Core, cli: &CliRef) -> bool {
-        let same_config = match (&self.config, &core.config) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        if !same_config {
+        // Undo can publish the same configuration again.
+        if self.config_generation != core.config_generation() {
             cli_msg!(cli, 8004, "Stopped due to reconfiguration");
             return true;
         }
         core.krt_flush();
+        let target = self.table();
+        // Dynamic protocols can disappear without a commit. Export modes
+        // are already bound to a specific channel of the selected instance.
+        if self.d.show_protocol.is_some_and(|p| !core.protos.contains(p))
+            || target.export_channel.is_some_and(|c| !core.channels.contains(c))
+        {
+            cli_msg!(cli, 8004, "Stopped because the protocol or channel was removed");
+            return true;
+        }
+        let table = &core.tables[target.table];
+        if target.clear_seq != table.clear_seq {
+            cli_msg!(cli, 8004, "Stopped because table {} was cleared", table.name);
+            return true;
+        }
         if self.walk.is_none() {
             self.begin_table();
             self.walk = Some(self.begin_walk(core));
@@ -328,7 +341,11 @@ impl Show {
     fn begin_walk(&self, core: &Core) -> Walk {
         let t = &core.tables[self.table().table];
         match (&self.d.addr, &t.trie) {
-            (Some((AddrMode::In, addr)), Some(trie)) if t.addr_type == addr.net_type() && t.is_ip() => {
+            // An index kept only for retiring channels can disappear between steps.
+            // Start in FIB order in that case, as we cannot switch orders mid-walk.
+            (Some((AddrMode::In, addr)), Some(trie))
+                if t.addr_type == addr.net_type() && t.is_ip() && t.config.opts.borrow().needs_trie() =>
+            {
                 Walk::Trie(trie.walk(Some(addr)))
             }
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
@@ -448,9 +465,9 @@ impl Show {
         } else if self.d.damped {
             r.is_damped() && !r.is_filtered()
         } else {
-            // Those without a next hop are not used, but this is where people look for them.
+            // Routes waiting for a next hop or for validation are still visible.
             let has_waiting = self.d.export_mode == ExportMode::None && !self.d.primary_only;
-            r.is_valid() || has_waiting && r.is_unresolved()
+            r.is_valid() || has_waiting && r.is_imported()
         }
     }
 
@@ -487,8 +504,7 @@ impl Show {
                     _ => Some(r.clone()),
                 };
                 if copy.as_mut().is_none_or(|r| self.is_accepted(core, &net.addr, r)) {
-                    // A suppressed or unresolved route may be the first one, but it is not used.
-                    let is_primary = i == 0 && !r.is_damped() && !r.is_unresolved();
+                    let is_primary = i == 0 && r.is_valid();
                     self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), is_primary, &mut counted);
                 }
             }
@@ -560,7 +576,9 @@ impl Show {
         }
         let verdict = match core.is_kept_from(ch, net) {
             true => PreExport::Reject,
-            false => core.with_inst(pid, |p, core| core.ask_preexport(p, ch, net, r)).unwrap_or(PreExport::Reject),
+            false => core
+                .with_inst(pid, |p, core| core.ask_preexport(p, ch, net, r, true))
+                .unwrap_or(PreExport::Reject),
         };
         *pass |= matches!(ra_mode, RaMode::Optimal | RaMode::Merged);
         if matches!(verdict, PreExport::Reject | PreExport::Drop) {
@@ -572,7 +590,8 @@ impl Show {
         // This is what should be exported by the present filter. It may differ
         // from what was exported, which is shown by `exported`.
         let accepted = verdict == PreExport::Accept
-            || core.f_with_export(ch, |core| core.f_run(&out_filter, net, r, true)) == FilterResult::Accept;
+            || core.f_with_export(ch, |core| core.f_run(&out_filter, net, r, true)) == FilterResult::Accept
+                && core.with_inst(pid, |p, core| p.postexport(core, ch, net, r, true)).unwrap_or(false);
         *pass |= accepted && mode == ExportMode::Export && ra_mode == RaMode::Accepted;
         accepted == (mode == ExportMode::Export)
     }
@@ -622,7 +641,14 @@ impl Show {
         if a.is_reachable() {
             a.nh.iter().for_each(|n| show_nexthop(cli, -1007, n, a.nh.len() > 1));
         }
-        if r.is_unresolved() {
+        if r.flags.contains(RteFlags::FLOW_INVALID) {
+            cli_msg!(cli, -1007, "\tnot used: unreachable (FlowSpec validation failed)");
+        }
+        if r.is_unresolved() && core.tables[self.table().table].gateway_needs_input(r.id) {
+            cli_msg!(cli, -1007, "\tnot used: gateway policy needs the original input");
+        } else if r.is_unresolved() && core.tables[self.table().table].gateway_blocked(r.id) {
+            cli_msg!(cli, -1007, "\tnot used: no eligible next hop under the import policy");
+        } else if r.is_unresolved() {
             let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
             let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
             let place = a.hostentry.as_ref().map_or(String::new(), |he| {
@@ -680,7 +706,8 @@ mod tests {
     use super::*;
     use crate::attrs::{Nexthop, Rta, Rtd, Rts};
     use crate::cli::Cli;
-    use crate::table::TableOpts;
+    use crate::conf::{symbols, CommitResult, Config, Reconfig};
+    use crate::table::{TableConfig, TableOpts};
     use crate::testutil::{add_channel, add_proto, table_config, DUMMY};
     use bird_lib::{Btime, Ip4, IpAddr, Rd, Scope};
 
@@ -699,6 +726,13 @@ mod tests {
 
     fn net(i: u32) -> NetAddr {
         NetAddr::ip4(Ip4(0x0a00_0000 | i << 8), 24)
+    }
+
+    fn config(tables: Vec<Rc<TableConfig>>) -> Config {
+        let mut cf = Config::new("test", Btime::ZERO, symbols::Scope::root());
+        cf.router_id.set(1);
+        cf.tables = tables;
+        cf
     }
 
     impl World {
@@ -751,12 +785,71 @@ mod tests {
         assert_eq!(steps, [256, 256, 256, 32]);
     }
 
+    #[test]
+    fn last_trie_user_retires_during_listing() {
+        let n = (2 * NETS_PER_STEP + 1) as u32;
+        for keep in [false, true] {
+            let mut w = World::new(|o| o.trie_needed = true);
+            let t = w.t;
+            (0..n).for_each(|i| w.update(i, true));
+            let locks = w.core.tables[t].use_count;
+            let dep = w.core.rt_setup(&table_config("dep", NetType::Flow4, |_| {}));
+            w.core.rt_flowspec_link(t, dep);
+            let old = Rc::new(config(vec![w.core.tables[t].config.clone()]));
+            let new = Rc::new(config(vec![table_config("t", NetType::Ip4, |o| o.trie_needed = keep)]));
+            w.core.rt_commit(&new, Some(&old));
+            assert_eq!(new.tables[0].table.get(), t);
+            w.core.config = Some(new);
+            assert!(w.core.tables[t].trie.is_some());
+            let cli = w.show(|d| d.addr = Some((AddrMode::In, NetAddr::ip4(Ip4(0x0a00_0000), 8))));
+            assert!(w.core.cli_continue(&cli));
+            let mut out = cli.take_output();
+            assert!((1..n as usize).contains(&nets(&out).len()));
+            w.core.rt_flowspec_unlink(t, dep);
+            assert_eq!(w.core.tables[t].trie.is_some(), keep);
+            out += &w.finish(&cli);
+            assert_eq!(w.core.tables[t].use_count, locks);
+            assert!(out.ends_with("0000 \n"));
+            let mut shown = nets(&out);
+            let mut expected: Vec<_> = (0..n).map(|i| net(i).to_string()).collect();
+            if !keep {
+                shown.sort_unstable();
+                expected.sort_unstable();
+            }
+            assert_eq!(shown, expected);
+        }
+    }
+
+    #[test]
+    fn undo_during_listing() {
+        let mut core = Core::new(vec![]);
+        let commit = |core: &mut Core| {
+            let tables = ["a", "b"].map(|name| table_config(name, NetType::Ip4, |_| {}));
+            let cf = config(tables.into());
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        };
+        commit(&mut core);
+        let original = core.config.clone().unwrap();
+        let tables = core.table_order.clone();
+        let cli = Cli::detached();
+        core.rt_show(&cli, RtShow { tables: tables.clone(), tables_set: true, ..RtShow::default() });
+        assert!(core.cli_continue(&cli));
+        assert_eq!(cli.take_output(), "1007-Table a:\n");
+        commit(&mut core);
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+        assert!(core.cli_continue(&cli));
+        assert_eq!(cli.take_output(), "8004 Stopped due to reconfiguration\n");
+        assert!(!core.cli_continue(&cli));
+        assert!(tables.into_iter().all(|t| core.tables[t].use_count == 0));
+    }
+
     /// Networks which are there all the time are listed exactly once, whatever
     /// happens to others.
     #[test]
     fn table_changes_during_listing() {
         for sorted in [false, true] {
-            let mut w = World::new(|o| o.trie_used = sorted);
+            let mut w = World::new(|o| o.trie = Some(sorted));
             (0..1200).filter(|i| i % 3 != 2).for_each(|i| w.update(i, true));
             let cli = w.show(|d| {
                 if sorted {
@@ -871,8 +964,7 @@ mod tests {
         assert_eq!(locks(&w), before);
     }
 
-    /// The session of an import table goes down during the listing, which aborts
-    /// the original.
+    /// Marking a table for removal does not invalidate its contents.
     #[test]
     fn private_table_is_dropped_during_listing() {
         let mut w = World::new(|o| o.internal = true);
@@ -886,8 +978,83 @@ mod tests {
         w.core.rt_drop_internal(t);
         assert!(w.core.tables.contains(t), "it is still being listed");
         let out = w.finish(&cli);
+        assert_eq!(nets(&out).len(), 400);
         assert!(out.ends_with("0000 \n") && out.contains(" networks in table t\n"), "{out}");
         assert!(!w.core.tables.contains(t), "nobody needs the table now");
+    }
+
+    #[test]
+    fn removed_dynamic_target_interrupts_a_shared_table_listing() {
+        use crate::evloop::Class;
+        use crate::proto::ProtoClass;
+        static CHILD: ProtoClass = ProtoClass {
+            init: |core, id, cf| {
+                core.proto_add_channel(id, &cf.channels[0]);
+                Box::new(Idle { id })
+            },
+            ..crate::testutil::DUMMY_CLASS
+        };
+
+        let mut w = World::new(|_| {});
+        let locks = w.core.tables[w.t].use_count;
+        let parent = w.core.protos[w.core.channels[w.ch].proto].cf.clone();
+        let mut cf = parent.duplicate("dyn1");
+        cf.class = &CHILD;
+        cf.parent = Some(parent);
+        cf.channels.push(w.core.channels[w.ch].cf.clone());
+        let pid = w.core.proto_spawn(Rc::new(cf), false);
+
+        let n = (NETS_PER_STEP + 1) as u32;
+        (0..n).for_each(|i| w.update(i, true));
+        w.ch = w.core.protos[pid].channels[0];
+        (n..2 * n).for_each(|i| w.update(i, true));
+        let [source, export, live] = ["protocol dyn1", "export dyn1.ipv4", "export dyn1"].map(|args| {
+            let cmd = format!("show route {args}");
+            let cli = Cli::detached();
+            w.core.cli_parse(&cli, &cmd).unwrap()(&mut w.core, &cli);
+            assert!(w.core.cli_continue(&cli));
+            assert!((1..n as usize).contains(&nets(&cli.take_output()).len()));
+            cli
+        });
+        let settle = |core: &mut Core| {
+            while core.run_events(Class::Normal, usize::MAX) | core.run_events(Class::Work, usize::MAX) {}
+        };
+        w.core.channel_close(w.ch);
+        settle(&mut w.core);
+        assert!(w.finish(&live).ends_with("0000 \n"));
+
+        w.core.proto_unspawn(pid);
+        settle(&mut w.core);
+        assert!(!w.core.protos.contains(pid));
+        assert_eq!(w.core.tables[w.t].rt_count, n);
+        let replies = [source, export].map(|cli| w.finish(&cli));
+        assert!(replies.iter().all(|r| r.lines().last().unwrap().starts_with("8004 ")), "{replies:?}");
+        assert_eq!(w.core.tables[w.t].use_count, locks);
+    }
+
+    #[test]
+    fn channel_close_clears_a_locked_import_table() {
+        let mut w = World::new(|_| {});
+        w.core.channel_setup_in_table(w.ch);
+        let t = w.core.channels[w.ch].in_table.unwrap();
+        let n = (NETS_EXAMINED + 1) as u32;
+        (0..n).for_each(|i| w.update(i, true));
+        let [listing, count] = ["stats", "count"].map(|arg| {
+            let cli = Cli::detached();
+            let cmd = format!("show route import table p_t.ipv4 {arg}");
+            w.core.cli_parse(&cli, &cmd).unwrap()(&mut w.core, &cli);
+            assert!(w.core.cli_continue(&cli));
+            cli
+        });
+        assert!((1..n as usize).contains(&nets(&listing.take_output()).len()));
+        assert!(count.take_output().is_empty());
+        w.core.channel_close(w.ch);
+        assert_eq!(w.core.tables[t].rt_count, 0);
+        for (cli, locks) in [(listing, 2), (count, 1)] {
+            assert_eq!(w.core.tables[t].use_count, locks);
+            assert_eq!(w.finish(&cli), "8004 Stopped because table import was cleared\n");
+        }
+        assert!(!w.core.tables.contains(t));
     }
 
     #[test]

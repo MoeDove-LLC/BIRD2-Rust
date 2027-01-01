@@ -30,9 +30,9 @@ tests = ["dead_neighbor_on_demand_circuits", "unanswered_requests_on_demand_circ
 title = "RIPv2 entries without a mask"
 rfc = "RFC 2453 4.3"
 before = "An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route."
-now = "A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host."
-files = ["crates/proto/rip/src/packet.rs"]
-tests = ["validation"]
+now = "A zero mask on a nonzero address means the mask is missing. Responses and individual queries use the subnet that matches the sender on the receiving interface. Within that subnetted network a destination can be a subnet or a host. Elsewhere only aligned classful networks are accepted. An ambiguous entry is ignored in a response and answered with infinity in a query."
+files = ["crates/core/src/neighbor.rs", "crates/lib/src/ip.rs", "crates/proto/rip/src/packet.rs", "crates/proto/rip/src/receive.rs", "crates/proto/rip/src/send.rs"]
+tests = ["validation", "missing_masks_use_the_senders_subnet", "rip.queries"]
 
 [["Protocol rip"]]
 title = "Metric zero and network zero in RIP"
@@ -130,9 +130,9 @@ tests = ["expired_keys", "messages_about_expired_keys", "no_valid_key", "rfc_rip
 title = "VPN routes with an unreachable next hop"
 rfc = "RFC 4271 9.1.2"
 before = "Among routes from several routers to one network of a VRF, the one with the better attributes of BGP or the lower metric won, even when its next hop could not be reached."
-now = "A route whose next hop cannot be reached is chosen only when there is no other. The comparison is one function for l3vpn and evpn (evpn puts MAC mobility after it)."
-files = ["crates/proto/vpn/src/compare.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/evpn/src/macs.rs"]
-tests = ["best_usable_route", "last_choice"]
+now = "L3VPN ranks usable imports across route distinguishers, comparing MED within each neighboring AS. If no path is usable, a local discard in the VRF prevents fallback to a less specific route. A failed site lookup cannot supply a VPN advertisement. An explicit discard remains a policy choice. EVPN compares reachable paths before considering MAC mobility. For a directly connected PE with a separate loopback, an LDP implicit null mapping for that host permits the VPN label alone. An ordinary IP route through the same gateway does not."
+files = ["crates/proto/l3vpn/src/select.rs", "crates/proto/l3vpn/src/lib.rs", "crates/proto/vpn/src/compare.rs", "crates/proto/evpn/src/macs.rs", "crates/core/src/hostcache.rs", "crates/proto/ldp/src/routes.rs"]
+tests = ["best_usable_route", "selection_and_withdrawals", "lost_next_hop_of_a_pe", "site_export_tracks_the_usable_path", "last_choice", "vpn_to_adjacent_loopback"]
 
 [["Protocol l3vpn"]]
 title = "Stale routes in L3VPN and EVPN"
@@ -146,16 +146,16 @@ tests = ["best_usable_route", "last_choice", "stale_routes", "random_moves"]
 title = "Communities and OTC of converted routes"
 rfc = "RFC 1997, RFC 9234 5, RFC 9494 4.3"
 before = "A route from a BGP neighbor which went through l3vpn or got a source of its own in the aggregator was exported by BGP in spite of NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED, LLGR_STALE or OTC."
-now = "The rules hold for such routes too. An own route with NO_EXPORT given by the user is still sent, as the community is for the neighbor. A merged route obeys one of these four communities when a component received by BGP has it, and not when only `merge by` has added it. A route with OTC is never sent to providers, peers and route servers, whatever its origin is."
-option = "`interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure"
-files = ["crates/core/src/attrs.rs", "crates/proto/bgp/src/export.rs", "crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/vpn/src/lib.rs"]
-tests = ["converted_routes", "converted_routes_and_filters"]
+now = "Conversion through l3vpn and aggregation preserve propagation restrictions. Groups of the same output prefix in one aggregator share them. If components disagree on the received MED or, for unicast, OTC, the aggregator withdraws all groups for that prefix. A missing MED differs from zero even when an import filter assigns the same MED to every route. BGP withholds each aggregate from its contributing neighbors. A community set in `merge by` also applies to the aggregate. To give the neighbor a new NO_EXPORT instruction, set it in the final BGP export filter. A neighbor must understand long-lived restart to receive LLGR_STALE. On unicast sessions with roles, a route carrying OTC cannot go to a provider, peer or route server. At a confederation boundary, an OTC added on export must use the confederation identifier. A known member number cannot leave the confederation, even after a filter rewrites AS_PATH. BIRD identifies members from the receiving session and confederation path segments. BIRD also checks members configured on other sessions of each contributing confederation and of the exit confederation. Changes to those memberships trigger a new export pass on affected unicast channels. If an OTC set by the merge matches members of several contributing confederations, BIRD withholds the aggregate from member eBGP sessions."
+option = "`interpret communities off` for NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED only"
+files = ["crates/core/src/attrs.rs", "crates/core/src/attrs/propagation.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/bgp/src/reconf.rs", "crates/proto/bgp/src/aggregate.rs", "crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/aggregator/src/input.rs", "crates/proto/aggregator/src/policy.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/bgp/src/attrs.rs"]
+tests = ["converted_routes", "converted_routes_and_filters", "agreement_before_grouping", "restrictions_cover_sibling_groups_until_last_withdrawal", "split_horizon_includes_every_contributor", "confederation_otc_after_policy", "confederation_otc_after_merge", "confederation_otc_on_egress", "confederation_otc_overlapping_members", "confederation_otc_configured_members", "confederation_otc_internal_sessions", "confederation_otc_derived_sources", "confederation_otc_preview"]
 
 [["BGP: messages and routes"]]
 title = "Unknown attributes of converted routes"
 rfc = "RFC 4271 5"
 before = "Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial."
-now = "They get the flag as in other forwarded routes. Attributes which a user has given to an own route do not get it."
+now = "Unknown transitive attributes get Partial as on other forwarded routes. A new optional transitive attribute attached to a learned route after VPN conversion also gets Partial. Locally originated routes keep their own attributes complete."
 files = ["crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/attrs.rs"]
 tests = ["unknown_attributes_of_converted_routes"]
 
@@ -213,18 +213,33 @@ tests = ["aggregates"]
 title = "Origin of aggregates"
 rfc = "RFC 4271 9.2.2.2"
 before = "A route merged by `aggregate to` was announced with the origin IGP, whatever its components had."
-now = "It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP."
-option = "`bgp_origin = ORIGIN_IGP;` in `merge by`"
-files = ["crates/proto/aggregator/src/lib.rs"]
-tests = ["origin_of_aggregates"]
+now = "An aggregate takes the least certain origin of its components, with INCOMPLETE before EGP and EGP before IGP. A missing origin counts as IGP on a local static route and INCOMPLETE on a learned BGP route. Neither the merge nor the export filter can make the origin more certain than that of a contributing BGP route."
+files = ["crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/input.rs", "crates/proto/bgp/src/aggregate.rs"]
+tests = ["origin_of_aggregates", "aggregate_community_and_origin"]
 
 [["BGP: sessions"]]
-title = "Forwarding continues when only the session has ended"
-rfc = "RFC 8538 4, RFC 4724 4.2"
+title = "Unspecified neighbor addresses in BGP"
+rfc = ""
+before = "A template could use `neighbor :: as 65002;` and leave the address to a protocol derived from it."
+now = "BIRD rejects `::`, `0.0.0.0` and `::ffff:0.0.0.0` as individual neighbor addresses, even in a template. Use `neighbor as 65002;` in the template and, for example, `neighbor 192.0.2.2;` in the protocol. A `neighbor range` may still cover the entire address family."
+files = ["crates/proto/bgp/src/config/parse.rs"]
+tests = ["unspecified neighbor in a BGP template", "neighbor AS only in a BGP template", "reject_unspecified_neighbor_at_the_address", "split_neighbor_and_wildcard_addresses"]
+
+[["BGP: sessions"]]
+title = "BGP defaults in derived protocols"
+rfc = "RFC 8212 3, RFC 7311 3.3, RFC 8669 5.1 and 8"
+before = "A protocol copied with `from` passed on the defaults it had received. An external session derived from an internal one could accept routes without an explicit import policy. A disabled parent could also reject connections to the child."
+now = "Templates and concrete parents pass on explicit settings. Each session derives its AS numbers, reachability checks, gateway, next hop, IGP and validation tables, AIGP and Prefix-SID policy from its own settings. External neighbors outside the confederation need both policies on every address family. The child applies its own error handling and damping rules to inherited limits and damping settings. An explicit `long lived graceful restart off` on a channel overrides the session default. Turning this off or back on under a session configured as `aware` restarts the session. Sorted table requirements use the final table declaration. For equally specific incoming matches, an enabled protocol takes precedence. To retain a former default, configure it explicitly on the parent or child. Check both import and export policies before reloading."
+files = ["crates/core/src/conf/parser.rs", "crates/core/src/conf/grammar.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/listen.rs"]
+tests = ["inherited_ebgp_policy", "inherited_attribute_policy", "inherited_igp_tables", "final_table_order", "route_limit_with_a_restart", "long_lived_restart_of_one_family", "connection_to_the_neighbor"]
+
+[["BGP: sessions"]]
+title = "A restart needs separate evidence of preserved forwarding"
+rfc = "RFC 4724 3, 4.2, RFC 8538 4, RFC 9494 4.2"
 before = "The forwarding flag in the capabilities for graceful and long-lived restarts was set only after a start with `-R`. When just the session had ended, the neighbor removed our routes as soon as the session came back."
-now = "The flag is set in every session which has been up before since the start of the daemon, also when the protocol was replaced by a reconfiguration or spawned again. The first session after a start without `-R` still has no flag."
+now = "The restart bit (R) reports local recovery. BIRD cannot verify that forwarding for every exported path of an address family survived an interruption. It leaves the forwarding bit (F) clear for both graceful and long-lived restarts, even with `-R` and when reconnecting to the same address. Neighbors can remove our old routes on reconnection, so traffic may be interrupted until the new announcements arrive."
 files = ["crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/open.rs", "crates/proto/bgp/src/session.rs"]
-tests = ["forwarding_flag_after_a_session", "forwarding_flag_of_two_sessions", "routes_survive_a_notification"]
+tests = ["forwarding_flag_after_a_session", "recovery_before_the_first_connection", "graceful_notification", "repeated_long_lived_restart"]
 
 [["BGP: sessions"]]
 title = "Dynamic neighbors wait for the end of a planned restart"
@@ -232,7 +247,7 @@ rfc = "RFC 4724 4.1"
 before = "Protocols spawned after a start with `-R` announced routes and End-of-RIB at once, so neighbors removed routes which we had not learned again yet. The protocol with the range kept the recovery of the whole daemon open for the whole `graceful restart wait`."
 now = "Spawned protocols take part in the recovery like others. The protocol with the range waits for `graceful restart time`: who comes later has removed our routes anyway."
 files = ["crates/core/src/proto/recovery.rs", "crates/core/src/proto/state.rs", "crates/proto/bgp/src/fsm.rs", "crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/open.rs"]
-tests = ["spawned_instances_wait_for_the_recovery", "dynamic_restart_with_a_slow_neighbor", "restart_with_spawned_protocols"]
+tests = ["spawned_instances_wait_for_the_recovery", "dynamic_restart_with_a_slow_neighbor"]
 
 [["BGP: sessions"]]
 title = "Stale routes stay when the neighbor restarts again"
@@ -283,10 +298,10 @@ tests = ["long_lived_restart_is_configured", "long_lived_restart_of_one_family",
 title = "Limit for End-of-RIB of a restarted neighbor"
 rfc = "RFC 8538 4.1, 9"
 before = "Without `graceful restart stale time`, routes of a neighbor which had come back but never sent End-of-RIB stayed for ever."
-now = "The limit is 180 seconds after the return of the neighbor, or 360 seconds when it says that it has restarted itself. More restarts do not extend it. With long-lived graceful restarts, routes become long-lived stale then; when the option is set, they are removed also in this case. `show protocols all` shows the timer. Route refreshes have a limit only when the option is set."
+now = "Without long-lived recovery, stale forwarding is limited to 180 seconds from the first disconnect, or 360 seconds if the returning neighbor reports a restart. The advertised Restart Time also bounds reconnection. With long-lived recovery the default wait for End-of-RIB starts at Established and expiry moves eligible routes into long-lived recovery. An explicit positive stale time starts at Established or the first BoRR and removes unconfirmed paths on expiry. Repeated BoRR does not extend the deadline. Zero disables this additional limit."
 option = "`graceful restart stale time 0`"
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/show.rs"]
-tests = ["stale_routes_have_a_limit_by_default", "repeated_restarts_do_not_extend_the_limit", "slow_neighbor_with_long_lived_restart"]
+tests = ["stale_routes_have_a_limit_by_default", "repeated_restarts_do_not_extend_the_limit", "slow_neighbor_with_long_lived_restart", "restart_budget_includes_disconnection", "open_confirm_does_not_extend_restart", "refresh_markers_share_a_deadline"]
 
 [["BGP: sessions"]]
 title = "Send hold time of at least 8 minutes"
@@ -479,27 +494,27 @@ tests = ["session_and_its_end", "end_after_the_neighbor", "bfd.admin_down"]
 
 [["Protocol rpki"]]
 title = "Another session of the RPKI cache"
-rfc = "RFC 8210 5.1"
+rfc = "RFC 6810 5.1, RFC 8210 5.1, draft-ietf-sidrops-8210bis-32 5.1"
 before = "When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval."
-now = "The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval."
+now = "A conflicting Session ID in Serial Notify, Cache Response or End of Data invalidates this cache and closes the connection with error 0. Notifications during negotiation are ignored. A Reset Query can establish a new ID. An error 0 received in response to Serial Query also invalidates this cache, without a reply. Only one immediate reconnect is allowed per retry interval."
 files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/transport.rs"]
-tests = ["wrong_session", "wrong_session_of_another_server", "errors_which_keep_routes", "malformed_messages", "random_cache"]
+tests = ["notifications_during_negotiation", "notification_of_another_session", "wrong_session", "wrong_session_of_another_server", "end_requires_an_open_response", "errors_which_keep_routes"]
 
 [["Protocol rpki"]]
 title = "Records which do not fit to known ones"
-rfc = "RFC 8210 5.6 and 12"
+rfc = "RFC 8210 5.6 and 12, draft-ietf-sidrops-8210bis-32 5.12 and 13"
 before = "Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it."
-now = "In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`)."
+now = "An incremental duplicate prefix or unknown withdrawal elicits error 7 or 6 when the router can tell. Matching uses the original maximum length. A change to `ignore max length` takes effect on a full update. In version 2, an ASPA announcement replaces the provider list for its customer. Fatal errors invalidate the cache. Full updates count repeated announcements and version 2 rejects withdrawals."
 files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/lib.rs", "crates/core/src/channel.rs"]
-tests = ["records_which_do_not_fit", "changes_during_reconfiguration", "withdrawal_of_a_refused_record", "repeated_records_in_all_data", "faults_of_records", "random_cache"]
+tests = ["records_which_do_not_fit", "changes_during_reconfiguration", "withdrawal_of_a_refused_record", "repeated_records_in_all_data", "ignored_maximum_length", "rejected_delta_and_recovery", "malformed_messages", "v2_errors_clear_only_fatal_data"]
 
 [["Protocol rpki"]]
 title = "RPKI records are used at the end of a synchronisation"
-rfc = "draft-ietf-sidrops-8210bis 11"
+rfc = "RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 12"
 before = "Records were used as soon as they were received. A part of them could make valid routes invalid, and an interrupted synchronisation left a table changed halfway."
-now = "Records wait for End of Data. They are used in parts of about 4096, but those of overlapping networks, which decide about the same routes, in one step. Nothing of an interrupted synchronisation is used, and a complete one is used to its end even if the server is changed meanwhile. More than 32 MB of records (about two million) do not wait, so limits still protect the memory."
+now = "Records wait for End of Data up to a staging limit of 32 MiB. An interruption before publication leaves the previous complete version intact. If early batches have been published, an interrupted transfer invalidates the incomplete data. The first such transfer is bounded from Cache Response. Once valid End of Data arrives, its receipt time determines expiry even through batch processing, reconnects and configuration changes."
 files = ["crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/lib.rs"]
-tests = ["interrupted_synchronisation", "use_of_many_records", "reconfiguration_during_use", "random_cache", "order", "size_of_records", "floods.rpki"]
+tests = ["interrupted_synchronisation", "use_of_many_records", "reconfiguration_during_use", "interrupted_large_delta", "first_large_transfer_cannot_extend_its_own_lifetime", "expiry_after_removing_override", "interval_changes_keep_their_own_deadlines", "expired_records_stay_expired_after_undo", "order", "size_of_records", "floods.rpki"]
 
 [["Protocol rpki"]]
 title = "Cache Reset of a backup server"
@@ -508,6 +523,14 @@ before = "After Cache Reset, all data were requested from the same backup server
 now = "The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed."
 files = ["crates/proto/rpki/src/session.rs"]
 tests = ["cache_reset_by_a_backup_server", "end_of_the_session_of_a_backup_server"]
+
+[["Core: reconfiguration"]]
+title = "Confirmation and undo of a configuration"
+rfc = ""
+before = "A reload could replace an unconfirmed configuration. Even a failed reload could cancel an automatic undo."
+now = "The confirmation period starts when the configuration takes effect. While confirmation or a queued undo is pending, `configure` and `configure soft` return 8010 and BIRD ignores SIGHUP. `configure check` remains available. The deadline applies even before the timer callback runs. If reading or preparing a new configuration fails, the previous undo point remains available."
+files = ["crates/core/src/conf/commit.rs", "crates/core/src/cmds.rs", "crates/core/src/sysdep.rs", "crates/core/src/evloop.rs"]
+tests = ["timeout_starts_at_publication", "another_commit_cannot_replace_the_timeout", "blocked_undo_cannot_be_replaced", "expired_before_dispatch", "pending_reload_does_not_follow_undo", "failed_reload_preserves_undo"]
 
 [["Core: next hops"]]
 title = "A route which comes through pipes does not resolve its own next hop"
@@ -521,8 +544,8 @@ tests = ["loop_through_pipes", "random_loops_through_pipe", "random_loops_betwee
 title = "Next hops set by filters are lost with their interface"
 rfc = "RFC 1812 5.3.12.3"
 before = "A route whose `gw` or `ifname` was set by a filter stayed valid and announced when the interface went down, although the kernel had removed it. The same was true for next hops of BGP with `gateway direct` on another interface than that of the session."
-now = "Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. The link does not matter when the protocol of the route has `check link off`."
-option = "`check link off` of the protocol, for the state of the link only"
+now = "Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. Multihop BGP sessions (the default for iBGP) always check the carrier of a next hop set by a filter, even with `check link off`. When an address change triggers local policy replay on a limited channel, BIRD rechecks occupied slots before admitting recovered paths. Separate updates from upstream protocols still count as they arrive."
+option = "`check link off` for loss of carrier only, except on multihop BGP sessions"
 example = '''
 protocol static {
         ipv4 { import filter { gw = 192.0.2.7; accept; }; };
@@ -530,16 +553,24 @@ protocol static {
         route 198.51.100.0/24 blackhole;
 }
 '''
-files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs", "crates/core/src/iface.rs", "crates/core/src/proto.rs", "crates/core/src/filter/route.rs", "crates/proto/pipe/src/lib.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs"]
-tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops"]
+files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs", "crates/core/src/iface.rs", "crates/core/src/proto.rs", "crates/core/src/filter/route.rs", "crates/proto/pipe/src/lib.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs", "crates/core/src/table/policy.rs"]
+tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops", "gateway_recovery_releases_an_import_slot"]
+
+[["Filters"]]
+title = "ASPA validation on the receiving session"
+rfc = ""
+before = "`aspa_check_upstream` and `aspa_check_downstream` used the current `bgp_path`, including any filter edits."
+now = "[`aspa_check_session(table)`](OPTIONS.md#filters) checks the original AS path on IPv4 and IPv6 unicast eBGP imports outside the local confederation. The two existing functions still use the current path. Revalidation uses the original neighbor AS and local role even if the session name is reused. Missing session information or a missing `local role` is a filter error. The role `customer` selects downstream checking. The roles `provider`, `peer`, `rs_server` and `rs_client` select upstream checking. A first AS different from the neighbor AS gives `ASPA_INVALID`, except for `rs_client`. If enabled, `enforce first as` still runs before the filter. Use separate sessions for different relationships with the same AS."
+files = ["crates/core/src/filter/parse.rs", "crates/core/src/filter/code.rs", "crates/core/src/filter/mod.rs", "crates/core/src/filter/interp.rs", "crates/core/src/table/update.rs"]
+tests = ["aspa_session_direction_and_neighbor", "aspa_session_before_policy_and_on_replay", "aspa_session_requires_import_context", "soft_switch_to_session_validation_and_back_replays_saved_input"]
 
 [["Filters"]]
 title = "Our own AS is the origin of routes whose path does not leave it"
-rfc = "RFC 6811 2, RFC 8481 4"
+rfc = "RFC 6811 2, RFC 8481 4, RFC 8893 3, 4"
 before = "`roa_check(table)` took AS 0, which is never valid, for an empty AS_PATH, and the number of a member AS for a path which ends with a confederation segment. For a route without AS_PATH in an export filter of BGP it was an error."
-now = "The AS of the session from which the route was received is the origin, or that of the session to which it is exported when it comes from another protocol. In a confederation it is the number of the confederation."
-files = ["crates/core/src/aspath.rs", "crates/core/src/filter/interp.rs", "crates/core/src/filter/mod.rs", "crates/core/src/proto.rs", "crates/core/src/table/announce.rs", "crates/core/src/rtshow.rs", "crates/proto/bgp/src/proto.rs"]
-tests = ["validation_of_own_routes", "origins"]
+now = "For empty paths and paths ending in a confederation segment, `roa_check(table)` uses the local AS of the receiving session or its confederation identifier, including on replay and through a pipe. On BGP export it uses the effective origin of the path to be sent. A later policy edit that changes this origin disqualifies the candidate."
+files = ["crates/core/src/aspath.rs", "crates/core/src/filter/interp.rs", "crates/core/src/filter/mod.rs", "crates/core/src/proto.rs", "crates/core/src/table/announce.rs", "crates/core/src/rtshow.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/bgp/src/export.rs"]
+tests = ["origins", "validation_of_own_routes", "validation_across_sessions", "validation_tracks_vrp_changes", "validation_after_path_edits", "rejected_origin_reselects_or_withdraws", "implicit_origin_requires_context"]
 
 [["Filters"]]
 title = "Warning about constants which no route can have"
@@ -553,8 +584,8 @@ tests = ["constants which no route can have"]
 title = "Routes whose next hop is not resolvable are not used"
 rfc = "RFC 4271 9.1.2, 9.1.2.1"
 before = "A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors."
-now = "The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. A static route `unreachable` is no way to a next hop, while `blackhole` and `prohibit` are ways, so black holes made by a next hop have to use one of these. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes."
-option = "`allow unresolved next hop on` (channel option of BGP, default off)"
+now = "BGP keeps the route but excludes it from selection, installation, pipes and announcements until its next hop resolves. An explicit static `blackhole` or `prohibit` resolves the lookup. An explicit static `unreachable` does too in the last or only IGP table. In an earlier table it lets the lookup continue. A local discard protecting an unresolved destination cannot resolve another route. `show route` gives the reason and `show protocols all` counts the unused routes."
+option = "`allow unresolved next hop on` for failed recursive lookups in the BGP channel, default off"
 example = '''
 protocol bgp {
         local 192.0.2.1 as 65001;
@@ -569,7 +600,7 @@ tests = ["unresolved_routes_are_not_used", "unresolved_and_refused", "unresolved
 title = "Routes refused by the kernel are not announced"
 rfc = "RFC 4271 9.1.3"
 before = "A route which the kernel had refused had only the mark `!` in `show route` and was announced, so neighbors sent packets to a router which dropped them."
-now = "The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. A route which another program has installed already (`File exists`) does not count as refused. The kernel protocol tries again at every scan, when an interface comes up and when an address is added."
+now = "The kernel protocol reports a refused network to the table. By default BGP withholds routes to it until installation is confirmed. `File exists` alone proves neither that the right route is installed nor that BIRD owns it. A conflicting route stays untouched and BIRD retries the installation even with `scan time 0`."
 option = "`allow uninstalled routes on` (channel option of BGP, default off)"
 example = '''
 protocol bgp {
@@ -676,25 +707,25 @@ before = "MED was compared between pairs of routes, so the best route could depe
 now = "The deterministic selection is the default. It is done only when a network has routes of more neighboring ASs and different values of MED in one of them, and when the changed route has been or gets better than others of its group. `show route` marks suppressed routes (`100-`) in such networks only; a mark may stay for a while when the difference is gone. Sorted tables do not use it and are still accepted when the option is not given."
 option = "`deterministic med off`"
 files = ["crates/proto/bgp/src/compare.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/lib.rs", "crates/core/src/proto.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs"]
-tests = ["med_by_default", "med_with_many_paths", "new_version_of_the_best_route", "changes_of_worse_paths", "deterministic_med", "deterministic_med_and_next_hops", "deterministic_med_and_igp_metrics", "deterministic_med_and_other_protocols", "deterministic MED is the default, but not in a sorted table"]
+tests = ["med_with_many_paths", "new_version_of_the_best_route", "med_after_add_path_changes", "deterministic_med", "deterministic_med_and_next_hops", "deterministic_med_and_igp_metrics", "deterministic_med_and_other_protocols", "deterministic MED is the default, but not in a sorted table"]
 
 [["BGP: messages and routes"]]
 title = "Validation of flow specifications from external neighbors"
-rfc = "RFC 8955 6, RFC 9117 4"
+rfc = "RFC 8955 6, RFC 8956 5, RFC 9117 1 and 4"
 before = "Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others."
-now = "`validate` is on by default for external neighbors. Rules which are not valid are unreachable and are not announced. When the base table has no trie, it gets one, also in a running daemon without losing its routes. When a session which imports flow specifications has no channel for unicast routes, there is a warning, because rules are valid only when the unicast routes come from the same neighbor by another session. Sessions inside of the AS and the confederation stay without validation by default."
+now = "External sessions validate by default. Sessions inside the AS or confederation still require explicit validation. Failed rules stay available for revalidation but cannot displace a valid route or be exported. Validation uses the received originator and AS path on both sides, including after filter changes. For an external rule both received paths must have matching leftmost AS numbers. Only the corresponding unicast family supplies coverage. Every eligible more-specific unicast path counts, even a backup. A locally originated rule may have another originator but still needs coverage and must pass the subnet check. Each session defaults to its own unicast table and warns when it has no matching channel. Validation builds a missing trie in place unless the configuration explicitly disables it."
 option = "`validate off` in the channel"
-files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/core/src/table.rs", "crates/core/src/conf/grammar.rs", "crates/core/src/channel/state.rs"]
-tests = ["flowspec_is_validated", "trie_needed_later", "flow specifications of external neighbors are validated", "validation of flow specifications without unicast routes in the session", "flow specifications with a base table without a trie"]
+files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/core/src/table.rs", "crates/core/src/table/flowspec.rs", "crates/core/src/table/update.rs", "crates/core/src/table/announce.rs", "crates/core/src/hostcache.rs", "crates/core/src/filter/route.rs", "crates/core/src/conf/grammar.rs"]
+tests = ["flowspec_is_validated", "flowspec_fallback", "flowspec_received_attributes", "flowspec_mixed_table", "flowspec_external_needs_two_leftmost_ases", "flowspec_base_table", "flowspec_trie_defaults", "local_domain", "trie_needed_later", "flow specifications of external neighbors are validated", "validation of flow specifications without unicast routes in the session", "flow specifications with a base table without a trie"]
 
 [["BGP: messages and routes"]]
 title = "Communities on a route server"
-rfc = "RFC 7947 2.2, 2.2.4"
+rfc = "RFC 7947 2.2, 2.2.4, RFC 8097 2"
 before = "A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive."
-now = "Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients."
-option = "`interpret communities on`"
+now = "Between two route server clients, BIRD passes ordinary communities, non-transitive extended communities and unknown attributes by default. For routes from other neighbors, it applies the ordinary community restrictions. LLGR_STALE still requires a capable neighbor (RFC 9494 4.3). On eBGP, including between confederation members and between route server clients, BIRD discards the origin validation state extended community on receipt and omits it on export. It preserves this community on iBGP."
+option = "`interpret communities on` for ordinary communities"
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/attrs.rs"]
-tests = ["route_server", "communities of clients of a route server"]
+tests = ["route_server", "origin_validation_in_a_confederation", "communities of clients of a route server"]
 
 [["Filters"]]
 title = "ATOMIC_AGGREGATE can be set"
@@ -715,10 +746,9 @@ tests = ["atomic_aggregate", "an aggregate without some AS numbers"]
 title = "Changes of RPKI data are applied to received routes"
 rfc = "RFC 6811 4, RFC 9324 4 and 5"
 before = "When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning."
-now = "A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change."
-option = "`import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before"
+now = "An import filter using ROA or ASPA validation, including through functions, requires a local copy of the received paths. Remove any conflicting import table off before upgrading. Disabling automatic reload or setting a reload interval still keeps that copy. Adding validation to a running session with no retained inputs withdraws the old results and requests a refresh, or restarts a session without refresh support. Use configure without soft for the first fill. During a graceful restart or an enhanced refresh, policy changes revalidate the saved paths without confirming them for the peer."
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/reconf.rs", "crates/proto/bgp/src/session.rs", "crates/core/src/filter/code.rs", "crates/core/src/filter/mod.rs", "crates/core/src/channel.rs", "crates/core/src/channel/state.rs", "crates/core/src/table/update.rs"]
-tests = ["rpki_changes", "rpki_used_later", "rpki_used_from_the_next_session", "reconfiguration_of_a_closing_session", "received routes are kept when the import filter uses RPKI"]
+tests = ["rpki_changes", "rpki_used_later", "rpki_used_from_the_next_session", "reconfiguration_of_a_closing_session", "received routes are kept when the import filter uses RPKI", "explicit import table off with inbound validation", "soft_validation_requires_retained_input", "restart_with_an_import_table", "reload_during_a_refresh"]
 
 [["Protocol ospf: database and routes"]]
 title = "Addresses of the other ends of point-to-point links are announced"
@@ -791,13 +821,13 @@ files = ["crates/proto/ospf/src/rt.rs", "crates/proto/ospf/src/rt/inter_area.rs"
 tests = ["discard_routes_of_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
 
 [["Protocol ospf: database and routes"]]
-title = "RFC 1583 compatibility is on by default"
-rfc = "RFC 2328 C.1"
-before = "`rfc1583compat` was off by default."
-now = "It is on by default in OSPFv2. OSPFv3 has no such parameter and works as if it was off (RFC 5340 4.8.5), so nothing changes there."
-option = "`rfc1583compat no`"
-files = ["crates/proto/ospf/src/config.rs"]
-tests = ["rfc1583_compatibility_by_default", "rfc1583compat and wait as before"]
+title = "RFC 1583 compatibility defaults to on in OSPFv2 and is disabled in OSPFv3"
+rfc = "RFC 2328 C.1, RFC 5340 4.8.5"
+before = "`rfc1583compat` defaulted to off. Both versions accepted explicit activation."
+now = "OSPFv2 enables compatibility by default. Keep this setting consistent across the domain. OSPFv3 always calculates external routes with compatibility disabled and rejects both `rfc1583compat yes` and the bare option."
+option = "Use `rfc1583compat no` to preserve the old OSPFv2 default. Remove the option in OSPFv3 or set it to `no`."
+files = ["crates/proto/ospf/src/config.rs", "crates/proto/ospf/src/config/grammar.rs"]
+tests = ["rfc1583_compatibility_by_default", "rfc1583compat and wait as before", "ospfv3 rfc1583compat enabled", "ospfv3 rfc1583compat implicit yes"]
 
 [["Protocol ospf: database and routes"]]
 title = "Default route of an NSSA with summaries"
@@ -812,7 +842,7 @@ tests = ["default_routes_of_nssa", "nssa", "nssa imports summaries by default", 
 title = "Default route from inside of an NSSA"
 rfc = "RFC 3101 2.5 (3)"
 before = "With summaries, a border router used and translated a default route with the P-bit from a router inside of the NSSA always, although routers inside may prefer the default route of a border router and return the packets."
-now = "It uses such a route only when it is better than its own default route there and those of other border routers, so everybody in the area chooses the same. With default metrics, that of a border router (type 1, cost 1000) is better than an exported one (type 2, metric 10000)."
+now = "With summaries enabled, a border router considers a Type 7 default from inside only if the P-bit is set and neither its own default nor another default without the P-bit in the same NSSA is better. Its own default (E1, cost 1000) beats any E2, including the usual exported default (E2, metric 10000). The E1 total includes both the advertised metric and the cost of reaching the forwarding address. If that cost is 11 and no other border router offers a better default, external metrics 988 and 989 qualify (totals 999 and 1000) and 990 fails (1001)."
 option = "`default nssa no` on border routers, or a larger `default cost2`, when the default route comes from inside"
 example = '''
 protocol ospf v2 {
@@ -824,7 +854,7 @@ protocol ospf v2 {
         };
 }
 '''
-files = ["crates/proto/ospf/src/rt/external.rs"]
+files = ["crates/proto/ospf/src/rt/external.rs", "crates/proto/ospf/src/rt/compare.rs"]
 tests = ["default_routes_from_inside_of_nssa", "random_areas"]
 
 [["Protocol ospf: database and routes"]]
@@ -932,9 +962,9 @@ tests = ["wait_as_long_as_the_dead_interval", "rfc1583compat and wait as before"
 title = "Cost of a link is never zero"
 rfc = "RFC 8966 3.4.3"
 before = "A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic."
-now = "The cost of a link is at least 1, for all types of interfaces."
-files = ["crates/proto/babel/src/neighbor.rs"]
-tests = ["cost_of_zero", "refused_tlvs"]
+now = "A link cost must be positive. An IHU reporting zero makes the link unusable until a positive cost is received. A neighbor can still announce a directly connected route with metric zero."
+files = ["crates/proto/babel/src/receive.rs", "crates/proto/babel/src/neighbor.rs"]
+tests = ["zero_ihu_withdraws_even_a_direct_route", "refused_tlvs"]
 
 [["Protocol babel"]]
 title = "A refused TLV does not affect others in the packet"
@@ -1039,7 +1069,7 @@ rfc = "RFC 8966 3.1"
 before = "Hellos and regular updates had an exact period, answers were sent at once, and all packets of a table were sent without gaps, so slow neighbors lost some of them."
 now = "Regular messages are sent up to a tenth of their interval sooner, and never later than promised, also when they wait in the queue. Triggered updates follow after 50 to 110 ms, others after up to 10 ms. There is 1 ms between packets; a long queue goes in larger portions, about 50 ms for the whole."
 files = ["crates/proto/babel/src/iface.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/receive.rs"]
-tests = ["times_of_regular_messages", "portions_of_a_queue", "pacing"]
+tests = ["times_of_regular_messages", "queued_updates", "pacing"]
 
 [["Protocol babel"]]
 title = "Urgent updates in 200 ms"
@@ -1165,9 +1195,9 @@ tests = ["router_information", "stub_areas"]
 title = "Labels after a restart"
 rfc = "RFC 4781 5, RFC 3478 3.2"
 before = "After a restart with `-R`, labels were given from the lowest one again, and label routes of the previous daemon were replaced or removed at the first scan. A neighbor could use a label which already led elsewhere. With `graceful restart` of protocol `kernel`, new label routes waited for the end of the recovery."
-now = "Label routes which the previous daemon has left in the kernel stay as they are until 60 s after the recovery, and nobody gets their labels before that, except who asks for that very label. New label routes are installed at once, also with `graceful restart` of protocol `kernel`. So labels of BGP and `l3vpn` are others than before the restart, and a range should have twice as many labels as are used. When it has no others, the old ones are used again, with a warning."
+now = "BIRD checks ownership again before removing or replacing a batch of labels. An acknowledgement of an earlier write does not prove that BIRD still owns the label. A kernel instance in the same daemon can hand over confirmed routes. The new daemon reserves old labels of uncertain ownership, even after recovery, and leaves their routes untouched. Neither a request for a particular label nor exhaustion of the range permits reuse. Allow spare labels for new bindings. A route needing a label may have to wait. A returned LDP label can wake a waiting route immediately if it is free. A label held for a neighbor cannot be used during the hold period. A waiting route can need a reload afterwards."
 files = ["crates/core/src/mpls/lease.rs", "crates/core/src/mpls/setup.rs", "crates/core/src/proto/recovery.rs", "crates/proto/kernel/src/mpls.rs", "crates/proto/kernel/src/kernel.rs"]
-tests = ["labels_from_before_a_restart", "restart_in_a_small_range", "random_restarts", "labelled_bgp", "l3vpn", "old_labels", "small_range"]
+tests = ["labels_from_before_a_restart", "restart_in_a_small_range", "random_restarts", "labelled_bgp", "l3vpn", "old_labels", "small_range", "lease_release_wakes_waiting_classes", "takeover_before_withdrawal", "takeover_before_replacement", "handover_with_pending_changes"]
 
 [["MPLS"]]
 title = "Weights and MTU of label routes"
@@ -1181,7 +1211,7 @@ tests = ["weights", "mtu", "mtu_of_packets", "wrong_version", "random_routes", "
 title = "Settings of the kernel for labels"
 rfc = "RFC 8402 8.1"
 before = "When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only."
-now = "Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels."
+now = "The kernel protocol reports missing settings and checks them again at each scan. With `mpls setup on;` it can raise `net.mpls.platform_labels` and enable input on `lo` and the interfaces registered by `sr` and `rsvp`. Set `net.mpls.conf.IF.input` by hand on the interfaces which should accept labels from LDP or directly connected BGP neighbors. `show mpls kernel` shows the capabilities of the kernel and which interfaces accept labels."
 example = '''
 protocol kernel {
         mpls {
@@ -1192,7 +1222,7 @@ protocol kernel {
 }
 '''
 files = ["crates/proto/kernel/src/mpls.rs", "crates/proto/kernel/src/show.rs", "crates/proto/kernel/src/kernel.rs", "crates/core/src/mpls/setup.rs", "crates/sys/src/mpls.rs"]
-tests = ["settings", "late_module", "read_only_settings", "limit_of_labels", "second_protocol", "interfaces_which_accept_labels", "messages_about_interfaces", "kernel_without_mpls", "settings of the kernel for labels", "settings of the kernel for labels without labels"]
+tests = ["settings", "late_module", "read_only_settings", "limit_of_labels", "second_protocol", "interfaces_which_accept_labels", "renamed_interfaces", "messages_about_interfaces", "kernel_without_mpls", "settings of the kernel for labels", "settings of the kernel for labels without labels"]
 
 [["MPLS"]]
 title = "Label routes which lead nowhere"
@@ -1315,3 +1345,43 @@ protocol bgp pe9 {
 '''
 files = ["crates/core/src/egress.rs", "crates/core/src/krt/objects.rs", "crates/core/src/hostcache.rs", "crates/proto/indirect/src/lib.rs", "crates/proto/indirect/src/show.rs", "crates/proto/kernel/src/indirect.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/static/src/lib.rs"]
 tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free_labels", "refused_label_routes", "obstacles_in_the_kernel", "narrow_links", "random_networks", "random_loops", "changes_without_rest", "moved_path", "reconfiguration", "one_object_for_each_stack", "objects_without_routes_are_removed", "indirect.moving_paths", "indirect.reconfiguration", "indirect.restart", "indirect.many_paths", "indirect.bgp_over_ldp", "indirect.vpn_for_ipv6", "indirect.mixed_routes", "indirect.transfer", "indirect.price", "labels for egress routers"]
+
+[["Protocol radv"]]
+title = "Multicast router advertisements with many options"
+rfc = "RFC 4861 6.2.4–6.2.6, RFC 4191 4"
+before = "When options did not fit in one packet, all the packets were sent together. Withdrawals could disappear when their linger time ended."
+now = "An unchanged reload keeps the periodic timer. A trigger needs an exported route even when the channel has an export limit. Multicast advertisements rotate through packets. Pending withdrawals can get an earlier turn but do not count as solicitations. When a live option has a short lifetime, the regular rotation takes precedence and expired withdrawals can stay until the rotation wraps. A zero linger time still removes the option immediately. Check the advertised lifetimes against the time for one rotation and the limit of 64 packets."
+files = ["crates/proto/radv/src/iface.rs", "crates/proto/radv/src/packet.rs"]
+tests = ["multicast_spacing_and_reload", "unsolicited_withdrawal_intervals", "withdrawals_preserve_live_routes", "expiring_withdrawals_during_rotation", "short_linger_during_rotation", "trigger_requires_an_export", "trigger_during_refeed", "last_route_before_refeed_ends"]
+
+[["Protocol rpki"]]
+title = "Retry times during cache failover"
+rfc = "RFC 8210 6, draft-ietf-sidrops-8210bis-32 6 and 9.1"
+before = "After the last cache failed, BIRD waited a full retry interval before trying the list again."
+now = "With a valid snapshot, each failed server has a deadline measured from its own failure. BIRD uses the effective retry interval from that server if its last End of Data was still valid at failure. Otherwise it uses the configured interval. A successful backup replaces the routes but preserves the timing of the primary. Neither expiry of the old reply nor a disconnect following No Data resets a running countdown. BIRD tries eligible servers in preference order, one at a time. Removing a failed backup recalculates the next deadline."
+files = ["crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/transport.rs"]
+tests = ["cache_restart_retry_survives_failover", "remove_backup_while_waiting_for_retry", "retry_after_replacing_the_published_source", "retry_after_invalidating_the_session", "expiry_during_retry", "disconnect_after_no_data"]
+
+[["Protocol bridge"]]
+title = "Withdrawal of an external bridge address"
+rfc = ""
+before = "BIRD queued a delete and forgot the withdrawn address even if the kernel refused the request."
+now = "BIRD checks unicast entries before changing them and retries an unconfirmed withdrawal after a complete scan, even with periodic scans disabled. A failed withdrawal can leave traffic on the old port until the retry. A master write without a VLAN ID can affect all VLANs on the target port. Check port membership and use one writer for each affected entry. A replacement with identical attributes on the same port is indistinguishable, and after a move the scan cannot attribute orphaned VLAN copies to their original writer."
+files = ["crates/proto/bridge/src/lib.rs", "crates/proto/bridge/src/fdb.rs", "crates/proto/bridge/src/scan.rs"]
+tests = ["withdrawal_after_failed_lookup", "only_the_complete_fdb_attempt_is_published", "late_delete_after_mac_move", "preserve_nonpermanent_tunnel_entries", "untagged_master_respects_vlan_owners", "failed_vlan_copy_scan_is_retried", "failed_copy_withdrawal_after_move"]
+
+[["Protocol mrt"]]
+title = "RIB record boundaries and incomplete appends"
+rfc = ""
+before = "RIB records split at 65535 entries. On a failed append BIRD tried to truncate the file, which could discard output from another writer."
+now = "A RIB record also splits before the next entry would take the body over 1 MiB. If one entry needs more than 65535 bytes of attributes, the table is not published. A partial append of a dump or message stays on disk. The process blocks further MRT writes to that file, even through a hard link. Rotate to a new file or empty the damaged one before reuse."
+files = ["crates/proto/mrt/src/dump.rs", "crates/proto/mrt/src/file.rs", "crates/core/src/bgpwatch.rs", "crates/core/src/bgpwatch/file.rs"]
+tests = ["long_rib_entries_split_and_oversized_attributes_abort_the_table", "incomplete_copy_blocks_aliases_until_rotation_or_repair", "a_late_target_obeys_the_same_alias_exclusion", "rotated_and_broken_files"]
+
+[["Configuration: local time"]]
+title = "Repeated local times"
+rfc = ""
+before = "When the clock moved back, the interpretation of an ambiguous local time could depend on the date parsed before it."
+now = "BIRD chooses the first occurrence of a repeated local time. This affects the start and end times for generating and accepting passwords."
+files = ["crates/lib/src/time.rs", "crates/core/src/conf/options.rs"]
+tests = ["local_time_after_other_dates"]

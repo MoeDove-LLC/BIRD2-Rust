@@ -6,18 +6,17 @@
 //! sessions and protocols run between the steps.
 
 use crate::cmds::CommandIndex;
-use crate::conf::{CfResult, CliConfig, Config, Parser};
+use crate::conf::{CfResult, CliConfig, Parser};
 use crate::evloop::{EventId, Owner};
-use crate::log::EchoRing;
-use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
+use crate::log::{EchoRing, Level};
+use crate::sock::{SkSend, SockHooks, SockId};
 use crate::table::TableId;
 use crate::Core;
 use bird_lib::text;
 use bird_lib::time::{TimeFormat, TimeFormatter};
-use bird_sys::{errno_of, strerror, unix};
+use bird_sys::strerror;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -45,6 +44,84 @@ const FORMATS_KEPT: usize = 4;
 /// Limit of log messages written at once.
 const ASYNC_MAX: usize = 4096;
 
+/// File expressions and the configuration they select share one budget. A
+/// successful load logs the messages, a check or failure replies to its caller.
+pub(crate) type ConfigReport = Rc<RefCell<ConfigMessages>>;
+
+#[derive(Default)]
+pub(crate) struct ConfigMessages {
+    items: Vec<(Level, String)>,
+    used: usize,
+    truncated: bool,
+}
+
+impl ConfigMessages {
+    // Reading and final lines can double in size with embedded newlines.
+    // Reserve one more line for the notice and two for a later VM error.
+    fn budget(level: Level) -> usize {
+        OUTPUT_KEPT - (if level == Level::Err { 5 } else { 7 }) * LINE_SIZE
+    }
+
+    pub(crate) fn push(&mut self, level: Level, msg: fmt::Arguments<'_>) {
+        // Charge for an empty message too. Each embedded newline may need
+        // another continuation prefix. Keep space for the code and level.
+        let cost = std::mem::size_of::<(Level, String)>();
+        let room = Self::budget(level).saturating_sub(self.used + cost) / 2;
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        let (text, cut) = config_text(msg, room.min(LINE_SIZE - 16));
+        self.used += cost + 2 * text.len();
+        self.truncated |= cut;
+        self.items.push((level, text));
+    }
+
+    pub(crate) fn finish(&self, cli: Option<&Cli>) {
+        let send = |level: Level, msg: &str| match cli {
+            Some(cli) => cli.msg(-1000, format_args!("<{}> {msg}", level.name())),
+            None => crate::log::diagnostic(level, format_args!("{msg}")),
+        };
+        for (level, text) in &self.items {
+            send(*level, text);
+        }
+        if self.truncated {
+            send(Level::Warn, "Configuration diagnostics truncated");
+        }
+    }
+}
+
+/// Bound formatting itself, including paths and values supplied by the config.
+fn config_text(msg: fmt::Arguments<'_>, limit: usize) -> (String, bool) {
+    struct Line(String, usize);
+    impl fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let part = text::prefix(s, self.1 - self.0.len());
+            self.0.push_str(part);
+            if part.len() == s.len() {
+                Ok(())
+            } else {
+                Err(fmt::Error)
+            }
+        }
+    }
+    let mut line = Line(String::new(), limit);
+    let cut = fmt::write(&mut line, msg).is_err();
+    (line.0, cut)
+}
+
+/// Use the same bounded text for a final reply and for a deferred failure.
+pub(crate) fn config_line(msg: fmt::Arguments<'_>) -> String {
+    const CUT: &str = " [truncated]";
+    const TEXT_LIMIT: usize = LINE_SIZE - 7;
+    let (mut text, cut) = config_text(msg, TEXT_LIMIT);
+    if cut {
+        text.truncate(text::prefix(&text, TEXT_LIMIT - CUT.len()).len());
+        text.push_str(CUT);
+    }
+    text
+}
+
 /// Received commands.
 #[derive(Default)]
 struct Input {
@@ -56,6 +133,10 @@ struct Input {
 }
 
 impl Input {
+    fn wants_rx(&self) -> bool {
+        !self.eof && self.buf.len() <= INPUT_MAX
+    }
+
     /// Take the next line (`cli_get_command`), an error is a too long one.
     fn next(&mut self) -> Option<Result<String, ()>> {
         let end = self.buf.iter().position(|c| *c == b'\n');
@@ -99,6 +180,12 @@ pub struct Cli {
 }
 pub type CliRef = Rc<Cli>;
 
+/// The prefix is ASCII. Escaped octets only shrink when sent.
+fn line_fits(prefix: usize, body: &str) -> bool {
+    let limit = LINE_SIZE - 2 - prefix;
+    body.len() <= limit || text::encoded_len(body) <= limit
+}
+
 impl Cli {
     /// Session without a connection, collecting its output.
     pub fn detached() -> CliRef {
@@ -125,6 +212,11 @@ impl Cli {
             true
         });
     }
+    /// Keep the original reply code even for a long path or parser error.
+    pub(crate) fn config_msg(&self, code: i32, msg: fmt::Arguments<'_>) {
+        let text = config_line(msg);
+        self.msg(code, format_args!("{text}"));
+    }
     /// The same for a text which is appended to the output by a function. Nothing is
     /// printed when it returns `false`.
     pub fn msg_with(&self, code: i32, write: impl FnOnce(&mut String) -> bool) {
@@ -135,7 +227,7 @@ impl Cli {
         if !write(&mut out) {
             return out.truncate(start);
         }
-        if out.len() - start < LINE_SIZE - 1 && !out[body..].contains('\n') {
+        if !out[body..].contains('\n') && line_fits(body - start, &out[body..]) {
             out.push('\n');
             return self.last_reply.set(reply);
         }
@@ -153,7 +245,7 @@ impl Cli {
         let mut out = self.out.borrow_mut();
         let start = out.len();
         self.last_reply.set(self.push_code(&mut out, code));
-        if out.len() - start + text.len() >= LINE_SIZE - 1 {
+        if !line_fits(out.len() - start, text) {
             out.truncate(start);
             drop(out);
             let code = match code {
@@ -209,7 +301,7 @@ impl Cli {
         }));
     }
     /// Tables locked by the present continuation, which are unlocked by its cleanup.
-    pub(crate) fn set_locked_tables(&self, tables: Vec<TableId>) {
+    pub fn set_locked_tables(&self, tables: Vec<TableId>) {
         *self.tables.borrow_mut() = tables;
     }
     /// The continuation will not run any more.
@@ -265,11 +357,8 @@ fn short_lines(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
     std::iter::from_fn(move || {
         let line = rest?;
-        let mut end = line.len().min(LINE_SIZE - 2);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (part, next) = line.split_at(end);
+        let part = text::prefix(line, LINE_SIZE - 2);
+        let next = &line[part.len()..];
         rest = (!next.is_empty()).then_some(next);
         Some(part)
     })
@@ -292,11 +381,10 @@ pub struct CliCommand {
     pub parse: fn(&mut Parser<'_>) -> CfResult<CliAction>,
 }
 
-/// Listening control socket.
-struct Listener {
-    sock: SockId,
-    cf: CliConfig,
-}
+mod listener;
+pub use listener::check_listener_path;
+use listener::Listener;
+pub(crate) use listener::PreparedCli;
 
 #[derive(Default)]
 pub struct CliState {
@@ -308,7 +396,7 @@ pub struct CliState {
     /// Used formats of times, the last ones behind
     formatters: RefCell<Vec<Rc<RefCell<TimeFormatter>>>>,
     /// Made for the first command
-    pub(crate) commands: OnceCell<Rc<CommandIndex>>,
+    pub(crate) commands: OnceCell<CommandIndex>,
 }
 
 impl CliState {
@@ -332,97 +420,15 @@ impl CliState {
 }
 
 impl Core {
-    /// Open the main control socket (`cli_init_unix`).
-    pub fn cli_init(&mut self, cf: CliConfig) -> Result<(), String> {
-        self.cli_listen(&cf)?;
-        self.cli.main = Some(cf);
-        Ok(())
-    }
-
-    /// Start listening on a control socket.
-    fn cli_listen(&mut self, cf: &CliConfig) -> Result<(), String> {
-        let path = text::path(&cf.name);
-        let mut par = SockParams::new(SkType::UnixPassive);
-        par.path = Some(path.clone());
-        par.rbsize = 4096;
-        par.fast_rx = true;
-        par.hooks = SockHooks {
-            accept: Some(Rc::new(Core::cli_connect)),
-            err: Some(Rc::new(|core: &mut Core, _, errno| {
-                if CliState::debug_level(core) > 0 {
-                    crate::log_info!("Failed to accept CLI connection: {}", strerror(errno));
-                }
-            })),
-            ..SockHooks::default()
-        };
-        let sock = self
-            .sk_open(Owner::Core, par)
-            .map_err(|e| format!("Cannot create control socket {}: {}", cf.name, strerror(e.errno)))?;
-        if let Err(e) = set_permissions(cf) {
-            self.sk_close(sock);
-            let _ = std::fs::remove_file(path);
-            return Err(e);
-        }
-        self.cli.listeners.push(Listener { sock, cf: cf.clone() });
-        Ok(())
-    }
-
-    /// `cli_deafen`
-    fn cli_deafen(&mut self, l: Listener) {
-        self.sk_close(l.sock);
-        let _ = std::fs::remove_file(text::path(&l.cf.name));
-    }
-
-    /// Open and close control sockets according to a new configuration
-    /// (`cli_commit`). Existing ones and their sessions are kept.
-    pub(crate) fn cli_commit(&mut self, new: &Config) {
-        // The main socket may be configured again to change its options.
-        let mut wanted: Vec<CliConfig> = self.cli.main.clone().into_iter().collect();
-        for c in &new.cli {
-            match wanted.iter_mut().find(|w| same_place(w, c)) {
-                Some(w) => *w = c.clone(),
-                None => wanted.push(c.clone()),
-            }
-        }
-        for mut l in std::mem::take(&mut self.cli.listeners) {
-            match wanted.iter().position(|w| same_place(w, &l.cf)) {
-                Some(i) => {
-                    let cf = wanted.remove(i);
-                    let old = std::mem::replace(&mut l.cf, cf);
-                    if (old.uid, old.gid, old.mode) != (l.cf.uid, l.cf.gid, l.cf.mode) {
-                        if let Err(e) = set_permissions(&l.cf) {
-                            crate::log_err!("{e}");
-                        }
-                    }
-                    self.cli.listeners.push(l);
-                }
-                None => self.cli_deafen(l),
-            }
-        }
-        for c in wanted {
-            if let Err(e) = self.cli_listen(&c) {
-                crate::log_err!("{e}");
-            }
-        }
-    }
-
-    /// Close all control sockets when the daemon ends.
-    pub fn cli_shutdown(&mut self) {
-        for s in self.cli.sessions.clone() {
-            self.cli_flush(&s);
-        }
-        for l in std::mem::take(&mut self.cli.listeners) {
-            self.cli_deafen(l);
-        }
-    }
-
     /// New connection.
     fn cli_connect(&mut self, listener: SockId, sock: SockId) {
         if CliState::debug_level(self) > 0 {
             crate::log_info!("CLI connect");
         }
-        let restricted = self.cli.listeners.iter().any(|l| l.sock == listener && l.cf.restricted);
-        self.cli_new(sock, restricted);
+        let Some(l) = self.cli.listeners.iter().find(|l| l.sock == listener) else {
+            return self.sk_close(sock);
+        };
+        self.cli_new(sock, l.cf.restricted);
     }
 
     /// Start a session on a connected socket (`cli_new`).
@@ -471,7 +477,7 @@ impl Core {
     fn cli_receive(&mut self, cli: &CliRef, data: &[u8]) {
         let mut input = cli.input.borrow_mut();
         input.buf.extend_from_slice(data);
-        if input.buf.len() > INPUT_MAX {
+        if !input.wants_rx() {
             self.sk_pause_rx(cli.sock.get(), true);
         }
         drop(input);
@@ -495,6 +501,10 @@ impl Core {
         if errno == 0 && first && work && self.sk_can_send(cli.sock.get()) {
             return self.cli_kick(cli);
         }
+        self.cli_closed_by_peer(cli, errno);
+    }
+
+    fn cli_closed_by_peer(&mut self, cli: &CliRef, errno: i32) {
         if CliState::debug_level(self) > 0 {
             if errno != 0 {
                 crate::log_info!("CLI connection dropped: {}", strerror(errno));
@@ -515,11 +525,12 @@ impl Core {
         *cli.cont.borrow_mut() = None;
     }
 
-    /// End sessions which still show a removed table. Their clients do not read, and a
-    /// reconfiguration or a shutdown would wait for them for ever.
+    /// End only sessions blocked on output while holding a removed table.
+    /// A long-running dump may still be making progress without CLI output.
     pub(crate) fn cli_end_blocking(&mut self) {
         let is_removed = |t: &TableId| self.tables.get(*t).is_some_and(|t| t.deleted.is_some());
-        let is_blocking = |c: &&CliRef| c.tables.borrow().iter().any(is_removed);
+        let is_blocking =
+            |c: &&CliRef| !self.sk_tx_buffer_empty(c.sock.get()) && c.tables.borrow().iter().any(is_removed);
         let blocking: Vec<CliRef> = self.cli.sessions.iter().filter(is_blocking).cloned().collect();
         for c in blocking {
             crate::log_warn!("CLI: Client reads routes of a removed table too slowly, connection closed");
@@ -529,16 +540,17 @@ impl Core {
 
     /// Do one step of a session (`cli_event`).
     fn cli_step(&mut self, cli: &CliRef) {
-        // Nobody waits for the end of a command, which may be long and without output.
+        // Silent commands have no write readiness to reveal a hangup while
+        // reads are paused or after EOF. A write half-close still allows replies.
         let is_working = cli.cont.borrow().is_some();
-        if is_working && cli.input.borrow().eof && self.sk_is_hung_up(cli.sock.get()) {
-            return self.cli_disconnected(cli, 0);
+        if is_working && !cli.input.borrow().wants_rx() && self.sk_is_hung_up(cli.sock.get()) {
+            return self.cli_closed_by_peer(cli, 0);
         }
         cli.copy_echo();
         let writing = !cli.out.borrow().is_empty() || !self.sk_tx_buffer_empty(cli.sock.get());
         if !writing && !self.cli_continue(cli) {
             let line = cli.input.borrow_mut().next();
-            if cli.input.borrow().buf.len() <= INPUT_MAX {
+            if cli.input.borrow().wants_rx() {
                 self.sk_pause_rx(cli.sock.get(), false);
             }
             match line {
@@ -569,7 +581,7 @@ impl Core {
         }
         match self.cli_parse(cli, line) {
             Ok(action) => action(self, cli),
-            Err(e) => cli_msg!(cli, 9001, "{}", e.msg),
+            Err(e) => cli.config_msg(9001, format_args!("{}", e.msg)),
         }
     }
 
@@ -647,28 +659,6 @@ impl Core {
         }
         cli.take_output()
     }
-}
-
-/// Do both names belong to one socket? A directory may have more names, as `/var/run` and
-/// `/run`.
-fn same_place(a: &CliConfig, b: &CliConfig) -> bool {
-    let place = |cf: &CliConfig| {
-        let path = text::path(&cf.name);
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        Some(dir.canonicalize().ok()?.join(path.file_name()?))
-    };
-    a.name == b.name || place(a).is_some_and(|p| Some(p) == place(b))
-}
-
-fn set_permissions(cf: &CliConfig) -> Result<(), String> {
-    let path = &text::path(&cf.name);
-    let err = |what| {
-        move |e: std::io::Error| format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
-    };
-    if cf.uid != 0 || cf.gid != 0 {
-        unix::chown(path, cf.uid, cf.gid).map_err(err("chown"))?;
-    }
-    unix::chmod(path, cf.mode).map_err(err("chmod"))
 }
 
 /// Commands of the core; those of protocols are in their classes.

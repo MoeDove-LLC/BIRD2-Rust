@@ -35,10 +35,10 @@ fn is_suppressed(r: &Rte) -> bool {
 }
 /// Kept over a long restart of the neighbor, RFC 9494 (`rte_stale`).
 fn is_stale(r: &Rte) -> bool {
-    r.attrs.eattrs.get_data(bgp_ea(BA_COMMUNITY)).is_some_and(|c| sets::contains(c, COMM_LLGR_STALE))
+    r.attrs.eattrs.llgr_stale()
 }
 fn is_resolvable(r: &Rte) -> bool {
-    r.attrs.dest != Rtd::Unreachable
+    !r.attrs.resolution_failed
 }
 
 /// The neighboring AS from which a route has come (`bgp_get_neighbor`).
@@ -72,14 +72,13 @@ impl<'a> Candidate<'a> {
         const ORIGIN: EaCode = bgp_ea(BA_ORIGIN);
         const MED: EaCode = bgp_ea(BA_MULTI_EXIT_DISC);
         const LOCAL_PREF: EaCode = bgp_ea(BA_LOCAL_PREF);
-        const COMMUNITY: EaCode = bgp_ea(BA_COMMUNITY);
         const ORIGINATOR_ID: EaCode = bgp_ea(BA_ORIGINATOR_ID);
         const CLUSTER_LIST: EaCode = bgp_ea(BA_CLUSTER_LIST);
         let peer = rte.src.info_ref::<SessionInfo>()?;
         let mut c = Candidate {
             rte,
             is_suppressed: is_suppressed(rte),
-            is_stale: false,
+            is_stale: is_stale(rte),
             local_pref: peer.conf.default_local_pref,
             has_aigp: false,
             path: None,
@@ -95,7 +94,6 @@ impl<'a> Candidate<'a> {
                 EA_AS_PATH => c.path = a.val.adata(),
                 MED => c.med = a.val.int(),
                 LOCAL_PREF => c.local_pref = a.val.int(),
-                COMMUNITY => c.is_stale = sets::contains(a.val.data(), COMM_LLGR_STALE),
                 ORIGINATOR_ID => c.router_id = a.val.int(),
                 CLUSTER_LIST => c.cluster_list_length = a.val.data().len(),
                 EA_AIGP => c.has_aigp = true,
@@ -155,12 +153,6 @@ impl<'a> Candidate<'a> {
     }
     /// Remaining criteria which choose one route.
     fn break_tie(&self, old: &Self) -> bool {
-        // RFC 5004. It is not for neighbors in the confederation. Here both routes are from them
-        // or none is.
-        let prefer_older = self.peer.conf.prefer_older || old.peer.conf.prefer_older;
-        if prefer_older && !self.peer.is_interior && self.router_id != old.router_id {
-            return false;
-        }
         // RFC 4271 9.1.2.2 f), RFC 4456 9, RFC 4271 9.1.2.2 g)
         let key = |c: &Self| (c.router_id, c.cluster_list_length, c.peer.remote_ip);
         key(self) < key(old)
@@ -176,11 +168,18 @@ impl<'a> Candidate<'a> {
 
 /// Is a new route better than an old one (`bgp_rte_better`)?
 pub fn better(_: &Core, _: &NetAddr, new: &Rte, old: &Rte) -> bool {
-    is_better(new, old)
-}
-fn is_better(new: &Rte, old: &Rte) -> bool {
     let (Some(new), Some(old)) = (Candidate::new(new), Candidate::new(old)) else { return false };
     new.is_better(&old)
+}
+
+/// RFC 5004 only protects an external winner still tied before the router ID.
+pub(crate) fn retain_best(best: &Rte, new: &Rte) -> bool {
+    let enabled = |r: &Rte| r.src.info_ref::<SessionInfo>().is_some_and(|p| p.conf.prefer_older);
+    if !enabled(best) && !enabled(new) {
+        return false;
+    }
+    let (Some(best), Some(new)) = (Candidate::new(best), Candidate::new(new)) else { return false };
+    !best.peer.is_interior && new.router_id < best.router_id && best.compare(&new) == Ordering::Equal
 }
 
 /// May two routes be used together as a multipath route (`bgp_rte_mergable`)?
@@ -351,11 +350,11 @@ pub fn recalculate(routes: &mut Routes, new: Option<usize>) -> bool {
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
 /// (`bgp_rte_modify_stale`).
 pub fn modify(_: &Core, r: &Rte) -> Option<Rte> {
-    let old = r.attrs.eattrs.find(bgp_ea(BA_COMMUNITY));
-    let list = old.map_or(&[][..], |a| a.val.data());
-    if sets::contains(list, COMM_NO_LLGR) {
+    if r.attrs.eattrs.no_llgr() {
         return None;
     }
+    let old = r.attrs.eattrs.find(bgp_ea(BA_COMMUNITY));
+    let list = old.map_or(&[][..], |a| a.val.data());
     let mut r = r.clone();
     if !sets::contains(list, COMM_LLGR_STALE) {
         let flags = old.map_or(BAF_PARTIAL, |a| a.flags);
@@ -380,12 +379,15 @@ pub fn route_info(core: &Core, r: &Rte, out: &mut String) {
     if is_stale(r) {
         out.push('s');
     }
+    // The CLI marks unreachable destinations, including explicit discards.
+    // Selection separately checks whether next-hop resolution failed.
+    let unreachable = a.dest == Rtd::Unreachable;
     match (total_aigp(a), a.igp_metric) {
-        (Some(m), _) if m < AIGP_MAX => {
+        (Some(m), _) if !unreachable && m < AIGP_MAX => {
             let _ = write!(out, "/{m}");
         }
         (_, 0) => {}
-        _ if !is_resolvable(r) => out.push_str("/-"),
+        _ if unreachable => out.push_str("/-"),
         (_, IGP_METRIC_UNKNOWN..) => out.push_str("/?"),
         (_, m) => {
             let _ = write!(out, "/{m}");

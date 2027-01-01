@@ -8,7 +8,7 @@ use crate::iface::Iface;
 use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::table::Rte;
-use crate::{log_rl, log_warn, Core};
+use crate::{log_rl, Core};
 use bird_lib::{Btime, NetAddr, Scope};
 use hashbrown::HashMap;
 use std::hash::{Hash, Hasher};
@@ -30,6 +30,9 @@ pub struct FecMap {
     static_range: Option<RangeId>,
     by_label: HashMap<u32, Fec>,
     by_key: HashMap<FecKey, u32>,
+    /// Announced bindings which may still receive traffic from a peer.
+    retired: HashMap<FecKey, (u32, KeyRta)>,
+    retry_pending: bool,
     conflict_log: RateLimit,
     /// For messages about refused labels. There may be one for every route of a neighbor.
     refusal_log: RateLimit,
@@ -61,16 +64,17 @@ impl FecKey {
 /// Interned attributes of an MPLS route, compared by identity. For a recursive
 /// next hop they contain just the hostentry and original labels.
 #[derive(Clone)]
-struct KeyRta(Rc<Rta>);
+struct KeyRta(Rc<Rta>, u64);
 impl PartialEq for KeyRta {
     fn eq(&self, o: &KeyRta) -> bool {
-        Rc::ptr_eq(&self.0, &o.0)
+        Rc::ptr_eq(&self.0, &o.0) && self.1 == o.1
     }
 }
 impl Eq for KeyRta {}
 impl Hash for KeyRta {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        Rc::as_ptr(&self.0).hash(h)
+        Rc::as_ptr(&self.0).hash(h);
+        self.1.hash(h);
     }
 }
 
@@ -86,8 +90,8 @@ struct Fec {
     announced: Option<KeyRta>,
     /// The MPLS route has to be announced again even if it is the same.
     dirty: bool,
-    /// Route which has determined the announced next hop.
-    origin: Option<(NetAddr, u64)>,
+    /// Another route could not use this static label with its new next hop.
+    retry: bool,
 }
 
 impl FecMap {
@@ -98,7 +102,7 @@ impl FecMap {
         }
     }
     /// Label of the class with the given key, allocated when needed.
-    fn get(&mut self, d: &mut MplsDomain, key: FecKey, now: Btime) -> Option<u32> {
+    fn get(&mut self, d: &mut MplsDomain, key: FecKey, attrs: Option<&KeyRta>, now: Btime) -> Option<u32> {
         if let Some(label) = self.by_key.get(&key) {
             return Some(*label);
         }
@@ -112,10 +116,15 @@ impl FecMap {
             self.static_range = Some(r);
         }
         let range = self.range_for(&key)?;
-        let label = d.new_label(range, wanted, now)?;
+        let previous = self.retired.get(&key).filter(|(_, old)| Some(old) == attrs);
+        let resumed = previous.and_then(|(l, _)| d.allocate(range, Some(*l), None, now, true));
+        let label = resumed.or_else(|| d.new_label(range, wanted, now))?;
+        if resumed.is_some() {
+            self.retired.remove(&key);
+        }
         let key_ref = Some(key.clone());
         self.by_key.insert(key, label);
-        let fec = Fec { key: key_ref, range, uses: 0, announced: None, dirty: false, origin: None };
+        let fec = Fec { key: key_ref, range, uses: 0, announced: None, dirty: false, retry: false };
         self.by_label.insert(label, fec);
         Some(label)
     }
@@ -184,14 +193,18 @@ impl FecMap {
     /// Attributes identifying next hops of a route (`mpls_get_key_rta`).
     fn key_rta(&self, core: &mut Core, src: &Rta) -> KeyRta {
         let mut a = Rta::new(self.rts, self.scope, src.dest);
-        if src.hostentry.is_some() {
-            a.hostentry = src.hostentry.clone();
+        if let Some(he) = src.recursive_hostentry() {
+            a.hostentry = Some(he.clone());
+            a.requires_transport = src.requires_transport;
             a.dest = Rtd::None;
             a.nh.push(Nexthop { labels: original_labels(src).into(), ..Nexthop::default() });
         } else {
             a.nh = src.nh.clone();
         }
-        KeyRta(core.rta_lookup(Rc::new(a)))
+        // Interface references are stable across replacement. The newest
+        // generation changes if any member acquires a new identity.
+        let generation = a.nh.iter().filter_map(|h| h.iface.as_deref().map(Iface::generation)).max();
+        KeyRta(core.rta_lookup(Rc::new(a)), generation.unwrap_or_default())
     }
 }
 
@@ -232,6 +245,8 @@ impl Core {
                     static_range: None,
                     by_label: HashMap::new(),
                     by_key: HashMap::new(),
+                    retired: HashMap::new(),
+                    retry_pending: false,
                     conflict_log: RateLimit::log_default(),
                     refusal_log: RateLimit::log_default(),
                 }));
@@ -242,6 +257,7 @@ impl Core {
     /// `shutdown`; routes are withdrawn by flushing of channels.
     pub fn proto_shutdown_mpls_map(&mut self, pid: ProtoId) {
         let Some(m) = self.protos[pid].mpls_map.take() else { return };
+        self.mpls_setup.waiting.remove(&m.channel);
         let now = self.now();
         let d = &mut self.mpls_domains[m.domain];
         for (label, fec) in &m.by_label {
@@ -250,6 +266,8 @@ impl Core {
         d.unlock_range(m.range);
         m.static_range.into_iter().for_each(|r| d.unlock_range(r));
         self.mpls_unlock_domain(m.domain);
+        self.mpls_retry_direct();
+        self.mpls_retry_ranges(m.labels());
     }
     /// Run a function with the map of a protocol taken out.
     fn with_mpls_map<R>(&mut self, pid: ProtoId, f: impl FnOnce(&mut FecMap, &mut Core) -> R) -> Option<R> {
@@ -289,13 +307,19 @@ impl Core {
     pub(crate) fn mpls_rte_remove(&mut self, n: &NetAddr, r: &Rte) {
         if let Some(label) = counted_label(self, n, r) {
             self.with_mpls_map(r.sender_proto(self), |m, core| m.unlock(core, label));
+            // A temporary allocation rejected before insertion must not
+            // trigger retries. The label may also still have other users.
+            self.mpls_retry_ranges([label]);
         }
     }
 
     /// Import of an MPLS channel is going to be reloaded. Most MPLS routes are
     /// announced again as a side effect of a reload of other routes.
     pub(crate) fn mpls_reload_begin(&mut self, pid: ProtoId) {
-        self.with_mpls_map(pid, |m, _| m.by_label.values_mut().for_each(|f| f.dirty = true));
+        self.with_mpls_map(pid, |m, core| {
+            core.mpls_setup.waiting.remove(&m.channel);
+            m.by_label.values_mut().for_each(|f| f.dirty = true);
+        });
     }
     /// Announce again the rest.
     pub(crate) fn mpls_reload_end(&mut self, pid: ProtoId) {
@@ -344,22 +368,44 @@ impl FecMap {
         let Some(key) = key else { return Ok(None) };
 
         let now = core.now();
+        let forwarding = match &key {
+            FecKey::Vrf => None,
+            FecKey::Aggregate(attrs, _) => Some(attrs.clone()),
+            _ => Some(self.key_rta(core, &r.attrs)),
+        };
         let domain = &mut core.mpls_domains[self.domain];
-        let Some(label) = self.get(domain, key.clone(), now) else {
+        let Some(label) = self.get(domain, key.clone(), forwarding.as_ref(), now) else {
             let from = &core.protos[pid].name;
             if let FecKey::Static(label) = key {
+                if self.static_range.and_then(|r| domain.range(r)).is_some_and(|r| r.contains(label)) {
+                    core.mpls_setup.waiting.entry(self.channel).or_default().fixed.set(label);
+                }
                 log_rl!(&mut self.refusal_log, Warn, "Static label {label} failed for {n} from {from}");
             } else {
-                let range = core.mpls_domains[self.domain].range(self.range).map_or("?", |r| &r.name);
+                core.mpls_setup.waiting.entry(self.channel).or_default().dynamic = true;
+                let range = domain.range(self.range).map_or("?", |r| &r.name);
                 let limit = &mut self.refusal_log;
                 log_rl!(limit, Warn, "Label allocation in range {range} failed for {n} from {from}");
             }
             return Err(());
         };
-        self.lock(label);
         self.apply(r, label, key.policy());
-        let attrs = self.key_rta(core, &r.attrs);
-        self.update_nexthop(core, label, attrs, (n, r.src.private_id));
+        let attrs = forwarding.unwrap_or_else(|| self.key_rta(core, &r.attrs));
+        let fec = self.by_label.get_mut(&label).expect("the class exists");
+        let changed = fec.announced.as_ref() != Some(&attrs);
+        if changed && is(LabelPolicy::Static) && !fec.may_change(core, n, r, label) {
+            fec.retry = true;
+            log_rl!(&mut self.conflict_log, Warn, "Static label {label} has a conflicting next hop for {n}");
+            return Err(());
+        }
+        let announce = changed || fec.dirty;
+        if changed && std::mem::take(&mut fec.retry) {
+            self.retry_static(core);
+        }
+        self.lock(label);
+        if announce {
+            self.announce(core, label, attrs);
+        }
         Ok(Some(label))
     }
     /// Labels with a special meaning are used without a class. Of these, only
@@ -382,28 +428,28 @@ impl FecMap {
         a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
         a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, policy as u32);
         if policy == LabelPolicy::Vrf {
-            a.hostentry = None;
+            a.clear_resolution();
             a.dest = Rtd::Unicast;
             a.nh.clear();
             a.nh.push(Nexthop { iface: self.vrf_iface.clone(), ..Nexthop::default() });
         }
     }
-    fn update_nexthop(&mut self, core: &mut Core, label: u32, attrs: KeyRta, origin: (&NetAddr, u64)) {
-        let Some(fec) = self.by_label.get_mut(&label) else { return };
-        if fec.announced.as_ref() == Some(&attrs) && !fec.dirty {
+    /// A group may move to a new next hop in one reconfiguration. Retry
+    /// conflicting static routes once the old binding has changed or gone.
+    fn retry_static(&mut self, core: &mut Core) {
+        if self.rts != Rts::Static || std::mem::replace(&mut self.retry_pending, true) {
             return;
         }
-        // The first use is the route being processed.
-        let is_conflict = matches!(fec.key, Some(FecKey::Static(_)))
-            && fec.uses > 1
-            && fec.announced.as_ref().is_some_and(|a| *a != attrs)
-            && fec.origin.as_ref().is_some_and(|o| (&o.0, o.1) != origin);
-        if is_conflict && !self.conflict_log.limit(core.now()) {
-            let old = fec.origin.as_ref().map_or(String::new(), |o| o.0.to_string());
-            log_warn!("Static label {label} is used by {} and {old} with different next hops", origin.0);
-        }
-        fec.origin = Some((origin.0.clone(), origin.1));
-        self.announce(core, label, attrs);
+        let pid = core.channels[self.channel].proto;
+        core.defer_for(pid, move |core| {
+            let p = &mut core.protos[pid];
+            let Some(m) = p.mpls_map.as_mut() else { return };
+            if std::mem::take(&mut m.retry_pending) {
+                if let Some(ch) = p.main_channel {
+                    core.channel_request_reload(ch);
+                }
+            }
+        });
     }
 
     fn lock(&mut self, label: u32) {
@@ -417,10 +463,20 @@ impl FecMap {
         if f.uses > 0 {
             return;
         }
-        if f.announced.take().is_some() {
+        if let Some(attrs) = f.announced.take() {
+            // A recursive dependency may resolve differently while absent.
+            let resumable = attrs.0.hostentry.is_none() && !matches!(f.key, Some(FecKey::Vrf));
+            if resumable && core.mpls_setup.platform.borrow().advertised.test(label) {
+                if let Some(key) = f.key.clone() {
+                    self.retired.insert(key, (label, attrs));
+                }
+            }
             self.import(core, label, None);
         }
         if let Some(f) = self.by_label.remove(&label) {
+            if f.retry {
+                self.retry_static(core);
+            }
             f.key.into_iter().for_each(|k| {
                 self.by_key.remove(&k);
             });
@@ -430,6 +486,7 @@ impl FecMap {
             }
             let now = core.now();
             core.mpls_domains[self.domain].free_label(f.range, label, now);
+            core.mpls_retry_direct();
         }
     }
     /// Announce an MPLS route with the given next hops (`mpls_announce_fec`).
@@ -456,5 +513,23 @@ impl FecMap {
         let new = attrs.map(|a| Rte::new(a, &src));
         core.rte_update(self.channel, &NetAddr::Mpls { label }, new, &src);
         true
+    }
+}
+
+impl Fec {
+    /// A static label may follow its sole user's next hop. The first user
+    /// could have left a shared class, so check the actual route being replaced.
+    fn may_change(&self, core: &Core, n: &NetAddr, r: &Rte, label: u32) -> bool {
+        if self.uses != 1 {
+            return self.uses == 0;
+        }
+        let table = core.channels[r.sender(core)].table;
+        let replaces = |old: &Rte| {
+            old.sender == r.sender
+                && Rc::ptr_eq(&old.src, &r.src)
+                && old.is_imported()
+                && counted_label(core, n, old) == Some(label)
+        };
+        core.tables[table].fib.find(n).is_some_and(|net| net.routes.iter().any(replaces))
     }
 }

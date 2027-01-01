@@ -11,6 +11,42 @@ const TABLES: &str =
     "ipv4 table lsp4; ipv4 table igp4; ipv4 table t1; ipv4 table t2; vpn4 table v4; ipv6 table lsp6;
     mpls domain md; mpls table mt;";
 
+#[test]
+fn final_table_order() {
+    let sorted = "ipv4 table master4 sorted;";
+    let plain = "ipv4 table master4 { sorted off; };";
+    for (session, channel, needs_sorted) in
+        [("", "secondary;", true), ("deterministic med;", "", false), ("", "gateway recursive;", false)]
+    {
+        let bgp = format!(
+            "protocol bgp b1 {{ disabled; local as 1; neighbor 10.0.0.2 as 2; {session}
+                ipv4 {{ import all; export none; {channel} }}; }}"
+        );
+        let (ok, bad) = if needs_sorted { (sorted, plain) } else { (plain, sorted) };
+        let mut w = Wire::new(&[], &format!("{bad} {bgp} {ok}"));
+        let e = w.lab.config_error(&format!("{ok} {bgp} {bad}"));
+        assert!(e.contains("sorted table"), "{e}");
+    }
+}
+
+#[test]
+fn inherited_igp_tables() {
+    let body = update("", "40010100 40020602010000fdea 4003040a090002", "180a0102");
+    for (igp, hop) in [("", 12), ("igp table red, blue;", 11), ("igp table blue, red;", 12)] {
+        let config = format!(
+            "ipv4 table red; ipv4 table blue;
+            protocol static r1 {{ ipv4 {{ table red; }}; route 10.9.0.2/32 via 10.0.0.11; }}
+            protocol static r2 {{ ipv4 {{ table blue; }}; route 10.9.0.2/32 via 10.0.0.12; }}
+            protocol bgp b0 {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+                ipv4 {{ table red; import all; export none; gateway recursive; {igp} }}; }}
+            protocol bgp b1 from b0 {{ disabled off; ipv4 {{ table blue; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC], &config);
+        w.receive("b1", &body).unwrap();
+        assert!(w.lab.routes("blue").contains(&format!("10.1.2.0/24 unicast 10.0.0.{hop}%eth0 [b1]")));
+    }
+}
+
 /// Plain routes go to the next hop with labels, or without them when there is no path. Those of a
 /// VPN need a path.
 #[test]
@@ -184,6 +220,46 @@ fn paths_are_not_passed_on() {
     }
 }
 
+/// The platform may change after export selection, both before and after
+/// the UPDATE leaves the queue. Only the affected binding is withdrawn.
+#[test]
+fn label_availability() {
+    let config = format!(
+        "{TABLES} mpls domain m2; mpls table mt2;
+         protocol static s {{ ipv4 {{ table t1; }}; mpls {{ table mt; domain md; }};
+            route 10.1.0.0/16 mpls 20 via 10.0.1.8; route 10.2.0.0/16 mpls 21 via 10.0.1.9; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+            ipv4 mpls {{ table t1; import none; export all; next hop self; export table; }};
+            mpls {{ table mt; domain md; }}; }}
+         protocol bgp b2 {{ local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; router id 10.0.0.2; multihop;
+            ipv4 mpls {{ table t2; import all; export none; allow unresolved next hop; }};
+            mpls {{ table mt2; domain m2; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    let mut busy = bird_core::lib::bits::Bmap::new();
+    busy.set(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.pass("b1", "b2");
+    let check = |w: &mut Wire, first: bool| {
+        for args in ["table t2", "export b1 table t1"] {
+            let text = w.show(args).join("\n");
+            assert_eq!(text.contains("10.1.0.0/16"), first, "{text}");
+            assert!(text.contains("10.2.0.0/16"), "{text}");
+        }
+    };
+    check(&mut w, false);
+    busy.clear(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.lab.settle();
+    w.pass("b1", "b2");
+    check(&mut w, true);
+    busy.set(20);
+    w.lab.run(|core| core.mpls_platform_ready(&busy));
+    w.lab.settle();
+    w.pass("b1", "b2");
+    check(&mut w, false);
+}
+
 /// RFC 8277 3.2.2: a route with our address has our label. Packets of a VPN without one would get to our own
 /// table, so such a route is not sent when we cannot send the gateway because it leads over a path.
 #[test]
@@ -206,7 +282,7 @@ fn vpn_routes_without_own_label() {
             let text = super::hex(&format!("{nh} 00 68 {label} 00000001 00000001 0a01"));
             msgs.windows(text.len()).any(|x| x == text)
         });
-        (found, w.lab.log().iter().any(|m| m == "b1: This router has no MPLS label for the route of a VPN"))
+        (found, w.lab.log().iter().any(|m| m.contains("no MPLS label for the route of a VPN")))
     };
     let (own, none) = ("mpls { table mt; domain md; };", "");
     let gateways = ["recursive 192.0.2.9", "recursive 192.0.2.8", "via 10.0.0.9"];

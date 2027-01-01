@@ -3,6 +3,7 @@
 import os
 import re
 import time
+from unittest import SkipTest
 
 from netlab import check
 from traffic import Capture, label_routes, link, refused, router, send
@@ -233,7 +234,7 @@ def test_frr(lab):
     from scenarios import others
 
     if not os.path.exists(others.FRR + "ldpd"):
-        return "skipped, FRR is not there"
+        raise SkipTest("FRR is not there")
     c = others.LdpChain(lab, "new", ["bird", "frr", "bird", "frr"])
     for i, n in enumerate(c.nodes):
         accept = "; ".join(f"echo 1 > /proc/sys/net/mpls/conf/{x}/input" for x in ("lo", *(f"to-r{j}" for j in (i, i + 2) if 1 <= j <= 4)))
@@ -273,7 +274,7 @@ def has_hmac(lab, net):
     return "TCP_AO_ADD_KEY: No such file" not in net.routers[2].log()
 
 
-NO_HMAC = "skipped, this kernel has no hmac(sha1)"
+NO_HMAC = "this kernel has no hmac(sha1)"
 
 
 def test_authentication(lab):
@@ -282,7 +283,7 @@ def test_authentication(lab):
     use = lambda *ids: {i: config(i, keys(i, *ids)) for i in net.routers}
     net.start(use((1, "")))
     if not has_hmac(lab, net):
-        return NO_HMAC
+        raise SkipTest(NO_HMAC)
     lab.wait(net.has_paths, 30, "paths")
     since = lambda: [n.show("show protocols l").split()[-4:] for n in net.routers.values()]
     before = [n.log().count("is up") for n in net.routers.values()]
@@ -307,6 +308,6 @@ def test_common_key(lab):
     net = Network(lab, 2, [(1, 2)])
     net.start({1: config(1, keys(1, (3, ""))), 2: config(2, keys(2, (3, ""), (4, "preferred;")))})
     if not has_hmac(lab, net):
-        return NO_HMAC
+        raise SkipTest(NO_HMAC)
     lab.wait(net.has_paths, 45, "paths with the common key")
     net.stop()

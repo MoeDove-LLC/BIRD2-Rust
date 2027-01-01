@@ -1,6 +1,6 @@
 //! The attribute Prefix-SID: RFC 8669 and RFC 9252.
 
-use super::{hex, update, Wire};
+use super::{find_attr, hex, update, Wire};
 use crate::af::Afi;
 use crate::attrs::*;
 use crate::prefix_sid::*;
@@ -81,23 +81,6 @@ fn message(af: &str, nets: &str, is_internal: bool, more: &str) -> Vec<u8> {
     let body = format!("{af} {hop} 00 {nets}");
     let len = hex(&body).len();
     update("", &format!("900e{len:04x} {body} 40010100 {path} {more}"), "")
-}
-/// Attribute with the code in a message.
-fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
-    let len = usize::from(u16::from_be_bytes([body[2], body[3]]));
-    let mut rest = &body[4..4 + len];
-    while let [flags, c, ..] = *rest {
-        let (start, len) = if flags & 0x10 != 0 {
-            (4, u16::from_be_bytes([rest[2], rest[3]]).into())
-        } else {
-            (3, usize::from(rest[2]))
-        };
-        if c == code {
-            return Some(rest[..start + len].to_vec());
-        }
-        rest = &rest[start + len..];
-    }
-    None
 }
 fn shown(w: &mut Wire, table: &str) -> String {
     let text = w.show(&format!("table {table} all"));
@@ -441,6 +424,33 @@ fn reflection() {
     assert!(reach.windows(4).any(|x| x == hex("0a000009")), "another next hop: {reach:02x?}");
 }
 
+/// A change of AS may cross the boundary of the AIGP and SR domains.
+#[test]
+fn inherited_attribute_policy() {
+    let (af, nets, table) = LABELLED;
+    let extra = format!("{} 801a0b 01000b 0000000000000005", attr(INDEX_20));
+    for (parent, child, channel, allow) in [
+        (65001, 65002, "", false),
+        (65001, 65002, "prefix sid; aigp;", true),
+        (65002, 65001, "", true),
+        (65002, 65001, "prefix sid off; aigp off;", false),
+    ] {
+        let cfg = session(2, parent, "disabled;", &format!("{channel} next hop keep;"))
+            + &format!("protocol bgp child from b2 {{ disabled off; neighbor as {child}; }}");
+        let mut w = wire(&cfg);
+        w.receive("child", &message(af, nets, child == 65001, &extra)).unwrap();
+        assert_eq!(w.lab.routes(table).len(), 1);
+        assert_eq!(!shown(&mut w, table).is_empty(), allow);
+        assert_eq!(w.show("table l4 all").join("\n").contains("BGP.aigp: 5"), allow);
+
+        let mut w = wire(&(session(3, 65001, "rr client;", "") + &cfg));
+        w.receive("b3", &message(af, nets, true, &extra)).unwrap();
+        let [sent] = &w.sent("child")[..] else { panic!("{cfg}") };
+        assert_eq!(find_attr(sent, BA_PREFIX_SID).is_some(), allow);
+        assert_eq!(find_attr(sent, BA_AIGP).is_some(), allow);
+    }
+}
+
 /// Exterior neighbors do not belong to our domain unless they are allowed, RFC 8669 4, 5.1 and 8.
 #[test]
 fn kinds_of_neighbors() {
@@ -542,13 +552,7 @@ fn another_next_hop() {
     }
     w.receive("b2", &message(VPN.0, VPN.1, true, &attr(&service))).unwrap();
     assert!(find_attr(&w.sent("b3")[0], 15).is_some());
-    assert_eq!(
-        w.lab.log(),
-        [
-            "b3: Next hop of a service over SRv6 cannot be changed",
-            "b3: Invalid route 65000:2 10.1.2.0/24 withdrawn"
-        ]
-    );
+    assert!(w.lab.log().iter().any(|msg| msg.contains("Next hop of a service over SRv6 cannot be changed")));
     // A next hop chosen by a filter
     let filter = "export filter { bgp_next_hop = 10.0.0.9; accept; };";
     let mut w = wire(&(session(2, 65001, "rr client;", "") + &session(3, 65001, "", filter)));

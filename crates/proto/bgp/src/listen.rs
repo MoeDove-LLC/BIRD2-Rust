@@ -131,7 +131,7 @@ impl BgpProto {
         if self.conf.ipatt.is_some() || self.cf.parent.is_some() {
             return Ok(());
         }
-        let iface = self.conf.iface.clone().filter(|_| self.conf.strict_bind);
+        let iface = self.iface.clone().filter(|_| self.conf.strict_bind);
         let params = ListenParams::new(&self.conf, iface, core.protos[self.id].vrf.clone());
         let sk = Some(self.listen_attach(core, &params)?);
         self.listen.push(ListenRequest { params, sk });
@@ -270,7 +270,7 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
     let accepts = |p: &BgpProto| {
         let cf = &p.conf;
         let same_vrf = same_iface(core.protos[p.id].vrf.as_ref(), c.vrf.as_ref());
-        let right_iface = match (&cf.iface, &cf.ipatt) {
+        let right_iface = match (&p.iface, &cf.ipatt) {
             _ if !link && !cf.strict_bind => true,
             (Some(i), _) => same_iface(Some(i), c.iface.as_ref()),
             (None, Some(patt)) => c.iface.as_ref().is_some_and(|i| patt.matches(i, None)),
@@ -284,9 +284,12 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
             && right_iface
     };
     let candidates = core.protos_iter().filter_map(|p| core.proto_ref::<BgpProto>(p.id)).filter(|p| accepts(p));
-    let rank = |p: &&BgpProto| match &p.conf.remote_range {
-        Some(r) if p.is_dynamic() => (true, u8::MAX - r.pxlen()),
-        _ => (false, 0),
+    // Among equally specific matches, a disabled parent must not hide
+    // its enabled child. Keep an exact match ahead of any wider range
+    // even when disabled, so the neighbor still gets a refusal.
+    let rank = |p: &&BgpProto| {
+        let range = p.conf.remote_range.as_ref().filter(|_| p.is_dynamic());
+        (range.map(|r| u8::MAX - r.pxlen()), core.protos[p.id].disabled)
     };
     candidates.min_by_key(rank).map(|p| p.id)
 }

@@ -13,32 +13,60 @@ use bird_core::lib::ip::{AddrClass, MPLS_NULL};
 use bird_core::prelude::*;
 use std::cell::RefCell;
 
-/// Next hop of a route. The attribute has one address of 16 octets, or also a
-/// link-local one.
+#[cfg(test)]
+mod tests;
+
+/// Next hop of a route. The first 16 octets of the attribute are always
+/// the address read by filters, optionally followed by a link-local address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NextHop {
     /// May be zero when there is a link-local address.
     pub global: IpAddr,
     /// Link-local address or zero.
     pub link: IpAddr,
+    /// IPv4-mapped address received in an IPv6 field (RFC 8950 §5).
+    /// A locally chosen or rewritten IPv4 address has no such constraint.
+    pub(crate) mapped: bool,
 }
 
 impl NextHop {
+    // Only a single mapped address needs a discriminator. A pair of
+    // addresses already implies IPv6. Keep this in the attribute itself
+    // so the route cache and the export queue compare the original family.
+    const MAPPED: u8 = 6;
+
     pub fn new(global: IpAddr) -> NextHop {
-        NextHop { global, link: IpAddr::NONE }
+        NextHop { global, link: IpAddr::NONE, mapped: false }
     }
     /// From the value of the attribute.
     pub fn from_attr(data: &[u8]) -> NextHop {
         let part = |i: usize| {
             data.get(16 * i..).and_then(|d| d.first_chunk()).map_or(IpAddr::NONE, |b| IpAddr::from_octets(*b))
         };
-        NextHop { global: part(0), link: part(1) }
+        let (global, link) = (part(0), part(1));
+        let mapped = global.is_ip4() && (!link.is_zero() || data.get(16..) == Some(&[Self::MAPPED]));
+        NextHop { global, link, mapped }
     }
     pub fn to_attr(self) -> Adata {
-        if self.link.is_zero() {
-            return self.global.octets().into();
+        if !self.link.is_zero() {
+            Adata::concat([&self.global.octets(), &self.link.octets()])
+        } else if self.mapped {
+            Adata::concat([&self.global.octets(), &[Self::MAPPED]])
+        } else {
+            self.global.octets().into()
         }
-        [self.global.octets(), self.link.octets()].concat().into()
+    }
+    /// Whether this next hop fits the IPv4 NEXT_HOP attribute.
+    pub(crate) fn is_ipv4(self) -> bool {
+        self.global.is_ip4() && !self.mapped && self.link.is_zero()
+    }
+    /// Preserve the existing address mapping of the other channel types.
+    fn for_channel(self, afi: Afi) -> Self {
+        if self.mapped && !afi.is_plain_ipv4() {
+            Self::new(self.global)
+        } else {
+            self
+        }
     }
     pub fn is_zero(self) -> bool {
         self.global.is_zero2() && self.link.is_zero()
@@ -64,17 +92,15 @@ impl NextHop {
         let first = next(&mut r, false)?;
         let second = if count == 2 { next(&mut r, false)? } else { IpAddr::NONE };
         Ok(if first.is_link_local() {
-            NextHop { global: IpAddr::NONE, link: first }
-        } else if second.is_link_local() && !first.is_ip4() {
-            NextHop { global: first, link: second }
+            NextHop { link: first, ..NextHop::new(IpAddr::NONE) }
         } else {
-            NextHop::new(first)
+            let link = if second.is_link_local() { second } else { IpAddr::NONE };
+            NextHop { global: first, link, mapped: first.is_ip4() }
         })
     }
 
-    /// Value for MP_REACH_NLRI. An IPv4 address has 4 octets for IPv4 networks
-    /// (RFC 8950) and EVPN, but it is mapped to IPv6 for IPv6 networks (RFC 4798,
-    /// RFC 4659).
+    /// Value for MP_REACH_NLRI. Native IPv4 next hops use four octets for
+    /// IPv4 and EVPN. IPv6 networks use mapped addresses (RFC 4798, RFC 4659).
     pub fn encode(self, out: &mut Vec<u8>, af: &AfDesc, format: LlnhFormat) {
         if af.afi.is_flow() {
             return;
@@ -90,7 +116,7 @@ impl NextHop {
                 out.p_ip6(a.to_ip6())
             }
         };
-        if self.global.is_ip4() && !af.afi.is_ipv6() {
+        if self.for_channel(af.afi).is_ipv4() && !af.afi.is_ipv6() {
             return put(self.global, true);
         }
         let both = !self.link.is_zero();
@@ -125,14 +151,18 @@ pub fn is_valid_host(a: IpAddr) -> bool {
 }
 
 /// Can the address be a next hop of routes in the channel?
-fn is_usable(c: &BgpChannel, global: IpAddr) -> bool {
-    matches_family(c.afi, c.ext_next_hop, global)
+fn is_usable(c: &BgpChannel, nh: NextHop) -> bool {
+    if c.afi.is_plain_ipv4() && nh.mapped {
+        return c.ext_next_hop;
+    }
+    matches_family(c.afi, c.ext_next_hop, nh.global)
 }
 
 const INVALID: &str = "Invalid NEXT_HOP attribute";
 
-fn mismatched_family(c: &BgpChannel, a: IpAddr) -> String {
-    format!("{INVALID} - mismatched address family ({a} for {})", c.desc.name)
+fn mismatched_family(c: &BgpChannel, nh: NextHop) -> String {
+    let mapped = if c.afi.is_ipv4() && nh.mapped { "::ffff:" } else { "" };
+    format!("{INVALID} - mismatched address family ({mapped}{} for {})", nh.global, c.desc.name)
 }
 
 // Received routes
@@ -177,8 +207,9 @@ impl BgpProto {
         nh: NextHop,
         a: &mut Rta,
     ) -> Result<Option<Rc<HostEntry>>, String> {
-        if !is_usable(c, nh.global) {
-            return Err(mismatched_family(c, nh.global));
+        let nh = nh.for_channel(c.afi);
+        if !is_usable(c, nh) {
+            return Err(mismatched_family(c, nh));
         }
         if !nh.global.is_zero2() && !is_valid_host(nh.global) {
             return Err(format!("{INVALID} - invalid address {}", nh.global));
@@ -265,7 +296,10 @@ pub fn check_reserved_labels(a: &mut Rta, labels: &[u32]) -> Result<(), String> 
     }
 }
 fn make_unreachable(a: &mut Rta) {
-    (a.dest, a.hostentry) = (Rtd::Unreachable, None);
+    a.clear_resolution();
+    a.dest = Rtd::Unreachable;
+    a.resolution_failed = true;
+    a.eattrs.remove(EA_MPLS_POLICY);
     a.nh.clear();
 }
 
@@ -278,12 +312,64 @@ fn matches_source(mode: NhMode, src: Option<&SessionInfo>) -> bool {
         NhMode::All => true,
         NhMode::Ibgp => src.is_some_and(|s| s.is_internal),
         NhMode::Ebgp => src.is_some_and(|s| !s.is_internal),
+        NhMode::RsClient => src.is_some_and(|s| s.rs_client),
     }
 }
 
 /// Is the interface the one of a direct session?
 fn is_on_link(s: &SessionInfo, iface: Option<&Rc<Iface>>) -> bool {
     s.iface().zip(iface).is_some_and(|(a, b)| Rc::ptr_eq(&a, b))
+}
+
+/// All subnets containing the receiver are nested. The widest one
+/// covers their union, even if a longer prefix wins for reachability.
+fn watch_next_hop_subnet(n: &Neighbor) -> Option<Rc<Ifa>> {
+    if !n.addr.is_ip6() || n.scope.get()? == Scope::Host {
+        return None;
+    }
+    let iface = n.iface().filter(|i| i.is_up())?;
+    let addrs = iface.addrs.borrow();
+    let subnet = addrs
+        .iter()
+        .filter(|a| {
+            !a.flags.get().intersects(IfFlags::IA_PEER | IfFlags::IA_HOST)
+                && a.scope > Scope::Host
+                && a.prefix.contains(n.addr)
+                && a.prefix.contains(a.ip)
+        })
+        .min_by_key(|a| a.prefix.pxlen());
+    n.watch_subnets(subnet.map_or(n.addr.max_pxlen(), |a| a.prefix.pxlen()));
+    subnet.cloned()
+}
+
+impl BgpChannel {
+    pub(crate) fn scopes_link_address(&self) -> bool {
+        self.afi.is_plain_ipv6() || self.afi.is_plain_ipv4() && self.ext_next_hop
+    }
+
+    pub(crate) fn update_next_hop_subnet(&mut self, neighbor: Option<&Neighbor>) -> bool {
+        if !self.scopes_link_address() {
+            return false;
+        }
+        let next = neighbor.and_then(watch_next_hop_subnet);
+        let previous = std::mem::replace(&mut self.next_hop_ifa, next);
+        previous.as_ref().map(|a| &a.prefix) != self.next_hop_ifa.as_ref().map(|a| &a.prefix)
+    }
+}
+
+/// Removing a link-local companion does not move the remote service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextHopChoice {
+    Kept,
+    Replaced,
+    Local,
+}
+
+/// Only stacks generated from this router's binding carry this mark. The
+/// queue compares it along with the value, but it is never sent on the wire.
+pub(crate) fn local_label(attrs: &EaList) -> Option<u32> {
+    let stack = attrs.find(EA_LABEL_STACK).filter(|a| a.originated)?;
+    stack.val.data().first_chunk().copied().map(u32::from_be_bytes)
 }
 
 /// An exported route.
@@ -297,9 +383,9 @@ pub(crate) struct Exported<'a> {
 
 impl Exported<'_> {
     /// May the present attribute be sent (`bgp_use_next_hop`)?
-    fn keeps_next_hop(&self, core: &Core, a: &Eattr) -> bool {
+    fn keeps_next_hop(&self, core: &Core, a: &Eattr, nh: NextHop) -> bool {
         let Exported { to, channel: c, src, route } = *self;
-        let global = NextHop::from_attr(a.val.data()).global;
+        let global = nh.global;
         if matches_source(c.conf.next_hop_self, src) {
             return false;
         }
@@ -308,8 +394,14 @@ impl Exported<'_> {
         if matches_source(c.conf.next_hop_keep, src) || is_chosen {
             return true;
         }
-        if !is_usable(c, global) {
-            return false;
+        if !is_usable(c, nh) {
+            // A reflector cannot use a resolved IPv4 gateway in place of
+            // the received IPv6 encoding for a client without RFC 8950.
+            return c.afi.is_plain_ipv4()
+                && to.is_internal
+                && src.is_some_and(|s| {
+                    s.is_internal && s.local_as == to.local_as && (s.rr_client || to.rr_client)
+                });
         }
         let Some(src) = src else {
             // Local EVPN routes come with their own next hop.
@@ -324,6 +416,19 @@ impl Exported<'_> {
         }
         // Between neighbors on the same link.
         is_running(core, route) && is_on_link(to, src.iface().as_ref())
+    }
+
+    /// RFC 2545 §3. The sender, receiver and global next hop must share
+    /// a subnet. A received link-local address also belongs to its input link.
+    fn link_in_scope(&self, nh: NextHop, local: bool) -> bool {
+        if !self.channel.scopes_link_address() {
+            return true;
+        }
+        if !local && !self.src.is_some_and(|s| is_on_link(self.to, s.iface().as_ref())) {
+            return false;
+        }
+        nh.global.is_zero()
+            || self.channel.next_hop_ifa.as_ref().is_some_and(|a| a.prefix.contains(nh.global))
     }
 
     /// Does a gateway need labels which the neighbor would not get? That of a path is not its end, and it has
@@ -352,37 +457,46 @@ impl Exported<'_> {
             && route.attrs.dest == Rtd::Unicast
             && !nh.gw.is_zero()
             && !nh.gw.is_link_local()
-            && is_usable(c, nh.gw)
+            && is_usable(c, NextHop::new(nh.gw))
             && (!to.vrf_set || nh.iface.as_ref().is_none_or(|i| i.in_vrf(to.vrf.as_ref())))
             && (to.is_interior || is_on_link(to, nh.iface.as_ref()));
         is_wanted.then_some(nh)
     }
 
-    /// Choose the next hop and labels sent to the neighbor. Returns whether the
-    /// next hop is ourselves, or why the route cannot be sent
+    /// Choose the next hop and labels sent to the neighbor, or explain
+    /// why the route cannot be sent
     /// (`bgp_update_next_hop_ip`).
-    pub fn update_next_hop(&self, core: &Core, attrs: &mut EaList) -> Result<bool, String> {
+    pub fn update_next_hop(
+        &self,
+        core: &Core,
+        attrs: &mut EaList,
+        sent: Option<&Adata>,
+    ) -> Result<NextHopChoice, String> {
         let Exported { to, channel: c, route, .. } = *self;
         if c.afi.is_flow() {
             attrs.remove(EA_NEXT_HOP);
-            return Ok(false);
+            return Ok(NextHopChoice::Replaced);
         }
-        let mut is_local = false;
-        let is_kept = attrs.find(EA_NEXT_HOP).is_some_and(|a| self.keeps_next_hop(core, a));
-        if !is_kept {
-            let (nh, labels) = match self.gateway() {
-                Some(nh) => (NextHop::new(nh.gw), nh.labels.clone()),
+        let kept = attrs.find(EA_NEXT_HOP).and_then(|a| {
+            let nh = NextHop::from_attr(a.val.data());
+            let choice = if a.fresh || a.originated { NextHopChoice::Replaced } else { NextHopChoice::Kept };
+            self.keeps_next_hop(core, a, nh).then_some((nh, choice))
+        });
+        let (mut nh, choice) = if let Some(value) = kept {
+            value
+        } else {
+            let (nh, labels, choice) = match self.gateway() {
+                Some(nh) => (NextHop::new(nh.gw), nh.labels.clone(), NextHopChoice::Replaced),
                 None => {
-                    is_local = true;
                     let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
                     // Packets of the VPN would come without any label (implicit null) and get to our own table.
                     if label.is_none() && c.desc.net.is_vpn() && self.is_through_path() {
                         return Err("This router has no MPLS label for the route of a VPN".into());
                     }
-                    (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
+                    let nh = NextHop { link: c.link_addr, ..NextHop::new(c.next_hop_addr) };
+                    (nh, label.into_iter().collect(), NextHopChoice::Local)
                 }
             };
-            set_data(attrs, BA_NEXT_HOP, 0, c.sent_next_hop.attr(nh));
             // Labels of EVPN identify a virtual network. They are not replaced on the
             // way, unlike labels of tunnels.
             if !c.desc.mpls {
@@ -392,22 +506,45 @@ impl Exported<'_> {
             } else if attrs.find(EA_LABEL_STACK).is_none() && !labels.is_empty() {
                 set_label_stack(attrs, &labels);
             }
-        }
+            (nh, choice)
+        };
 
-        let nh = attrs.get_data(EA_NEXT_HOP).ok_or("Missing NEXT_HOP attribute")?;
-        let nh = NextHop::from_attr(nh);
+        // An observer of a plain IP export uses the already validated next
+        // hop, including its original family and optional second address.
+        if let Some(sent) = sent {
+            set_data(attrs, BA_NEXT_HOP, 0, sent.clone());
+            return Ok(choice);
+        }
+        let is_local = choice == NextHopChoice::Local;
+        let trim = !nh.link.is_zero() && !self.link_in_scope(nh, is_local);
+        if trim {
+            nh.link = IpAddr::NONE;
+        }
         if nh.is_zero() {
             return Err(format!("{INVALID} - zero address"));
         }
         if to.remote_ip == nh.global || to.remote_ip == nh.link {
             return Err(format!("{INVALID} - neighbor address {}", to.remote_ip));
         }
-        if !is_usable(c, nh.global) {
-            return Err(mismatched_family(c, nh.global));
+        if !is_usable(c, nh) {
+            return Err(mismatched_family(c, nh));
         }
-        if c.desc.mpls && c.afi != Afi::EVPN && attrs.find(EA_LABEL_STACK).is_none() {
-            return Err("Missing MPLS stack".into());
+        if trim || kept.is_none() {
+            set_data(attrs, BA_NEXT_HOP, 0, c.sent_next_hop.attr(nh));
         }
-        Ok(is_local)
+        if c.desc.is_labelled() {
+            // A remote label can have the same number. Likewise, neither PHP
+            // nor SRv6 service bits refer to a local MPLS forwarding entry.
+            let ours = is_local
+                && bird_core::mpls::mpls_label(&route.attrs)
+                    .is_some_and(|l| l >= bird_core::mpls::MPLS_FIRST_LABEL)
+                && !crate::prefix_sid::has_service(c.afi, attrs);
+            let stack = attrs.iter_mut().find(|a| a.id == EA_LABEL_STACK && !a.undef);
+            stack.ok_or("Missing MPLS stack")?.originated = ours;
+            if let Some(label) = local_label(attrs).filter(|&l| !core.mpls_label_usable(l)) {
+                return Err(format!("Local MPLS label {label} is unavailable"));
+            }
+        }
+        Ok(choice)
     }
 }

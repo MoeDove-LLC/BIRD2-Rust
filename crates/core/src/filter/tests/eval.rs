@@ -62,7 +62,7 @@ fn answers_of_the_original() {
             }
         }
     }
-    if std::env::var_os("BIRD_BLESS").is_some() {
+    if std::env::var("BIRD_BLESS").as_deref() == Ok("1") {
         std::fs::write(data_file("eval.txt"), blessed + "\n").unwrap();
     }
     assert!(wrong.is_empty(), "{}\n{} wrong", wrong.join("\n"), wrong.len());

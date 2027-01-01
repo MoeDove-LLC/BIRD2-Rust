@@ -39,15 +39,15 @@ def enable(n, devices=()):
     n.run("sh", "-ec", "echo 1000 > /proc/sys/net/mpls/platform_labels")
     for dev in devices:
         path = f"/proc/sys/net/mpls/conf/{dev}/input"
-        with n.popen("test", "-e", path) as p:
+        with n.popen_once("test", "-e", path) as p:
             if p.wait() == 1:
                 raise Unavailable(f"MPLS: missing {path}")
             if p.returncode:
                 raise RuntimeError(f"cannot check {path}: exit {p.returncode}")
         n.run("sh", "-ec", f"echo 1 > {path}")
     route = "198.18.0.0/24"
-    with n.popen("env", "LC_ALL=C", "ip", "route", "add", route, "encap", "mpls", "999", "dev", "lo",
-                 stderr=subprocess.PIPE, text=True) as p:
+    with n.popen_once("env", "LC_ALL=C", "ip", "route", "add", route, "encap", "mpls", "999", "dev", "lo",
+                      stderr=subprocess.PIPE, text=True) as p:
         _, err = p.communicate()
     if p.returncode:
         if "Operation not supported" in err or "encap type not supported" in err:
@@ -76,7 +76,7 @@ def has(n, prefix, family="mpls"):
 
 
 @requires(probe)
-def test_multipath(lab, a, b):
+def test_multipath(lab, a):
     """The original 2.20.1 fails to install the two next hops of label 105. The usual module of the kernel has no weights,
     so the second one is there three times (docs/RFC.md). The enhanced one has a version, and weights, which iproute2 does not show."""
     r1, _ = routes(lab, a, MULTI)
@@ -96,7 +96,7 @@ test_multipath.new_only = True
 
 
 @requires(probe)
-def test_routes(lab, a, b):
+def test_routes(lab, a):
     r1, conf = routes(lab, a)
     want = ["100 as to 200 via inet 192.0.2.2", "101 as to 201/202 via inet 192.0.2.2",
             "102 via inet 192.0.2.2", "103 as to 300 via inet6 2001:db8::2"]
@@ -120,6 +120,8 @@ def test_routes(lab, a, b):
     lab.wait(lambda: has(r1, "101 as to 201/202"), 10, "return of a removed route")
     lab.wait(lambda: "701" in r1.show("show route mpls 700 table mtab all"), 10, "import from the kernel")
     r1.stop()
+    external = r1.ip("-f", "mpls", "route", "show", "proto", "99")
+    check("700 as to 701 via inet 192.0.2.2" in external, f"external label changed: {external}")
     for family in ("mpls", "inet", "inet6"):
         left = table(r1, family)
         check(not left, f"routes left after shutdown: {left}")

@@ -19,6 +19,35 @@ fn with_neighbor(items: &str) -> TestNet {
 }
 const PTP: &str = r#"interface "*" { type ptp; }; "#;
 
+/// A full policy reload waits for SPF. Both stubs stay in the same
+/// router-LSA while the import limit and the eligible networks change.
+#[test]
+fn limited_reload() {
+    let config = |limit, filter: &str| {
+        format!(
+            "ipv4 {{ import limit {limit} action disable; import where {filter}; }};
+             area 0 {{ {PTP} }};"
+        )
+    };
+    let both = "net ~ 10.2.0.0/15";
+    let mut n = with_neighbor(&config(2, both));
+    n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), stub("10.2.0.0/16", 5), stub("10.3.0.0/16", 5)]);
+    n.converge();
+    assert_eq!(n.routes().len(), 2);
+    for net in ["10.2.0.0/16", "10.3.0.0/16", "10.2.0.0/16"] {
+        n.reconfigure(&config(1, &format!("net = {net}")));
+        n.lab.advance(Btime::secs(1));
+        assert_eq!(n.routes(), [format!("{net} Intra 15 via 10.1.1.2%eth1")]);
+    }
+    n.reconfigure(&config(2, both));
+    n.lab.advance(Btime::secs(1));
+    assert_eq!(n.routes().len(), 2);
+    // A changed filter can also leave both routes eligible.
+    n.reconfigure(&config(1, "net.len = 16"));
+    n.lab.advance(Btime::secs(1));
+    assert_eq!(n.lab.state("o"), "down");
+}
+
 #[test]
 fn intra_area_routes() {
     let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));
@@ -213,7 +242,7 @@ fn summaries_of_a_border_router() {
     assert_eq!(n.own(0, LsaType::SUM_NET), ["10.30.0.0/16 19"]);
     assert_eq!(n.own(1, LsaType::SUM_NET), ["10.1.1.0/24 10", "10.20.0.0/24 11", "10.20.1.0/24 19"]);
     // There is no route to the aggregate, so packets to the rest of it are dropped.
-    assert_eq!(n.route("10.30.0.0/16"), "Inter 16777215 unreachable");
+    assert_eq!(n.route("10.30.0.0/16"), DISCARD);
     assert_eq!(n.route("10.30.1.0/24"), "Intra 19 via 10.1.2.2%eth2");
 
     // It is removed with the last network inside.
@@ -227,20 +256,97 @@ fn stub_area_gets_a_default_route() {
     let mut n = with_two_areas("", "stub; default cost 55;");
     n.converge();
     assert_eq!(n.own(1, LsaType::SUM_NET), ["0.0.0.0/0 55"]);
+    assert_eq!(n.route("0.0.0.0/0"), "none");
     let mut n = with_two_areas("", "stub; summary; default cost 55;");
     n.converge();
     let expected = ["0.0.0.0/0 55", "10.1.1.0/24 10", "10.20.0.0/24 11", "10.20.1.0/24 19"];
     assert_eq!(n.own(1, LsaType::SUM_NET), expected);
 }
 
-/// A range configured in two areas, of which just one contains some network, is
-/// used by the active one.
+const DISCARD: &str = "Inter 16777215 unreachable";
+
+/// Advertise each detail in its most specific group, but protect every
+/// enclosing range while a usable detail remains in the area.
+#[test]
+fn nested_area_ranges() {
+    let outer = "10.30.0.0/16";
+    let inner = "10.30.0.0/20";
+    let link = ptp(r(1), "10.1.2.2", 10);
+    let detail = stub("10.30.1.0/24", 9);
+    for visibility in ["", " hidden"] {
+        let area = format!("networks {{ {outer}; {inner}{visibility}; 10.1.2.0/24 hidden; }};");
+        let mut n = with_two_areas("", &area);
+        n.rt_lsa(0, r(2), OPT_RT_B, &[ptp(r(1), "10.1.1.2", 10)]);
+        n.sum_net(0, r(2), outer, 1);
+        n.rt_lsa(1, r(3), 0, &[link, detail, stub("10.30.32.0/24", 3)]);
+        n.converge();
+        let mut summaries = vec!["10.30.0.0/16 13"];
+        if visibility.is_empty() {
+            summaries.push("10.30.0.0/20 19");
+        }
+        assert_eq!(n.own(0, LsaType::SUM_NET), summaries);
+        n.rt_lsa(1, r(3), 0, &[link, detail]);
+        n.converge();
+        assert_eq!(n.own(0, LsaType::SUM_NET), summaries[1..]);
+        assert_eq!(n.route("10.30.1.0/24"), "Intra 19 via 10.1.2.2%eth2");
+        assert_eq!(n.route(inner), DISCARD);
+        assert_eq!(n.route(outer), DISCARD);
+        n.rt_lsa(1, r(3), 0, &[link]);
+        n.converge();
+        assert_eq!(n.route(inner), "none");
+        assert_eq!(n.route(outer), "Inter 11 via 10.1.1.2%eth1");
+
+        // Losing the backbone stops summary origination, not local protection.
+        n.rt_lsa(1, r(3), 0, &[link, detail]);
+        n.converge();
+        n.lab.iface_delete("eth1");
+        n.converge();
+        assert!(n.own(0, LsaType::SUM_NET).is_empty());
+        assert_eq!(n.route(inner), DISCARD);
+        assert_eq!(n.route(outer), DISCARD);
+    }
+}
+
 #[test]
 fn range_in_two_areas() {
     let range = "networks { 10.30.0.0/16; };";
     let mut n = with_two_areas(range, range);
     n.converge();
     assert_eq!(n.own(0, LsaType::SUM_NET), ["10.1.2.0/24 10", "10.30.0.0/16 19"]);
+    let prefix = "10.30.0.0/16";
+    let link = ptp(r(1), "10.1.1.2", 10);
+    n.rt_lsa(0, r(2), 0, &[link, stub(prefix, 5)]);
+    n.converge();
+    assert_eq!(n.route(prefix), "Intra 15 via 10.1.1.2%eth1");
+    n.rt_lsa(0, r(2), 0, &[link, stub("10.30.8.0/24", 5)]);
+    n.converge();
+    assert_eq!(n.route(prefix), DISCARD);
+    n.rt_lsa(1, r(3), 0, &[ptp(r(1), "10.1.2.2", 10)]);
+    n.converge();
+    assert_eq!(n.route(prefix), DISCARD);
+    n.rt_lsa(0, r(2), 0, &[link]);
+    n.converge();
+    assert_eq!(n.route(prefix), "none");
+}
+
+/// The configured stubnet can contribute to a summary, but neither it nor
+/// a path with an unusable next hop may attract traffic to a discard.
+#[test]
+fn ranges_without_forwarding_paths() {
+    let mut n =
+        with_two_areas("", "stubnet 10.40.1.0/24 { cost 6; }; networks { 10.30.0.0/16; 10.40.0.0/16; };");
+    n.converge();
+    assert_eq!(n.own(0, LsaType::SUM_NET), ["10.1.2.0/24 10", "10.30.0.0/16 19", "10.40.0.0/16 6"]);
+    assert_eq!(n.route("10.40.0.0/16"), "none");
+    assert_eq!(n.route("10.30.0.0/16"), DISCARD);
+    n.with(|p, _| {
+        let id = p.neighbors.iter().find(|(_, x)| x.rid == r(3)).map(|(id, _)| id).unwrap();
+        p.neighbors[id].ip = ip("10.77.0.2");
+    });
+    n.rt_lsa(1, r(3), 0, &[ptp(r(1), "10.77.0.2", 10), stub("10.30.0.0/24", 1)]);
+    n.converge();
+    assert_eq!(n.route("10.30.0.0/24"), "none");
+    assert_eq!(n.route("10.30.0.0/16"), "none");
 }
 
 #[test]

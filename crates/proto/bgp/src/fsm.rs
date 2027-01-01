@@ -485,7 +485,7 @@ impl BgpProto {
         core.bus_attach(self.id, TOPIC_BGP, announce);
 
         // The port is locked, so only one instance talks with the neighbor.
-        let vrf = core.protos[self.id].vrf.clone().filter(|_| cf.iface.is_none());
+        let vrf = core.protos[self.id].vrf.clone().filter(|_| self.iface.is_none());
         let range = cf.remote_range.as_ref().filter(|_| self.is_dynamic());
         let lock = LockSpec {
             ty: LockType::Tcp,
@@ -499,7 +499,7 @@ impl BgpProto {
                 Some(_) if cf.ipatt.is_some() => 1000 + self.id.index(),
                 Some(r) => 1 + u32::from(r.pxlen()),
             },
-            iface: cf.iface.clone(),
+            iface: self.iface.clone(),
             vrf,
         };
         core.olock_acquire(Owner::Proto(self.id), lock, proto_hook(self.id, BgpProto::start_locked));
@@ -516,8 +516,8 @@ impl BgpProto {
         }
         let mut flags = NeighFlags::STICKY;
         flags.set(NeighFlags::ONLINK, cf.onlink);
-        let iface = cf.iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name));
-        let Some(n) = core.neigh_find(self.id, self.remote_ip, cf.iface.as_ref(), flags) else {
+        let iface = self.iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name));
+        let Some(n) = core.neigh_find(self.id, self.remote_ip, self.iface.as_ref(), flags) else {
             log_err!("{}: Invalid remote address {}{iface}", core.protos[self.id].name, self.remote_ip);
             return self.fail_start(core, MiscError::InvalidNextHop);
         };
@@ -726,6 +726,15 @@ impl BgpProto {
             (None, true) => {
                 trace!(core, self.id, D_EVENTS, "Neighbor ready");
                 self.start_neighbor(core, n);
+            }
+            (None, false) if state == PState::Up => {
+                // The shared subnet can change without a change of the best address.
+                for c in &mut self.channels {
+                    if c.active && c.update_next_hop_subnet(Some(n)) {
+                        c.origins.clear();
+                        core.channel_request_feeding(c.id);
+                    }
+                }
             }
             (Some(e), false) => {
                 let is_link = e == MiscError::LinkDown;

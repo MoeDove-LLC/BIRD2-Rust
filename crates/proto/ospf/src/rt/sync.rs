@@ -3,7 +3,7 @@
 use super::compare::{OSPF_METRIC1, OSPF_METRIC2, OSPF_ROUTER_ID, OSPF_TAG};
 use super::{Hop, Hops, Ort, OspfRoute, RouteKind, Via};
 use crate::lsdb::LsaMode;
-use crate::proto::OspfProto;
+use crate::proto::{CalcRt, OspfProto};
 use crate::*;
 use bird_core::log_rl;
 use hashbrown::HashMap;
@@ -11,7 +11,7 @@ use hashbrown::HashMap;
 /// Next hops with their checked versions, so that each list shared by many routes
 /// is processed once. Original lists are kept to have unique addresses.
 #[derive(Default)]
-struct CheckedHops {
+pub(super) struct CheckedHops {
     all: HashMap<*const Hop, (Hops, Via)>,
     /// The last one which has no wrong next hops
     last: Option<Hops>,
@@ -19,8 +19,13 @@ struct CheckedHops {
 
 impl CheckedHops {
     /// Are these the last ones, which are right?
-    fn is_last(&self, via: &Via) -> bool {
+    pub(super) fn is_last(&self, via: &Via) -> bool {
         matches!((via, &self.last), (Via::Hops(a), Some(b)) if a.ptr_eq(b))
+    }
+    /// Whether an already checked path has at least one usable next hop.
+    pub(super) fn has_path(&self, via: &Via) -> bool {
+        let Via::Hops(hops) = via else { return false };
+        self.all.get(&hops.as_ptr()).is_some_and(|(_, result)| !result.hops().is_empty())
     }
 }
 
@@ -110,11 +115,10 @@ const BATCH: usize = 1000;
 impl OspfProto {
     /// Announce differences from the last calculation, or everything when `reload` is
     /// set, and remove unused entries and LSAs.
-    pub(super) fn sync_routes(&mut self, core: &mut Core, reload: bool) {
+    pub(super) fn sync_routes(&mut self, core: &mut Core, reload: bool, mut checked: CheckedHops) {
         ptrace!(self, core, D_EVENTS, "Starting routing table synchronization");
         // Most routes do not change, so all of them are compared in the order of
         // memory first.
-        let mut checked = CheckedHops::default();
         let mut list = Changes::default();
         for slot in self.rt.routes.slots() {
             let Some(r) = self.rt.routes.slot(slot) else { continue };
@@ -130,6 +134,13 @@ impl OspfProto {
             }
         }
         self.rt.routes.sort_slots(&mut list.changed);
+        let p = &core.protos[self.id];
+        if let Some(ch) = p.main_channel.filter(|ch| reload && core.recheck_imports_first(*ch, [])) {
+            // Order the entire reload before splitting it into batches.
+            core.order_imports(ch, &mut list.changed, |slot| {
+                Some((&self.rt.routes.slot(*slot)?.net, p.main_source.as_ref()?.private_id))
+            });
+        }
         list.changed.reverse();
         self.rt.changes = list;
         self.flush_with_mode(core, LsaMode::RtCalcStale);
@@ -141,7 +152,7 @@ impl OspfProto {
         let batch = changed.split_off(changed.len().saturating_sub(BATCH));
         self.announce_routes(core, batch);
         if self.rt.changes.changed.is_empty() {
-            return self.remove_unused(core);
+            return self.finish_changes(core);
         }
         let id = self.id;
         core.defer(move |core| {
@@ -155,9 +166,13 @@ impl OspfProto {
         }
         let rest = std::mem::take(&mut self.rt.changes.changed);
         self.announce_routes(core, rest);
-        self.remove_unused(core);
+        self.finish_changes(core);
     }
-    fn remove_unused(&mut self, core: &mut Core) {
+    fn finish_changes(&mut self, core: &mut Core) {
+        // A new reload queued during this calculation belongs to the next SPF.
+        if let Some(ch) = core.protos[self.id].main_channel.filter(|_| self.calcrt != CalcRt::Reload) {
+            core.channel_set_import_pending(ch, false);
+        }
         let unused = std::mem::take(&mut self.rt.changes.unused);
         core.many_released(unused.len());
         for slot in unused {
@@ -220,7 +235,7 @@ impl OspfProto {
 
     /// Leave out next hops which are not neighbors. That happens when a router has an
     /// address outside of our network.
-    fn check_hops(&mut self, core: &mut Core, via: &Via, checked: &mut CheckedHops) -> Via {
+    pub(super) fn check_hops(&mut self, core: &mut Core, via: &Via, checked: &mut CheckedHops) -> Via {
         let Via::Hops(hops) = via else { return via.clone() };
         if let Some((_, result)) = checked.all.get(&hops.as_ptr()) {
             return result.clone();

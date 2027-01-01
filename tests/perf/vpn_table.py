@@ -6,74 +6,62 @@ protocol bridge, which passes ethernet addresses to the kernel.
                  [--routes 200000] [--instances 200] [--repeat 1] [load...]
 
 Static routes go through the measured protocols inside of one daemon. The loads `many_*`
-have many instances with a few routes each, as routers of providers do.
+have many instances with a few routes each, as routers of providers do. Only the
+`pipe` load checks the route keys in each listing.
 """
 
 import random
 
+from benchmark import count
 from bgp_table import networks
-from phases import check, drain, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
-FINISHED = ("0000", "0003", "0004", "0009", "0010", "0011", "0014", "0015", "0020")
 
 
 def static(name, channel, routes, options="disabled;"):
     return "\n".join([f"protocol static {name} {{ {options} {channel}", *routes, "}\n"])
 
 
-def count(node, table):
-    return int(node.show(f"show route table {table} count").split()[0])
-
-
-def step(node, meter, what, *commands, quiet=0.7):
-    meter.restart()
-    for c in commands:
-        last = drain(node, c)[1]
-        check(last[:4] in FINISHED, f"{c}: {last}")
-    meter.wait_idle(quiet)
-    meter.report(what)
-
-
-def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None):
+def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None, keys=None):
     """Load, changes and removal of routes, which come from the static protocols `names`.
     The protocol `changes` has better routes for a part of networks."""
-    results = results or (lambda: count(node, tables[-1]))
+    results = results or (lambda: count(node, table=tables[-1]))
     meter = start_measured(node, impl, HEAD + config)
     meter.wait_idle(1.5)
     others = results()  # Routes for multicast of EVPN
 
     def has(n):
-        check(results() - others == n, f"{results()} routes instead of {n}")
+        found = results() - others
+        check(found == n, f"{found} routes instead of {n}")
 
     meter.report("configuration only")
     for p in names:
-        step(node, meter, f"routes of {p}", f"enable {p}", quiet=quiet)
+        meter.commands(f"routes of {p}", f"enable {p}", quiet=quiet)
         has(expected)
-    step(node, meter, "changes of a part", "enable changes", quiet=quiet)
-    step(node, meter, "changes are taken back", "disable changes", quiet=quiet)
+    meter.commands("changes of a part", "enable changes", quiet=quiet)
+    meter.commands("changes are taken back", "disable changes", quiet=quiet)
     has(expected)
-    step(node, meter, "reload of s1", "reload s1", quiet=quiet)
+    meter.commands("reload of s1", "reload s1", quiet=quiet)
     has(expected)
-    step(node, meter, "restart of the protocol", f"restart {restarted}", quiet=quiet)
+    meter.commands("restart of the protocol", f"restart {restarted}", quiet=quiet)
     has(expected)
     # Protocols enabled by a command would be disabled again.
     for p in names:
         config = config.replace(f"protocol static {p} {{ disabled;", f"protocol static {p} {{")
     node.write("bird.conf", HEAD + config)
-    step(node, meter, "configure", "configure", quiet=quiet)
+    meter.commands("configure", "configure", quiet=quiet)
     has(expected)
-    step(node, meter, "show route", *[f"show route table {t}" for t in tables])
-    step(node, meter, "show route all", *[f"show route table {t} all" for t in tables])
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "removal", *[f"disable {p}" for p in names], quiet=quiet)
+    for suffix in ("", " all"):
+        meter.commands("show route" + suffix, *(f"show route table {t}{suffix}" for t in tables), quiet=0.7, networks=keys)
+    meter.commands("show protocols all", *["show protocols all"] * 5, quiet=0.7)
+    meter.commands("removal", *[f"disable {p}" for p in names], quiet=quiet)
     has(0)
     return [meter]
 
 
-def ip_routes(routes, part=20):
+def ip_routes(nets, part=20):
     """Those of `s1`, and changes"""
-    nets = networks(routes)
     some = sorted(random.Random(2).sample(nets, max(1, len(nets) // part)))
     return [f"route {n} blackhole;" for n in nets], [f"route {n} prohibit;" for n in some]
 
@@ -90,7 +78,7 @@ def l3vpn_protocol(name, table, rd, imports, exports):
 
 def l3vpn(args, node, impl):
     """From one VRF to another one"""
-    routes, changes = ip_routes(args.routes)
+    routes, changes = ip_routes(networks(args.routes))
     config = (
         "ipv4 table t1; ipv4 table t2;"
         + L3VPN_TABLES
@@ -119,11 +107,11 @@ def many(args, node, impl, config, restarted):
     meter = start_measured(node, impl, HEAD + config)
     meter.wait_idle(1.5)
     meter.report("start")
-    step(node, meter, "a route comes and goes, 20 times", *["enable single", "disable single"] * 20)
-    step(node, meter, "configure", "configure")
-    step(node, meter, "restart of a protocol, 5 times", *[f"restart {restarted}"] * 5)
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "configure undo", "configure undo")
+    meter.commands("a route comes and goes, 20 times", *["enable single", "disable single"] * 20, quiet=0.7)
+    meter.commands("configure", "configure", quiet=0.7)
+    meter.commands("restart of a protocol, 5 times", *[f"restart {restarted}"] * 5, quiet=0.7)
+    meter.commands("show protocols all", *["show protocols all"] * 5, quiet=0.7)
+    meter.commands("configure undo", "configure undo", quiet=0.7)
     return [meter]
 
 
@@ -187,7 +175,7 @@ def aggregator(args, node, impl):
         " aggregate on net; merge by { for route r in routes do"
         " { if ! defined(bgp_med) || r.bgp_med < bgp_med then bgp_med = r.bgp_med; } accept; }; }\n"
     )
-    routes, changes = ip_routes(args.routes)
+    routes, changes = ip_routes(networks(args.routes))
     imported = lambda med: f"ipv4 {{ table t1; import filter {{ bgp_med = {med}; accept; }}; }};"
     config = protocol + "".join(static(f"s{i}", imported(10 - i), routes) for i in (1, 2, 3))
     config += static("changes", imported(1), changes)
@@ -196,7 +184,8 @@ def aggregator(args, node, impl):
 
 def pipe(args, node, impl):
     """A pipe with a filter which changes routes, and one without"""
-    routes, changes = ip_routes(args.routes)
+    nets = networks(args.routes)
+    routes, changes = ip_routes(nets)
     config = (
         "ipv4 table t1; ipv4 table t2; ipv4 table t3;"
         " protocol pipe p1 { table t1; peer table t2; import none; export all; }\n"
@@ -204,13 +193,13 @@ def pipe(args, node, impl):
         + static("s1", "ipv4 { table t1; };", routes)
         + static("changes", "ipv4 { table t1; preference 250; };", changes)
     )
-    return phases(args, node, impl, config, "p2", ["t1", "t2", "t3"], len(routes))
+    return phases(args, node, impl, config, "p2", ["t1", "t2", "t3"], len(routes), keys=nets)
 
 
 def many_pipes(args, node, impl):
     """A table whose routes go to many others"""
     n = args.instances
-    routes, _ = ip_routes(args.routes // 100)
+    routes, _ = ip_routes(networks(args.routes // 100))
     config = "ipv4 table c;\n" + "".join(
         f"ipv4 table t{i}; protocol pipe p{i} {{ table t{i}; peer table c; import all; export where source = RTS_STATIC; }}\n" for i in range(n)
     )
@@ -236,7 +225,16 @@ def bridge(args, node, impl):
     return phases(args, node, impl, config, "b", ["t2"], n, quiet=3, results=installed)
 
 
-LOADS = (l3vpn, evpn, aggregator, pipe, bridge, many_l3vpn, many_evpn, many_pipes)
+TABLE = plan(
+    "configuration only", "routes of s1", "changes of a part", "changes are taken back", "reload of s1",
+    "restart of the protocol", "configure", "show route", "show route all", "show protocols all", "removal",
+)
+MANY = plan("start", "a route comes and goes, 20 times", "configure", "restart of a protocol, 5 times",
+            "show protocols all", "configure undo")
+LOADS = {
+    l3vpn: TABLE, evpn: TABLE, aggregator: TABLE + plan("routes of s2", "routes of s3"), pipe: TABLE, bridge: TABLE,
+    many_l3vpn: MANY, many_evpn: MANY, many_pipes: MANY,
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000, instances=200), LOADS)

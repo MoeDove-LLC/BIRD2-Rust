@@ -259,6 +259,10 @@ impl Core {
         }
     }
 
+    /// The protocol which owns the labels, even while suspended or going down.
+    pub fn egress_proto(&self) -> Option<ProtoId> {
+        self.egress.server.as_ref().map(|s| s.pid)
+    }
     /// The address to which the label belongs, and where it is looked for
     pub fn egress_of_label(&self, label: u32) -> Option<(IpAddr, Via)> {
         let r = self.egress_route(self.egress.server.as_ref()?.table, label)?;

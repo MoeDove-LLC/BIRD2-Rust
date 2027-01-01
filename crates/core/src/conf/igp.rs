@@ -5,7 +5,7 @@
 use super::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
 use crate::hostcache::{Via, Vias};
-use crate::log_warn;
+use crate::proto::ProtoClassId;
 use crate::table::TableConfig;
 use bird_lib::NetType;
 use std::cell::OnceCell;
@@ -30,7 +30,7 @@ impl IgpTables {
                 NetType::Ip6 => &mut new.ip6,
                 _ => return p.err(mismatch),
             };
-            if list.iter().any(|x| Rc::ptr_eq(x, &t)) {
+            if list.iter().any(|x| x.same_table(&t)) {
                 return p.err(format!("IGP table {} is given twice", t.name));
             }
             list.push(t);
@@ -117,7 +117,7 @@ impl IgpName {
 }
 
 fn has_same_vrf(a: &ProtoConfig, b: &ProtoConfig) -> bool {
-    a.vrf.as_ref().map(Rc::as_ptr) == b.vrf.as_ref().map(Rc::as_ptr)
+    a.vrf == b.vrf
 }
 
 /// A channel with labelled routes, and where it looks for their next hops.
@@ -127,6 +127,63 @@ pub(super) struct Labelled {
 }
 
 impl Parser<'_> {
+    /// SAFI 129 advertises upstream multicast hops (RFC 6514 section 10).
+    pub fn imports_vpn_multicast(&mut self, table: &Rc<TableConfig>) {
+        self.cf.vpn_multicast.insert(table.name.clone());
+    }
+
+    /// Register a VPN table whose winners may be imported into a VRF.
+    pub fn vpn_to_vrf(&mut self, proto: &ProtoConfig, table: &Rc<TableConfig>) {
+        self.vpn_imports.push((proto.name.clone(), table.clone()));
+    }
+
+    /// A VPN table elects one winner per RD and prefix before L3VPN applies
+    /// its import policy. A multicast winner could hide the unicast route.
+    pub(super) fn check_vpn_tables(&mut self) -> CfResult {
+        use std::collections::HashMap;
+
+        if self.cf.vpn_multicast.is_empty() {
+            return Ok(());
+        }
+        // A pipe preserves the source. A merge can discard it and keep the
+        // multicast gateway. Follow only directions enabled by policy.
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        for p in &self.cf.protos {
+            if !matches!(p.class.id, ProtoClassId::Pipe | ProtoClassId::Aggregator) {
+                continue;
+            }
+            let [a, b] = &p.channels[..] else { continue };
+            for (from, to) in [(a, b), (b, a)] {
+                if !from.net_type.is_vpn()
+                    || matches!(from.out_filter, FilterRef::Reject)
+                    || matches!(to.in_filter, FilterRef::Reject)
+                {
+                    continue;
+                }
+                if let (Some(src), Some(dst)) = (&from.table, &to.table) {
+                    edges.entry(&src.name).or_default().push(&dst.name);
+                }
+            }
+        }
+        let mut todo: Vec<_> = self.cf.vpn_multicast.iter().cloned().collect();
+        while let Some(table) = todo.pop() {
+            for &dst in edges.get(table.as_str()).into_iter().flatten() {
+                if self.cf.vpn_multicast.insert(dst.to_owned()) {
+                    todo.push(dst.to_owned());
+                }
+            }
+        }
+        for (name, table) in &self.vpn_imports {
+            if self.cf.vpn_multicast.contains(&table.name) {
+                return self.err(format!(
+                    "{name}: Use a separate table for VPN multicast (SAFI 129), {} feeds a unicast VRF",
+                    table.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Routes of the channel are of use only with a path to their next hop, unless that is the next
     /// router: with just their own label they would get to a router which does not know it, RFC 4364 5.
     pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables) {
@@ -146,12 +203,12 @@ impl Parser<'_> {
         let Some((proto, table)) = paths.first() else { return };
         for c in &self.labelled {
             let mut used = c.tables.ip4.iter().chain(&c.tables.ip6);
-            if !used.any(|t| paths.iter().any(|p| Rc::ptr_eq(&p.1, t))) {
-                log_warn!(
+            if !used.any(|t| paths.iter().any(|(_, table)| table.same_table(t))) {
+                self.warn_plain(format_args!(
                     "{}: Next hops are not looked for in table {}, which has the paths of {proto}, see option igp table",
                     c.channel,
                     table.name
-                );
+                ));
             }
         }
     }

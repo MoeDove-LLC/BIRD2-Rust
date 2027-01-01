@@ -72,14 +72,23 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     let Some(mpls) = cf.mpls_channel() else { return p.err("MPLS channel not specified") };
     let c = cf.spec::<L3vpnConfig>();
-    if c.rd == RdOption::Unset {
-        return p.err("Route distinguisher not specified");
-    }
+    c.rd.register(p, cf)?;
     match (&c.import_target, &c.export_target) {
         (None, None) => return p.err("Route target not specified"),
         (None, _) => return p.err("Import target not specified"),
         (_, None) => return p.err("Export target not specified"),
         _ => {}
+    }
+    if !cf.is_template && !matches!(&c.import_target, Some(Targets::Some(items)) if items.is_empty()) {
+        for (family, vrf) in [(NetType::Vpn4, NetType::Ip4), (NetType::Vpn6, NetType::Ip6)] {
+            let (Some(vpn), Some(ip)) = (cf.channel(family), cf.channel(vrf)) else { continue };
+            if matches!(vpn.out_filter, FilterRef::Reject) || matches!(ip.in_filter, FilterRef::Reject) {
+                continue;
+            }
+            if let Some(table) = &vpn.table {
+                p.vpn_to_vrf(cf, table);
+            }
+        }
     }
     if mpls.spec::<MplsChannelSpec>().label_policy == LabelPolicy::Vrf && cf.vrf.is_none() {
         p.warn("Label policy vrf needs option vrf, VPN routes will have no label");

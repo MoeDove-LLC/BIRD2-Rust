@@ -27,15 +27,7 @@ pub static PIPE: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |core, pid, cf| Box::new(Pipe::new(core, pid, cf)),
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: Some(|core, id, f| {
@@ -220,6 +212,9 @@ impl Proto for Pipe {
             Rte { flags, ..Rte::new(r.attrs.clone(), &src) }
         });
         core.rte_update_later(self.other(ch), n.clone(), copy, src);
+    }
+    fn feed_destination(&self, _: &Core, ch: ChannelId) -> Option<ChannelId> {
+        Some(self.other(ch))
     }
     /// Routes come again after a change of the filter, which is a part of export
     /// here. The other channel must not take that for flaps.

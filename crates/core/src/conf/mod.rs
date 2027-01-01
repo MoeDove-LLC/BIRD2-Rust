@@ -9,6 +9,7 @@ mod blocks;
 mod commit;
 mod glob;
 pub mod grammar;
+mod ifaces;
 mod igp;
 mod iproute;
 mod keywords;
@@ -16,12 +17,14 @@ pub mod lexer;
 mod nets;
 mod options;
 pub mod parser;
+mod rd;
 pub mod symbols;
 pub mod tcpauth;
 #[cfg(test)]
 mod tests;
 
 pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
+pub use ifaces::IfaceRef;
 pub(crate) use lexer::errno_text;
 pub use igp::{IgpName, IgpTables};
 pub use lexer::Tok;
@@ -30,14 +33,15 @@ pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
 pub use tcpauth::{TcpAuth, TcpAuthOptions};
 
 use crate::channel::ChannelConfig;
-use crate::cli::{CliAction, CliRef};
-use crate::iface::{Iface, IfacePatt};
-use crate::log::LogConfig;
+use crate::cli::{CliAction, CliRef, ConfigReport};
+use crate::iface::IfacePatt;
+use crate::log::{Level, LogConfig};
 use crate::proto::{ProtoClass, ProtoId};
 use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::TimeFormat;
 use bird_lib::{Btime, NetType};
+use bird_sys::proc::{check_output, Access};
 use lexer::Lexer;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -57,6 +61,9 @@ pub struct CfError {
     pub col: u32,
 }
 pub type CfResult<T = ()> = Result<T, Box<CfError>>;
+
+/// Warnings, prints and expression errors belong to the current read.
+pub(crate) type Report<'a> = &'a dyn Fn(Level, fmt::Arguments<'_>);
 
 impl fmt::Display for CfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -95,7 +102,7 @@ pub struct ProtoConfig {
     pub is_template: bool,
     pub net_type: Option<NetType>,
     pub disabled: bool,
-    pub vrf: Option<Rc<Iface>>,
+    pub vrf: Option<Rc<IfaceRef>>,
     pub vrf_set: bool,
     pub debug: u32,
     pub mrtdump: u32,
@@ -108,6 +115,8 @@ pub struct ProtoConfig {
     pub parent: Option<Rc<ProtoConfig>>,
     /// Instance created from this configuration.
     pub proto: Cell<ProtoId>,
+    /// A published declaration may still be waiting for its predecessor to stop.
+    pub check_soft: Option<crate::proto::SoftCheck>,
     pub spec: Box<dyn ProtoSpec>,
 }
 
@@ -140,6 +149,7 @@ impl ProtoConfig {
             ls_areas: None,
             parent: self.parent.clone(),
             proto: Cell::new(ProtoId::NONE),
+            check_soft: self.check_soft,
             spec: (*self.spec).clone_spec(),
         }
     }
@@ -158,6 +168,59 @@ pub struct CliConfig {
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
+}
+
+/// A configured output and the place to report a failure preparing it.
+#[derive(Debug)]
+pub struct OutputDeclaration {
+    pub target: OutputTarget,
+    file: Rc<str>,
+    line: u32,
+    col: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// Index in [`Config::logs`].
+    Log(usize),
+    /// Each global MRT file must be checked, even if superseded later.
+    Mrt(Rc<str>),
+    /// Index in [`Config::cli`].
+    Cli(usize),
+}
+
+impl OutputDeclaration {
+    fn error(&self, msg: impl fmt::Display) -> Box<CfError> {
+        Box::new(CfError {
+            msg: msg.to_string(),
+            file: self.file.to_string(),
+            line: self.line,
+            col: self.col,
+        })
+    }
+
+    fn check_file(&self, cf: &Config, mode: ReadMode) -> CfResult {
+        match mode {
+            ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
+            ReadMode::Load | ReadMode::Check => {}
+        }
+        match &self.target {
+            OutputTarget::Log(i) => {
+                let log = cf.logs.get(*i).ok_or_else(|| self.error("Missing log target"))?;
+                crate::log::test_open(&log.target).map_err(|e| self.error(e))
+            }
+            OutputTarget::Mrt(name) => {
+                check_output(&bird_lib::text::path(name), Access::Write).map(drop).map_err(|e| {
+                    self.error(format_args!("Unable to open MRTDump file '{name}': {}", errno_text(&e)))
+                })
+            }
+            OutputTarget::Cli(i) => {
+                let cli = cf.cli.get(*i).ok_or_else(|| self.error("Missing CLI target"))?;
+                let path = bird_lib::text::path(&cli.name);
+                crate::cli::check_listener_path(&path).map_err(|e| self.error(e))
+            }
+        }
+    }
 }
 
 /// Definition of `bt_test_suite` in the configuration, used by filter tests.
@@ -179,9 +242,17 @@ pub struct TestSame {
 pub struct Config {
     pub file_name: String,
     pub protos: Vec<Rc<ProtoConfig>>,
+    iface_refs: Vec<std::rc::Weak<IfaceRef>>,
+    rds: std::collections::HashMap<Rc<str>, rd::Reservation>,
+    pub(crate) pending_attrs: crate::attrs::PendingAttrs,
     pub tables: Vec<Rc<TableConfig>>,
+    /// Tables reachable from an enabled SAFI 129 import, including through pipes and merges.
+    pub(crate) vpn_multicast: std::collections::HashSet<String>,
     pub def_tables: Vec<Option<Rc<TableConfig>>>,
     pub mpls_domains: Vec<Rc<crate::mpls::MplsDomainConfig>>,
+    /// In declaration order across all included files. When editing [`Self::logs`]
+    /// or [`Self::cli`], remove obsolete declarations and update shifted indices here.
+    pub outputs: Vec<OutputDeclaration>,
     pub logs: Vec<LogConfig>,
     pub syslog_name: Option<String>,
     pub cli: Vec<CliConfig>,
@@ -200,7 +271,7 @@ pub struct Config {
     pub tf_log: TimeFormat,
     pub tf_base: TimeFormat,
     pub gr_wait: u32,
-    pub mrtdump_file: Option<String>,
+    pub mrtdump_file: Option<Rc<str>>,
     pub cli_debug: u32,
     pub latency_debug: bool,
     pub latency_limit: Btime,
@@ -228,9 +299,14 @@ impl Config {
         Config {
             file_name: file_name.into(),
             protos: vec![],
+            iface_refs: vec![],
+            rds: Default::default(),
+            pending_attrs: Default::default(),
             tables: vec![],
+            vpn_multicast: Default::default(),
             def_tables: vec![None; bird_lib::net::NET_MAX],
             mpls_domains: vec![],
+            outputs: vec![],
             logs: vec![],
             syslog_name: None,
             cli: vec![],
@@ -262,6 +338,21 @@ impl Config {
             obstacles: Cell::new(0),
         }
     }
+    /// Recheck a queued candidate without opening any files or rereading the configuration.
+    pub(crate) fn check_output_files(&self) -> CfResult {
+        self.outputs.iter().try_for_each(|output| output.check_file(self, ReadMode::Check))
+    }
+
+    /// A preparation error belongs to the effective declaration. Configurations
+    /// constructed directly can have outputs without source positions.
+    pub(crate) fn output_error(&self, target: &OutputTarget, msg: impl fmt::Display) -> Box<CfError> {
+        if let Some(output) = self.outputs.iter().rfind(|o| &o.target == target) {
+            output.error(msg)
+        } else {
+            Box::new(CfError { msg: msg.to_string(), file: String::new(), line: 0, col: 0 })
+        }
+    }
+
     /// Does it need a lot of memory, about ten times the size of the text?
     pub(crate) fn is_large(&self) -> bool {
         self.text_size > 1 << 17
@@ -299,10 +390,46 @@ pub enum ReadError {
     Parse(Box<CfError>),
 }
 
+/// What to do with output declarations during this read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    /// Startup and reload check access now and acquire writers at publication.
+    Load,
+    /// Online configuration check, with the daemon's credentials.
+    Check,
+    /// Plain -p only checks the syntax and values of these options.
+    ParseOnly,
+    /// Startup preflight checks the complete list separately.
+    Preflight,
+}
+
+/// Files encountered while parsing a configuration.
+pub struct ConfigFiles {
+    /// Source files in read order, including the expansion of wildcards.
+    pub inputs: Vec<Rc<str>>,
+    patterns: Option<Box<glob::Patterns>>,
+}
+
+impl ConfigFiles {
+    /// Would creating this directory entry change the set of included files?
+    pub fn matches_include(&self, dev: u64, ino: u64, name: &std::ffi::OsStr) -> bool {
+        self.patterns.as_ref().is_some_and(|p| p.matches(dev, ino, name))
+    }
+}
+
 impl Core {
     /// Parse a configuration file with all includes.
-    pub fn config_parse_file(&mut self, name: &Path) -> CfResult<Config> {
-        self.config_read_file(name).map_err(|e| match e {
+    pub fn config_parse_file(&self, name: &Path) -> CfResult<Config> {
+        self.parse_sources(name, ReadMode::Load).map(|(cf, _)| cf)
+    }
+
+    /// Also return the file names needed for startup checks.
+    pub fn config_parse_sources(&self, name: &Path) -> CfResult<(Config, ConfigFiles)> {
+        self.parse_sources(name, ReadMode::Preflight)
+    }
+
+    fn parse_sources(&self, name: &Path, mode: ReadMode) -> CfResult<(Config, ConfigFiles)> {
+        self.read_sources(name, mode, None).map_err(|e| match e {
             ReadError::Parse(e) => e,
             ReadError::Open(e) => Box::new(CfError {
                 msg: format!(
@@ -318,37 +445,70 @@ impl Core {
     }
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
-    pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
+    pub fn config_read_file(&self, name: &Path) -> Result<Config, ReadError> {
+        self.read_sources(name, ReadMode::Load, None).map(|(cf, _)| cf)
+    }
+
+    pub(crate) fn read_sources(
+        &self,
+        name: &Path,
+        mode: ReadMode,
+        report: Option<ConfigReport>,
+    ) -> Result<(Config, ConfigFiles), ReadError> {
         let (text, rest) = lexer::Source::open(name).map_err(ReadError::Open)?;
         let name = bird_lib::text::decode(name.as_os_str().as_bytes());
-        self.config_parse_text(&name, Lexer::of_source(&name, text, rest, false)).map_err(ReadError::Parse)
+        let mut lex = Lexer::of_source(&name, text, rest, false);
+        lex.patterns = (mode == ReadMode::Preflight).then(Default::default);
+        self.config_parse_text(&name, lex, mode, report).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
-    pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        self.config_parse_text(name, Lexer::new(name, text.as_bytes().into(), false))
+    pub fn config_parse_str(&self, name: &str, text: &str) -> CfResult<Config> {
+        let lex = Lexer::new(name, text.as_bytes().into(), false);
+        self.config_parse_text(name, lex, ReadMode::Load, None).map(|(cf, _)| cf)
     }
-    fn config_parse_text(&mut self, name: &str, text: Lexer) -> CfResult<Config> {
+    fn config_parse_text(
+        &self,
+        name: &str,
+        text: Lexer,
+        mode: ReadMode,
+        report: Option<ConfigReport>,
+    ) -> CfResult<(Config, ConfigFiles)> {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
         let mut p = Parser::new(self, cf, text)?;
+        p.report = report;
+        p.read_mode =
+            if mode == ReadMode::Load && p.core.params.parse_only { ReadMode::ParseOnly } else { mode };
         grammar::parse_config(&mut p)?;
+        let rds = if p.read_mode == ReadMode::Load {
+            p.core.prepare_rds(&p.cf)
+        } else {
+            p.core.prepare_rds_with(&p.cf, &|level, msg| p.diagnose(level, msg))
+        };
+        if let Err(msg) = rds {
+            return p.err(msg);
+        }
+        p.finish_ifaces();
         p.cf.text_size = p.lex.size;
-        Ok(p.cf)
+        let files = ConfigFiles { inputs: p.lex.files, patterns: p.lex.patterns };
+        Ok((p.cf, files))
     }
 
     /// Parse a CLI command. The result is to be called to run it.
-    pub fn cli_parse(&mut self, _cli: &CliRef, line: &str) -> CfResult<CliAction> {
+    pub fn cli_parse(&self, cli: &CliRef, line: &str) -> CfResult<CliAction> {
         let scope = match &self.config {
             Some(c) => c.root_scope.child(None, false),
             None => Scope::root(),
         };
         let cf = Config::new("", self.now(), scope);
         let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line)[..].into(), true))?;
-        let action = p.command()?;
-        if *p.peek() != Tok::End {
-            return p.syntax_error();
+        let result = p.command(cli);
+        if result.is_err() {
+            if let Some(report) = p.report {
+                report.borrow().finish(Some(cli));
+            }
         }
-        Ok(action)
+        result
     }
 }

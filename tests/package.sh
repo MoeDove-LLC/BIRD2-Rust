@@ -8,6 +8,7 @@ export DEBIAN_FRONTEND=noninteractive LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bi
 ours=$(realpath "$1") original=${2:+$(realpath "$2")}
 [ "$(id -u)" = 0 ] && [ -d /run/systemd/system ] || { echo "needs root and systemd"; exit 2; }
 [ ! -e /etc/bird ] || { echo "bird2 is in use on this computer"; exit 2; }
+preflight=$(realpath "$(dirname "$0")/package-preflight.sh")
 W=$(mktemp -d); chmod 755 "$W"; cd "$W" || exit 2
 LIB=/usr/lib/bird2-rust
 failures=0
@@ -18,6 +19,7 @@ check() {
         echo "ok    $what"
     else
         echo "FAIL  $what"; head -n 5 "$W/check"; tail -n 25 "$W/out"; failures=$((failures + 1))
+        return 1
     fi
 }
 # Run a command, keep what it says, and check its result
@@ -25,13 +27,22 @@ does() { local want=$1; shift; "$@" >"$W/out" 2>&1; local r=$?; [ $r != 0 ] && r
 says() { check "says: $1" grep -qF -- "$1" "$W/out"; }
 no() { ! "$@"; }
 pid() { systemctl show -p MainPID --value bird; }
-exe() { readlink "/proc/$(pid)/exe"; }
 chosen() { [ "$(readlink $LIB/current)" = "$1" ]; }
-runs_new() { chosen new && [ "$(exe)" = $LIB/new/bird ]; }
-runs_previous() { chosen previous && [[ $(exe) == $LIB/* ]] && systemctl -q is-active bird; }
-runs_original() { [[ $(exe) == /usr/sbin/bird* ]] && systemctl -q is-active bird; }
+matches() { chosen "$1" && [[ $2 =~ ^[1-9][0-9]*$ && /proc/$2/exe -ef $LIB/$1/bird ]]; }
+runs_new() { matches new "$(pid)" && systemctl -q is-active bird; }
+runs_previous() { matches previous "$(pid)" && systemctl -q is-active bird; }
+runs_original() {
+    if [[ -L $LIB/current ]]; then
+        matches original "$(pid)" || return 1
+    else
+        [[ /proc/$(pid)/exe -ef /usr/sbin/bird ]] || return 1
+    fi
+    systemctl -q is-active bird
+}
+signal_new() { [[ $1 == "$(pid)" ]] && matches new "$1" && kill -"$2" "$1"; }
 soon() { for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return; sleep 1; done; "$@"; }
-session() { birdc ${ctl:+-s $ctl} show protocols peer1 | grep -q Established; }
+answers() { local want=$1 reply; shift; reply=$(timeout -s KILL 5 "$@") && [[ $reply == *"$want"* ]]; }
+session() { answers Established birdc ${ctl:+-s $ctl} show protocols peer1; }
 kernel() { [ "$(ip route show proto bird | grep -c '^198.51.100')" = 5 ]; }
 diverted() { dpkg-divert --list | grep -q bird2-rust; }
 same_etc() { (cd /etc/bird && stat -c '%n %U %G %a' . * && md5sum ./*) | diff - "$W/etc"; }
@@ -53,52 +64,81 @@ protocol bgp peer1 {
 EOF
 }
 
-# Our package with another version and another daemon: variant VERSION <PROGRAM
+# Only 9.3 refuses preflight. The other versions must run the packaged
+# checker and start the very same executable as the service's main process.
 variant() {
     rm -rf v; dpkg-deb -R "$ours" v
     sed -i "s/^Version: .*/Version: $1/" v/DEBIAN/control
-    [ "${2-}" = good ] || cat >v/usr/lib/bird2-rust/new/bird
+    case $1 in
+    9.3) printf '#!/bin/sh\nexit 1\n' >v$LIB/new/bird ;;
+    9.5)
+        # Interrupt just this dpkg after the first diversion. Leave preinst
+        # immediately so it cannot divert the clients during the retry.
+        sed -i '/^[[:space:]]*dpkg-divert /r /dev/stdin' v/DEBIAN/preinst <<'EOF'
+    if [ "$p" = bird ]; then
+        [ "$PPID" = "$TEST_DPKG_PID" ] && [ "/proc/$PPID/exe" -ef /usr/bin/dpkg ] || exit 1
+        kill -KILL "$PPID"
+        exit 0
+    fi
+EOF
+        ;;
+    esac
     dpkg-deb --root-owner-group --build v "$1.deb" >/dev/null
 }
-variant 9.1 <<'EOF'
-#!/bin/sh
-# Crashes soon after the start
-case " $* " in *" -p "*) exit 0 ;; esac
-sleep 0.3
-kill -ABRT $$
-EOF
-variant 9.2 <<'EOF'
-#!/usr/bin/python3
-# Has a socket but never answers
-import os, socket, sys, time
-if "-p" in sys.argv: sys.exit(0)
-s, path = socket.socket(socket.AF_UNIX), "/run/bird/bird.ctl"
-if os.path.exists(path): os.unlink(path)
-s.bind(path); s.listen(); time.sleep(1e6)
-EOF
-variant 9.3 <<'EOF'
-#!/bin/sh
-echo "it does not like this configuration"
-exit 1
-EOF
-variant 9.4 <<EOF
-#!/bin/sh
-# Runs well, and crashes when sessions are up
-case " \$* " in *" -p "*) exit 0 ;; esac
-me=\$\$
-(sleep 7; kill -ABRT \$me) &
-exec $W/real "\$@"
-EOF
-dpkg-deb -x "$ours" x; cp x$LIB/new/bird real
-variant 9.9 good
-# dpkg is killed in the middle of the first installation
-variant 9.5 good
-sed -i '/dpkg-divert/a [ $p != bird ] || { kill -KILL $PPID; sleep 5; }' v/DEBIAN/preinst
-dpkg-deb --root-owner-group --build v 9.5.deb >/dev/null
+for v in 9.1 9.2 9.3 9.4 9.5 9.9; do variant "$v" || exit 2; done
+
+inject_fault() {
+    local old=$2 p signal
+    while [[ -e $W/hold ]]; do
+        sleep 0.1
+        [[ -e $LIB/pending ]] && grep -qF 'restarting the service with the Rust version' "$W/out" || continue
+        p=$(pid)
+        [[ $p != "$old" ]] && matches new "$p" || continue
+        [[ $1 == 9.4 || $(systemctl show -p SubState --value bird) == start-post ]] || continue
+        # Freeze 9.2 after our probe but before the switcher's first query.
+        # For 9.4 wait for the switcher's own readiness checks and the session.
+        case $1 in
+        9.1) signal=KILL ;; # Exit before systemctl restart returns.
+        9.2) answers 'up and running' birdcl show status || continue; signal=STOP ;;
+        9.4) grep -qF 'waiting for BGP sessions' "$W/out" && session || continue; signal=KILL ;;
+        *) return 1 ;;
+        esac
+        [[ -e $W/hold && -e $LIB/pending ]] || return 1
+        signal_new "$p" "$signal" && rm -f "$W/hold"
+        return
+    done
+    return 1
+}
+
+broken_start() {
+    local version=$1 old helper dropin=/etc/systemd/system/bird.service.d/fault.conf
+    shift
+    mkdir -p "${dropin%/*}"
+    # Make the forced exits leave an inactive unit, without an automatic
+    # restart. Hold the early starts until the fault, but let rollback run.
+    {
+        printf '[Service]\nRestart=no\nSuccessExitStatus=SIGKILL\n'
+        if [[ $version != 9.4 ]]; then
+            echo "ExecStartPost=/bin/sh -c 'while [ -e $W/hold ] && [ -e $LIB/pending ] && [ /usr/sbin/bird -ef $LIB/new/bird ]; do sleep 0.1; done'"
+        fi
+    } >"$dropin" || exit 2
+    systemctl daemon-reload || exit 2
+    old=$(pid) || exit 2
+    : >"$W/out"; : >"$W/hold"
+    inject_fault "$version" "$old" &
+    helper=$!
+    does "$@"
+    rm -f "$W/hold" "$dropin"
+    check "injected $version into the new daemon" wait "$helper"
+    systemctl daemon-reload || exit 2
+    says "startup checks failed for the Rust version"
+}
 
 . /etc/os-release
 echo "== $PRETTY_NAME"
 apt-get -qq update
+apt install jq || exit 2
+"$preflight" || exit 1
 if [ -n "$original" ]; then apt install "$original"; else apt install bird2; fi >"$W/out" 2>&1
 echo "original: $(dpkg-query -W bird2)"
 
@@ -130,7 +170,11 @@ does 0 dpkg -r bird2-rust; check "same process" [ "$before" = "$(pid)" ]; check 
 check "original is back" [ -f /usr/sbin/bird -a ! -L /usr/sbin/bird ]
 
 echo "== an interrupted installation"
-dpkg -i 9.5.deb >out 2>&1; check "it was interrupted" [ ! -e /usr/sbin/bird ]; check "original goes on" session
+(export TEST_DPKG_PID=$BASHPID; exec dpkg -i 9.5.deb) >out 2>&1
+check "dpkg was killed" [ "$?" = 137 ] || exit 1
+check "preinst released the switch lock" flock -w 5 9 9<"$LIB" || exit 1
+check "only bird was diverted" [ ! -e /usr/sbin/bird -a -f /usr/sbin/bird.distrib -a -f /usr/sbin/birdc -a -f /usr/sbin/birdcl ] || exit 1
+check "original goes on" session
 does 0 dpkg -i "$ours"; check "new version runs" runs_new
 does 0 dpkg -P bird2-rust; check "original runs" runs_original; check "no diversion" no diverted; check "session" soon session
 
@@ -154,13 +198,21 @@ does 1 dpkg -r bird2-rust; check "still installed" sh -c 'dpkg-query -W -f "\${S
 check "new version runs" runs_new; check "session" session
 
 echo "== upgrades to broken versions: the version before stays, with these options"
-for v in 9.1:crashes 9.2:hangs 9.3:refuses 9.4:crashes-later; do
-    does 0 dpkg -i "${v%:*}.deb"; echo "      (${v#*:})"; says "NOT IN USE"
+for v in 9.1 9.2 9.3 9.4; do
+    if [[ $v == 9.3 ]]; then
+        before=$(pid)
+        does 0 dpkg -i "$v.deb"; says "the Rust version does not accept /etc/bird/bird.conf"
+        check "same process" [ "$before" = "$(pid)" ]
+    else
+        broken_start "$v" 0 dpkg -i "$v.deb"; says "the previous Rust version runs again"
+    fi
+    says "NOT IN USE"; check "no pending switch" [ ! -e $LIB/pending ]
     check "previous version runs" runs_previous; check "session" soon session; does 0 birdc show damping
 done
 does 0 systemctl restart bird; check "previous version runs" soon runs_previous
 does 0 dpkg -i 9.9.deb; check "new version runs" runs_new; check "session" session; check "no old version is left" [ ! -e $LIB/previous ]
-dpkg -i "$original" 9.1.deb >out 2>&1 || dpkg -i 9.1.deb >out 2>&1
+broken_start 9.1 0 dpkg -i ${original:+"$original"} 9.1.deb
+says "the previous Rust version runs again"; check "no pending switch" [ ! -e $LIB/pending ]
 check "previous version runs" soon runs_previous; check "session" soon session
 does 0 dpkg -i --force-downgrade "$ours"; check "new version runs" runs_new
 
@@ -177,26 +229,35 @@ does 0 bird2-rust off
 echo "== broken versions after the original, which nobody has enabled"
 systemctl -q disable bird
 for v in 9.1 9.2 9.4; do
-    dpkg-deb -x $v.deb y; cp y$LIB/new/bird $LIB/new/bird
-    does 1 bird2-rust on; says "back to the original"; says "systemd[1]: " # from the journal
+    broken_start "$v" 1 bird2-rust on; says "the original runs again"; says "systemd[1]: " # from the journal
+    check "no pending switch" [ ! -e $LIB/pending ]
     check "original runs" runs_original; check "session" soon session
 done
-systemctl -q enable bird; cp real $LIB/new/bird
+systemctl -q enable bird
 
 echo "== a daemon which nobody may restart, and one which did not run before"
 before=$(pid); systemctl -q mask bird 2>/dev/null; systemctl daemon-reload
 does 1 bird2-rust on; says "masked"; says "nothing has been changed"; check "same process" [ "$before" = "$(pid)" ]; check "original is chosen" chosen original
 rm -f /etc/systemd/system/bird.service; systemctl daemon-reload
-dpkg-deb -x 9.1.deb y; cp y$LIB/new/bird $LIB/new/bird
 systemctl kill -s KILL bird; sleep 1; systemctl stop bird; mv /usr/lib/bird/prepare-environment prepare; systemctl start bird 2>/dev/null
 check "service has failed" systemctl -q is-failed bird; mv prepare /usr/lib/bird/prepare-environment
-does 1 bird2-rust on; check "original is chosen" chosen original
-cp real $LIB/new/bird; systemctl reset-failed bird; systemctl start bird; check "session" soon session
+broken_start 9.1 1 bird2-rust on; check "original is chosen" chosen original
+systemctl reset-failed bird; systemctl start bird; check "session" soon session
 
 echo "== a reload while it is watched, a slow answer, a lost terminal"
 mkdir -p /etc/systemd/system/bird.service.d; printf '[Service]\nExecReload=/bin/sleep 3\n' >/etc/systemd/system/bird.service.d/test.conf; systemctl daemon-reload
-(soon runs_new; for _ in 1 2 3; do systemctl reload bird; done; p=$(pid); kill -STOP "$p"; sleep 7; kill -CONT "$p") >/dev/null 2>&1 &
-does 0 bird2-rust on; check "new version runs" runs_new; wait
+(
+    soon runs_new || exit 1
+    # Leave time in the observation period for the pause itself.
+    for _ in 1 2; do systemctl reload bird || exit 1; done
+    p=$(pid)
+    [[ -s $LIB/pending ]] && signal_new "$p" STOP || exit 1
+    trap 'signal_new "$p" CONT || exit 1' EXIT
+    [[ -s $LIB/pending ]] || exit 1
+    sleep 7
+) >/dev/null 2>&1 &
+helper=$!
+does 0 bird2-rust on; check "new version runs" runs_new; check "service paused during switch" wait "$helper"
 rm -r /etc/systemd/system/bird.service.d; systemctl daemon-reload
 does 0 bird2-rust off; check "session" soon session
 (soon runs_new; ip -n peer link set v1 down) >/dev/null 2>&1 &

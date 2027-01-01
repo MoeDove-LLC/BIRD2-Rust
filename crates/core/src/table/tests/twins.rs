@@ -91,7 +91,7 @@ fn build(seed: u64, together: bool) -> Twin {
     let sorted = seed % 2 == 1;
     let has_derived = rnd.below(3) == 0;
     let tables: Vec<TableId> = (0..3)
-        .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie_used) = (sorted, i == 1)))
+        .map(|i| w.table(&format!("t{i}"), NetType::Ip4, |o| (o.sorted, o.trie) = (sorted, Some(i == 1))))
         .collect();
     let mut twin = Twin { core: w.core, tables, sources: vec![], others: vec![], heard: Default::default() };
     let modes = [RaMode::Optimal, RaMode::Any, RaMode::Merged, RaMode::Accepted];
@@ -151,8 +151,8 @@ impl Twin {
         let mut added = vec![];
         for (t, ra_mode) in chans {
             let limit = |rnd: &mut Random, max: u32| match rnd.below(6) {
-                0 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Block, ..Limit::default() },
-                1 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Warn, ..Limit::default() },
+                0 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Block },
+                1 if has_limits => Limit { limit: 1 + rnd.below(max), action: LimitAction::Warn },
                 _ => Limit::default(),
             };
             let is_source = role == Role::Source;

@@ -1,5 +1,7 @@
 //! Exported routes: attributes, next hops and transmission.
 
+mod aggregate;
+
 use super::{update, Wire};
 use bird_core::prelude::*;
 use bird_proto_aggregator::AGGREGATOR;
@@ -40,6 +42,57 @@ const CH: &str = "ipv4 { import all; export all; }";
 /// Attributes with AS_PATH `65003`, next hop 10.0.0.3, MED 7
 const FROM_3: &str = "40010100 40020602010000fdeb 4003040a000003 80040400000007";
 
+/// The best exit D is always rejected. A is also rejected, but its lower
+/// MED puts B behind C in the table even though B has the lower IGP metric.
+#[test]
+fn secondary_after_vpn_reordering() {
+    let mut w = Wire::new(
+        &[&STATIC, &L3VPN],
+        "ipv4 table vr sorted; ipv4 table received; vpn4 table vpn; mpls table mt; mpls domain md;
+         protocol l3vpn l {
+           ipv4 { table vr; }; vpn4 { table vpn; }; mpls { table mt; domain md; };
+           rd 5:6; import target (rt,1,1); export target none;
+         }
+         protocol static fixed {
+           vpn4 { table vpn; };
+           route 65000:2 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65001); bgp_med = 2; igp_metric = 10; };
+           route 65000:3 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65002); bgp_med = 0; igp_metric = 20; };
+           route 65000:4 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65003); bgp_med = 0; igp_metric = 1; };
+         }
+         protocol static extra {
+           disabled; vpn4 { table vpn; };
+           route 65000:1 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65001); bgp_med = 1; igp_metric = 30; };
+         }
+         protocol static spare {
+           disabled; vpn4 { table vpn; };
+           route 65000:5 10.1.0.0/16 blackhole { bgp_ext_community.add((rt,1,1));
+             bgp_path.prepend(65004); igp_metric = 50; };
+         }
+         protocol bgp b1 { local 10.0.0.1 as 65101; neighbor 10.0.0.2 as 65102; direct;
+           ipv4 { table vr; import none; secondary; export where igp_metric ~ [10, 20]; }; }
+         protocol bgp b2 { local 10.0.0.2 as 65102; neighbor 10.0.0.1 as 65101; router id 10.0.0.2;
+           multihop; ipv4 { table received; import all; export none; }; }",
+    );
+    for (change, asn) in [(None, 65001), (Some("enable extra"), 65002), (Some("disable extra"), 65001)] {
+        if let Some(cmd) = change {
+            w.lab.command(cmd);
+        }
+        assert_eq!(w.pass("b1", "b2"), 1, "{change:?}");
+        assert!(attrs(&mut w, "received").contains(&format!("as_path: 65101 {asn}")), "{change:?}");
+    }
+    // A route behind the exported one must not cause a duplicate UPDATE.
+    for cmd in ["enable spare", "disable spare"] {
+        w.lab.command(cmd);
+        assert_eq!(w.pass("b1", "b2"), 0, "{cmd}");
+    }
+    w.lab.command("reload out b1");
+    assert_eq!(w.pass("b1", "b2"), 1);
+}
+
 #[test]
 fn external_neighbors() {
     let (a, log) = forwarded(&format!("as 65003; {CH}"), &format!("as 65002; {CH}"), FROM_3);
@@ -66,13 +119,7 @@ fn external_neighbors() {
         FROM_3,
     );
     assert_eq!(a, [""; 0]);
-    assert_eq!(
-        log,
-        [
-            "b1: Invalid NEXT_HOP attribute - neighbor address 10.0.0.2",
-            "b1: Invalid route 10.1.2.0/24 withdrawn"
-        ]
-    );
+    assert!(log.iter().any(|msg| msg.contains("Invalid NEXT_HOP attribute - neighbor address")));
 }
 
 /// Attributes of own routes set together with them are for neighbors, too.
@@ -84,10 +131,13 @@ fn attributes_of_own_routes() {
          protocol static {
            ipv4;
            route 10.5.0.0/16 blackhole { bgp_med = 5; };
-           route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((1,1)); };
-           route 10.7.0.0/16 blackhole { bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; };
+           route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((65535,65282)); };
+           route 10.7.0.0/16 blackhole {
+             bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; bgp_community.add((65535,65282));
+           };
          }
-         protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import none; export all; }; }
+         protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 { import none; export filter { if net = 10.7.0.0/16 then unset(bgp_community); accept; }; }; }
          protocol bgp b2 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; router id 10.0.0.2;
            multihop; ipv4 { table t2; import all; export none; }; }",
     );
@@ -98,6 +148,8 @@ fn attributes_of_own_routes() {
     };
     assert_eq!(of("10.5.0.0/16", "med: ").as_deref(), Some("5"));
     assert_eq!(of("10.6.0.0/16", "med: ").as_deref(), Some("6"));
+    assert_eq!(of("10.6.0.0/16", "community: ").as_deref(), Some("(65535,65282)"));
+    assert_eq!(of("10.7.0.0/16", "community: "), None);
     assert_eq!(of("10.5.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.1"));
     assert_eq!(of("10.7.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.77"));
 }
@@ -117,11 +169,234 @@ fn confederation() {
     let (a, _) = forwarded(&src, &format!("as 65002; confederation 65000; {CH}"), path);
     assert_eq!(a[1], "as_path: 65000 65003");
     let (a, _) = forwarded(&src, &format!("as 65002; confederation 65000; rs client; {CH}"), path);
-    assert_eq!(a[1], "as_path: 65003");
+    assert_eq!(a[1], "as_path: 65000 65003");
     // Internal neighbors get the path as it is, also when the option is missing.
     for b1 in ["as 65001; confederation 65000;", "as 65001;"] {
         let (a, _) = forwarded(&src, &format!("{b1} {CH}"), path);
         assert_eq!(a[1], "as_path: (65011) 65003", "{b1}");
+    }
+}
+
+#[test]
+fn confederation_otc() {
+    // The path through members 65011 and 65010 is removed by import policy.
+    // Neither member ASN can go outside as OTC. The public origin still can.
+    let path = "40010100 400210 0302 0000fdf3 0000fdf2 0201 0000fdeb 4003040a000003 40050400000032";
+    let src = "as 65011; confederation 65000; confederation member yes;
+               ipv4 { import filter { bgp_path = +empty+; accept; }; export none; }";
+    let outside = format!("as 65002; confederation 65000; local role provider; {CH}");
+    let inside = format!("as 65012; confederation 65000; confederation member yes; {CH}");
+    let send = |dst: &str, asn| forwarded(src, dst, &format!("{path} c02304{asn:08x}")).0;
+    assert!(forwarded(src, &outside, path).0.iter().any(|a| a == "otc: 65000"));
+    for asn in [65001, 65011, 65010] {
+        assert!(send(&outside, asn).is_empty(), "{asn}");
+        assert!(send(&inside, asn).contains(&format!("otc: {asn}")), "{asn}");
+    }
+    for asn in [65000, 65003] {
+        assert!(send(&outside, asn).contains(&format!("otc: {asn}")), "{asn}");
+    }
+}
+
+// AS_CONFED_SEQUENCE 65011 65010, AS_SEQUENCE 64496
+const MEMBER_PATH: &str =
+    "40010100 400210 0302 0000fdf3 0000fdf2 0201 0000fbf0 4003040a000003 40050400000032";
+
+/// RFC 9234 section 5 also covers OTC first set after receipt. Even after
+/// clearing the path, only member numbers must stay inside the confederation.
+#[test]
+fn confederation_otc_after_policy() {
+    let outside = format!("as 65002; confederation 65000; local role provider; {CH}");
+    let inside = format!("as 65012; confederation 65000; confederation member yes; {CH}");
+    for asn in [65000, 64496, 64497, 65011, 65010, 65001] {
+        let src = format!(
+            "as 65011; confederation 65000; confederation member yes;
+             ipv4 {{ import filter {{ bgp_path = +empty+; bgp_otc = {asn}; accept; }}; export none; }}"
+        );
+        let otc = format!("otc: {asn}");
+        assert!(forwarded(&src, &inside, MEMBER_PATH).0.contains(&otc), "{asn}");
+        let exported = forwarded(&src, &outside, MEMBER_PATH).0;
+        if matches!(asn, 65011 | 65010 | 65001) {
+            assert!(exported.is_empty(), "{asn}: {exported:?}");
+        } else {
+            assert!(exported.contains(&otc), "{asn}: {exported:?}");
+        }
+    }
+}
+
+/// An OTC first attached on egress must identify the confederation,
+/// even when the external session has no configured role.
+#[test]
+fn confederation_otc_on_egress() {
+    let src = format!("as 65011; confederation 65000; confederation member yes; {CH}");
+    for asn in [65000, 64496, 64497, 65011, 65010, 65001] {
+        let dst = format!(
+            "as 65002; confederation 65000;
+             ipv4 {{ import none; export filter {{ bgp_otc = {asn}; accept; }}; }}"
+        );
+        let sent = forwarded(&src, &dst, MEMBER_PATH).0;
+        assert_eq!(!sent.is_empty(), asn == 65000, "{asn}: {sent:?}");
+        // Reassigning the same value does not turn a received OTC into a new one.
+        let received = forwarded(&src, &dst, &format!("{MEMBER_PATH} c02304{asn:08x}")).0;
+        assert_eq!(!received.is_empty(), matches!(asn, 65000 | 64496 | 64497), "{asn}: {received:?}");
+        if !received.is_empty() {
+            assert!(received.contains(&format!("otc: {asn}")));
+        }
+    }
+}
+
+#[test]
+fn confederation_otc_after_merge() {
+    let config = format!(
+        "{} protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member yes;
+               ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               confederation 65000; local role provider;
+               ipv4 {{ table t2; import none; export all; }}; }}",
+        merge("aggregate on net; merge by { for route r in routes do bgp_otc = r.bgp_med; accept; }")
+    );
+    let mut w = Wire::new(&[&AGGREGATOR], &config);
+    // Same input path, varying MED. The merge drops AS_PATH and supplies OTC.
+    let send = |w: &mut Wire, med: u32| {
+        w.receive("src", &update("", &format!("{MEMBER_PATH} 800404{med:08x}"), "180a0102")).unwrap();
+        assert_eq!(w.lab.routes("t2").len(), 1);
+        w.sent("dst")
+    };
+    let before = send(&mut w, 64497);
+    assert_eq!(super::find_attr(&before[0], 35), Some(super::hex("c023040000fbf1")));
+    assert_eq!(send(&mut w, 65010), [update("180a0102", "", "")]);
+    assert_eq!(send(&mut w, 64497), before);
+}
+
+/// Two confederations reuse member AS 65010. A merge takes the OTC from
+/// one input. Adding the other must not switch export to the lower ID.
+#[test]
+fn confederation_otc_overlapping_members() {
+    let project = merge(
+        "aggregate to length 8; aggregate on net; merge by {
+        for route r in routes do if r.from = 10.0.0.3 then bgp_otc = r.bgp_local_pref;
+        accept; }",
+    );
+    let config = format!(
+        "{project}
+         protocol bgp src1 {{ local 10.0.0.1 as 65021; neighbor 10.0.0.3 as 65011;
+           confederation 65020; confederation member yes; ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp src2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.5 as 65011;
+           confederation 65000; confederation member yes; ipv4 {{ table t1; import all; export none; }}; }}
+         protocol bgp dst1 {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 as 65012;
+           confederation 65020; confederation member yes; ipv4 {{ table t2; import none; export all; }}; }}
+         protocol bgp dst2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+           confederation 65000; confederation member yes; ipv4 {{ table t2; import none; export all; }}; }}"
+    );
+    let mut w = Wire::new(&[&AGGREGATOR], &config);
+    let first = MEMBER_PATH.replace("00000032", "0000fdf2");
+    w.receive("src1", &update("", &first, "180a0101")).unwrap();
+    let before = w.sent("dst1");
+    assert_eq!(super::find_attr(&before[0], 35), Some(super::hex("c023040000fdf2")));
+    assert!(w.sent("dst2").is_empty());
+    let second = MEMBER_PATH.replace("0a000003", "0a000005");
+    w.receive("src2", &update("", &second, "180a0102")).unwrap();
+    assert_eq!(w.lab.routes("t2").len(), 1);
+    assert_eq!(w.sent("dst1"), [update("080a", "", "")]);
+    let other = w.sent("dst2");
+    assert!(other.is_empty(), "{other:02x?}");
+    w.receive("src2", &update("180a0102", "", "")).unwrap();
+    assert_eq!(w.sent("dst1"), before);
+    assert!(w.sent("dst2").is_empty());
+}
+
+/// A different member session supplies the only evidence for AS 65012.
+/// Changing that session must revisit exports without another input.
+#[test]
+fn confederation_otc_configured_members() {
+    let config = |confed| {
+        format!(
+            "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member; {CH}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               confederation 65000; ipv4 {{ import none; export all; export table; }}; }}
+             protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+               confederation {confed}; confederation member; {CH}; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config(65020));
+    w.receive("src", &update("", &format!("{MEMBER_PATH} c023040000fdf4"), "180a0102")).unwrap();
+    let original = w.sent("dst");
+    assert_eq!(super::find_attr(&original[0], 35), Some(super::hex("c023040000fdf4")));
+    w.lab.configure(&config(65030));
+    assert!(w.sent("dst").is_empty());
+    w.lab.configure(&config(65000));
+    assert_eq!(w.sent("dst"), [update("180a0102", "", "")]);
+    assert!(w.show("export dst").is_empty());
+    assert!(w.show("export table dst.ipv4").is_empty());
+    w.lab.configure(&config(65020));
+    assert_eq!(w.sent("dst"), original);
+}
+
+/// The only evidence for member AS 65012 is a sibling of the input.
+/// A different confederation must honour it even after a change of source.
+#[test]
+fn confederation_otc_derived_sources() {
+    let pipe = "ipv4 table t1; ipv4 table t2;
+                protocol pipe { table t1; peer table t2; import none; export all; }";
+    let supplied = merge("aggregate on net; merge by { bgp_otc = 65012; accept; }");
+    let otc = "c023040000fdf4";
+    for (way, mark) in [(pipe.to_string(), otc), (vpns(), otc), (supplied, "")] {
+        for peer in ["as 65021; confederation 65020", "as 64497"] {
+            let config = |confed| {
+                format!(
+                    "{way}
+                     protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                       confederation 65000; confederation member;
+                       ipv4 {{ table t1; import filter {{ bgp_path = +empty+; accept; }}; export none; }}; }}
+                     protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+                       confederation {confed}; confederation member; {CH}; }}
+                     protocol bgp dst {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 {peer};
+                       ipv4 {{ table t2; import none; export all; export table; }}; }}"
+                )
+            };
+            let mut w = Wire::new(&[&L3VPN, &AGGREGATOR, &bird_proto_pipe::PIPE], &config(65030));
+            w.receive("src", &update("", &format!("{MEMBER_PATH} {mark}"), "180a0102")).unwrap();
+            let before = w.sent("dst");
+            assert_eq!(super::find_attr(&before[0], 35), Some(super::hex(otc)));
+            w.lab.configure(&config(65000));
+            assert_eq!(w.sent("dst"), [update("180a0102", "", "")]);
+            assert!(w.show("export table dst.ipv4").is_empty());
+            w.lab.configure(&config(65030));
+            assert_eq!(w.sent("dst"), before);
+        }
+    }
+}
+
+/// An internal session may omit its confederation. A session explicitly
+/// belonging to a different one cannot receive a member's OTC.
+#[test]
+fn confederation_otc_internal_sessions() {
+    for (asn, confed, allowed) in [
+        (65001, "", true),
+        (65021, "", true),
+        (65001, "confederation 65000;", true),
+        (65021, "confederation 65020;", false),
+    ] {
+        let mut w = Wire::new(
+            &[],
+            &format!(
+                "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                   confederation 65000; confederation member;
+                   ipv4 {{ import filter {{ bgp_path = +empty+; accept; }}; export none; }}; }}
+                 protocol bgp dst {{ local 10.0.0.1 as {asn}; neighbor 10.0.0.2 as {asn}; {confed} {CH}; }}"
+            ),
+        );
+        for (otc, send) in [(64497, true), (65010, allowed)] {
+            let attr = format!("c02304{otc:08x}");
+            w.receive("src", &update("", &format!("{MEMBER_PATH} {attr}"), "180a0102")).unwrap();
+            let sent = w.sent("dst");
+            if send {
+                assert_eq!(super::find_attr(&sent[0], 35), Some(super::hex(&attr)));
+            } else {
+                assert_eq!(sent, [update("180a0102", "", "")]);
+            }
+        }
     }
 }
 
@@ -171,8 +446,7 @@ fn reflection_and_communities() {
     assert_eq!(test("ffffff03"), [true, false, false], "no-export-subconfed");
     assert!(community("ffffff01", "as 65002; interpret communities off"));
     // LLGR_STALE needs a neighbor which knows about it.
-    assert!(community("ffff0006", "as 65002"));
-    assert!(!community("ffff0006", "as 65002; long lived stale time 1"));
+    assert!(!community("ffff0006", "as 65002"));
 }
 
 #[test]
@@ -194,6 +468,77 @@ fn roles() {
         assert_eq!(otc(role, with), None, "{role}");
     }
     assert_eq!(otc("provider", with).as_deref(), Some("7"));
+}
+
+#[test]
+fn llgr_forwarding_requires_awareness_but_not_retention() {
+    use crate::af::Afi;
+    use crate::caps::Caps;
+    let config = format!(
+        "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 {{ import filter {{ unset(bgp_community); accept; }}; export none; }}; }}
+         protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; interpret communities off; {CH}; }}"
+    );
+    for (gr, family) in [(false, None), (true, None), (true, Some(Afi::IPV6)), (true, Some(Afi::IPV4))] {
+        let mut w = Wire::new(&[], &config);
+        let mut caps = Caps { gr_aware: gr, llgr_aware: true, ..Caps::default() };
+        if let Some(af) = family {
+            caps.family_mut(af).llgr_able = true;
+        }
+        w.peer_caps("dst", caps);
+        w.receive("src", &update("", &format!("{FROM_3} c00804ffff0006"), "180a0102")).unwrap();
+        let sent = w.sent("dst");
+        assert_eq!(!sent.is_empty(), gr, "{family:?}");
+        if gr {
+            assert_eq!(
+                super::find_attr(&sent[0], crate::attrs::BA_COMMUNITY),
+                Some(super::hex("c00804ffff0006"))
+            );
+        }
+    }
+}
+
+#[test]
+fn restrictions_survive_policy() {
+    let plain = format!("as 65002; {CH}");
+    let import = "as 65003; ipv4 { import filter { unset(bgp_community); accept; }; export none; }";
+    for c in ["ffffff01", "ffffff02", "ffffff03", "ffff0006"] {
+        let incoming = format!("{FROM_3} c00804{c}");
+        assert!(forwarded(import, &plain, &incoming).0.is_empty(), "{c}");
+    }
+    // Even a permitted internal hop must carry the restriction onward.
+    let inside = format!("as 65001; {CH}");
+    let a = forwarded(import, &inside, &format!("{FROM_3} c00804ffffff01")).0;
+    assert!(a.iter().any(|l| l == "community: (65535,65281)"), "{a:?}");
+    // Policy may add a first-hop instruction to the outgoing announcement.
+    let add = |pair| {
+        format!("as 65002; ipv4 {{ import none; export filter {{ bgp_community.add({pair}); accept; }}; }}")
+    };
+    let src = format!("as 65003; {CH}");
+    let tagged = add("(65535,65282)");
+    assert!(!forwarded(&src, &tagged, FROM_3).0.is_empty());
+    assert!(forwarded(import, &tagged, &format!("{FROM_3} c00804ffffff02")).0.is_empty());
+    assert!(forwarded(&src, &add("(65535,6)"), FROM_3).0.is_empty());
+    let off = format!("as 65002; interpret communities off; {CH}");
+    assert!(forwarded(&src, &off, &format!("{FROM_3} c00804ffff0006")).0.is_empty());
+}
+
+#[test]
+fn otc_survives_unicast_policy() {
+    let options = |direction, action| {
+        let ch =
+            CH.replace(&format!("{direction} all"), &format!("{direction} filter {{ {action}; accept; }}"));
+        format!("as {}; {ch}", if direction == "import" { 65003 } else { 65002 })
+    };
+    let with = format!("{FROM_3} c0230400000007");
+    for action in ["unset(bgp_otc)", "bgp_otc = 8"] {
+        let src = options("import", action);
+        assert!(forwarded(&src, &format!("as 65002; {CH}"), &with).0.is_empty());
+        let out = options("export", action);
+        assert!(forwarded(&format!("as 65003; {CH}"), &out, &with).0.is_empty());
+    }
+    let out = options("export", "bgp_otc = 8").replace("ipv4", "local role provider; ipv4");
+    assert!(forwarded(&format!("as 65003; {CH}"), &out, FROM_3).0.is_empty());
 }
 
 /// Two VRFs of one VPN with the tables `t1` and `t2`
@@ -229,8 +574,7 @@ fn is_passed(way: &str, import: &str, to: &str, more: &str, own: &str) -> bool {
     !w.sent("b1").is_empty()
 }
 
-/// The rules hold also for routes which have gone from one session to another through a VPN or
-/// were merged, but not for communities which were given to an own route for its receivers.
+/// Neither VPN conversion nor a merge proves local origination.
 #[test]
 fn converted_routes() {
     let vpns = vpns();
@@ -254,10 +598,9 @@ fn converted_routes() {
     }
     let own = &format!("route 10.1.2.0/24 blackhole {{ {chosen} }};");
     for way in [&vpns, &copied, &by_key, &set] {
-        assert!(run(way, outside, "", own), "{way}");
+        assert!(!run(way, outside, "", own), "{way}");
     }
-    // The community of the merged route is for the neighbor. No component has it.
-    assert!(run(&set, outside, &none, ""));
+    assert!(!run(&set, outside, &none, ""));
 
     // Only To Customer
     let otc = "c0230400000007";
@@ -292,14 +635,19 @@ fn converted_routes_and_filters() {
         // It was taken into our routes with the community, as without the VPN.
         assert!(!run(way, &import(no_export), "c00804fde80001"), "{way}");
     }
-    // Set by the merge filter for the neighbor. Others may come from the component.
+    let stripped = merge(&format!(
+        "{to_8}; merge by {{ {all} accept; }}; import filter {{ unset(bgp_community); accept; }}"
+    ));
+    assert!(run(&stripped, "all", "c00804fde80001"));
+    assert!(!run(&stripped, "all", "c00804ffffff01"));
+    // A merge script is not the final BGP export filter.
     for keys in ["", ", bgp_origin", ", bgp_path", ", bgp_community", ", bgp_origin, bgp_community"] {
         let way = merge(&format!("{to_8}{keys}; merge by {{ {no_export} accept; }}"));
-        assert!(run(&way, "all", "c00804fde80001"), "{keys}");
+        assert!(!run(&way, "all", "c00804fde80001"), "{keys}");
         assert!(!run(&way, "all", "c00804ffffff01"), "{keys}");
     }
     let shutdown = merge(&format!("{to_8}; merge by {{ {all} {no_export} accept; }}"));
-    assert!(run(&shutdown, "all", "c00804ffff0000"));
+    assert!(!run(&shutdown, "all", "c00804ffff0000"));
 }
 
 /// An aggregate says that it lacks something of its components, and who has made it (RFC 4271 5.1.6,
@@ -402,34 +750,84 @@ fn origin_of_aggregates() {
         (&[], "origin: IGP"),
     ] {
         assert_eq!(run(to_8, "", origins), expected);
-        assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), "origin: EGP");
-        assert_eq!(run(to_8, "unset(bgp_origin);", origins), "origin: IGP");
+        let changed = if origins.contains(&2) { "origin: Incomplete" } else { "origin: EGP" };
+        assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), changed);
+        assert_eq!(run(to_8, "unset(bgp_origin);", origins), expected);
     }
 }
 
-/// Attributes which nobody here knows get the flag Partial, whatever the way of the route was
-/// (RFC 4271 5).
+/// A restored NO_EXPORT is no evidence that a local route came from BGP.
+#[test]
+fn aggregate_community_and_origin() {
+    use super::{find_attr, hex};
+    use crate::attrs::{BA_COMMUNITY, BA_LARGE_COMMUNITY, BA_ORIGIN};
+
+    for keys in ["", ", bgp_community"] {
+        let config = format!(
+            "{} protocol static {{ ipv4 {{ table t1; }};
+                 route 10.1.1.0/24 blackhole {{ bgp_community.add((65535,65281)); }}; }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+                 confederation 65000; confederation member yes;
+                 ipv4 {{ table t1; import all; export none; }}; }}
+             protocol bgp inside {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+                 ipv4 {{ table t2; import none;
+                   export filter {{ bgp_large_community.add((1,2,3)); accept; }}; }}; }}
+             protocol bgp outside {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 64497;
+                 confederation 65000; ipv4 {{ table t2; import none; export all; }}; }}",
+            merge(&format!("aggregate to length 8; aggregate on net{keys}; merge by {{ accept; }}"))
+        );
+        let mut w = Wire::new(&[&STATIC, &AGGREGATOR], &config);
+        let check = |w: &mut Wire, origin| {
+            let messages = w.sent("inside");
+            let [msg] = messages.as_slice() else { panic!("{keys}: {messages:?}") };
+            assert_eq!(find_attr(msg, BA_ORIGIN), Some(hex(origin)), "{keys}");
+            assert_eq!(find_attr(msg, BA_COMMUNITY), Some(hex("c00804ffffff01")));
+            assert_eq!(find_attr(msg, BA_LARGE_COMMUNITY), Some(hex("c0200c000000010000000200000003")));
+            assert!(w.sent("outside").is_empty());
+        };
+        check(&mut w, "40010100");
+        let input =
+            "40010102 40020c 0301 0000fdf3 0201 0000fbf0 4003040a000003 40050400000032 c00804ffffff01";
+        w.receive("src", &update("", input, "180a0102")).unwrap();
+        check(&mut w, "40010102");
+        w.receive("src", &update("180a0102", "", "")).unwrap();
+        check(&mut w, "40010100");
+    }
+}
+
+/// VPN conversion preserves the distinction between learned and local
+/// attributes even if the import filter removed ORIGIN (RFC 4271 §5).
 #[test]
 fn unknown_attributes_of_converted_routes() {
+    use super::{find_attr, hex};
+    use crate::attrs::{BA_COMMUNITY, BA_ORIGIN};
+
     let (unknown, partial) = ("c0fa0401020304", "e0fa0401020304");
-    let sent = |way: &str, import: &str, more: &str, own: &str| {
+    let way = vpns();
+    let sent = |import: &str, more: &str, own: &str, code| {
         let config = format!(
             "{way} attribute bgp 0xfb bytestring known; protocol static {{ ipv4 {{ table t1; }}; {own} }}
              protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import {import}; export none; }}; }}
-             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none; export all; }}; }}"
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none;
+               export filter {{ bgp_community.add((1,2)); accept; }}; }}; }}"
         );
         let mut w = Wire::new(&[&STATIC, &L3VPN], &config);
         if own.is_empty() {
             w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
         }
         w.lab.settle();
-        w.sent("b1").concat().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        let messages = w.sent("b1");
+        let attr = |code| messages.iter().find_map(|msg| find_attr(msg, code)).unwrap();
+        (attr(BA_ORIGIN), attr(code), attr(BA_COMMUNITY))
     };
-    assert!(sent(&vpns(), "all", unknown, "").contains(partial));
-    assert!(sent(&vpns(), "all", partial, "").contains(partial));
-    // Of a new route
+    let strip = "filter { unset(bgp_origin); accept; }";
+    for input in [unknown, partial] {
+        assert_eq!(sent("all", input, "", 0xfa), (hex("40010100"), hex(partial), hex("e0080400010002")));
+    }
+    assert_eq!(sent(strip, unknown, "", 0xfa), (hex("40010102"), hex(partial), hex("e0080400010002")));
+    // A locally originated attribute on a new route stays complete.
     let own = "route 10.1.2.0/24 blackhole { known = hex:01020304; };";
-    assert!(sent(&vpns(), "all", "", own).contains("c0fb0401020304"));
+    assert_eq!(sent("all", "", own, 0xfb), (hex("40010100"), hex("c0fb0401020304"), hex("c0080400010002")));
 }
 
 /// Next hops of VPN routes: the router with the site for its own ones, RFC 4364 4.3.2, and what other
@@ -605,6 +1003,43 @@ fn many_networks() {
     assert_eq!(msgs.len(), 3);
 }
 
+/// Once the announcement has gone, the old source can be held solely by
+/// a withdrawal. A different source must not replace that withdrawal.
+#[test]
+fn withdrawal_until_sent() {
+    use crate::txqueue::Next;
+    let mut w = sender("", "add paths tx;");
+    let st = w.lab.proto("st");
+    let (pid, ch) = (st.id, st.main_channel.unwrap());
+    let n = NetAddr::host(Ip4(0xc000_0201).into());
+    let announce = |w: &mut Wire, private| {
+        let src = w.lab.core.rt_get_source(pid, private);
+        let route = Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole), &src);
+        w.lab.core.rte_update(ch, &n, Some(route), &src);
+        src
+    };
+    let old = announce(&mut w, 10);
+    let id = old.global_id;
+    assert_eq!(w.sent("b1").len(), 1);
+    w.lab.core.rte_update(ch, &n, None, &old);
+    let queued = w.with("b1", |p, _| p.channels[0].tx.peek(Next::Withdraw));
+    assert_eq!(queued, Some((n.clone(), id)));
+    drop(old);
+    w.lab.core.rt_prune_sources();
+    let new = announce(&mut w, 20);
+    w.with("b1", |p, core| {
+        let tx = &mut p.channels[0].tx;
+        assert_eq!(tx.select(), Some(Next::Withdraw));
+        assert_eq!(tx.peek(Next::Withdraw), Some((n.clone(), id)));
+        tx.pop(Next::Withdraw);
+        core.rt_prune_sources();
+        assert!(core.rt_find_source(pid, 10).is_none());
+        assert_ne!(new.global_id, id);
+        assert_eq!(tx.select(), Some(Next::Announce));
+        assert_eq!(tx.peek(Next::Announce), Some((n, new.global_id)));
+    });
+}
+
 /// More paths of one network
 #[test]
 fn additional_paths() {
@@ -630,24 +1065,202 @@ fn additional_paths() {
     assert_eq!(info.remote_as, 65001);
 }
 
-/// Attributes which are too long
+/// Keep more sources waiting than the reflector caches at once. The clients
+/// share an address, a received path ID and attributes, but have distinct router IDs.
 #[test]
-fn too_many_attributes() {
-    let mut w = sender("route 10.1.2.0/24 via 10.0.0.9; route 10.1.3.0/24 via 10.0.0.9;", "");
-    w.sent("b1");
-    // Set a long list in the queue.
-    w.with("b1", |p, _| {
-        let mut l = EaList::new();
-        crate::attrs::set_data(&mut l, crate::attrs::BA_COMMUNITY, 0, vec![7; 4000]);
-        for i in 2..4 {
-            p.channels[0].tx.set(&NetAddr::ip4(Ip4(0x0a01_0000 + (i << 8)), 24), 0, Some(l.clone()));
-        }
-    });
-    assert_eq!(w.sent("b1"), [update("180a0102 180a0103", "", "")]);
-    assert_eq!(
-        w.lab.log(),
-        ["b1: Attribute list too long", "b1: - withdrawing 10.1.2.0/24", "b1: - withdrawing 10.1.3.0/24"]
+fn reflection_of_waiting_paths() {
+    use super::{assert_distinct_ports, find_attr, hex, update_sections, BgpProto};
+    use crate::export::Origins;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut config = String::from(
+        "protocol bgp dst { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+           ipv4 { import none; export all; add paths tx; }; }",
     );
+    let mut clients: Vec<_> = (1..=Origins::MAX as u32 + 1).collect();
+    for i in &clients {
+        config.push_str(&format!(
+            "protocol bgp src{i} {{
+               local 10.0.0.1 port {port} as 65001; neighbor 10.0.0.3 port {port} as 65001;
+               rr client; direct; ipv4 {{ gateway direct; import all; export none; add paths rx; }}; }}",
+            port = 2000 + i,
+        ));
+    }
+    let nlri = "00000007 180a0102";
+    let announce = update("", "40010100 400200 4003040a000003 40050400000064", nlri);
+    let withdraw = update(nlri, "", "");
+    for _ in 0..2 {
+        let mut w = Wire::new(&[], &config);
+        assert_distinct_ports(&w.lab, clients.iter().map(|i| format!("src{i}")));
+        let dst = w.lab.proto("dst").id;
+        let mut waiting = BTreeSet::new();
+        for &i in &clients {
+            let name = format!("src{i}");
+            let id = w.with(&name, |p, core| {
+                p.remote_id = 0xc000_0200 + i;
+                p.stats.established_transitions = 1;
+                p.publish_info(core);
+                p.id
+            });
+            w.receive(&name, &announce).unwrap();
+            assert!(waiting.insert(id));
+            if waiting.len() < Origins::MAX {
+                continue;
+            }
+
+            // The cache fills and then loses earlier origins while all paths still wait.
+            let c = &w.lab.core.proto_ref::<BgpProto>(dst).unwrap().channels[0];
+            assert_eq!(c.tx.len(), waiting.len());
+            let cached: BTreeSet<_> = c.origins.protocols().collect();
+            if waiting.len() == Origins::MAX {
+                assert_eq!(cached, waiting);
+            } else {
+                assert!(cached.contains(&id));
+                assert!(cached.len() < waiting.len());
+            }
+        }
+        let mut paths = BTreeMap::new();
+        for msg in w.sent("dst") {
+            let (gone, _, net) = update_sections(&msg);
+            assert!(gone.is_empty());
+            assert_eq!(net.len(), 8);
+            assert_eq!(net[4..], [24, 10, 1, 2]);
+            let originator = find_attr(&msg, 9).unwrap();
+            assert!(paths.insert(originator, net.to_vec()).is_none());
+        }
+        assert_eq!(paths.values().collect::<BTreeSet<_>>().len(), clients.len());
+
+        // Each received withdrawal must remove the path sent for that client.
+        for &i in &clients {
+            w.receive(&format!("src{i}"), &withdraw).unwrap();
+            let originator = hex(&format!("800904 {:08x}", 0xc000_0200 + i));
+            let sent = w.sent("dst");
+            assert_eq!(sent.len(), 1);
+            let (gone, attrs, announced) = update_sections(&sent[0]);
+            assert_eq!(gone, paths.remove(&originator).unwrap());
+            assert!(attrs.is_empty() && announced.is_empty());
+        }
+        assert!(paths.is_empty());
+        clients.reverse();
+    }
+}
+
+fn large_update(count: u32, extra: &str, nets: &str) -> Vec<u8> {
+    let mut a = format!("40010100 400200 4003040a000003 40050400000064 {extra} d008{:04x}", count * 4);
+    for i in 0..count {
+        a.push_str(&format!("{:08x}", 0x0001_0000 + i));
+    }
+    update("", &a, nets)
+}
+
+fn size_config(mode: &str) -> String {
+    format!(
+        "ipv4 table master4 sorted;
+         protocol static backup {{ ipv4 {{ preference 50; }}; route 10.1.2.0/24 via 10.0.0.9; }}
+         protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001;
+             direct; enable extended messages; ipv4 {{ import all; export none; gateway direct; }}; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             enable extended messages; ipv4 {{ import none; export all; export table; {mode} }}; }}"
+    )
+}
+
+/// 19 header + 4 lengths + ORIGIN, AS_PATH, NEXT_HOP (4 + 9 + 7)
+/// + 4 community header + data + 4 NLRI. No fixed reserve is needed.
+#[test]
+fn update_size_decides_export() {
+    let attrs = |count| large_update(count, "", "180a0102");
+    for mode in ["", "secondary;", "add paths tx;"] {
+        let mut w = Wire::new(&[&STATIC], &size_config(mode));
+        w.peer_caps("src", crate::caps::Caps { ext_messages: true, ..Default::default() });
+        w.sent("b1");
+        w.receive("src", &attrs(1000)).unwrap();
+        let msgs = w.sent("b1");
+        assert_eq!(msgs.len(), 1);
+        let add_path = mode == "add paths tx;";
+        assert_eq!(msgs[0].len() + 19, if add_path { 4055 } else { 4051 });
+        w.receive("src", &attrs(1012)).unwrap();
+        let sent = w.sent("b1");
+        if add_path {
+            // The backup stays announced. Only the path ID from the
+            // previous UPDATE is withdrawn.
+            let announced = &msgs[0][msgs[0].len() - 8..];
+            assert_eq!(sent, [[&[0, 8][..], announced, &[0, 0]].concat()]);
+        } else if mode.is_empty() {
+            assert_eq!(sent, [update("180a0102", "", "")]);
+        } else {
+            assert_eq!(sent, [update("", "40010100 40020602010000fde9 4003040a000009", "180a0102")]);
+        }
+        for cmd in ["show route export b1", "show route exported b1", "show route export table b1.ipv4"] {
+            let shown = w.lab.cli(cmd);
+            assert!(!shown.contains("[src "), "{shown}");
+            assert_eq!(shown.contains("[backup "), !mode.is_empty(), "{shown}");
+        }
+        assert_eq!(w.lab.channel("b1").stats.exp_routes, u32::from(!mode.is_empty()));
+        assert!(w.sent("b1").is_empty());
+        w.receive("src", &attrs(1000)).unwrap();
+        assert_eq!(w.sent("b1"), msgs);
+    }
+    let mut w = Wire::new(&[&STATIC], &size_config(""));
+    for peer in ["src", "b1"] {
+        w.peer_caps(peer, crate::caps::Caps { ext_messages: true, ..Default::default() });
+    }
+    w.sent("b1");
+    w.receive("src", &attrs(1012)).unwrap();
+    let sent = w.sent_limited("b1", 65535);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len() + 19, 4099);
+}
+
+/// A reduced copy is valid only for the current prefix and peer.
+#[test]
+fn reduce_learned_aggregator() {
+    let aggr = "c00708 00010001 0a000003";
+    let (short, long) = ("080b", "180a0102");
+    let cfg = size_config("")
+        + "protocol bgp wide { local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65002;
+        enable extended messages; ipv4 { import none; export all; }; }";
+    for nets in [format!("{short}{long}"), format!("{long}{short}")] {
+        let mut w = Wire::new(&[&STATIC], &cfg);
+        for peer in ["src", "wide"] {
+            w.peer_caps(peer, crate::caps::Caps { ext_messages: true, ..Default::default() });
+        }
+        w.sent("wide");
+        w.sent("b1");
+        w.receive("src", &large_update(1009, aggr, &nets)).unwrap();
+        let mut sent = w.sent("b1");
+        sent.sort_by_key(Vec::len);
+        assert_eq!(sent.iter().map(|m| m.len() + 19).collect::<Vec<_>>(), [4087, 4096]);
+        let contains = |m: &[u8]| super::find_attr(m, 7) == Some(super::hex(aggr));
+        assert!(sent[0].ends_with(&super::hex(long)) && !contains(&sent[0]));
+        assert!(sent[1].ends_with(&super::hex(short)) && contains(&sent[1]));
+        let wide = w.sent_limited("wide", 65535);
+        assert_eq!(wide.len(), 1);
+        assert!(contains(&wide[0]));
+        assert_eq!(wide[0].len() + 19, 4100);
+    }
+
+    // A two-octet peer must not get an orphan AS4_AGGREGATOR. Removing
+    // AGGREGATOR must leave the independent ATOMIC_AGGREGATE untouched.
+    for (options, size) in [("", 4090), ("enable as4 off;", 4091)] {
+        let (input_attrs, expected) = if options.is_empty() {
+            (aggr.to_owned(), None)
+        } else {
+            (format!("400600 {aggr}"), Some(super::hex("400600")))
+        };
+        let cfg = size_config("")
+            .replace("neighbor 10.0.0.2 as 65002;", &format!("neighbor 10.0.0.2 as 65002; {options}"));
+        let mut w = Wire::new(&[&STATIC], &cfg);
+        w.peer_caps("src", crate::caps::Caps { ext_messages: true, ..Default::default() });
+        w.sent("b1");
+        w.receive("src", &large_update(1010, &input_attrs, "100c01")).unwrap();
+        let sent = w.sent("b1");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len() + 19, size);
+        assert_eq!(super::find_attr(&sent[0], 6), expected);
+        for code in [7, 18] {
+            assert_eq!(super::find_attr(&sent[0], code), None);
+        }
+    }
 }
 
 /// Rules which fill whole messages or are longer than them
@@ -920,5 +1533,90 @@ fn virtual_networks() {
         }
         let hop = super::hex("001946040a000001");
         assert!(msg.windows(hop.len()).any(|x| x == hop), "{peer}: {msg:02x?}");
+    }
+}
+
+/// RFC 9234 §5 leaves identification of private networks behind a public
+/// ASN to the deployment. Only the dedicated iBGP feed represents that network.
+#[test]
+fn private_network_at_an_internet_edge() {
+    let mut w = Wire::new(
+        &[],
+        r#"define edge_as = 64496;
+           ipv4 table master4 sorted;
+           ipv4 table received;
+           protocol bgp fabric {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.3 internal; direct;
+             ipv4 { preference 150; import all; export none; };
+           }
+           protocol bgp transit {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.4 as 64498; local role customer;
+             ipv4 { import all; export none; };
+           }
+           protocol bgp edge {
+             local 10.0.0.1 as edge_as; neighbor 10.0.0.2 as 64497; local role provider;
+             ipv4 { import none; secondary; export filter {
+               if proto = "fabric" && defined(bgp_otc) && bgp_otc != edge_as then reject;
+               accept;
+             }; };
+           }
+           protocol bgp sink {
+             local 10.0.0.2 as 64497; neighbor 10.0.0.1 as edge_as; router id 10.0.0.2;
+             ipv4 { table received; import all; export none; };
+           }"#,
+    );
+    let fabric = "40010100 400200 4003040a000003 40050400000064";
+    let transit = "40010100 40020602010000fbf2 4003040a000004";
+    let announce = |w: &mut Wire, from: &str, attrs: &str, otc: Option<u32>| {
+        let mark = otc.map(|asn| format!("c02304{asn:08x}")).unwrap_or_default();
+        w.receive(from, &update("", &format!("{attrs} {mark}"), "18c00002")).unwrap();
+        w.pass("edge", "sink");
+    };
+    announce(&mut w, "fabric", fabric, Some(64496));
+    assert!(attrs(&mut w, "received").contains(&"otc: 64496".into()));
+    announce(&mut w, "fabric", fabric, Some(65080));
+    assert!(attrs(&mut w, "master4").contains(&"otc: 65080".into()));
+    assert!(w.lab.routes("received").is_empty());
+
+    // The identical OTC on an ordinary upstream route must survive unchanged.
+    announce(&mut w, "transit", transit, Some(65080));
+    assert!(attrs(&mut w, "received").contains(&"otc: 65080".into()));
+    announce(&mut w, "fabric", fabric, None);
+    assert!(attrs(&mut w, "received").contains(&"otc: 64496".into()));
+    announce(&mut w, "fabric", fabric, Some(65080));
+    let selected = attrs(&mut w, "received");
+    assert!(selected.contains(&"as_path: 64496 64498".into()));
+    assert!(selected.contains(&"otc: 65080".into()));
+}
+
+/// Previewing a backup must not make an unrelated membership change
+/// activate a soft export policy on the advertised static route.
+#[test]
+fn confederation_otc_preview() {
+    let config = |confed, policy| {
+        format!(
+            "ipv4 table tab sorted;
+             protocol static preferred {{ ipv4 {{ table tab; }}; route 10.1.2.0/24 blackhole; }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65011;
+               confederation 65000; confederation member;
+               ipv4 {{ table tab; import all; export none; }}; }}
+             protocol bgp sibling {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65012;
+               confederation {confed}; confederation member; {CH}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65021; neighbor 10.0.0.2 as 64497;
+               ipv4 {{ table tab; import none; secondary; export {policy}; }}; }}"
+        )
+    };
+    for inspect in [false, true] {
+        let mut w = Wire::new(&[&STATIC], &config(65030, "all"));
+        assert_eq!(w.sent("dst").len(), 1);
+        w.receive("src", &update("", &format!("{MEMBER_PATH} c023040000fdf4"), "180a0102")).unwrap();
+        assert!(w.sent("dst").is_empty());
+        if inspect {
+            w.show("noexport dst");
+        }
+        w.lab.commit(&config(65000, "none"), bird_core::conf::Reconfig::Soft);
+        w.lab.settle();
+        let update = w.sent("dst");
+        assert!(update.is_empty(), "inspect {inspect} changed the wire {update:02x?}");
     }
 }

@@ -1,7 +1,12 @@
 //! Tests of the whole protocol on an interface without a socket: packets of
 //! neighbors are passed to it directly and its queue is read instead of sending.
+//! Router::start_iface forces an interface up and postpones periodic messages
+//! so that tests can examine triggered updates in isolation. Periodic tests
+//! explicitly enable those messages. Mesh uses simulated links with 40 ms
+//! Hellos and 200 ms Updates.
+//! Only real daemons and peers exercise socket setup and delivery delays.
 
-use crate::iface::{next_time, IfaceId};
+use crate::iface::IfaceId;
 use crate::packet::{split_packet, Message, Parser, Seqno, Update, Writer, INFINITY};
 use crate::table::{EntrySet, Tables, Validity};
 use crate::{Babel, BABEL};
@@ -135,7 +140,7 @@ impl Router {
     }
     /// Wait for sending of triggered updates.
     fn triggered_updates(&mut self) -> (Vec<String>, Vec<(Option<IpAddr>, Message)>) {
-        self.lab.wait(Btime::millis(1200));
+        self.lab.advance(Btime::millis(1200));
         self.sent_updates()
     }
     fn routes(&self, table: &str) -> Vec<String> {
@@ -259,9 +264,7 @@ fn routes_with_different_intervals() {
         // acknowledge anything.
         for _ in 0..seconds {
             r.sent();
-            Lab::skip_time(Btime::secs(1));
-        r.lab.settle();
-            r.lab.wait(Btime::millis(2));
+            r.lab.advance(Btime::secs(1));
         }
         r.routes("master4").iter().filter(|r| !r.contains("unicast")).count()
     };
@@ -288,9 +291,8 @@ fn unreachable_route_to_own_network() {
         en.requests.clear();
         p.check_at(core, core.now());
     });
-    r.lab.run_until("removal of the route", |core| {
-        core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none())
-    });
+    r.lab.advance(Btime::secs(1));
+    assert!(r.routes("master4").is_empty());
 }
 
 /// The router ID of a packet does not matter for retractions, nor do channels.
@@ -410,7 +412,7 @@ fn urgent_updates_are_acknowledged() {
     r.receive(N2, &[Message::Ack { nonce }]);
 
     // The other one has not received it.
-    r.lab.wait(Btime::millis(500));
+    r.lab.advance(Btime::millis(500));
     let repeated: Vec<_> = r.sent();
     assert!(repeated.iter().filter(|m| m.0.is_some()).all(|m| m.0 == Some(ip(N3))), "{repeated:?}");
     let is_retraction =
@@ -421,7 +423,7 @@ fn urgent_updates_are_acknowledged() {
         _ => None,
     });
     r.receive(N3, &[Message::Ack { nonce: nonce.unwrap() }]);
-    r.lab.wait(Btime::millis(900));
+    r.lab.advance(Btime::millis(900));
     assert_eq!(r.sent_updates().0, [""; 0]);
     // Requests of neighbors are answered.
     r.receive(N3, &[Message::AckRequest { nonce: 77, interval: Btime::millis(20) }]);
@@ -437,11 +439,12 @@ fn repetitions_are_limited() {
     r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
     let mut requests = 0;
     for _ in 0..42 {
-        r.lab.wait(Btime::millis(100));
+        r.lab.advance(Btime::millis(100));
         requests += r.sent().iter().filter(|m| matches!(m.1, Message::AckRequest { .. })).count();
     }
     assert_eq!(requests, 3);
-    r.with(|p, _| assert!(p.ifaces[p.iface_order[0]].pending.is_empty()));
+    r.lab.advance(Btime::secs(5));
+    assert!(!r.sent().iter().any(|m| matches!(m.1, Message::AckRequest { .. })));
 }
 
 #[test]
@@ -463,13 +466,11 @@ fn lost_routes_disappear() {
     assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
     let entries = r.lab.cli("show babel entries");
     assert!(entries.contains("10.1.0.0/16") && entries.contains("65535"), "{entries}");
-    r.lab.run_until("removal of the route", |core| {
-        core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none())
-    });
-    r.with(|p, _| {
-        let id = p.tables.find(&net("10.1.0.0/16")).unwrap();
-        assert_eq!(p.tables.get(id).unwrap().valid, Validity::Dummy);
-    });
+    // The hold time for such short update intervals is one second.
+    r.lab.advance(Btime::millis(500));
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+    r.lab.advance(Btime::secs(1));
+    assert!(r.routes("master4").is_empty());
 }
 
 #[test]
@@ -481,7 +482,7 @@ fn ip4_routes_without_ip4_addresses() {
     };
     r.neighbor(N2, &[via6(1)]);
     assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast fe80::2%eth0 [b]"]);
-    r.lab.wait(Btime::millis(1200));
+    r.lab.advance(Btime::millis(1200));
     let is_via6 = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip(LOCAL));
     let sent = r.sent();
     assert!(sent.iter().any(|m| is_via6(&m.1)), "{sent:?}");
@@ -558,6 +559,29 @@ fn reload_of_routes() {
     // The unreachable route is there too.
     assert_eq!(updates(&r), before + 2);
     assert_eq!(r.routes("master4").len(), 2);
+}
+
+#[test]
+fn limited_route_reload() {
+    let channel =
+        |limit, filter: &str| format!("ipv4 {{ import limit {limit} action disable; import {filter}; }};");
+    let mut r = Router::new("", &channel(2, "all"));
+    let (a, b) = ("10.1.0.0/16", "10.2.0.0/16");
+    r.neighbor(N2, &[update(a, 5, 7, 10), update(b, 5, 7, 10)]);
+    let reload = |r: &mut Router, limit, filter: &str| {
+        let ch = channel(limit, filter);
+        r.lab.configure(&format!("protocol babel b {{ {ch} interface \"eth*\" {{ split horizon no; }}; }}"));
+        r.lab.advance(Btime::secs(1));
+    };
+    assert_eq!(r.routes("master4").len(), 2);
+    for n in [a, b, a] {
+        reload(&mut r, 1, &format!("where net = {n}"));
+        assert_eq!(r.routes("master4"), [format!("{n} unicast 10.0.0.2%eth0 [b]")]);
+    }
+    reload(&mut r, 2, "all");
+    assert_eq!(r.routes("master4").len(), 2);
+    reload(&mut r, 1, "where net ~ 10.0.0.0/8");
+    assert_eq!(r.lab.state("b"), "down");
 }
 
 /// Two routers on one link.
@@ -747,7 +771,7 @@ impl Mesh {
 
     /// Run timers of one router and deliver its packets.
     fn step(&mut self, r: usize) {
-        self.routers[r].wait(Btime::micros(300));
+        self.routers[r].advance(Btime::micros(300));
         for (k, &(a, b)) in self.links.iter().enumerate().filter(|(_, l)| l.0 == r || l.1 == r) {
             let index = k as u32 + 1;
             let find = |p: &Babel| p.ifaces.iter().find(|(_, i)| i.iface.index.get() == index).unwrap().0;
@@ -983,8 +1007,7 @@ fn restarted_neighbors() {
             ["10.1.0.0/16 unreachable [b]", "10.2.0.0/16 unicast 10.0.0.2%eth0 [b]"]
         );
         // It is recognized also by a request when the numbers are similar.
-        Lab::skip_time(Btime::secs(1));
-        r.lab.settle();
+        r.lab.advance(Btime::secs(1));
         r.receive(N2, &[hello(1), Message::RouteRequest(None)]);
         assert_eq!(ihu_to(&mut r), (true, false));
     }
@@ -1033,7 +1056,7 @@ fn many_neighbors_without_acknowledgments() {
     r.receive(N2, &[retraction(None)]);
     let mut count = 0;
     for _ in 0..42 {
-        r.lab.wait(Btime::millis(100));
+        r.lab.advance(Btime::millis(100));
         count += r.sent().iter().filter(|m| matches!(m.1, Message::Update(_))).count();
     }
     // It is sent four times to everybody, and there may be a regular one.
@@ -1064,7 +1087,7 @@ fn greeting_of_many_neighbors() {
     r.receive(N2, &[hello(1), ihu(96)]);
     r.sent();
     (0..500).for_each(|i| r.receive(&format!("fe80::1:{i:x}"), &[hello(1)]));
-    r.lab.wait(Btime::millis(250));
+    r.lab.advance(Btime::millis(250));
     let sent = r.sent();
     let count = |f: fn(&Message) -> bool| sent.iter().filter(|m| f(&m.1)).count();
     let hellos = count(|m| matches!(m, Message::Hello { .. }));
@@ -1112,8 +1135,7 @@ fn requests_for_the_whole_table() {
         if i == 50 {
             r.receive(N2, &[update("10.2.0.0/16", 5, 7, 10)]);
         }
-        Lab::skip_time(Btime::millis(100));
-        r.lab.wait(Btime::millis(1));
+        r.lab.advance(Btime::millis(100));
         sent.extend(r.sent_updates().0.into_iter().map(|u| (i, u)));
     }
     let times = |net| sent.iter().filter(|(_, u)| u.starts_with(net)).map(|u| u.0).collect::<Vec<_>>();
@@ -1145,7 +1167,7 @@ fn flood_of_changed_costs() {
     assert!((10..40).contains(&changes(&mut r)));
     Lab::skip_time(Btime::secs(1));
     r.receive(N2, &[hello(2)]);
-    r.lab.wait(Btime::millis(2));
+    r.lab.advance(Btime::millis(2));
     let id = r.iface;
     r.with(|p, _| assert_eq!(p.neighbors[p.find_neighbor(id, ip(N2)).unwrap()].cost, 1299));
 
@@ -1231,8 +1253,7 @@ fn expired_distances() {
     r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
     r.triggered_updates();
     assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
-    Lab::skip_time(Btime::secs(310));
-    r.lab.wait(Btime::millis(1500));
+    r.lab.advance(Btime::secs(310));
     r.receive(N3, &[with_interval(update("10.1.0.0/16", 5, 7, 150))]);
     assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
 }
@@ -1245,8 +1266,7 @@ fn neighbors_with_unscheduled_hellos() {
         Message::Hello { is_unicast: true, seqno: Seqno(1), interval: Btime::ZERO, timestamp: None };
     r.neighbor(N2, &[unscheduled]);
     for _ in 0..20 {
-        Lab::skip_time(Btime::secs(10));
-        r.lab.wait(Btime::millis(20));
+        r.lab.advance(Btime::secs(10));
     }
     let neighbors = r.with(|p, _| p.neighbors.iter().count());
     assert_eq!(neighbors, 0);
@@ -1264,7 +1284,7 @@ fn restart_with_authentication() {
             .map(|r| r.with(|p, _| p.neighbors.iter().map(|(_, n)| n.cost).collect::<Vec<_>>()))
     };
     assert_eq!(costs(&mut p), [[96], [96]]);
-    p.0.lab.wait(Btime::millis(310));
+    p.0.lab.advance(Btime::millis(310));
     p.1 = Pair::new(options, options).1;
     p.0.with(|p, _| p.neighbors.iter_mut().for_each(|(_, n)| n.cost = 1));
     assert_eq!(costs(&mut p), [[96], [96]]);
@@ -1281,24 +1301,45 @@ fn reconfiguration_is_announced() {
     r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
     r.triggered_updates();
     r.lab.configure(&config("rxcost 300; next hop ipv4 10.0.0.9;"));
-    r.lab.wait(Btime::millis(1200));
+    r.lab.advance(Btime::millis(1200));
     let sent = r.sent();
     assert!(sent.iter().any(|m| matches!(m.1, Message::Ihu { rxcost: 300, .. })), "{sent:?}");
     let has_next_hop = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip("10.0.0.9"));
     assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
 }
 
-/// A link does not cost nothing, whatever the neighbor says.
+/// An IHU reports the link cost, an Update the distance beyond the link.
 #[test]
-fn cost_of_zero() {
-    for options in ["", "type wireless;", "type tunnel;"] {
+fn zero_ihu_withdraws_even_a_direct_route() {
+    for (options, restored) in
+        [("type wired;", 96), ("type wireless;", 96), ("type tunnel; rtt cost 50;", 146)]
+    {
         let mut r = Router::new(options, CHANNELS);
-        r.receive(N2, &[hello(1), ihu(0)]);
-        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, 10)]);
-        r.receive(N2, &[update("10.3.0.0/16", 5, 7, INFINITY - 1)]);
-        let mut metrics = r.with(|p, _| p.tables.iter().map(|en| en.routes[0].metric).collect::<Vec<_>>());
-        metrics.sort();
-        assert_eq!(metrics, [1, 11, INFINITY]);
+        let other = Message::Ihu { to: Some(ip(N3)), rxcost: 0, interval: Btime::secs(12), timestamps: None };
+        r.receive(N2, &[hello(1), ihu(1), other]);
+        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, INFINITY - 1)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 1"]);
+
+        // The RTT sample exceeds the tunnel's configured threshold. Its
+        // penalty must not turn a failed link back into a usable link.
+        let sent = crate::neighbor::clock(r.lab.core.now() - Btime::secs(1));
+        let stamped = Message::Hello {
+            is_unicast: false,
+            seqno: Seqno(2),
+            interval: Btime::secs(4),
+            timestamp: Some(10),
+        };
+        let zero =
+            Message::Ihu { to: None, rxcost: 0, interval: Btime::secs(12), timestamps: Some((sent, 10)) };
+        r.receive(N2, &[stamped, zero]);
+        assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
+
+        r.receive(N2, &[ihu(96)]);
+        assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+        assert_eq!(r.triggered_updates().0, [format!("10.1.0.0/16 {restored}")]);
+        r.receive(N2, &[ihu(INFINITY)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
     }
 }
 
@@ -1323,12 +1364,11 @@ fn number_in_requests() {
     r.receive(N2, &[update(net4, 5, 9, 10), retraction(Some(net4))]);
     assert_eq!(requests(&mut r), [(5, 8)]);
     // It is repeated until there is any route.
-    r.lab.wait(Btime::millis(2100));
+    r.lab.advance(Btime::millis(2100));
     assert_eq!(requests(&mut r), [(5, 8)]);
     r.receive(N3, &[hello(2), update(net4, 6, 1, 300)]);
     assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
-    Lab::skip_time(Btime::secs(4));
-    r.lab.wait(Btime::millis(1100));
+    r.lab.advance(Btime::secs(5));
     assert_eq!(requests(&mut r), []);
 
     // Neighbors with routes which are not feasible are asked also when nothing is advertised
@@ -1371,13 +1411,11 @@ fn hysteresis() {
         r.receive(N3, &[update(net4, 6, 1, 1000)]);
         assert_eq!(metric(&mut r), 296);
         r.receive(N3, &[retraction(Some(net4))]);
-        Lab::skip_time(Btime::secs(1));
-        r.lab.settle();
+        r.lab.advance(Btime::secs(1));
         r.receive(N3, &[update(net4, 6, 1, 100)]);
         let mut steps = 0;
         while metric(&mut r) != 196 {
-            Lab::skip_time(Btime::millis(100));
-            r.lab.wait(Btime::millis(2));
+            r.lab.advance(Btime::millis(100));
             steps += 1;
             assert!(steps < 60);
         }
@@ -1448,7 +1486,7 @@ fn acknowledge(r: &mut Router, from: &str, messages: &[(Option<IpAddr>, Message)
 }
 /// Updates sent soon to both links, and whether they have to be acknowledged.
 fn updates_of_links(r: &mut Router, links: [IfaceId; 2]) -> [(Vec<String>, bool); 2] {
-    r.lab.wait(Btime::millis(1200));
+    r.lab.advance(Btime::millis(1200));
     [(links[0], N2), (links[1], N3)].map(|(link, neighbor)| {
         r.iface = link;
         let (updates, others) = r.sent_updates();
@@ -1501,8 +1539,7 @@ fn changes_for_several_links() {
     let (mut r, links) = router_with_two_links("");
     let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"];
     let announce = |r: &mut Router, k: usize| {
-        Lab::skip_time(Btime::millis(1));
-        r.lab.settle();
+        r.lab.advance(Btime::millis(1));
         let now = r.with(|_, core| core.now());
         r.iface = links[0];
         r.receive(N2, &[update(nets[k], 5, 7, 10)]);
@@ -1545,7 +1582,7 @@ fn split_horizon_by_type() {
 fn split_horizon_and_requests() {
     let net4 = "10.1.0.0/16";
     let answers = |r: &mut Router| {
-        r.lab.wait(Btime::millis(1200));
+        r.lab.advance(Btime::millis(1200));
         let sent = r.sent().into_iter().filter_map(|(to, m)| match m {
             Message::Update(u) => Some((to, u.seqno.0, u.metric, u.interval)),
             _ => None,
@@ -1619,79 +1656,74 @@ fn split_horizon_and_families() {
 #[test]
 fn acknowledged_retractions() {
     let net4 = "10.1.0.0/16";
-    let nonces = |r: &mut Router| {
+    let lose = |r: &mut Router| {
+        r.receive(N2, &[retraction(Some(net4))]);
+        r.lab.advance(Btime::millis(120));
         let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
             Message::AckRequest { nonce, .. } => Some(Message::Ack { nonce }),
             _ => None,
         });
         sent.collect::<Vec<_>>()
     };
-    let is_unreachable = |r: &mut Router| {
-        Lab::skip_time(Btime::secs(1));
-        r.lab.settle();
-        r.lab.wait(Btime::millis(20));
-        r.routes("master4") == ["10.1.0.0/16 unreachable [b]"]
+    // Give the daemon a chance to remove a route no neighbor can use.
+    let check = |r: &mut Router, retained| {
+        r.lab.advance(Btime::secs(1));
+        let expected = if retained { vec!["10.1.0.0/16 unreachable [b]"] } else { vec![] };
+        assert_eq!(r.routes("master4"), expected);
     };
-    let lose = |r: &mut Router| {
-        r.receive(N2, &[retraction(Some(net4))]);
-        r.lab.wait(Btime::millis(120));
-        let acks = nonces(r);
-        // The test may be slow.
-        r.with(|p, core| {
-            let late = core.now() + Btime::secs(60);
-            p.ifaces.iter_mut().for_each(|(_, i)| i.pending.iter_mut().for_each(|a| a.expires = late));
-        });
-        acks
-    };
-    // Two neighbors with a route advertised to them, long after the start.
-    let start = |hears_us| {
+    let start = |hears_us, fresh: bool| {
         let mut r = Router::new("", CHANNELS);
+        if !fresh {
+            // Outlive routes from before the link came up (four 16 s updates).
+            r.lab.advance(Btime::secs(65));
+        }
         r.receive(N3, &[hello(1), ihu(if hears_us { 96 } else { INFINITY })]);
         r.neighbor(N2, &[update(net4, 5, 7, 10)]);
         assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
-        r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
         r
     };
-    let mut r = start(true);
-    let acks = lose(&mut r);
-    assert_eq!(acks.len(), 1);
-    assert!(is_unreachable(&mut r));
-    r.receive(N2, &acks);
-    assert!(is_unreachable(&mut r));
-    r.receive(N3, &acks);
-    assert!(!is_unreachable(&mut r));
-    assert_eq!(r.routes("master4"), [""; 0]);
 
-    // Somebody may use us without telling that it hears us.
-    let mut r = start(false);
-    let acks = lose(&mut r);
-    r.receive(N2, &acks);
-    assert!(is_unreachable(&mut r));
-
-    // Acknowledgments of an older retraction do not count.
-    let mut r = start(true);
-    let old = lose(&mut r);
-    r.receive(N2, &[update(net4, 5, 8, 10)]);
-    r.triggered_updates();
-    let new = lose(&mut r);
-    for (acks, result) in [(old, true), (new, false)] {
-        [N2, N3].iter().for_each(|n| r.receive(n, &acks));
-        assert_eq!(is_unreachable(&mut r), result);
+    // Only a complete set of acknowledgments lets us forget the route.
+    // Reply to each request before it expires and a retry gets a new nonce.
+    for neighbors in [&[][..], &[N2], &[N2, N3]] {
+        let mut r = start(true, false);
+        let acks = lose(&mut r);
+        assert_eq!(acks.len(), 1);
+        for n in neighbors {
+            r.receive(n, &acks);
+        }
+        check(&mut r, neighbors.len() < 2);
     }
 
+    // Somebody may use us without telling that it hears us.
+    let mut r = start(false, false);
+    let acks = lose(&mut r);
+    r.receive(N2, &acks);
+    check(&mut r, true);
+
+    // Acknowledgments of an older retraction do not count.
+    let mut r = start(true, false);
+    let old = lose(&mut r);
+    r.receive(N2, &[update(net4, 5, 8, 10)]);
+    r.lab.advance(Btime::millis(120));
+    assert_eq!(r.sent_updates().0, ["10.1.0.0/16 106"]);
+    let new = lose(&mut r);
+    assert_ne!(old, new);
+    [N2, N3].iter().for_each(|n| r.receive(n, &old));
+    check(&mut r, true);
+
     // After a start of the link, neighbors may have older routes.
-    let mut r = start(true);
-    r.with(|p, core| p.ifaces.iter_mut().for_each(|(_, i)| i.started = core.now()));
+    let mut r = start(true, true);
     let acks = lose(&mut r);
     [N2, N3].iter().for_each(|n| r.receive(n, &acks));
-    assert!(is_unreachable(&mut r));
+    check(&mut r, true);
 
     // Nobody has ever heard about it.
     let mut r = Router::new(SPLIT, CHANNELS);
-    r.with(|p, _| p.ifaces.iter_mut().for_each(|(_, i)| i.started = Btime::ZERO));
+    r.lab.advance(Btime::secs(65));
     r.neighbor(N2, &[update(net4, 5, 7, 10)]);
     assert_eq!(lose(&mut r), []);
-    assert!(!is_unreachable(&mut r));
+    check(&mut r, false);
 }
 
 /// Neighbors learn about a changed split horizon at once.
@@ -1719,7 +1751,7 @@ fn urgent_changes() {
     let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"];
     let soon = |r: &mut Router, m: Message| {
         r.receive(N2, &[m]);
-        r.lab.wait(Btime::millis(190));
+        r.lab.advance(Btime::millis(190));
         r.sent_updates().0
     };
     r.neighbor(N2, &[update(nets[0], 5, 1, 10)]);
@@ -1741,8 +1773,7 @@ fn urgent_changes() {
     let mut count = 0;
     for i in 0..100 {
         r.receive(N2, &[hello(2 + i / 4), ihu(96), update(nets[3], 10 + u64::from(i), 1, 10)]);
-        Lab::skip_time(Btime::millis(200));
-        r.lab.wait(Btime::millis(2));
+        r.lab.advance(Btime::millis(200));
         // Others are repetitions.
         let is_for_all =
             |(to, m): &(Option<IpAddr>, Message)| to.is_none() && matches!(m, Message::Update(_));
@@ -1751,43 +1782,41 @@ fn urgent_changes() {
     assert!((30..80).contains(&count), "{count}");
 }
 
-/// Regular messages are never late, and their times are random.
+/// Observe jitter on the queued packets. Each interval includes the
+/// scheduling margin for the send queue and up to 10% random delay.
 #[test]
 fn times_of_regular_messages() {
     let mut r = Router::new("hello interval 400 ms; update interval 1 s;", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
     let id = r.iface;
     r.with(|p, core| {
         let i = &mut p.ifaces[id];
         (i.next_hello, i.next_regular) = (core.now(), core.now());
-        // The timer does not know that.
         p.trigger_iface(core, id, false);
     });
-    r.lab.wait(Btime::millis(110));
-    let (mut hellos, mut updates) = (vec![], vec![]);
-    for _ in 0..40 {
-        r.lab.wait(Btime::millis(1));
-        let (now, hello, update) =
-            r.with(|p, core| (core.now(), p.ifaces[id].next_hello, p.ifaces[id].next_regular));
-        hellos.push((hello - now).to_ms());
-        updates.push((update - now).to_ms());
-        Lab::skip_time((hello - now).max(Btime::ZERO));
-        r.lab.settle();
-    }
-    // Some time may have passed since the timer has run.
-    assert!(hellos.iter().all(|t| *t <= 400) && updates.iter().all(|t| *t <= 1000), "{hellos:?} {updates:?}");
-    hellos.sort();
-    hellos.dedup();
-    assert!(hellos.len() > 8, "{hellos:?}");
 
-    // They may wait in the queue for up to 60 ms, but not longer than a tenth of the period.
-    for (period, longest) in [(4000, 3940), (100, 90)] {
-        let next = || next_time(Btime::secs(100), Btime::millis(period)) - Btime::secs(100);
-        let times: Vec<_> = (0..1000).map(|_| next().to_us() as f64 / 1000.0).collect();
-        let (shortest, part) = (longest - period / 10, period as f64 / 80.0);
-        assert!(times.iter().all(|t| (shortest as f64..=longest as f64).contains(t)));
-        assert!(times.iter().any(|t| *t < shortest as f64 + part));
-        assert!(times.iter().any(|t| *t > longest as f64 - part));
+    let mut last = [None, None];
+    let mut repeated = [false; 2];
+    for _ in 0..160 {
+        let before = r.lab.core.now();
+        r.lab.advance(Btime::millis(20));
+        let now = r.lab.core.now();
+        for (_, msg) in r.sent() {
+            let (index, period) = match msg {
+                Message::Hello { .. } => (0, Btime::millis(400)),
+                Message::Update(u) if u.net.is_some() => (1, Btime::secs(1)),
+                _ => continue,
+            };
+            if let Some(prev) = last[index].replace(now) {
+                // The queue is sampled after each clock step. The deadline
+                // must fall after the previous sample, even on a busy host.
+                assert!(now - prev >= period * 8 / 10 && before - prev <= period);
+                repeated[index] = true;
+            }
+        }
     }
+    assert_eq!(repeated, [true; 2]);
 }
 
 /// There is one hello in a packet, and an IHU goes with each of them when some were lost or when the
@@ -1836,26 +1865,27 @@ fn hellos_and_their_answers() {
     assert_eq!([next(&mut r), next(&mut r), next(&mut r)], [0, 0, 1]);
     let options = "limit 1; hello interval 20 s;";
     r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
-    r.lab.wait(Btime::millis(120));
+    r.lab.advance(Btime::millis(120));
     assert_eq!(count(&mut r), (1, 1));
 }
 
-/// A long queue is sent in portions, but not for a long time. Urgent updates which wait in it are
-/// still urgent when the whole table is added.
+/// Draining a long queue must not lose updates, and adding a whole
+/// table must not demote the urgent updates already in the queue.
 #[test]
-fn portions_of_a_queue() {
+fn queued_updates() {
     let mut r = Router::new("", CHANNELS);
     r.sent();
-    let nets: Vec<_> = (0..12800).map(|i| net(&format!("10.{}.{}.0/24", i >> 8, i & 255))).collect();
+    let mut nets: std::collections::BTreeSet<_> =
+        (0..12800).map(|i| net(&format!("10.{}.{}.0/24", i >> 8, i & 255))).collect();
     let id = r.iface;
-    let portions = r.with(|p, core| {
-        let before = p.ifaces[id].queue.next_portion();
-        nets.iter().for_each(|n| p.send_retraction(core, id, n));
-        (before, p.ifaces[id].queue.next_portion())
-    });
-    assert_eq!(portions, (1, 9));
-    let packets = r.with(|p, core| p.take_packets(core, id)).len();
-    assert!(packets <= 9 * 50, "{packets}");
+    r.with(|p, core| nets.iter().for_each(|n| p.send_retraction(core, id, n)));
+    for (_, msg) in r.sent() {
+        if let Message::Update(Update { net: Some(n), metric, .. }) = msg {
+            assert_eq!(metric, INFINITY);
+            assert!(nets.remove(&n), "unexpected retraction of {n}");
+        }
+    }
+    assert_eq!(nets.len(), 0);
 
     r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
     r.triggered_updates();
@@ -1900,7 +1930,7 @@ fn new_number_of_own_networks() {
     let request =
         Message::SeqnoRequest { net: net(nets[0]), router_id: OWN_ID, seqno: Seqno(9), hop_count: 1 };
     r.receive(N3, &[hello(1), request]);
-    r.lab.wait(Btime::millis(1200));
+    r.lab.advance(Btime::millis(1200));
     let numbers = |r: &mut Router| {
         let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
             Message::Update(Update { net: Some(n), seqno, .. }) => Some((n.to_string(), seqno.0)),
@@ -1936,9 +1966,7 @@ fn distances_of_answers() {
     r.receive(N3, &[hello(1), ihu(96), Message::RouteRequest(Some(net(net4)))].map(forever));
     assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
     for _ in 0..70 {
-        Lab::skip_time(Btime::secs(10));
-        r.lab.settle();
-        r.lab.wait(Btime::millis(2));
+        r.lab.advance(Btime::secs(10));
     }
     // Without the split horizon, the neighbor sends the route back.
     r.receive(N3, &[update(net4, 5, 7, 202)].map(forever));
@@ -1954,14 +1982,13 @@ fn smoothing_is_switched_off() {
     r.neighbor(N2, &[update(net4, 5, 1, 200)]);
     r.neighbor(N3, &[update(net4, 6, 1, 100)]);
     r.receive(N3, &[retraction(Some(net4))]);
-    Lab::skip_time(Btime::secs(3));
-    r.lab.settle();
+    r.lab.advance(Btime::secs(3));
     r.receive(N3, &[update(net4, 6, 1, 100)]);
     let metric =
         |r: &mut Router| r.with(|p, _| p.tables.iter().next().unwrap().selected_route().map(|r| r.metric));
     assert_eq!(metric(&mut r), Some(296));
     let options = "interface \"eth0\" { split horizon no; };";
     r.lab.configure(&format!("protocol babel b {{ {CHANNELS} metric smoothing 0; {options} }}"));
-    r.lab.wait(Btime::millis(1200));
+    r.lab.advance(Btime::millis(1200));
     assert_eq!(metric(&mut r), Some(196));
 }

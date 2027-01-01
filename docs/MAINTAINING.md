@@ -12,12 +12,14 @@ Python anyway, and nothing has to be compiled first.
 | `tools/upstream.py where NAME` | our place for a function, option or keyword of C |
 | `tools/upstream.py check` | everything in the base version is found in our sources or explained |
 | `tools/upstream.py ledger` | what became of later commits |
+| `tools/upstream.py ledger --check` | check the ledger and the version in `Cargo.toml` |
 | `tools/upstream.py fixes RANGE` | fixes of a branch, such as 3.x, in code which we have too |
 | `tools/original.py build VERSION` | build the original at a Git revision in the upstream repository, e.g. `v2.20.1` |
 | `tools/original.py record BIRD` | write its behaviour to the data of our tests |
 | `tools/original.py verify BIRD` | run everything which compares us with it |
 | `tools/bird5.py news` | commits of `main` to merge, and what they could break here |
-| `tools/bird5.py check` | every change of `bird5` has its files and tests |
+| `tools/bird5.py check` | check that each change has files and tests and the generated text is up to date |
+| `tools/bird5.py doc` | write `docs/RFC.md` and the table in `docs/MIGRATION.md` |
 | `tools/testkernel/build.sh` | build kernels with MPLS for tests, see "Tests without the original" |
 | `tools/ci.sh [STEP...]` | what CI runs |
 
@@ -26,7 +28,7 @@ Python anyway, and nothing has to be compiled first.
 | `upstream/ledger.txt` | the base version, that is the one we correspond to, and the state of commits after it |
 | `upstream/map.toml` | places of C code which has another name here, and reasons why other code is missing |
 | `docs/DIFFERENCES.md` | intended differences |
-| `upstream/bird5.toml` | changes of the branch `bird5` against `main`, the source of `docs/RFC.md` |
+| `upstream/bird5.toml` | changes of `bird5` against `main`, the source for `tools/bird5.py doc` |
 | `docs/OPTIONS.md` | additions to the configuration, with examples |
 
 The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET_DIR`.
@@ -50,9 +52,9 @@ A separate build helps (after `tools/upstream.py fetch`):
 
 ## The branches main and bird5
 
-`main` behaves as BIRD 2.20 does. `bird5` is a fork of it for good: it follows the RFC where
-BIRD does not, and has protocols which BIRD does not have (LDP, RSVP-TE, segment routing).
-Changes go one way, from `main` to `bird5`.
+`main` tracks BIRD 2.20. `bird5` changes some defaults and protocol behaviour to follow
+the RFCs. It also supports IPv4 LDP, IPv4 RSVP-TE, SR-MPLS in one OSPFv2 area and
+`gateway indirect`. Changes go one way, from `main` to `bird5`.
 
 - **What goes to `main`:** repairs of security, crashes, memory and speed, and new versions of
   the original. They are made there first, also when they were found in `bird5`, and come
@@ -80,27 +82,32 @@ tests. Git finds only conflicts of lines, so look at these for conflicts of mean
    which fails without it before the merge is finished.
 3. **Default values.** A new option of `main` keeps its name and meaning here. Its default
    value may differ only when an RFC says so, and then it gets an entry.
-4. **Configurations.** What `main` accepts is accepted here. `cargo test -p bird --test config`
-   has the cases of both branches.
+4. **Configurations.** Run `cargo test -p bird --test config` to check acceptance and diagnostics
+   against the recorded results. Set `BIRD_REFERENCE` to the original executable to test both parsers.
+   `REFUSED` in `crates/bird/tests/config.rs` lists cases the original accepts and `bird5` rejects.
+   Explain any new incompatibility in [MIGRATION.md](MIGRATION.md).
 5. **Speed.** After repairs of the core or BGP, run `tools/original.py verify BIRD load`.
 
 To keep merges small, changes of `bird5` stay where they are needed: no reformatting, renaming
 or moving of code which `main` has, new protocols in crates of their own, new configuration
 tests in `crates/bird/tests/config/rfc_*.txt`, and entries in `upstream/bird5.toml` instead of
-`docs/DIFFERENCES.md`. Examples are tested as those of other documents; `channel_example` has options of a
-channel only. An entry looks like this:
+`docs/DIFFERENCES.md`. Use `option` when a setting restores the old behaviour. Put a configuration
+in `example` or just the channel options in `channel_example`. Both are tested with the other
+examples in the documentation. Here is a short entry.
 
     [["BGP: messages and routes"]]
-    title = "AS 0 in a path"
+    title = "AS 0 in a received AS_PATH"
     rfc = "RFC 7607 2"
-    before = "Routes with AS 0 were accepted."
+    before = "Routes with AS 0 in AS_PATH were accepted."
     now = "They are treated as withdrawn."
-    option = "`accept as zero on`"                # the way back, may be missing
-    example = "..."                               # a new option in a configuration, may be missing
-    files = ["crates/proto/bgp/src/attrs.rs"]
-    tests = ["as_zero_withdraws"]
+    files = ["crates/core/src/aspath.rs", "crates/proto/bgp/src/attrs.rs"]
+    tests = ["as_zero_received"]
 
 ## Upgrade from X to Y
+
+Follow these steps on `main` to upgrade from BIRD X to BIRD Y. Then
+[merge `main` into `bird5`](#the-branches-main-and-bird5), keeping the version of `bird5`
+in `Cargo.toml` and `Cargo.lock`.
 
 1. Get the work list and what the new version does:
 
@@ -143,16 +150,16 @@ channel only. An entry looks like this:
    explained, and names in our comments which do not exist any more. Replace them
    or the entries of `upstream/map.toml`. `verify` runs all tests, compares the
    recorded data, runs the interoperability scenarios and randomized comparisons of OSPF
-   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`, `ospf_paths.py`) with both programs, looks for
+   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`) with both programs, looks for
    differences which the original does not have any more, and runs the load tests.
-6. Y becomes the base version. The first command refuses when something is pending:
+   On `bird5`, `verify` also runs `tests/interop/ospf_paths.py`.
+6. Run `tools/upstream.py ledger --finish Y` to make Y the base version. This fails if any
+   commits needed for Y are still pending. It also follows the stable branch of Y, when
+   there is one, instead of an older one.
 
-       tools/upstream.py ledger --finish Y
-       edit the version in Cargo.toml, run `cargo check`
-       tools/upstream.py ledger --check
-
-The version may be raised only after `--finish`; `ledger --check` compares both. `--finish`
-also follows the stable branch of Y, when there is one, instead of an older one.
+   After `--finish` succeeds, set the version in `Cargo.toml` to Y without the leading `v`.
+   Run `cargo check` and `tools/upstream.py ledger --check`. On `main` the latter checks
+   that the version matches Y.
 
 ## One fix of the original
 
@@ -172,15 +179,20 @@ also follows the stable branch of Y, when there is one, instead of an older one.
 ## Release
 
 1. `tools/upstream.py ledger --check`, `tools/ci.sh` with all four test kernels (see "Tests
-   without the original"), `tools/original.py verify` with the base version. The step `load`
-   compares times and memory of both programs, and fails where ours needs more. Run it on a
-   computer which does nothing else.
-2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
-   takes it from there: `bird --version`, `show status`, the greeting of the control
-   socket, and `Cargo.lock` with the next `cargo check`. On the branch `bird5` it is our own, such as `5.0.0`, and so is the
-   tag, `v5.0.0`. On `main` it is the base version, and releases have a number after it, which is only in the tag:
-   `v2.20.1-1`, `v2.20.1-2`. A merge of `main` with another base version leaves the number of `bird5` as it is;
-   `tools/upstream.py check` watches that.
+   without the original"), `tools/original.py verify` with the base version. Run `load` on a
+   computer which does nothing else. It checks each planned phase of each paired round.
+   An increase must exceed both 10% and the allowance for noise to count as a regression.
+   The allowances are 0.5 s for elapsed time and any required delivery time, 0.2 s for CPU
+   time and 5 MB for current or peak daemon memory. Client memory is diagnostic only.
+   To keep the plan and unrounded samples from a standalone paired run, set
+   `BIRD_PERF_RESULTS` to a new file outside `/run`, which the test mounts privately.
+2. Set the version in `Cargo.toml` (`[workspace.package]`) and run `cargo check` to update `Cargo.lock`.
+   On `bird5` we choose our own version and tag, such as `5.0.0` and `v5.0.0`.
+   `tools/upstream.py ledger --check` checks that the major version is 5. On `main` the version
+   follows the original and the tag adds a release number, as in `v2.20.1-2`.
+   By default `bird --version`, `show status` and the control socket greeting use the version in
+   `Cargo.toml`. Package builds set `BIRD_VERSION` from `tools/version.sh` to include the release
+   number or identify a development build.
 3. Commit, start the workflow `CI` by hand for the comparison with the original, and push the
    tag when it has passed. CI then builds, tests and publishes the packages, see
    `docs/INSTALL.md`. Programs for other systems are built with
@@ -231,12 +243,13 @@ must survive upgrades:
 - When a test of a difference fails after `record` or a port, the difference was not
   lost by mistake but must be decided: keep it, or retire it.
 
-An entry is retired when the original fixes the defect. Signs are a removed `>>` line
-in the diff after `record`, whose case passes; a commit of the work list which
-describes the defect; or a `new_only` scenario which the original passes: the step
-`repaired` of `verify` looks for them (`tests/interop/run.py --baseline --marked`). Then
-delete the entry, remove the mark `new_only` so that the scenario compares both programs, and
-take over the behaviour of the original where it differs from ours only in details.
+Retire an entry once the original fixes the defect. Look for a passing case whose
+`>>` line disappears after `record`, an upstream fix in the work list or a
+`new_only` scenario that passes on the original. Use
+`tests/interop/run.py --baseline --marked` to review marked scenarios. The
+`repaired` step of `verify` checks only the explicit expectations for each
+implementation in `repairs.*`. Remove the entry and the `new_only` mark so the
+scenario compares both programs. Follow the original where only details differ.
 
 ## Data files
 
@@ -280,7 +293,7 @@ Two things are by hand: numbers of assertions and names of empty tests in
 `crates/bird/tests/filters.rs`, whose tests fail when they change, and
 netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not every
 kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
-Interoperability scenarios and load tests always run the original itself. Those in
+Interoperability scenarios and paired load tests that compare with the original run it directly. Those in
 `scenarios/others.py` need FRR, StayRTR and OpenSSH, which nothing else does: unpack their
 packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it. `tests/mpls/run.py`
 uses ldpd and ospfd of FRR from there, too. `scenarios/freertr.py` and a case of `tests/mpls/run.py` try
@@ -321,19 +334,23 @@ with these, the quickest one which is sufficient first:
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
 - **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR.
   **`tests/perf/rsvp_lsps.py`** sends many LSPs of RSVP through it, and **`tests/perf/sr_area.py`** measures segment routing in a
-  large area, with `--ospfd` also that of FRR. Other load tests compare it with the original.
-  `tests/perf/indirect.py` does so in a test kernel for one moved path of many routes, and measures how long the kernel needs
-  for packets which go through `lo`. With `--here`, it uses the kernel of the computer.
+  large area, with `--ospfd` also that of FRR. `verify` runs these three diagnostics during
+  `load` and checks their exit status. It skips `tests/perf/indirect.py`, which assumes it
+  is already in a test kernel. Run that script separately to measure a path change for
+  many routes or the time packets take through `lo`. With `--here`, it uses the host kernel
+  in private namespaces.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with
   mpls-router-enhanced, `linux-enhanced`. Linux 6.12 is supported too: `stock-6.12` and `enhanced-6.12` as
   arguments build it. Each version takes some minutes, 2 GB and the network. Versions and checksums of the
   sources are in `build.sh`. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in one of
-  them. The step `mpls` of `tools/ci.sh` also runs tests in Rust there which need such a kernel. It is skipped
-  when no kernel was built, and `ci.yml` does not have it, so run it before a release.
-- **Scenarios with the original which need TCP-AO or MPLS** (`ao_real`, `mpls_real`) are skipped when the kernel of the computer
-  has neither, and count as passed. They run in a test kernel as well. Programs, their libraries and `tcpdump` must not be below
+  them. Run `tools/ci.sh mpls` before a release to include the Rust tests for those kernels. This command fails
+  without a test kernel. The default `tools/ci.sh` skips that step if none was built. `ci.yml` omits the step.
+- Both runners report the reason for each optional skip. Each command-line pattern needs at least one
+  passing run. An all-skipped run fails. Use `--strict` to require every selected run to pass.
+- **Scenarios with the original which need TCP-AO or MPLS** (`ao_real`, `mpls_real`) can also run in a test
+  kernel when the host lacks these features. Programs, their libraries and `tcpdump` must not be below
   `/tmp`, which is another one there:
 
       LIMIT=170 MEM=1536M tools/testkernel/run.sh linux-stock env BIRD_TEST_UNSHARE=-nm \

@@ -3,7 +3,6 @@
 import os
 import re
 import signal
-import subprocess
 import time
 
 from netlab import Failure, check, sh
@@ -207,7 +206,7 @@ def test_graceful_restart(lab, a, b):
         lab.wait(lambda: len(tables(n)) == 2, 5, "routes")
         info = n.show("show protocols all k4")
         n.cli("graceful restart")
-        lab.wait(lambda: n.proc.poll() is not None, 10, "exit")
+        n.expect_exit(timeout=10)
         check(len(tables(n)) == 2, f"{impl}: routes were removed: {tables(n)}")
         log = len(n.log())
         n.start(impl, config.replace("route 10.2.0.0/16 blackhole;", "route 10.3.0.0/16 blackhole;"), "-R")
@@ -306,7 +305,7 @@ protocol static { ipv4; route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 blackh
 """
 
 
-def test_scan(lab, a, b):
+def test_scan(lab, a):
     """Changes made by others are corrected by the next scan."""
     n = lab.node("n1")
     devices(n)
@@ -376,7 +375,7 @@ def test_two_daemons(lab, a, b):
     check(routes() == [r for r in want if "64" in r], f"routes after the end of one daemon: {routes()}")
 
 
-def test_shutdown(lab, a, b):
+def test_shutdown(lab, a):
     """Persistence, disabling, conflicting instances."""
     n = lab.node("n1")
     devices(n)
@@ -414,7 +413,7 @@ def test_shutdown(lab, a, b):
     check(n.proto_state("k5")[0] == "start", "state of the second protocol")
 
 
-def test_defects(lab, a, b):
+def test_defects(lab, a):
     """Behaviour which is wrong in the original, see DIFFERENCES.md."""
     n = lab.node("n1")
     devices(n)
@@ -549,14 +548,15 @@ protocol bgp b1 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; connect d
     n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
     # A new address may be what was missing, so there is no wait for the regular scan.
-    n1.reconfigure(conf(kernel="scan time 600;"))
+    reply = n1.reconfigure(conf(kernel="scan time 600;"))
+    check(reply[-1][0] in (3, 4), reply)
     n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == both, 10, "the route accepted after a new address")
     n1.reconfigure(conf())
     n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
     # A new session, and the old behaviour
-    n1.cli("restart b1")
+    n1.protocol_command("restart b1")
     lab.wait(lambda: n1.proto_state("b1")[1] == "Established" and heard() == good, 15, "a new session")
     n1.reconfigure(conf("allow uninstalled routes;"))
     lab.wait(lambda: heard() == both, 10, "the refused route with the option")
@@ -612,16 +612,19 @@ protocol bgp b1 { local 10.0.1.3 as 65003; neighbor 10.0.1.1 as 65001; connect d
 test_unresolved.new_only = True
 
 
-def test_learn_defects(lab, a, b):
+def test_learn_defects(lab, a):
     """Learned routes where the original is wrong."""
     n = lab.node("n1")
     devices(n)
     n.start(a, LEARN.replace("LEARN", "on"))
     lab.wait(lambda: "Started" in n.log(), 5, "start")
-    route = lambda net: " ".join(" ".join(n.routes(net + " all").get(net, [])).split())
 
-    def expect(net, *texts):
-        lab.wait(lambda: all(t in route(net) for t in texts), 5, f"{texts} in {net}")
+    def expect(net, *texts, without=()):
+        def matches():
+            current = " ".join(" ".join(n.routes(net + " all")[net]).split())
+            return all(t in current for t in texts) and all(t not in current for t in without)
+
+        lab.wait(matches, 5, f"{texts} in {net}")
 
     # Several routes with one metric. The kernel uses the first one.
     n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static".split())
@@ -640,13 +643,11 @@ def test_learn_defects(lab, a, b):
         n.ip("-6", "route", "append", v6, "via", *hop.split())
     expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8:1::3 on eth1", "via 2001:db8::4 on eth0")
     n.ip("-6", "route", "del", v6, "via", "2001:db8:1::3", "dev", "eth1")
-    lab.wait(lambda: "2001:db8:1::3" not in route(v6), 5, "removal of a next hop")
-    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8::4 on eth0")
+    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8::4 on eth0", without=("2001:db8:1::3",))
     n.ip("-6", "route", "del", v6, "via", "2001:db8::2")
-    lab.wait(lambda: "2001:db8::2" not in route(v6), 5, "removal of a next hop")
-    expect(v6, "via 2001:db8::4 on eth0")
+    expect(v6, "via 2001:db8::4 on eth0", without=("2001:db8::2", "2001:db8:1::3"))
     n.ip("-6", "route", "del", v6)
-    lab.wait(lambda: not route(v6), 5, "removal of the route")
+    lab.wait(lambda: v6 not in n.routes("table master6"), 5, "removal of the route")
 
     # The protocol of a route is that of its first next hop.
     n.ip("-6", "route", "add", *f"{v6} via 2001:db8::2 proto 77 metric 5".split())
@@ -662,10 +663,17 @@ def test_learn_defects(lab, a, b):
     both = ("on eth0", "on eth1")
     expect("10.7.0.0/16", *both)
     expect("10.8.0.0/16", "on eth1")
+    expect("2001:db8:800::/48", *both)
+
+    def address_removed():
+        routes = n.routes("table master4")
+        remaining = " ".join(routes.get("10.7.0.0/16", []))
+        return "10.8.0.0/16" not in routes and "on eth0" in remaining and "on eth1" not in remaining
+
     n.ip("addr", "del", "10.0.1.1/24", "dev", "eth1")
-    lab.wait(lambda: not route("10.8.0.0/16") and "eth1" not in route("10.7.0.0/16"), 5, "removal of next hops with an address")
+    lab.wait(address_removed, 5, "removal of next hops with an address")
     n.ip("link", "set", "eth1", "down")
-    lab.wait(lambda: "eth1" not in route("2001:db8:800::/48"), 5, "removal of next hops of an interface")
+    expect("2001:db8:800::/48", "on eth0", without=("on eth1",))
     n.ip("link", "set", "eth1", "up")
     n.ip("addr", "add", "10.0.1.1/24", "dev", "eth1")
     expect("2001:db8:800::/48", *both)
@@ -681,7 +689,7 @@ def test_learn_defects(lab, a, b):
     expect("10.6.0.0/16", "via 10.0.0.9 on eth0 weight 5", "via 10.0.1.77 on eth1 weight 2")
 
 
-def test_overrun(lab, a, b):
+def test_overrun(lab, a):
     """Notifications lost by a busy daemon are replaced by a scan."""
     n = lab.node("n1")
     devices(n)
@@ -782,7 +790,7 @@ def test_same_for_the_kernel(lab, a, b):
     lab.wait(lambda: len(tables(n1)) == len(first), 5, "installation of routes removed by somebody else")
 
 
-def test_renamed(lab, a, b):
+def test_renamed(lab, a):
     """Another name of the protocol, or another order of those without names, in a new configuration."""
     n = lab.node("n1")
     devices(n)
@@ -900,7 +908,7 @@ GRAMMAR = [
     "protocol kernel { ipv4; ipv6; }",
     "protocol kernel { flow4; }",
     "protocol kernel { mpls; }",
-    "protocol kernel { mpls { table mtab; export all; }; kernel table 5; }",
+    "protocol kernel { mpls { table mtab; export all; }; kernel table 254; }",
     "protocol kernel k1 { ipv4; } protocol kernel k2 { ipv4; }",
     "protocol kernel k1 { ipv4; } protocol kernel k2 { ipv6; kernel table 254; }",
     "ipv4 table t; protocol kernel k1 { ipv4; } protocol kernel k2 { ipv4 { table t; }; }",
@@ -941,25 +949,29 @@ GRAMMAR = [
 ]
 
 
-def parse(lab, impl, text):
+def parse(parser, text):
     """Result of `bird -p` without names of files."""
-    path = os.path.join(lab.dir, f"{impl}.conf")
-    with open(path, "w") as f:
-        f.write("router id 1.1.1.1; mpls domain mdom; mpls table mtab;\n" + text + "\n")
-    env = dict(os.environ)
-    if impl == "ref" and lab.ref_libs:
-        env["LD_LIBRARY_PATH"] = lab.ref_libs
-    r = subprocess.run([lab.binaries[impl], "-p", "-c", path], capture_output=True, text=True, env=env)
-    text = f"{r.returncode}\n{r.stdout}{r.stderr}".replace(path, "CONFIG").replace("bird: ", "")
+    status, message = parser("router id 1.1.1.1; mpls domain mdom; mpls table mtab;\n" + text + "\n")
+    text = f"{status}\n{message}".replace("/dev/stdin", "CONFIG").replace("bird: ", "")
     # Details of syntax errors come from Bison.
     return re.sub(r"(syntax error, ).*", r"\1...", text)
 
 
 def test_grammar(lab, a, b):
     """The same configurations are accepted, with the same messages."""
+    parsers = {impl: lab.config_parser(impl) for impl in (a, b)}
     bad = []
     for text in GRAMMAR:
-        x, y = parse(lab, a, text), parse(lab, b, text)
+        x, y = (parse(parser, text) for parser in parsers.values())
         if x != y:
             bad.append(f"{text}\n--- {a}\n{x}\n--- {b}\n{y}")
     check(not bad, "different results for\n" + "\n".join(bad))
+
+    # Linux has one MPLS table. Accepting an alias would permit another writer.
+    alias = "protocol kernel { mpls { table mtab; export all; }; kernel table 5; }"
+    results = {impl: parse(parser, alias) for impl, parser in parsers.items()}
+    check(results["ref"] == "0\n", results)
+    check(re.fullmatch(r"1\nCONFIG:\d+:\d+ MPLS routes require the main kernel table\n", results["new"]), results)
+
+
+test_grammar.differential = True

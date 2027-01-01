@@ -9,6 +9,7 @@ import signal
 import time
 
 from netlab import Failure, check
+from scenarios import rounds
 
 HEAD = """router id 1.1.1.1; debug protocols { events, packets };
 ipv4 table r4; ipv6 table r6;
@@ -140,6 +141,7 @@ def differences(x, y):
 
 
 def test_export(lab, a, b):
+    steps = rounds("BIRD_STEPS", 8)
     rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
     nodes = [lab.node("n1"), lab.node("n2")]
     both = (a, b)
@@ -164,8 +166,7 @@ def test_export(lab, a, b):
             os.unlink(n.path("ctl"))
         elif how == "graceful restart":
             n.cli(how)
-            lab.wait(lambda: n.proc.poll() is not None, 20, "the end of the daemon")
-            n.proc = None
+            n.expect_exit(timeout=20)
         else:
             n.stop()
 
@@ -241,7 +242,7 @@ def test_export(lab, a, b):
             n.cli(f"enable {name}")
 
     history = []
-    for step in range(int(os.environ.get("BIRD_STEPS", 8))):
+    for step in range(steps):
         actions = rnd.choices([restart, lose, reconfigure, command, foreign, interfaces], [2, 1, 5, 2, 4, 2], k=rnd.randrange(1, 5))
         for act in actions:
             history.append(f"{step}: " + "; ".join(act()))

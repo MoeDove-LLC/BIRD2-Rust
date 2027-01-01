@@ -26,12 +26,10 @@ pub const ATTRS: &[AttrDef] = &[
 /// Hooks for routes, called without the instance.
 pub const RTE_HOOKS: RteHooks = RteHooks {
     better: Some(rte_better),
-    mergable: None,
-    recalculate: None,
-    modify: None,
     igp_metric: Some(rte_igp_metric),
     route_info: Some(route_info),
     attr_text: Some(attr_text),
+    ..RteHooks::EMPTY
 };
 
 fn metric(r: &Rte, code: EaCode) -> u32 {

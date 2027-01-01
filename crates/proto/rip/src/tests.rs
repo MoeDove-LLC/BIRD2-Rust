@@ -110,6 +110,33 @@ impl Router {
 
 const N: &str = "10.7.0.0/16";
 
+/// Revalidate both learned prefixes without a second response from the neighbor.
+#[test]
+fn reloading_a_limited_channel() {
+    let config = |limit, filter: &str| {
+        format!(
+            r#"protocol rip r {{ ipv4 {{ import limit {limit} action disable; import {filter}; }};
+                interface "eth*"; }}"#
+        )
+    };
+    let other = "10.8.0.0/16";
+    let mut r = Router::with_config(&config(2, "all"));
+    r.response(1, "10.0.1.2", None, &[(N, 3), (other, 3)]);
+    assert_eq!(r.routes().len(), 2);
+    for n in [N, other, N] {
+        r.lab.configure(&config(1, &format!("where net = {n}")));
+        r.lab.advance(Btime::secs(1));
+        assert_eq!(r.routes(), [format!("{n} unicast 10.0.1.2%eth1 [r]")]);
+    }
+    // A tighter limit must still disable RIP if both routes remain eligible.
+    r.lab.configure(&config(2, "all"));
+    r.lab.advance(Btime::secs(1));
+    assert_eq!(r.routes().len(), 2);
+    r.lab.configure(&config(1, "where net ~ 10.0.0.0/8"));
+    r.lab.advance(Btime::secs(1));
+    assert_eq!(r.lab.state("r"), "down");
+}
+
 #[test]
 fn best_routes_are_used() {
     let mut r = Router::new("", "");
@@ -243,17 +270,21 @@ fn routes_expire() {
     assert_eq!(r.advert(N), Some((16, vec![])));
 }
 
-/// With a shorter timeout, a neighbor may be lost sooner than its routes would expire. They go with it.
+/// A shorter timeout can remove a neighbor before its routes expire.
+/// Only the surviving neighbor's routes count towards the new limit.
 #[test]
 fn routes_of_an_expired_neighbor() {
     let mut r = Router::new("", "timeout time 180;");
     r.response(1, "10.0.1.2", None, &[(N, 3)]);
-    r.pass(50);
-    let shorter = r#"protocol rip r { ipv4 { export all; }; interface "eth*" { timeout time 40; }; }"#;
+    r.lab.advance(Btime::secs(50));
+    r.response(2, "10.0.2.2", None, &[("10.8.0.0/16", 3)]);
+    assert_eq!(r.routes().len(), 2);
+    let shorter = r#"protocol rip r { ipv4 { export all; import limit 1 action disable; };
+        interface "eth*" { timeout time 40; }; }"#;
     r.lab.configure(shorter);
-    r.pass(2);
-    assert_eq!(r.with(|p, _| p.neighbors.iter().count()), 0);
-    assert_eq!(r.routes(), [""; 0]);
+    r.lab.advance(Btime::secs(2));
+    assert_eq!(r.lab.state("r"), "up");
+    assert_eq!(r.routes(), ["10.8.0.0/16 unicast 10.0.2.2%eth2 [r]"]);
 }
 
 /// Neighbors on demand circuits do not repeat routes, so none is forgotten.
@@ -287,6 +318,54 @@ fn lost_interface() {
         core.tables.iter().all(|(_, t)| t.fib.iter().filter(|n| !n.routes.is_empty()).count() <= 1)
     });
     assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
+}
+
+#[test]
+fn missing_masks_use_the_senders_subnet() {
+    let mut r = Router::new("", "");
+    // Two local addresses match the sender. The more specific one is /24.
+    r.lab.iface("eth1", 1, &["10.0.0.1/16", "10.0.1.1/24"]);
+    r.response(1, "10.0.1.2", None, &[("0.0.0.0/0", 3), ("172.17.1.0/32", 3)]);
+    r.response(
+        1,
+        "10.0.1.2",
+        None,
+        &[
+            ("10.0.3.0/0", 2),
+            ("10.0.3.7/0", 2),
+            ("172.16.0.0/0", 2),
+            // An ambiguous withdrawal must affect neither the host nor the default.
+            ("172.17.1.0/0", 16),
+            ("192.0.2.0/25", 1),
+        ],
+    );
+    assert_eq!(
+        r.routes(),
+        [
+            "0.0.0.0/0 unicast 10.0.1.2%eth1 [r]",
+            "10.0.3.0/24 unicast 10.0.1.2%eth1 [r]",
+            "10.0.3.7/32 unicast 10.0.1.2%eth1 [r]",
+            "172.16.0.0/16 unicast 10.0.1.2%eth1 [r]",
+            "172.17.1.0/32 unicast 10.0.1.2%eth1 [r]",
+            "192.0.2.0/25 unicast 10.0.1.2%eth1 [r]",
+        ]
+    );
+}
+
+#[test]
+fn a_peer_address_is_not_a_subnet_mask() {
+    for addr in ["10.0.1.1 peer 10.0.1.2/32", "10.0.1.1/0"] {
+        let mut r = Router::new("", "");
+        r.lab.iface("eth3", 3, &[addr]);
+        r.response(3, "10.0.1.2", None, &[("10.0.3.0/32", 3)]);
+        r.response(3, "10.0.1.2", None, &[("10.0.3.0/0", 16), ("172.16.0.0/0", 1)]);
+        assert_eq!(r.routes(), ["10.0.3.0/32 unicast 10.0.1.2%eth3 [r]"], "{addr}");
+    }
+
+    let mut r = Router::new("", "");
+    r.lab.iface("eth3", 3, &["10.0.1.1/31"]);
+    r.response(3, "10.0.1.0", None, &[("10.0.3.0/0", 2)]);
+    assert_eq!(r.routes(), ["10.0.3.0/31 unicast 10.0.1.0%eth3 [r]"]);
 }
 
 #[test]

@@ -128,19 +128,31 @@ def test_rpki_changes(lab, a, b):
     checked = "ipv4 {{ import where roa_check(r, net, bgp_path.last) != ROA_INVALID; export none; {} }};".format
     n1.start(a, c1 + RPKI.format(session(2, checked(""))))
     n2.start(b, "debug protocols all;\n" + c2 + "protocol static { ipv4; route 10.40.0.0/16 blackhole; }\n" + session(1, "ipv4 { import none; export all; };"))
-    has_route = lambda: "10.40.0.0/16" in n1.routes("table master4")
-    lab.wait(has_route, 15, "the route")
-    for command, wanted in (("enable", False), ("disable", True)) * 2:
-        n1.cli(f"{command} roas")
-        lab.wait(lambda: has_route() == wanted, 5, f"the route after {command}")
-    check("Got ROUTE-REFRESH" not in n2.log(), "the neighbor was asked")
-    # The old behaviour
-    n1.reconfigure(c1 + RPKI.format(session(2, checked("import table off;"))))
-    lab.wait_up(n1, "b2", "Established")
-    lab.wait(has_route, 15, "the route")
-    n1.cli("enable roas")
-    lab.wait(lambda: "Automatic RPKI reload not active for import" in n1.log(), 5, "a warning")
-    check(has_route(), "the route was removed")
+    net = "10.40.0.0/16"
+    has_route = lambda: net in n1.routes("table master4 protocol b2")
+
+    def expect_route(wanted, timeout=5):
+        lab.wait(lambda: has_route() == wanted, timeout, f"route {net} present={wanted}")
+        path = attribute(n1, net, "as_path", "import table b2.ipv4")
+        check(path == "65002", f"expected retained AS_PATH 65002, got {path!r}")
+
+    def change_roas():
+        for command, wanted in (("enable", False), ("disable", True)):
+            n1.cli(f"{command} roas")
+            expect_route(wanted)
+
+    expect_route(True, 15)
+    change_roas()
+    # A rejected attempt to disable retention must leave local revalidation working.
+    reply = n1.reconfigure(c1 + RPKI.format(session(2, checked("import table off;"))))
+    code, text = reply[-1]
+    check(code == 8002 and "b2.ipv4" in text and "import table off" in text, reply)
+    check(has_route(), "the rejected configuration changed the route")
+    change_roas()
+    log = n2.log()
+    check(log.count("b1: BGP session established") == 1, "expected one BGP session")
+    check(log.count("b1: Sending UPDATE") == 1, "expected one announcement")
+    check("Got ROUTE-REFRESH" not in log, "the neighbor was asked")
 
 
 for t in [v for k, v in list(globals().items()) if k.startswith("test_")]:

@@ -5,6 +5,7 @@ mod chains;
 mod damping;
 mod discard;
 mod flow;
+mod gateway;
 mod lookups;
 mod model;
 mod nexthops;
@@ -55,6 +56,7 @@ type Known = BTreeMap<(String, u64), String>;
 struct Record {
     known: Known,
     log: Vec<String>,
+    refills: Vec<ChannelId>,
 }
 
 /// Protocol which checks and records what it is told.
@@ -85,6 +87,10 @@ fn describe(r: &Rte) -> String {
 
 impl Proto for Fake {
     crate::proto_common!();
+
+    fn refill_routes(&mut self, _: &mut Core, ch: ChannelId) {
+        self.record.borrow_mut().refills.push(ch);
+    }
 
     fn preexport(&mut self, core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         self.asked += 1;

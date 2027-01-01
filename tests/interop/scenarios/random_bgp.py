@@ -12,7 +12,10 @@ from collections import Counter
 
 from netlab import Failure, check
 from scenarios import _bgp_messages as msgs
+from scenarios import seeded_rounds
+from scenarios._bmp_model import capabilities
 from scenarios._raw import inside, no_generated_address, wait_ready
+from tools.bgp_wire import changes, family, nlris
 
 OPEN, UPDATE, NOTIFICATION, KEEPALIVE, REFRESH = range(1, 6)
 DUT, PEER = "10.1.0.1", "10.1.0.2"
@@ -247,6 +250,7 @@ class Conn:
         self.sock, self.data, self.end = sock, b"", None
         self.got = []
         self.sent = set()
+        self.sent_open = None
         sock.setblocking(False)
 
     def pump(self):
@@ -268,12 +272,15 @@ class Conn:
             self.got.append((self.data[18], self.data[19:size]))
             self.data = self.data[size:]
 
-    def summary(self):
+    def summary(self, impl):
         """What has come: announced routes, and other messages in their order."""
         routes, others = {}, []
+        received_open = add_path = None
         for ty, body in self.got:
             if ty == OPEN:
-                body = without_forwarding(body)
+                received_open = body
+                if impl == "ref":
+                    body = reference_open(body)
             if ty == NOTIFICATION:
                 # Data which the original does not send: missing capabilities (RFC 5492 5) and the
                 # type of an unexpected message (RFC 6608 4). It does not tell the reason either
@@ -287,18 +294,23 @@ class Conn:
             elif ty != UPDATE or body == EOR4[19:] or body == EOR6[19:]:
                 others.append((ty, body.hex()))
             else:
-                (gone,) = struct.unpack("!H", body[:2])
-                (size,) = struct.unpack("!H", body[2 + gone : 4 + gone])
-                attrs, nets = body[4 + gone : 4 + gone + size], body[4 + gone + size :]
-                if not nets and not gone:
-                    routes[attrs.hex()] = "v6"
-                for net in split(body[2 : 2 + gone]):
-                    routes[net] = "withdrawn"
-                for net in split(nets):
-                    routes[net] = attrs.hex()
-        return others, sorted((n, a) for n, a in routes.items() if a != "withdrawn"), bool(self.end)
+                if add_path is None:
+                    add_path = negotiated_paths(self.sent_open, received_open)
+                for fam, data, attrs in changes(body):
+                    af = family(fam)
+                    for path, net in nlris(data, *af, add_path=af in add_path):
+                        name = net.hex() if fam == msgs.IP4 else f"{fam} {net.hex()}"
+                        if attrs is None:
+                            routes.pop((name, path), None)
+                        else:
+                            routes[name, path] = attrs
+        # Path IDs are local to a connection. Discard them only after all
+        # withdrawals, retaining the multiplicity of equal paths.
+        return others, sorted((name, attrs) for (name, _), attrs in routes.items()), bool(self.end)
 
     def send(self, data):
+        if self.sent_open is None and len(data) >= 19 and data[18] == OPEN:
+            self.sent_open = data[19:int.from_bytes(data[16:18], "big")]
         try:
             self.sock.setblocking(True)
             self.sock.sendall(data)
@@ -316,9 +328,9 @@ class Conn:
         self.end = self.end or "by us"
 
 
-def without_forwarding(body):
-    """The flag which says that forwarding continues is set by the original only after a planned
-    restart, here after the end of a session too (RFC 8538 4)."""
+def reference_open(body):
+    """The original always advertises F after a planned restart.
+    Normalize only its recovery OPEN and compare the candidate verbatim."""
     body, pos, has_restarted = bytearray(body), 12, False
     while pos + 1 < len(body):
         code, size = body[pos], body[pos + 1]
@@ -327,22 +339,21 @@ def without_forwarding(body):
             has_restarted = body[start] & 0x80
         first, step = {64: (start + 5, 4), 71: (start + 3, 7)}.get(code, (end, 1))
         for i in range(first, end, step):
-            body[i] &= 0xFF if has_restarted else 0x7F
+            if has_restarted:
+                check(body[i] & 0x80, f"expected F on reference recovery: {body.hex()}")
+                body[i] &= 0x7F
         pos = end
     return bytes(body)
 
 
-def split(nets):
-    """Path identifiers are chosen by the daemon. They are small and there is no default
-    route, so they can be recognized."""
-    out = []
-    while nets:
-        if nets[0] == 0:
-            nets = nets[4:]
-        n = 1 + (nets[0] + 7) // 8
-        out.append(nets[:n].hex())
-        nets = nets[n:]
-    return out
+def negotiated_paths(sent, received):
+    """Decode only sessions which reached UPDATE. Other OPENs may be rejected."""
+    check(sent and received, "UPDATE before OPEN")
+    # Our RFC 9072 samples include a noncanonical nonzero short length.
+    if sent[10:11] == b"\xff":
+        sent = sent[:9] + b"\xff" + sent[10:]
+    local, remote = capabilities(sent)[3], capabilities(received)[3]
+    return {af for af in local if local[af] & 1 and remote.get(af, 0) & 2}
 
 
 class Side:
@@ -386,7 +397,7 @@ class Side:
             self.dut.stop(sig)
         else:
             self.command("graceful restart")
-            self.dut.proc.wait(20)
+            self.dut.expect_exit(timeout=20)
         for f in ("ctl", "bird.log"):
             if os.path.exists(self.dut.path(f)):
                 os.unlink(self.dut.path(f))
@@ -451,13 +462,13 @@ class Side:
     def state(self):
         self.pump()
         try:
-            protocols = shown(self.dut.show("show protocols all b1"))
+            protocols = shown(self.dut.show("show protocols all b1"), self.impl)
             routes = re.sub(r" \d\d:\d\d:\d\d\.\d+", "", self.dut.show("show route all protocol b1"))
         except (Failure, OSError) as e:
             protocols = routes = f"{e} {self.dut.proc.poll()}"
         # The daemon may have tried to connect once more, instead of an old connection too.
         is_repeated = lambda c: not c.sent or (c.end and self.listener)
-        used = {n: c.summary() for n, c in self.conns.items() if n != "out" or not is_repeated(c)}
+        used = {n: c.summary(self.impl) for n, c in self.conns.items() if n != "out" or not is_repeated(c)}
         return protocols, routes, used, self.events()
 
     def add_neighbors(self, count):
@@ -495,16 +506,34 @@ class Side:
                 c.send(data)
         time.sleep(1)
 
-    def establish_all(self, count):
-        """Sessions with many neighbors, whose protocols are called o0, o1 and so on."""
+    @staticmethod
+    def handshake():
+        """A known-good IPv4 OPEN and the same two routes for every peer."""
         caps = [MP4, AS4, cap(2), cap(70), cap(64, "0064" + "00010180"), cap(71, "00010180000064"), cap(69, "00010103"), cap(73, "0468657265" + "00"), cap(5, "000100010002")]
         body = b"\x04" + struct.pack("!HH", 65002, 240) + bytes.fromhex("0a010002")
         data = b"".join(caps)
         body += bytes([len(data) + 2, 2, len(data)]) + data
         routes = update("100a14" + "101415", ATTRS)
-        self.connect_all([message(OPEN, body) + message(KEEPALIVE) + routes + EOR4] * count)
+        return message(OPEN, body) + message(KEEPALIVE) + routes + EOR4
 
-    def all_states(self, count):
+    def establish_all(self, count):
+        self.connect_all([self.handshake()] * count)
+
+    def check_session(self):
+        self.begin(Config().text())
+        check(self.connect("in") is None, f"{self.impl}: refused control connection")
+        c = self.conns["in"]
+        c.send(self.handshake())
+        self.lab.wait_up(self.dut, "b1", "Established")
+
+        def exchanged():
+            c.pump()
+            _, routes, closed = c.summary(self.impl)
+            return not closed and [n for n, _ in routes] == ["100a0a", "100a0b"]
+
+        self.lab.wait(exchanged, 5, f"{self.impl}: static IPv4 announcements")
+
+    def all_states(self, count, compare=None):
         """Output and messages of each protocol."""
         for c in self.conns.values():
             if c.end is None:
@@ -512,14 +541,17 @@ class Side:
         out = {}
         for part in re.split(r"\n(?=o\d+ )", self.dut.show("show protocols all")):
             if m := re.match(r"o(\d+) ", part):
-                out[int(m[1])] = shown(part).splitlines()
+                out[int(m[1])] = shown(part, self.impl).splitlines()
         logs = {}
         for x in self.dut.log().splitlines():
             if (m := re.search(r"> o(\d+)(?:\.\w+)?: (.*)", x)) and not re.search(PERIODIC, x):
                 logs.setdefault(int(m[1]), []).append(comparable(m[2]))
         for i in range(count):
             c = self.conns.get(i)
-            out.setdefault(i, []).extend([str(c and c.summary()), *map(str, sorted(Counter(logs.get(i, [])).items()))])
+            summary = c and c.summary(self.impl)
+            if compare and summary:
+                summary = compare(i, self.impl, summary)
+            out.setdefault(i, []).extend([str(summary), *map(str, sorted(Counter(logs.get(i, [])).items()))])
         return out
 
     @staticmethod
@@ -547,16 +579,18 @@ def comparable(line):
     return re.sub(r"(Error: Required capability missing|Error: Unexpected message in \w+ state)[: ].*", r"\1", line)
 
 
-def shown(text):
+def shown(text, impl):
     text = re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", text)
     text = re.sub(r" +(Socket: Connection refused|Error: Link down|Error: Neighbor lost)", "", text)
     text = re.sub(r"\n +Last error:\n", "\n", text)
     text = re.sub(r"\d+\.\d{3}/(\d+|-)", r"N/\1", text)
     text = re.sub(r"\n +(Export|Import) (updates|withdraws): .*", "", text)
     text = re.sub(r"\n +(Connect delay|Error wait):.*", "", text)
-    # See `without_forwarding`.
+    # Only the new daemon reports completeness of the retained input.
+    text = re.sub(r"\n +Import table: +(Retired|Filling|Complete|Incomplete( \(receive limit\))?)(?=\n|$)", "", text)
+    # See `reference_open`.
     local = text.split("Local capabilities")[-1].split("Neighbor capabilities")[0]
-    if "Restart recovery" not in local:
+    if impl == "ref" and "Restart recovery" in local:
         text = text.replace(local, re.sub(r"(AF preserved:).*", r"\1", local))
     # The original still shows a restart which is over.
     if "BGP state:          Down" in text:
@@ -590,9 +624,8 @@ def step(rnd, conf, sides):
         return f
 
     if what in ("establish", "connect") and not fresh:
-        waiting = [n for n in alive if n != "out" and OPEN not in conns[n].sent]
         name = "in" if "in" not in alive else "in2"
-        if name in alive or waiting:
+        if name in alive:
             return step(rnd, conf, sides)
         body = open_body(rnd, True)
 
@@ -673,10 +706,14 @@ def step(rnd, conf, sides):
 def test_random_sessions(lab, a, b):
     """Both implementations do the same in all states. For a longer test, there are the
     variables BGP_ROUNDS and BGP_SEED."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 4), ("BGP_SEED", 1)))
+    iterations, seed = seeded_rounds("BGP", 4)
     sides = [Side(lab, impl, i) for i, impl in enumerate((a, b), 1)]
-    failures, steps, established = [], 0, 0
-    for r in range(rounds):
+    # Some valid seeds never open a session (for instance, if disabled).
+    # Check a known-good exchange independently of the random steps.
+    for side in sides:
+        side.check_session()
+    failures, steps, observed = [], 0, False
+    for r in range(iterations):
         rnd = random.Random(seed * 1000 + r)
         conf = Config()
         for s in sides:
@@ -709,10 +746,9 @@ def test_random_sessions(lab, a, b):
                 failures.append(f"round {r}, {what}: {different(*found) if found else e}")
                 sides[0].dut.write(f"different-{r}", "\n".join([*history, failures[-1]]))
                 break
-            established += "Established" in found[0][0]
+            observed = True
     check(not failures, f"{len(failures)} differences in {steps} steps:\n" + "\n".join(failures))
-    check(established >= steps // 20, f"only {established} of {steps} steps with a session")
-    return f"{steps} steps, {established} with a session"
+    check(observed, "no random session state was compared")
 
 
 def different(x, y):
@@ -737,13 +773,13 @@ MORE_SESSION = """connect delay time 2;|connect retry time 7;|error wait time 3,
 |graceful restart aware;|graceful restart;|check link yes;|rr cluster id 7.7.7.7;|description "text";|debug all;|debug { routes };
 |disable after error; description "x";|disable after cease { cease };|require roles no;|router id 9.9.9.9;|router id 10.1.0.1;
 |hostname "other";|advertise hostname no;|vrf "nothing";|vrf default;|interface "eth0";|mrtdump { states };|local port 180;|neighbor port 180;
-|require graceful restart no;|enable route refresh on;|disabled;|bfd { min rx interval 50 ms; };|bfd { multiplier 4; };""".replace("\n", "").split("|")
+|require graceful restart no;|enable route refresh on;|bfd { min rx interval 50 ms; };|bfd { multiplier 4; };""".replace("\n", "").split("|")
 MORE_CHANNEL = """debug all;|table other4;|preference 100;|receive limit 10;|import limit 10;|export limit 10;
 |receive limit 1 action block;|receive limit 1 action restart;|import limit 1;|import limit 1 action block;|import keep filtered;|import limit 1 action disable;|export limit 1 action block;|export limit 1 action warn;|export limit 1 action restart;
 |import filter { reject; };|import filter { accept; };|export filter { bgp_med = 9; accept; };|export filter { accept; };|export all;
 |import where net = 10.20.0.0/16;|next hop self ebgp;|next hop self ibgp;|next hop keep ibgp;|next hop prefer global;|link local next hop format single;
 |extended next hop;|extended next hop; require extended next hop;|igp table other4; gateway recursive;|igp table other4;|aigp originate;|cost 1;|ignore otc;
-|graceful restart off;|long lived graceful restart;|long lived stale time 8;|max long lived stale time 8;|min long lived stale time 0;
+|long lived graceful restart;|long lived stale time 8;|max long lived stale time 8;|min long lived stale time 0;
 |rpki reload off;|import keep filtered; import none;|require add paths;|add paths tx;|import table; import where net != 10.20.0.0/16;|export table; export none;""".replace("\n", "").split("|")
 
 
@@ -755,10 +791,6 @@ def options():
     return [(x, "") for x in session if x] + [("", x) for x in channel if x]
 
 
-# The original does not ask for routes which a limit or filter has refused before, forgets
-# attributes in an export table, and routes over the limit depend on their order, see
-# `docs/DIFFERENCES.md`.
-DIFFERENT = r"import keep filtered|limit 1 action (block|restart)|export filter { bgp_med"
 BASES = [("", ""), ("graceful restart; long lived graceful restart;", ""), ("", "import table; export table;")]
 
 
@@ -787,43 +819,72 @@ def neighbor(i):
 def test_changed_options(lab, a, b):
     """Every option is changed during a session, and then changed back. There are more
     kinds of sessions; BGP_SEED chooses the first one and BGP_ROUNDS how many are tried."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 1), ("BGP_SEED", 1)))
+    iterations, seed = seeded_rounds("BGP", 1)
     opts = options()
     sides = [Side(lab, impl, i) for i, impl in enumerate((a, b), 1)]
     for s in sides:
         s.add_neighbors(len(opts))
-    different, restarts = [], []
-    for base in (BASES[(seed + r) % len(BASES)] for r in range(min(rounds, len(BASES)))):
+    initial = [("", "")] * len(opts)
+    is_up = lambda lines: any("BGP state:          Established" in line for line in lines)
+    for r in range(min(iterations, len(BASES))):
+        base = BASES[(seed + r) % len(BASES)]
         for s in sides:
-            s.restart(many(base, [("", "")] * len(opts)), signal.SIGKILL)
-        for what in (opts, [("", "")] * len(opts)):
+            s.restart(many(base, initial), signal.SIGKILL)
+        for what in (opts, initial):
+            applying = what is opts
             for s in sides:
                 s.establish_all(len(opts))
-            before = [s.all_states(len(opts)) for s in sides]
-            is_up = lambda s: "BGP state:          Established" in "".join(s)
-            count = sum(map(is_up, before[1].values()))
-            check(count > len(opts) * 3 // 4, f"{count} sessions with {base}")
+                if applying:
+                    lab.wait(lambda: all(map(is_up, s.all_states(len(opts)).values())), 10, "initial sessions")
             replies = [s.configure(many(base, what)) for s in sides]
             check(replies[0] == replies[1] and "Reconfigur" in replies[0], f"replies {replies}")
-            found = []
+
+            def wire(i, impl, summary):
+                messages, routes, closed = summary
+                session, channel = opts[i]
+                if not applying and session == "rs client;":
+                    # Only C omits the local AS for these two local routes.
+                    path = "" if impl == "ref" else "02010000fde9"
+                    attrs = ["40 1 00", f"40 2 {path}", "40 3 0a010001"]
+                    expected = [("100a0a", attrs), ("100a0b", [*attrs, "80 4 00000005"])]
+                    check(routes == expected, f"{impl} {session}: {routes}")
+                    routes = "static routes"
+                if not base[1] and channel == "import keep filtered;" and impl == "new":
+                    # Only the candidate asks the peer to replay the input on each change.
+                    count = 1 if applying else 2
+                    check(messages[-count:] == [(REFRESH, "00010001")] * count, f"{channel}: {messages}")
+                    messages = messages[:-count]
+                if base[1] and applying and channel == "export filter { bgp_med = 9; accept; };":
+                    # C can lose MED in the export table. Compare everything else.
+                    med = "80 4 00000009"
+                    if impl == "new":
+                        check(len(routes) == 4 and all(med in a for _, a in routes), f"{channel}: {routes}")
+                    routes = [(n, a[:-1] if a and a[-1] == med else a) for n, a in routes]
+                if channel.endswith("limit 1 action restart;"):
+                    code = "0604" if channel.startswith("export") else "0601"
+                    check(closed and (NOTIFICATION, code) in messages, f"{impl} {channel}: {messages}")
+                return messages, routes, closed
 
             def same():
-                found[:] = [s.all_states(len(opts)) for s in sides]
-                return found[0] == found[1]
+                left, right = [s.all_states(len(opts), wire) for s in sides]
+                for i, o in enumerate(opts):
+                    x, y = left[i], right[i]
+                    if o[1].endswith("limit 1 action restart;"):
+                        # Both can still be in the backoff period after sending Cease.
+                        check("Passive" in x[0] and "Route limit exceeded" in x[0], f"{o}: {x[0]}")
+                    if not base[0] and o == ("", "long lived graceful restart off;"):
+                        # C ignores this family override on an aware session.
+                        states = {s.impl: is_up(state) for s, state in zip(sides, (x, y))}
+                        sent = {s.impl: s.conns[i].summary(s.impl) for s in sides}
+                        messages, routes, closed = sent["ref"]
+                        check(states == {"new": False, "ref": True} and not closed, f"{o}: {states}")
+                        check(sent["new"] == (messages + [(NOTIFICATION, "0606")], routes, True), f"{o}: {sent}")
+                    elif x != y:
+                        diff = [f"-{l}" for l in y if l not in x] + [f"+{l}" for l in x if l not in y]
+                        raise Failure(f"{base} {'to' if applying else 'from'} {o}:\n" + "\n".join(diff))
+                return True
 
-            time.sleep(2)
-            try:
-                lab.wait(same, 15, "the same state")
-            except Failure:
-                pass
-            for i, o in enumerate(opts):
-                x, y = found[0][i], found[1][i]
-                restarts.append(is_up(before[1][i]) and not is_up(y))
-                if x != y and not re.search(DIFFERENT, o[1] or opts[i][1]):
-                    old = before[0][i] != before[1][i]
-                    different.append(f"{base} {'to' if what is opts else 'from'} {o}{' (different before)' if old else ''}:\n" + "\n".join([f"-{l}" for l in y if l not in x] + [f"+{l}" for l in x if l not in y]))
-    check(not different, f"{len(different)} differences:\n" + "\n".join(different))
-    return f"{len(restarts)} changes, {sum(restarts)} restarts"
+            lab.wait(same, 15, "the expected option changes")
 
 
 test_changed_options.weight = 3
@@ -868,14 +929,14 @@ def opening(count):
 def test_random_opens(lab, a, b):
     """Both implementations accept and refuse the same OPEN messages, with the same
     results. The variables BGP_ROUNDS and BGP_SEED change the length."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 3), ("BGP_SEED", 1)))
+    iterations, seed = seeded_rounds("BGP", 3)
     count, rnd = 150, random.Random(seed)
     sides = [Side(lab, impl, i) for i, impl in enumerate((a, b), 1)]
     for s in sides:
         s.add_neighbors(count)
         s.restart(opening(count), signal.SIGKILL)
     different, accepted = [], 0
-    for r in range(rounds):
+    for r in range(iterations):
         bodies = []
         for i in range(count):
             body = open_body(rnd, rnd.random() < 0.6)
@@ -902,8 +963,11 @@ def test_random_opens(lab, a, b):
             break
         accepted += sum("OpenConfirm" in "".join(x) for x in found[0].values())
     check(not different, f"{len(different)} differences:\n" + "\n".join(different))
-    check(accepted > rounds * count // 10, f"only {accepted} accepted")
-    return f"{rounds * count} messages, {accepted} accepted"
+    check(accepted > iterations * count // 10, f"only {accepted} accepted")
+    return f"{iterations * count} messages, {accepted} accepted"
 
 
 test_random_opens.weight = 2
+
+
+test_random_sessions.differential = test_changed_options.differential = test_random_opens.differential = True

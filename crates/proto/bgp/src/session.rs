@@ -15,7 +15,6 @@ impl BgpProto {
         trace!(core, self.id, D_EVENTS, "BGP session established");
         self.last_established = core.now();
         self.stats.established_transitions += 1;
-        self.remember_neighbor(core);
 
         if let Some(s) = self.conns[side].sk.and_then(|sk| core.socks.get_mut(sk)) {
             s.par.fast_rx = false;
@@ -74,21 +73,28 @@ impl BgpProto {
 
         c.active = loc.ready && rem.ready;
         c.pending = ChanPending::empty();
+        c.input_refresh = None;
+        c.refill_after = false;
+        c.refill_warned = false;
         (c.feed_state, c.load_state) = (FeedState::None, FeedState::None);
-        c.postponed_reload = false;
         if remote.gr_aware {
             // It implies that the neighbor will send End-of-RIB.
             c.load_state = FeedState::Loading;
         }
-        c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
-        c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
+        // IPv4 transport of IPv6 routes uses a local mapping option, outside RFC 8950.
+        c.ext_next_hop = (c.afi.is_ipv6() && cf.ext_next_hop) || loc.ext_next_hop_with(&rem);
+        let add_path_rx = loc.add_path.rx && rem.add_path.tx;
+        let same_encoding = add_path_rx == c.add_path_rx;
+        c.add_path_rx = add_path_rx;
         c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+        let old_labels = c.labels.rx;
         c.labels = LabelStacks::new(cf.multiple_labels, loc.labels, rem.labels);
 
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;
+        let previously_listed = std::mem::replace(&mut c.gr_listed, gr_ready);
         c.llgr_time = 0;
-        if c.active && local.llgr_aware && cf.llgr_aware && rem.llgr_able {
+        if c.active && local.llgr_aware && cf.llgr_aware && rem.llgr_able && rem.llgr_time != 0 {
             c.llgr_time = rem.llgr_time.max(cf.min_llgr_time).min(cf.max_llgr_time);
         }
         // Without any time it is not used, RFC 9494 4.2.
@@ -101,26 +107,42 @@ impl BgpProto {
         // Can the neighbor handle ours? Not if it has restarted too.
         let handles_ours = remote.gr_aware && remote.gr_flags & GRF_RESTART == 0;
         let (is_active, id) = (c.active, c.id);
-        if core.protos[self.id].gr_recovery {
-            if !is_active || !handles_ours {
-                core.channel_graceful_restart_unlock(id);
-            }
-            if loc.gr_able && handles_ours {
-                core.channels[id].gr_wait = true;
-            }
+        let recovering = core.protos[self.id].gr_recovery;
+        if recovering && (!is_active || !handles_ours) {
+            core.channel_graceful_restart_unlock(id);
         }
         let ch = &mut core.channels[id];
+        // An inactive family never opens or flushes. Recompute the export
+        // gate on each session, including a return after a local disable.
+        ch.gr_wait = recovering && is_active && loc.gr_able && handles_ours;
         ch.disabled = !is_active;
-        ch.reloadable = self.route_refresh || cf.import_table;
+        ch.reloadable = self.route_refresh || cf.import_table || ch.in_table.is_some();
         ch.ra_mode = ra_mode(c.add_path_tx, cf.secondary);
 
-        let kept = |able: bool, flags: u8| is_active && able && flags & GRF_FORWARDING != 0;
+        // Withdrawals must still be able to identify the retained paths.
+        let kept = |able: bool, flags: u8| is_active && same_encoding && able && flags & GRF_FORWARDING != 0;
         let AfCaps { gr_able, gr_flags, llgr_able, llgr_flags, .. } = rem;
+        let regular = kept(gr_able, gr_flags);
+        let long_lived = kept(llgr_able, llgr_flags);
+        c.llgr_pending &= llgr_ready && long_lived;
         match c.gr_active {
-            GrActive::Regular if !kept(gr_able, gr_flags) => self.restart_done(core, i),
-            GrActive::LongLived if !kept(llgr_able, llgr_flags) => self.restart_done(core, i),
+            GrActive::Regular if !regular => self.restart_done(core, i),
+            GrActive::LongLived if !long_lived || (previously_listed || gr_able) && !regular => {
+                self.restart_done(core, i)
+            }
             GrActive::None => {}
-            _ => self.limit_stale(core, i),
+            _ => {
+                let max = c.labels.rx;
+                if max < old_labels && c.desc.is_labelled() {
+                    core.rt_discard_stale(id, |raw, _| {
+                        raw.attrs
+                            .eattrs
+                            .get_data(crate::attrs::EA_LABEL_STACK)
+                            .is_some_and(|b| b.len() / 4 > max)
+                    });
+                }
+                self.limit_stale(core, i);
+            }
         }
     }
 
@@ -128,10 +150,14 @@ impl BgpProto {
     fn prepare_channel(&mut self, core: &mut Core, i: usize) {
         if !self.channels[i].is_prepared {
             self.lock_tables(core, i);
-        } else if self.channels[i].conf.import_table && core.channels[self.channels[i].id].in_table.is_none()
-        {
-            // Kept over a restart, while the import filter has begun to use RPKI
-            core.channel_begin_in_table(self.channels[i].id);
+        }
+        let c = &self.channels[i];
+        let ch = &mut core.channels[c.id];
+        if ch.in_table.is_some() {
+            // An initial feed without GR has no missing history if the
+            // table has been attached since before the first UPDATE.
+            ch.input_state =
+                if c.load_state == FeedState::Loading { InputState::Filling } else { InputState::Complete };
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;
@@ -142,6 +168,7 @@ impl BgpProto {
         }
         let c = &mut self.channels[i];
         c.link_addr = link;
+        c.update_next_hop_subnet(self.neigh.as_deref());
         // It is in the other field already.
         c.next_hop_addr = if next_hop.is_link_local() { IpAddr::NONE } else { next_hop };
     }
@@ -176,7 +203,10 @@ impl BgpProto {
     pub(crate) fn close_channel(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         (c.next_hop_addr, c.link_addr) = (IpAddr::NONE, IpAddr::NONE);
+        c.next_hop_ifa = None;
         c.pending = ChanPending::empty();
+        c.input_refresh = None;
+        c.refill_after = false;
         c.tx.clear();
         c.origins.clear();
         core.timer_stop(c.stale_timer);

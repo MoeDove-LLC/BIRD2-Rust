@@ -5,9 +5,9 @@
 mod usage;
 
 use crate::channel::ChannelId;
-use crate::cli::{CliAction, CliCommand, CliRef, CORE_COMMANDS};
+use crate::cli::{CliAction, CliCommand, CliRef, ConfigReport, CORE_COMMANDS};
 use crate::conf::symbols::{hash_of, Name};
-use crate::conf::{CfResult, CommitResult, Parser, ReadError, Reconfig, SymClass, SymRef, Tok};
+use crate::conf::{CfResult, CommitResult, Parser, ReadError, ReadMode, Reconfig, SymClass, SymRef, Tok};
 use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
 use crate::proto::{ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
@@ -89,8 +89,8 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     "configure soft", "[\"<file>\"] [timeout [<sec>]]",
         "Reload configuration and ignore changes in filters", |p| configure(p, Reconfig::Soft);
     "configure confirm", "", "Confirm last configuration change - deactivate undo timeout",
-        |_| Ok(Box::new(Core::cmd_reconfig_confirm));
-    "configure undo", "", "Undo last configuration change", |_| Ok(Box::new(Core::cmd_reconfig_undo));
+        |p| config_write(p, false, Core::cmd_reconfig_confirm);
+    "configure undo", "", "Undo last configuration change", |p| config_write(p, false, Core::cmd_reconfig_undo);
     "configure status", "", "Show configuration status", |_| Ok(Box::new(Core::cmd_reconfig_status));
     "configure check", "[\"<file>\"]", "Parse configuration and check its validity", configure_check;
     "down", "", "Shut the daemon down", |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, false)));
@@ -108,13 +108,13 @@ pub(crate) struct CommandIndex {
     next: Vec<(u64, &'static str, CommandIndex)>,
 }
 impl CommandIndex {
-    fn new(commands: impl Iterator<Item = &'static CliCommand>) -> Rc<CommandIndex> {
+    fn new(commands: impl Iterator<Item = &'static CliCommand>) -> Self {
         let mut root = CommandIndex::default();
         for command in commands {
             let end = command.path.split(' ').fold(&mut root, CommandIndex::add);
             end.command.get_or_insert(command);
         }
-        Rc::new(root)
+        root
     }
     fn add(&mut self, word: &'static str) -> &mut CommandIndex {
         let i = self.next.iter().position(|n| n.1 == word).unwrap_or_else(|| {
@@ -132,21 +132,48 @@ impl CommandIndex {
 
 /// Primitives for commands.
 impl Parser<'_> {
-    /// Parse a whole command except for the end of the line.
-    pub(crate) fn command(&mut self) -> CfResult<CliAction> {
-        let core = &*self.core;
-        let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands())).clone();
+    /// Parse a whole command, including the end of the line.
+    pub(crate) fn command(&mut self, cli: &CliRef) -> CfResult<CliAction> {
+        let core = self.core;
+        let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands()));
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
-        let best = match self.find_command(&index, true)? {
-            None => self.find_command(&index, false)?,
+        let best = match self.find_command(index, true)? {
+            None => self.find_command(index, false)?,
             found => found,
         };
         let Some((len, command)) = best else { return self.skip_command() };
+        // File names and timeouts can evaluate filter expressions while parsing.
+        // Reject before parsing either argument.
+        let submit = matches!(command.path, "configure" | "configure soft");
+        if (submit || command.path == "configure check") && cli.restricted.get() {
+            return Ok(Box::new(|_, cli| {
+                cli.access_restricted();
+            }));
+        }
+        if submit && (self.core.conf.shutting_down || self.core.config_commit_pending().is_some()) {
+            return Ok(Box::new(|core, cli| {
+                if !core.reject_reconfig(cli) {
+                    // No arguments were parsed. A later change cannot admit this request.
+                    cli_msg!(cli, 8010, "Configuration state changed");
+                }
+            }));
+        }
         for _ in 0..len {
             self.advance()?;
         }
-        (command.parse)(self)
+        let action = (command.parse)(self)?;
+        if *self.peek() != Tok::End {
+            return self.syntax_error();
+        }
+        Ok(action)
+    }
+    /// Identifiers are ASCII. The lexer includes apostrophes in the span but
+    /// leaves them out of the name, so `'status'` can still name a file.
+    fn bare_ident(&self, n: usize) -> Option<&str> {
+        let Tok::Ident(name) = self.nth(n) else { return None };
+        let pos = if n == 0 { self.pos } else { self.ahead[n - 1].1 };
+        ((pos.end - pos.start) as usize == name.len()).then_some(name)
     }
     /// The command with the most keywords which are here, and the number of them.
     fn find_command(&mut self, index: &CommandIndex, respect_names: bool) -> CfResult<Option<(usize, &'static CliCommand)>> {
@@ -157,10 +184,17 @@ impl Parser<'_> {
             }
             self.peek_nth(n)?;
             let Tok::Ident(name) = self.nth(n) else { break };
-            match node.after(name) {
-                Some(next) if !respect_names || self.lookup(name).is_none() => node = next,
-                _ => break,
+            let Some(next) = node.after(name) else { break };
+            // A complete configure subcommand must never turn into a file
+            // argument. Other commands still allow names like `reload out`.
+            if node.command.is_some_and(|c| c.path == "configure") {
+                if self.bare_ident(n).is_none() {
+                    break;
+                }
+            } else if respect_names && self.lookup(name).is_some() {
+                break;
             }
+            node = next;
             best = node.command.map(|c| (n + 1, c)).or(best);
         }
         Ok(best)
@@ -504,19 +538,45 @@ fn config_name(p: &mut Parser<'_>) -> CfResult<Option<PathBuf>> {
     let given = matches!(p.peek(), Tok::Text(_)) || p.at_conf_expr();
     Ok(if given { Some(text::path(&p.text()?)) } else { None })
 }
+
+/// The CLI normally runs the action immediately, but cli_parse also permits
+/// the caller to hold it across another command or a timer expiry.
+fn config_write(
+    p: &Parser<'_>,
+    submit: bool,
+    write: impl FnOnce(&mut Core, &CliRef) + 'static,
+) -> CfResult<CliAction> {
+    let target = p.core.config_target();
+    Ok(Box::new(move |core, cli| {
+        let refused = if submit { core.reject_reconfig(cli) } else { cli.access_restricted() };
+        if refused {
+            return;
+        }
+        if core.config_reject_stale(target) {
+            return cli_msg!(cli, 8010, "Configuration state changed");
+        }
+        write(core, cli);
+    }))
+}
+
 fn configure(p: &mut Parser<'_>, ty: Reconfig) -> CfResult<CliAction> {
-    let name = config_name(p)?;
+    let report = p.report.get_or_insert_default().clone();
+    let name = if p.bare_ident(0) == Some("timeout") { None } else { config_name(p)? };
     let mut timeout = 0;
-    if p.eat_kw("timeout")? {
+    if p.bare_ident(0) == Some("timeout") {
+        p.advance()?;
         timeout = if p.at_expr() { p.expr()? } else { DEFAULT_CONFIGURE_TIMEOUT };
     }
-    Ok(Box::new(move |core, cli| core.cmd_reconfig(cli, name, ty, timeout)))
+    config_write(p, true, move |core, cli| core.cmd_reconfig(cli, name, ty, timeout, report))
 }
 fn configure_check(p: &mut Parser<'_>) -> CfResult<CliAction> {
+    let report = p.report.get_or_insert_default().clone();
     let name = config_name(p)?;
     Ok(Box::new(move |core, cli| {
-        let cf = if cli.access_restricted() { None } else { core.cmd_read_config(cli, name) };
-        if let Some(cf) = cf {
+        if cli.access_restricted() {
+            return;
+        }
+        if let Some(cf) = core.cmd_read_config(cli, name, ReadMode::Check, &report) {
             cli_msg!(cli, 20, "Configuration OK");
             if cf.is_large() {
                 core.trim_after_configuration();
@@ -591,41 +651,75 @@ impl Core {
 
     /// Read a configuration, the default file if `name` is `None`; errors are
     /// reported to the session.
-    fn cmd_read_config(&mut self, cli: &CliRef, name: Option<PathBuf>) -> Option<crate::conf::Config> {
+    fn cmd_read_config(
+        &mut self,
+        cli: &CliRef,
+        name: Option<PathBuf>,
+        mode: ReadMode,
+        report: &ConfigReport,
+    ) -> Option<crate::conf::Config> {
         let name = name.unwrap_or_else(|| self.params.config_name.clone());
         let shown = text::decode(name.as_os_str().as_bytes());
-        cli_msg!(cli, -2, "Reading configuration from {shown}");
-        match self.config_read_file(&name) {
-            Ok(cf) => return Some(cf),
-            Err(ReadError::Parse(e)) => cli_msg!(cli, 8002, "{e}"),
+        cli.config_msg(-2, format_args!("Reading configuration from {shown}"));
+        let result = self.read_sources(&name, mode, Some(report.clone()));
+        if mode == ReadMode::Check || result.is_err() {
+            report.borrow().finish(Some(cli));
+        }
+        match result {
+            Ok((cf, _)) => return Some(cf),
+            Err(ReadError::Parse(e)) => cli.config_msg(8002, format_args!("{e}")),
             Err(ReadError::Open(e)) => {
-                cli_msg!(cli, 8002, "{shown}: {}", crate::conf::errno_text(&e))
+                cli.config_msg(8002, format_args!("{shown}: {}", crate::conf::errno_text(&e)))
             }
         }
         None
     }
-    fn cmd_reconfig(&mut self, cli: &CliRef, name: Option<PathBuf>, ty: Reconfig, timeout: u32) {
+    /// Recheck at execution, when a deadline may have elapsed.
+    fn reject_reconfig(&mut self, cli: &CliRef) -> bool {
         if cli.access_restricted() {
-            return;
+            return true;
         }
-        self.config_forget_old();
-        let Some(cf) = self.cmd_read_config(cli, name) else { return };
-        let r = self.config_commit(cf, ty, Btime::secs(timeout as i64));
+        if self.conf.shutting_down {
+            reconfig_msg(cli, CommitResult::Shutdown);
+            return true;
+        }
+        if let Some(reason) = self.config_commit_blocked() {
+            cli_msg!(cli, 8010, "{reason}");
+            return true;
+        }
+        false
+    }
+    fn cmd_reconfig(
+        &mut self,
+        cli: &CliRef,
+        name: Option<PathBuf>,
+        ty: Reconfig,
+        timeout: u32,
+        report: ConfigReport,
+    ) {
+        let Some(cf) = self.cmd_read_config(cli, name, ReadMode::Load, &report) else { return };
+        let result = self.try_config_commit(cf, ty, Btime::secs(timeout as i64));
+        report.borrow().finish(result.is_err().then_some(cli.as_ref()));
+        let r = match result {
+            Ok(r) => r,
+            Err(msg) => return cli.config_msg(8002, format_args!("{msg}")),
+        };
         if r != CommitResult::Shutdown && timeout > 0 {
             self.conf.undo_session = Rc::downgrade(cli);
-            cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
+            if r != CommitResult::Queued {
+                cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
+            }
         }
         reconfig_msg(cli, r);
     }
     fn cmd_reconfig_confirm(&mut self, cli: &CliRef) {
-        if !cli.access_restricted() {
-            reconfig_msg(cli, self.config_confirm());
-        }
+        reconfig_msg(cli, self.config_confirm());
     }
     fn cmd_reconfig_undo(&mut self, cli: &CliRef) {
-        if !cli.access_restricted() {
-            cli_msg!(cli, -21, "Undo requested");
-            reconfig_msg(cli, self.config_undo());
+        cli_msg!(cli, -21, "Undo requested");
+        match self.try_config_undo() {
+            Ok(r) => reconfig_msg(cli, r),
+            Err(msg) => cli.config_msg(8002, format_args!("{msg}")),
         }
     }
     fn cmd_reconfig_status(&mut self, cli: &CliRef) {
@@ -634,10 +728,14 @@ impl Core {
             CommitResult::Progress => cli_msg!(cli, -4, "Reconfiguration in progress"),
             CommitResult::Queued => cli_msg!(cli, -5, "Reconfiguration in progress, next one enqueued"),
             CommitResult::Shutdown => cli_msg!(cli, -6, "Shutdown in progress"),
+            CommitResult::Rejected => (),
             _ => cli_msg!(cli, -3, "Daemon is up and running"),
         }
         if let Some(t) = undo {
             cli_msg!(cli, -22, "Configuration unconfirmed, undo in {t} s");
+        }
+        if status == CommitResult::Rejected {
+            return cli_msg!(cli, 8002, "Configuration undo failed");
         }
         cli.end();
     }
@@ -666,6 +764,7 @@ fn reconfig_msg(cli: &CliRef, r: CommitResult) {
         }
         CommitResult::Confirm => cli_msg!(cli, 18, "Reconfiguration confirmed"),
         CommitResult::Shutdown => cli_msg!(cli, 6, "Reconfiguration ignored, shutting down"),
+        CommitResult::Rejected => cli_msg!(cli, 8002, "Configuration rejected"),
         CommitResult::Nothing => cli_msg!(cli, 19, "Nothing to do"),
     }
 }
@@ -679,7 +778,7 @@ mod tests {
     /// The index finds the same commands as a comparison with every one of them.
     #[test]
     fn search_for_commands() {
-        let mut core = Core::new(vec![]);
+        let core = Core::new(vec![]);
         let hidden = ["all", "route", "dump", "protocols"];
         let names = Scope::root();
         hidden.iter().for_each(|n| names.insert(&Symbol::new(*n, SymClass::Constant(Val::Int(1)), 0, true)));
@@ -713,7 +812,7 @@ mod tests {
                 let scope = names.child(None, false);
                 let text = line.join(" ").into_bytes();
                 let new = crate::conf::Config::new("", Btime(0), scope);
-                let mut p = Parser::new(&mut core, new, Lexer::new("", text[..].into(), true)).unwrap();
+                let mut p = Parser::new(&core, new, Lexer::new("", text[..].into(), true)).unwrap();
                 let got = p.find_command(&index, respect_names).unwrap();
                 assert_eq!(got.map(|c| c.1.path), want, "{line:?} {respect_names}");
                 assert!(got.is_none_or(|(len, c)| len == c.path.split(' ').count()));

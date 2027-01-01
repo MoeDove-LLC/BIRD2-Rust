@@ -11,11 +11,12 @@ runs show what grows faster than the load.
 
 import random
 import struct
-import time
 
 from bgp_replay import DUT_AS, UPDATE, Family, Neighbor, attribute, lab_link, message, nlri, remove_link
-from bgp_table import Meter, common_arguments, compare, count, networks
-from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
+from bgp_table import Meter, compare, finish, networks
+from benchmark import Lab, common_arguments, count, enter_namespace, parse_loads, scale
+from netlab import check, sh
+from phases import plan
 
 ADD_PATH = b"\x45\x04\0\x01\x01\x03"
 REFRESH = b"\x02\0\x46\0"
@@ -98,19 +99,12 @@ class Bench:
             self.neighbors[i].send(data)
         if action:
             action()
-        idle, last = 0, 0
-        while idle < 4:
-            time.sleep(0.05)
-            cpu = m.cpu_time()
-            idle, last = (idle + 1 if cpu - last < 0.002 else 0), cpu
+        finish([self.dut], self.lab.phase_deadline, quiet=0.2)
         m.report(f"{self.name}: {what}")
 
-    def expect(self, routes, what=""):
-        found = count(self.dut, what)
+    def expect(self, routes, what="", *, table="master4"):
+        found = count(self.dut, what, table=table)
         check(found == routes, f"{self.name}: {found} routes instead of {routes}")
-
-    def close(self):
-        check(self.dut.proc.poll() is None, "the tested daemon has died")
 
     def one_to_one(self, channel="import all; export none;", **options):
         """A sender and a receiver of everything"""
@@ -243,8 +237,33 @@ def shape_paths_random(b):
 
 
 def shape_paths_med(b):
-    """Deterministic comparison of MED"""
-    paths(b, 5000, 40, session="deterministic med;")
+    """One prefix, two interleaved first ASes. Scale paths with --size."""
+    sources = list(zip(b.peers(2, capabilities=ADD_PATH), ("off", "on")))
+    b.start("".join(
+        b.protocol(i, "import all; export none; add paths rx;", f"deterministic med {mode};")
+        for i, mode in sources
+    ))
+    n = max(6, b.size(6000))
+    net = nlri(networks(1)[0])
+    paths = [struct.pack("!I", k) + net for k in range(n)]
+
+    def announce(i, meds, indices, penalty=0):
+        return b"".join(
+            b.pack(i, attributes([70001 + k % 2], med=meds[k] + penalty), [paths[k]])
+            for k in indices
+        )
+
+    for order, meds in [("equal", [0] * n), ("rising", range(n)), ("falling", range(n - 1, -1, -1))]:
+        for i, mode in sources:
+            label = f"deterministic {mode}, {order}"
+            b.step(label, (i, announce(i, meds, range(n))))
+            b.expect(n, "where defined(bgp_med)")
+            b.expect(n if order == "equal" else 1, "where bgp_med = 0")
+            # Keep the best MED of each AS while replacing all the interior paths.
+            b.step(f"{label}, worse", (i, announce(i, meds, range(2, n - 2), n)))
+            b.expect(n - 4, f"where bgp_med >= {n}")
+            b.step(f"{label}, withdrawn", (i, b.withdraw(paths, 300)))
+            b.expect(0)
 
 
 def shape_paths_sorted(b):
@@ -302,10 +321,10 @@ def shape_flowspec(b):
         return b"".join(out)
     gone = (attribute(15, 0x80, b"\0\x01\x85" + b"".join(rules[i : i + 200])) for i in range(0, count, 200))
     b.step("announced", (s, announce(0)))
-    b.expect(count)
+    b.expect(count, table="f")
     b.step("changed", (s, announce(1)))
     b.step("withdrawn", (s, b"".join(message(UPDATE, struct.pack("!HH", 0, len(g)) + g) for g in gone)))
-    b.expect(0)
+    b.expect(0, table="f")
 
 
 def shape_mesh(b):
@@ -432,6 +451,27 @@ def shape_lost_next_hops(b):
 
 
 SHAPES = {name[6:]: f for name, f in list(globals().items()) if name.startswith("shape_")}
+TABLE = ("announced", "changed", "withdrawn")
+STEPS = {
+    "equal": ("announced", "changed", "announced again", "withdrawn", "withdrawn again"),
+    "distinct": ("announced", "changed", "announced again", "withdrawn"),
+    "scattered": ("announced", "changed", "withdrawn one by one"),
+    "long": TABLE,
+    "flaps": ("other networks", "changes of attributes", "announced and withdrawn"),
+    "slow_receiver": ("ten tables", "one network changes", "the neighbor reads"),
+    "paths_of_one": TABLE, "paths": TABLE, "paths_random": TABLE, "paths_sorted": TABLE,
+    "paths_med": [f"deterministic {mode}, {order}{suffix}" for order in ("equal", "rising", "falling")
+                  for mode in ("off", "on") for suffix in ("", ", worse", ", withdrawn")],
+    "refresh": ("announced", "the same again", "a half again"),
+    "reload": ("announced", "without a change", "another filter", "withdrawn"),
+    "flowspec": TABLE,
+    "mesh": ("announced", "changed", "export again", "filter changed", "withdrawn", "announced again", "all disabled"),
+    "tables": ("announced", "changed", "all disabled"),
+    "same_networks": ("announced", "one session lost", "withdrawn", "announced again", "all disabled"),
+    "rejected": TABLE, "private_export": TABLE,
+    "recursive": ("announced", "IGP changed", "IGP changed back", "withdrawn"),
+    "lost_next_hops": ("announced", "next hops lost", "next hops found", "withdrawn"),
+}
 
 
 def run(args, impl, name):
@@ -441,7 +481,6 @@ def run(args, impl, name):
     print(f"{impl}: {name}, size {args.size:g}", flush=True)
     try:
         SHAPES[name](b)
-        b.close()
     finally:
         for n in b.neighbors:
             if isinstance(n, Neighbor):
@@ -452,15 +491,14 @@ def run(args, impl, name):
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--size", type=float, default=1)
-    p.add_argument("names", nargs="*", help=", ".join(SHAPES))
-    args = p.parse_args()
-    unknown = [n for n in args.names if n not in SHAPES]
-    check(not unknown, f"unknown shapes: {unknown}")
+    p.add_argument("--size", type=scale, default=1)
+    args = parse_loads(p, SHAPES)
+    if len(args.names) != len(set(args.names)):
+        p.error("duplicate shape")
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
-    for name in args.names or SHAPES:
-        compare(args, lambda impl: run(args, impl, name))
+    loads = {name: plan(*(f"{name.replace('_', ' ')}: {step}" for step in STEPS[name])) for name in args.names or SHAPES}
+    compare(args, lambda impl, name: run(args, impl, name), loads=loads)
 
 
 if __name__ == "__main__":

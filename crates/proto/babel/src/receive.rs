@@ -309,7 +309,10 @@ impl Babel {
         let i = &self.ifaces[id];
         let (n, now) = (&mut self.neighbors[nid], core.now());
         let expiry = now + interval * 7 / 2;
-        (n.txcost, n.ihu_expiry) = (rxcost, Some(expiry));
+        // Link cost must be positive (RFC 8966 section 3.4.3). Treat zero as
+        // unreachable before computing ETX or adding the RTT cost.
+        let txcost = if rxcost == 0 { INFINITY } else { rxcost };
+        (n.txcost, n.ihu_expiry) = (txcost, Some(expiry));
         if let Some(rtt) =
             timestamps.and_then(|(sent, rcvd)| n.receive_timestamps(sent, rcvd, now, i.cf.rtt_decay))
         {

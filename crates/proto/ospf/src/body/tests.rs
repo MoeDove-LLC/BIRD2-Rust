@@ -74,7 +74,7 @@ fn types_and_scopes() {
         assert_eq!(LsaType::from_wire(raw, 0, false), LsaType(want));
     }
     assert_eq!(LsaType(0xe001).scope(), LsaScope::Reserved);
-    assert!(LsaType::NSSA.is_topology() && !LsaType::LINK.is_topology());
+    assert!(!LsaType(0).affects_routes());
 }
 
 #[test]

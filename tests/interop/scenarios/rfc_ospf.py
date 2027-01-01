@@ -94,7 +94,7 @@ def test_nssa(lab, a, b):
     routes2 = "route 10.73.0.0/16 via 10.1.1.99; route 10.74.0.0/16 blackhole;"
     routes2_6 = "route 2001:db8:73::/48 via 2001:db8:1:1::99; route 2001:db8:74::/48 blackhole;"
     r1.start(a, HEAD.format(i=1) + ospf(f"area 1 {{ nssa; {ptp(1)} }};", routes1, routes1_6, *filters))
-    r2.start("new", HEAD.format(i=2) + ospf(f"area 1 {{ nssa; {ptp(1)} }}; area 0 {{ {ptp(2)} }};", routes2, routes2_6))
+    r2.start(a, HEAD.format(i=2) + ospf(f"area 1 {{ nssa; {ptp(1)} }}; area 0 {{ {ptp(2)} }};", routes2, routes2_6))
     r3.start(b, HEAD.format(i=3) + ospf(f"area 0 {{ {ptp(2)} }};"))
     # Summaries, a default route and that of the border router
     inside = ["^10.0.2.0/24 via", "^default via 10.1.1.2 ", "^10.73.0.0/16 via 10.1.1.99 ", "^2001:db8:0:2::/64 via", "^default via fe80", "^2001:db8:73::/48 via"]
@@ -116,7 +116,7 @@ def test_discard_routes(lab, a, b):
     config = HEAD.format(i=2) + ospf("area 1 { RANGE " + ptp(1) + "}; area 0 { " + ptp(2) + " };")
     config = config.replace("RANGE", ranges(0), 1).replace("RANGE", ranges(1), 1)
     config += "protocol rip x4 { ipv4 { export all; }; }\nprotocol rip ng x6 { ipv6 { export all; }; }\n"
-    r2.start("new", config)
+    r2.start(a, config)
     r3.start(b, HEAD.format(i=3) + ospf(f"area 0 {{ {ptp(2)} }};"))
     wait_routes(lab, r3, ["^10.1.0.0/16 via", "^2001:db8:1::/48 via"])
     wait_routes(lab, r2, ["^unreachable 10.1.0.0/16", "^unreachable 2001:db8:1::/48"])
@@ -138,7 +138,7 @@ def test_border_router_without_backbone(lab, a, b):
     connect(lab, r1, r3, 0, 2)
     connect(lab, r2, r3, 1, 3)
     routes = "route 10.77.0.0/16 blackhole;", "route 2001:db8:77::/48 blackhole;"
-    for n, impl, links, extra in ((r1, b, (1, 2), routes), (r2, "new", (1,), ()), (r3, b, (2,), ())):
+    for n, impl, links, extra in ((r1, b, (1, 2), routes), (r2, a, (1,), ()), (r3, b, (2,), ())):
         area1 = f"area 1 {{ {ptp(3)} }};" if n is not r1 else ""
         n.start(impl, HEAD.format(i=nodes.index(n) + 1) + ospf(f"area 0 {{ {ptp(*links)} }}; {area1}", *extra))
     wait_routes(lab, r2, ["^10.0.2.0/24 via 10.0.1.1", "^10.77.0.0/16 via 10.0.1.1", "^2001:db8:77::/48 .* dev l1"])

@@ -20,6 +20,7 @@ import threading
 import time
 
 from meter import Meter, check, common_arguments, main
+from phases import plan
 
 SO_ATTACH_FILTER, SO_TIMESTAMPNS = 26, 35
 
@@ -163,4 +164,4 @@ if __name__ == "__main__":
     p.add_argument("--interval", type=int, default=10, help="milliseconds")
     p.add_argument("--routes", type=int, default=200_000)
     p.add_argument("--strict-bind", action="store_true", help="a socket for received packets for each session")
-    main(p, run)
+    main(p, run, lambda _: plan("sessions established", "10 s of sessions", "10 s with a busy main thread", "protocol disabled"))

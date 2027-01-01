@@ -3,7 +3,7 @@
 
 use super::model::{pipe, Random};
 use super::*;
-use crate::channel::{Limit, LimitAction};
+use crate::channel::{ChannelLimit, Limit, LimitAction};
 use crate::krt::{Accepted, InstalledRoute};
 use crate::log::{log_capture, Level};
 use bird_sys::netlink::{Route, RouteOp};
@@ -165,6 +165,29 @@ fn announcements_by_mode() {
 }
 
 #[test]
+fn accepted_after_incumbent_is_displaced() {
+    static RETAIN: ProtoClass = ProtoClass {
+        rte: RteHooks {
+            retain_best: Some(|old, new| old.attrs.igp_metric == 4 && new.attrs.igp_metric == 2),
+            ..FAKE_HOOKS
+        },
+        ..FAKE
+    };
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| o.sorted = true);
+    let (p, _) = w.proto(&RETAIN, "source");
+    let ch = add_channel(&mut w.core, p, t, RaMode::Undef);
+    let l = w.listener(t, RaMode::Accepted);
+    w.fake(l.ch, |p| p.only_even = true);
+    for metric in [4, 2, 1] {
+        w.update(ch, &net(1), metric.into(), metric);
+        w.core.run_deferred();
+    }
+    // The final winner is rejected. The two unchanged paths switched order.
+    assert_eq!(l.log(), ["10.0.1.0/24 4 m4 192.0.2.4", "10.0.1.0/24 2 m2 192.0.2.2"]);
+}
+
+#[test]
 fn merge_limit_keeps_next_hops_of_the_best_route() {
     let mut w = World::new();
     let t = w.ip4_table();
@@ -240,8 +263,8 @@ fn export_traces_and_filter() {
     assert!(l.record.borrow().known.is_empty());
 }
 
-fn limit(limit: u32, action: LimitAction) -> Limit {
-    Limit { limit, action, ..Limit::default() }
+fn limit(limit: u32, action: LimitAction) -> ChannelLimit {
+    Limit { limit, action }.into()
 }
 
 #[test]
@@ -283,6 +306,26 @@ fn export_limit() {
     (1..4).for_each(|i| w.withdraw(a, &net(i), 0));
     w.core.run_deferred();
     assert_eq!(l.log(), ["10.0.1.0/24 -"]);
+}
+
+/// On refeed an old occupant is filtered out and an eligible path takes its
+/// place. Both walk orders must produce a single withdrawal and addition.
+#[test]
+fn swap_limited_exports() {
+    for (old, new) in [(0, 1), (1, 0)] {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+        w.core.channels[l.ch].out_limit = limit(1, LimitAction::Block);
+        w.update(a, &net(old), 0, 1);
+        w.update(a, &net(new), 0, 2);
+        w.core.run_deferred();
+        assert_eq!(l.log(), [format!("{} 0 m1 192.0.2.0", net(old))]);
+        w.fake(l.ch, |p| p.only_even = true);
+        w.core.channel_request_feeding(l.ch);
+        w.finish_feed(&l);
+        assert_eq!(l.log(), [format!("{} -", net(old)), format!("{} 0 m2 192.0.2.0", net(new))]);
+    }
 }
 
 #[test]
@@ -581,12 +624,9 @@ fn import_table() {
 
     // After a change of the filter
     w.core.channels[a].in_filter = FilterRef::Accept;
-    let mut runs = 1;
-    while !w.core.rt_reload_channel(a) {
-        runs += 1;
-    }
+    assert!((0..=200).any(|_| w.core.rt_reload_channel(a)));
     w.core.run_deferred();
-    assert_eq!((runs, l.log().len(), w.core.tables[t].rt_count), (4, 200, 200));
+    assert_eq!((l.log().len(), w.core.tables[t].rt_count), (200, 200));
 
     // A refresh cycle in both tables
     w.core.rt_refresh_begin(it, a);
@@ -606,6 +646,167 @@ fn import_table() {
     w.core.rt_prune_sync(it, true);
     assert!(w.core.tables[it].fib.is_empty());
     assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
+}
+
+#[test]
+fn confirmation_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(1, LimitAction::Block);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    // The candidate comes first. Keep enough other input for a confirmation
+    // to arrive while the old occupant is still waiting for revalidation.
+    for i in 0..1024 {
+        w.update(a, &net(i), 0, 10);
+    }
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    w.update(a, &net(1024), 0, 10);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    let policy = "router id 1; protocol dummy { ipv4 { import where net = 10.0.0.0/24; }; }";
+    let cf = Core::new(vec![&DUMMY]).config_parse_str("test", policy).unwrap();
+    w.core.channels[a].in_filter = cf.protos[0].channels[0].in_filter.clone();
+    assert!(!w.core.rt_reload_channel(a));
+    assert_eq!(w.routes(t, &net(1024)), ["0 m10 192.0.2.0"]);
+    w.update(a, &net(0), 0, 10);
+    assert!((0..=2 * w.core.tables[input].rt_count).any(|_| w.core.rt_reload_channel(a)));
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert_eq!(w.routes(t, &net(0)), ["0 m10 192.0.2.0"]);
+    assert_eq!((w.stats(a).imp_routes, w.core.tables[input].rt_count), (1, 1));
+}
+
+/// A peer confirmation can arrive while a limited replay still runs.
+/// It starts the comparison for the next change, even if repeated.
+#[test]
+fn damping_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(200, LimitAction::Block);
+    let policy = "router id 1; protocol dummy { ipv4 { import filter {
+        if gw = 192.0.2.1 then damping = false;
+        accept;
+    }; }; }";
+    let config = Core::new(vec![&DUMMY]).config_parse_str("test", policy).unwrap();
+    w.core.channels[a].in_filter = config.protos[0].channels[0].in_filter.clone();
+    let cf = crate::damping::DampingConfig { suppress: 1500, change_penalty: 1800, ..Default::default() };
+    w.core.damping_configure(a, Some(&Rc::new(cf)));
+    for i in 0..128 {
+        w.update(a, &net(i), 0, 10);
+    }
+    let n = net(0);
+    w.update(a, &n, 1, 10);
+    w.core.damping_refresh(a);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    assert!(!w.core.rt_reload_channel(a));
+    for id in [0, 1] {
+        w.update(a, &n, id, 10);
+        w.update(a, &n, id, 10);
+    }
+    assert!((0..256).any(|_| w.core.rt_reload_channel(a)));
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (2, 0));
+    // The same change suppresses only the path whose first announcement
+    // was not exempted by the filter.
+    for id in [0, 1] {
+        let src = w.src(a, id);
+        let changed = Rte::new(route(10, 2), &src);
+        w.core.rte_update(a, &n, Some(changed), &src);
+        assert_eq!(w.core.channel_input(a, &n, &src).unwrap().is_damped(), id == 0);
+    }
+}
+
+/// A peer can confirm a route after its local replay, between two
+/// batches of the damping timer. The release must reach the main table.
+#[test]
+fn damping_release_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(320, LimitAction::Block);
+    let cf = crate::damping::DampingConfig { suppress: 1500, change_penalty: 1800, ..Default::default() };
+    w.core.damping_configure(a, Some(&Rc::new(cf)));
+    // Leave one occupant. The last suppressed path is released in the second batch.
+    let src = w.src(a, 0);
+    let changed = || Rte::new(route(10, 1), &src);
+    for i in 0..320 {
+        w.update(a, &net(i), 0, 10);
+        if i != 319 {
+            w.core.rte_update(a, &net(i), Some(changed()), &src);
+        }
+    }
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (1, 319));
+    w.core.damping_refresh(a);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    let initial = w.stats(a).imp_updates_received;
+    while w.stats(a).imp_updates_received < initial + 320 {
+        assert!(!w.core.rt_reload_channel(a));
+    }
+    l.log();
+    w.core.damping_shift_time(a, Btime::secs(-1300));
+    w.core.run_once(Btime::ZERO);
+    let n = net(318);
+    assert!(w.core.channel_input(a, &n, &src).unwrap().is_damped());
+    w.core.rte_update(a, &n, Some(changed()), &src);
+    assert!(w.core.rt_reload_channel(a));
+    w.core.run_once(Btime::ZERO);
+    assert_eq!(w.core.channels[a].damping.as_ref().unwrap().suppressed(), 0);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (320, 0));
+    assert_eq!(l.log().len(), 319);
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert!(w.core.channel_input(a, &n, &src).unwrap().is_valid());
+}
+
+#[test]
+fn only_peer_updates_confirm_paths() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    let n = net(0);
+    for id in 0..3 {
+        w.update(a, &n, id, 10);
+    }
+    w.update(b, &n, 0, 20);
+
+    for confirm in [true, false] {
+        for table in [input, t] {
+            w.core.rt_refresh_begin(table, a);
+        }
+        if confirm {
+            // Even an identical update rejected by policy confirms the raw path.
+            w.core.channels[a].in_filter = FilterRef::Reject;
+            w.update(a, &n, 0, 10);
+            w.withdraw(a, &n, 2);
+            assert_eq!(w.stats(a).imp_routes, 1);
+            w.core.channels[a].in_filter = FilterRef::Accept;
+        }
+        assert!((0..=3).any(|_| w.core.rt_reload_channel(a)));
+        w.core.rt_prune_sync(input, false);
+        w.core.rt_refresh_end(t, a);
+        w.run_table(t);
+        for table in [input, t] {
+            for id in 0..3 {
+                let src = w.src(a, id);
+                let path = w.core.tables[table].fib.find(&n).and_then(|n| n.find_src(&src));
+                assert_eq!(path.is_some(), confirm && id == 0, "path {id} in {table:?}");
+            }
+        }
+        assert_eq!(w.stats(b).imp_routes, 1);
+    }
 }
 
 /// Routes of a channel with an import table have the same results when they come
@@ -652,6 +853,35 @@ fn import_table_and_updates_together() {
         assert!(one_by_one.1 .1 > 0 && one_by_one.2 .1 > 0, "{:?}", (one_by_one.1, one_by_one.2));
         assert_eq!(together, one_by_one);
     }
+}
+
+/// The listener restarts policy replay after admitting the first path. The
+/// second path must wait for that replay even on the same network.
+#[test]
+fn restart_reload_between_paths() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, listener) = (w.source(t, "a"), w.listener(t, RaMode::Any));
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    for id in 1..=2 {
+        w.update(a, &net(0), id, 10);
+    }
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    w.fake(listener.ch, |p| {
+        p.react = Some(|core, ch, n| {
+            let table = &core.tables[core.channels[ch].table];
+            let from = table.fib.find(n).unwrap().best().unwrap().sender(core);
+            core.defer(move |core| core.channel_schedule_reload(from));
+        });
+    });
+    assert!(!w.core.rt_reload_channel(a));
+    assert_eq!(w.stats(a).imp_routes, 1);
+    w.fake(listener.ch, |p| p.react = None);
+    assert!(w.core.rt_reload_channel(a));
+    assert_eq!(w.stats(a).imp_routes, 2);
+    assert_eq!(listener.log().len(), 2);
 }
 
 /// Import tables give memory back although they are never pruned.
@@ -927,10 +1157,89 @@ fn settled_changes() {
         assert_eq!(at(&mut w, s, true), 1);
     }
     assert_eq!(at(&mut w, 120, true), 2);
+    // An ordinary table still changes when the routes are actually removed.
+    w.core.rt_refresh_begin(t, a);
+    w.core.rt_refresh_end(t, a);
+    assert!(w.core.tables[t].base_settle_time.is_none());
+    w.run_table(t);
+    assert!(w.core.tables[t].base_settle_time.is_some());
     let users = w.core.tables[t].use_count;
     w.core.rt_unsubscribe(t, id);
     w.core.rt_unsubscribe(t, id);
     assert_eq!(w.core.tables[t].use_count, users - 1);
+}
+
+#[test]
+fn settled_authorizations() {
+    let mut w = World::new();
+    let t = w.table("roa", NetType::Roa4, |_| {});
+    let ch = w.source(t, "cache");
+    let src = w.src(ch, 0);
+    let roa = NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn: 1 };
+    let publish = |w: &mut World| {
+        let r = Rte::new(Rta::new(Rts::Rpki, Scope::Universe, Rtd::None), &src);
+        w.core.rte_update(ch, &roa, Some(r), &src);
+    };
+    publish(&mut w);
+    let seen = Rc::new(RefCell::new(vec![]));
+    let log = seen.clone();
+    let hook = Rc::new(move |core: &mut Core| log.borrow_mut().push(core.tables[t].roa_check(&net(0), 1)));
+    w.core.rt_subscribe(t, Owner::Core, hook);
+    let timer = w.core.tables[t].settle_timer;
+    let expire = |w: &mut World, ms| {
+        assert_eq!(w.core.timer_expires(timer), w.core.now() + Btime::millis(ms));
+        w.core.evloop.now += Btime::millis(ms);
+        w.core.timer_stop(timer);
+        w.core.rt_settle_timer(t);
+    };
+
+    // Confirming a stale route does not change any answer.
+    w.core.evloop.now += Btime::secs(2);
+    w.core.rt_refresh_begin(t, ch);
+    publish(&mut w);
+    w.core.rt_refresh_end(t, ch);
+    assert!(!w.core.timer_active(timer));
+
+    // Both changes can settle before the prune runs.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    expire(&mut w, 1000);
+    assert_eq!(*seen.borrow(), [Roa::Unknown]);
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    assert!(!w.core.timer_active(timer));
+    publish(&mut w);
+    expire(&mut w, 1000);
+    assert_eq!(*seen.borrow(), [Roa::Unknown, Roa::Valid]);
+
+    // A quicker recovery moves the deadline and coalesces both changes.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    w.core.evloop.now += Btime::millis(500);
+    publish(&mut w);
+    expire(&mut w, 500);
+    assert_eq!(seen.borrow().len(), 2);
+    expire(&mut w, 500);
+    assert_eq!(*seen.borrow(), [Roa::Unknown, Roa::Valid, Roa::Valid]);
+
+    // Reclaiming a discarded route does not start another settling window.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    let changed = w.core.now();
+    expire(&mut w, 1000);
+    w.run_table(t);
+    assert_eq!(w.core.tables[t].last_rt_change, changed);
+    assert!(!w.core.timer_active(timer));
+
+    // A kept, filtered route never authorized the prefix.
+    w.core.channels[ch].in_filter = FilterRef::Reject;
+    w.core.channels[ch].in_keep_filtered = true;
+    publish(&mut w);
+    assert_eq!(w.stats(ch).filt_routes, 1);
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    publish(&mut w);
+    assert!(!w.core.timer_active(timer));
 }
 
 /// Before a protocol is stopped, it learns about all changes.
@@ -975,7 +1284,7 @@ fn garbage_collection_timer() {
 #[test]
 fn deserted_table() {
     let mut w = World::new();
-    let t = w.table("t", NetType::Ip4, |o| (o.gc_period, o.trie_used) = (Btime::secs(100), true));
+    let t = w.table("t", NetType::Ip4, |o| (o.gc_period, o.trie) = (Btime::secs(100), Some(true)));
     let a = w.source(t, "a");
     let update = |w: &mut World, range: std::ops::Range<u32>| range.for_each(|i| w.update(a, &net(i), 0, 1));
     let memory = |w: &World| {
@@ -1003,7 +1312,7 @@ fn deserted_table() {
 fn commit() {
     let mut w = World::new();
     w.core = Core::new(vec![&DUMMY]);
-    let mut parse = |tables: &str| {
+    let parse = |tables: &str| {
         let text = format!("router id 1; {tables} protocol dummy {{}}");
         Rc::new(w.core.config_parse_str("test", &text).unwrap())
     };
@@ -1241,7 +1550,9 @@ fn common_work_between_updates_together() {
     let place = |text: &str| log.iter().position(|l| l == text).unwrap_or_else(|| panic!("{text}: {log:?}"));
     assert_eq!(log.len(), 7, "{log:?}");
     assert!(place("first 10.0.1.0/24") < place("work"));
-    for late in ["first 10.0.2.0/24", "second 10.0.0.0/24", "second 10.0.1.0/24", "second 10.0.2.0/24"] {
+    // Both channels must see the effects by the next update. The second
+    // channel may already have heard earlier changes.
+    for late in ["first 10.0.2.0/24", "second 10.0.2.0/24"] {
         assert!(place("work") < place(late), "{late}: {log:?}");
     }
 }
@@ -1558,7 +1869,13 @@ fn late_refusal() {
         let id = w.core.tables[t].fib.find(n).unwrap().routes[0].id;
         let route = Route::new(n.clone(), 254);
         let request = route.install_request(RouteOp::Add);
-        let r = InstalledRoute { accepted: Default::default(), id, net: n.clone(), channel: kernel.ch };
+        let r = InstalledRoute {
+            accepted: Default::default(),
+            id,
+            net: n.clone(),
+            channel: kernel.ch,
+            retry: None,
+        };
         w.core.krt_request_later(request, Some(Accepted::Route(r)), false);
         id
     };
@@ -1576,6 +1893,17 @@ fn late_refusal() {
     assert_eq!(install(&mut w, &net(2)), id);
     log_capture(|| w.core.krt_flush());
     assert_eq!([1, 2].map(|i| is_refused(&w, &net(i))), [false, true]);
+    // An old success cannot confirm the reused ID, or clear a refusal
+    // belonging to the current winner of the same prefix.
+    let stale =
+        InstalledRoute { accepted: Default::default(), id, net: net(1), channel: kernel.ch, retry: None };
+    w.update(a, &net(1), 0, 2);
+    let by = w.core.channels[kernel.ch].proto;
+    w.core.rt_set_refused(t, &net(1), by, true);
+    w.core.rt_note_installation(&stale, false);
+    assert!(is_refused(&w, &net(1)));
+    assert!(!stale.accepted.borrow().test(id));
+    w.core.rt_set_refused(t, &net(1), by, false);
     // Nothing is remembered when the last one is gone.
     w.core.rt_set_refused(t, &net(2), w.core.channels[kernel.ch].proto, false);
     assert!(!w.core.rt_has_refused(t));

@@ -120,7 +120,7 @@ impl BgpProto {
     fn rx_withdrawn(&mut self, core: &mut Core, af: Afi, nlri: &[u8]) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(self.id, af);
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, false) {
             let n = n?;
             let src = sources.get(core, n.path_id);
@@ -141,8 +141,7 @@ impl BgpProto {
     ) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
-        let validates = core.channels[c.id].rt.flow_validation.is_some();
-        if validates {
+        if core.channels[c.id].rt.flow_validation.is_some() {
             // Unicast routes from previous messages decide about these ones.
             core.rte_updates_done();
         }
@@ -150,7 +149,7 @@ impl BgpProto {
             Some(a) => self.received_base(core, i, a, err_withdraw)?,
             None => None,
         };
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(self.id, af);
         let channel = &core.channels[c.id];
         // Common attributes are found in the cache only once, unless every route gets a
         // changed copy.
@@ -161,11 +160,12 @@ impl BgpProto {
             }
             b => b,
         };
-        // The session ends with its interface, but nobody would tell us about another one.
+        // Only the peer itself is watched by the session. A third party
+        // can lose its subnet even on the same interface.
         let session_iface = self.neigh.as_ref().and_then(|n| n.iface());
-        let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
-        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
-        let flags = if is_watched { RteFlags::WATCHED } else { RteFlags::empty() };
+        let needs_watch =
+            |nh: &Nexthop| nh.gw != self.remote_ip || !same_iface(nh.iface.as_ref(), session_iface.as_ref());
+        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(needs_watch));
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;
@@ -176,12 +176,20 @@ impl BgpProto {
                 *err_withdraw = true;
                 return self.rx_announced(core, af, nlri, None, err_withdraw);
             }
-            let attrs = if validates { routes.validated(core, c.id, &n) } else { routes.attrs(core, &n) };
+            let attrs = routes.attrs(core, &n);
             if attrs.is_none() && *err_withdraw {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
             let src = sources.get(core, n.path_id);
-            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte { flags, ..Rte::new(a, &src) }), src);
+            let new = attrs.map(|a| {
+                let mut r = Rte::new(a, &src);
+                // A bad label can remove the next hop of this NLRI.
+                if is_watched && r.attrs.is_reachable() {
+                    r.flags |= RteFlags::WATCHED;
+                }
+                r
+            });
+            core.rte_update_later(c.id, n.net, new, src);
         }
         Ok(())
     }
@@ -218,6 +226,7 @@ impl BgpProto {
                 return Ok(None);
             }
         };
+        self.record_input(&mut a.eattrs);
         let sids = ServiceSids::read(c.afi, &a.eattrs);
         // Without a label from the neighbor there is nothing which a label of ours could lead to.
         let has_labels = c.desc.mpls && sids.is_none();
@@ -233,21 +242,21 @@ impl BgpProto {
 /// Sources of routes from a message. Usually there is one, or paths alternate.
 struct Sources {
     pid: ProtoId,
-    path_id: u32,
-    src: Rc<RteSrc>,
+    af: Afi,
+    last: Option<Rc<RteSrc>>,
 }
 impl Sources {
-    fn new(core: &mut Core, pid: ProtoId) -> Sources {
-        let main = core.protos[pid].main_source.clone();
-        let src = main.unwrap_or_else(|| core.rt_get_source(pid, 0));
-        Sources { pid, path_id: 0, src }
+    fn new(pid: ProtoId, af: Afi) -> Sources {
+        Sources { pid, af, last: None }
     }
-    fn get(&mut self, core: &mut Core, path_id: u32) -> Rc<RteSrc> {
-        if path_id != self.path_id {
-            self.path_id = path_id;
-            self.src = core.rt_get_source(self.pid, path_id.into());
+    fn get(&mut self, core: &mut Core, path_id: Option<u32>) -> Rc<RteSrc> {
+        let key = RteSrc::bgp_source_key(self.af.afi(), self.af.safi(), path_id);
+        if let Some(src) = self.last.as_ref().filter(|src| src.private_id == key) {
+            return src.clone();
         }
-        self.src.clone()
+        let src = core.rt_get_source(self.pid, key);
+        self.last = Some(src.clone());
+        src
     }
 }
 
@@ -260,17 +269,13 @@ struct Base {
     sids: Option<ServiceSids>,
 }
 
-/// What makes attributes of a network different from others in the message: those from
-/// its NLRI and the destination.
-type Variant = (Option<Box<OwnAttrs>>, Rtd);
-
 /// Attributes of announced networks. Each one is made from the unchanged common
 /// part. As many networks have the same ones, they are kept for the next network.
 struct Received<'a> {
     info: &'a SessionInfo,
     af: &'static AfDesc,
     base: Option<Base>,
-    last: Option<(Variant, Rc<Rta>)>,
+    last: Option<(Option<Box<OwnAttrs>>, Rc<Rta>)>,
 }
 
 impl Received<'_> {
@@ -279,7 +284,18 @@ impl Received<'_> {
             self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn - {e}", n.net));
             return None;
         }
-        self.variant(core, n, None)
+        let base = self.base.as_ref()?;
+        if n.own.is_none() && base.entry.is_none() {
+            return Some(base.rta.clone());
+        }
+        if let Some((_, a)) = self.last.as_ref().filter(|(own, _)| *own == n.own) {
+            return Some(a.clone());
+        }
+        let mut a = (*base.rta).clone();
+        self.finish(&mut a, base, n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
+        let a = core.rta_lookup(Rc::new(a));
+        self.last = Some((n.own.clone(), a.clone()));
+        Some(a)
     }
     /// Checks which need both the network and attributes.
     fn check(&self, n: &Nlri) -> Result<(), String> {
@@ -293,32 +309,6 @@ impl Received<'_> {
             NetAddr::Evpn(net) => check_ip_prefix(net, n.own.as_deref(), base.sids.is_some(), attrs),
             _ => Ok(()),
         }
-    }
-    /// The same for a flowspec route in a channel which validates them, RFC 8955 6.
-    fn validated(&mut self, core: &mut Core, ch: ChannelId, n: &Nlri) -> Option<Rc<Rta>> {
-        let base = self.base.as_ref()?.rta.clone();
-        let c = &core.channels[ch];
-        let (table, v) = (c.table, c.rt.flow_validation?);
-        let is_valid = core.rt_flowspec_check(v.base_table, table, &n.net, &base, v.interior);
-        self.variant(core, n, Some(if is_valid { Rtd::None } else { Rtd::Unreachable }))
-    }
-
-    fn variant(&mut self, core: &mut Core, n: &Nlri, dest: Option<Rtd>) -> Option<Rc<Rta>> {
-        let base = self.base.as_ref()?;
-        let dest = dest.unwrap_or(base.rta.dest);
-        if n.own.is_none() && dest == base.rta.dest && base.entry.is_none() {
-            return Some(base.rta.clone());
-        }
-        let is_last = |v: &Variant| v.0 == n.own && v.1 == dest;
-        if let Some((_, a)) = self.last.as_ref().filter(|(v, _)| is_last(v)) {
-            return Some(a.clone());
-        }
-        let mut a = (*base.rta).clone();
-        a.dest = dest;
-        self.finish(&mut a, base, n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
-        let a = core.rta_lookup(Rc::new(a));
-        self.last = Some(((n.own.clone(), dest), a.clone()));
-        Some(a)
     }
 
     fn finish(&self, a: &mut Rta, base: &Base, v: &OwnAttrs) {
@@ -341,6 +331,13 @@ impl Received<'_> {
         let entry = base.entry.as_ref();
         if entry.is_some() || v.labels.is_some() {
             let checked = if is_vni || is_srv6 { Ok(()) } else { check_reserved_labels(a, labels) };
+            // The forwarding class must be able to deliver the original stack
+            // to the BGP next hop. A transparent reflector has no local label.
+            a.requires_transport = checked.is_ok()
+                && !is_vni
+                && entry.is_some()
+                && !applied.is_empty()
+                && a.eattrs.get_int(EA_MPLS_POLICY, 0) != 0;
             if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
                 self.info.report(Level::Remote, format_args!("{e}"));
             }
@@ -364,19 +361,12 @@ impl BgpProto {
     ) -> bool {
         let is_early = self.announcements_wait(core, channel);
         let c = &mut self.channels[channel];
-        let format = UpdateFormat {
-            af: c.desc,
-            mp: c.afi != Afi::IPV4 || c.ext_next_hop,
-            as4: self.as4_session,
-            add_path: c.add_path_tx,
-            llnh: c.conf.llnh_format,
-            max_length: max + HEADER_LENGTH,
-        };
+        let format = UpdateFormat::for_channel(c, self.as4_session, max + HEADER_LENGTH);
         while let Some(which) = c.tx.select() {
             if which == Next::Announce && is_early {
                 return false;
             }
-            if write_bucket(&self.info.name, &format, &mut c.tx, which, buf) {
+            if write_bucket(core, c.id, &self.info.name, &format, &mut c.tx, which, buf) {
                 if which == Next::Announce {
                     self.announcement_sent(channel);
                 }
@@ -392,9 +382,33 @@ impl BgpProto {
 
 /// Write a message with some networks of a bucket and remove them from the queue.
 /// Returns false when there is none, because nothing can be sent.
-fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out: &mut Vec<u8>) -> bool {
+fn write_bucket(
+    core: &mut Core,
+    ch: ChannelId,
+    name: &str,
+    f: &UpdateFormat,
+    tx: &mut TxQueue,
+    which: Next,
+    out: &mut Vec<u8>,
+) -> bool {
     let start = out.len();
     let attrs = tx.take_attrs(which);
+    let local = if which == Next::Announce && f.af.is_labelled() {
+        crate::nexthop::local_label(&attrs)
+    } else {
+        None
+    };
+    // A binding can disappear while a batch waits for a timer or socket.
+    // Withdraw affected paths and re-evaluate the export view and alternatives.
+    if let Some(label) = local.filter(|&l| !core.mpls_label_usable(l)) {
+        tx.return_attrs(which, attrs);
+        log_err!("{name}: Withdrawing routes with unavailable local MPLS label {label}");
+        while let Some((n, id)) = tx.peek(which) {
+            tx.set(&n, id, None);
+        }
+        core.channel_request_feeding(ch);
+        return false;
+    }
     let mut count = 0;
     let mut is_stuck = false;
     let mut nets = |out: &mut Vec<u8>, labels: crate::nlri::LabelField, room: usize| {
@@ -434,6 +448,11 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
             }
         }
         return false;
+    }
+    // Only an encoded announcement can escape to a neighbor. A queued
+    // route might have been replaced or withdrawn before transmission.
+    if let Some(label) = local.filter(|_| count > 0) {
+        core.mpls_label_advertised(label);
     }
     if which == Next::Announce && tx.peek(which).is_some() {
         tx.defer();

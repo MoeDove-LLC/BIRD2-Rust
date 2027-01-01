@@ -65,9 +65,6 @@ pub struct OspfProto {
 
     pub calcrt: CalcRt,
     pub spf_delay: SpfDelay,
-    /// The LSA to be flooded next, identified also by its sequence number, is just a
-    /// refresh without any change of content.
-    pub refreshed_lsa: Option<(LsaId, i32)>,
     /// Number of neighbors in states Exchange and Loading.
     pub padj: u32,
     /// Number of neighbors in graceful restart.
@@ -156,7 +153,6 @@ impl OspfProto {
             ls: LinkStates::new(),
             calcrt: CalcRt::No,
             spf_delay: SpfDelay::default(),
-            refreshed_lsa: None,
             padj: 0,
             gr_count: 0,
             gr_recovery: false,
@@ -363,7 +359,6 @@ impl Proto for OspfProto {
     proto_common!();
 
     fn start(&mut self, core: &mut Core) -> PState {
-        *self = OspfProto::new(self.id, &self.cf);
         let cf = self.cf.clone();
         let c = cf.spec::<OspfConfig>();
         self.router_id = core.proto_router_id(&cf);
@@ -414,7 +409,17 @@ impl Proto for OspfProto {
     }
     fn cleanup(&mut self, core: &mut Core) {
         core.many_released(self.lsdb.len());
-        *self = OspfProto::new(self.id, &self.cf);
+        let mut next = OspfProto::new(self.id, &self.cf);
+        // A local restart retains the channel lock. The mode may have
+        // changed since this recovery began, but its deadline has not.
+        if self.gr_recovery && core.protos[self.id].gr_recovery {
+            if next.gr_mode == GrMode::Able {
+                next.gr_timeout = self.gr_timeout;
+            } else if let Some(ch) = core.protos[self.id].main_channel {
+                core.channel_graceful_restart_unlock(ch);
+            }
+        }
+        *self = next;
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.apply_config(core, new)
@@ -471,11 +476,12 @@ impl Proto for OspfProto {
     ) {
         self.ospf_rt_notify(core, n, new)
     }
-    fn reload_routes(&mut self, core: &mut Core, _ch: ChannelId) {
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         if self.calcrt == CalcRt::Reload {
             return;
         }
         ptrace!(self, core, D_EVENTS, "Scheduling routing table calculation with route reload");
+        core.channel_set_import_pending(ch, true);
         self.calcrt = CalcRt::Reload;
         self.delay_rtcalc(core);
     }

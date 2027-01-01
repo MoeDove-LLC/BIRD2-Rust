@@ -3,13 +3,20 @@ set -e
 LIB=/usr/lib/bird2-rust
 
 if [ "$1" = configure ]; then
+    rm -f "$LIB/unpacking"
     # A new package is used at once. After an upgrade, `bird2-rust off` still counts. The
     # version in $2 does not tell them apart, as dpkg remembers removed packages.
     if [ -e $LIB/installing ] || [ "$(readlink $LIB/current)" != original ]; then
         if ! bird2-rust on; then
-            echo "bird2-rust: INSTALLED, BUT NOT IN USE. See above, and then run: bird2-rust on" >&2 || true
+            if [ "$(readlink $LIB/current)" = new ]; then
+                echo "bird2-rust: startup checks incomplete. See above, and then run: bird2-rust on" >&2 || true
+            else
+                echo "bird2-rust: INSTALLED, BUT NOT IN USE. See above, and then run: bird2-rust on" >&2 || true
+            fi
         fi
         rm -f $LIB/installing
+    elif [ -f "$LIB/pending" ]; then
+        bird2-rust off || echo "bird2-rust: could not verify the original. Retry with bird2-rust off" >&2 || true
     else
         bird2-rust status || true
     fi

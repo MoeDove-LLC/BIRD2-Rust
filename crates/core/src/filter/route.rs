@@ -5,7 +5,7 @@ use super::{DynAttr, Ty, Val};
 use crate::attrs::{Adata, EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
 use crate::neighbor::NeighFlags;
 use crate::sets;
-use crate::table::{Rte, RteFlags};
+use crate::table::{MissingHop, Rte, RteFlags};
 use crate::Core;
 use bird_lib::ip::MPLS_NULL;
 use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
@@ -137,7 +137,12 @@ impl StaticAttr {
         let proto = r.src.proto;
         let a = r.attrs_mut();
         match (self, v) {
-            (StaticAttr::From, Val::Ip(ip)) => a.from = ip,
+            (StaticAttr::From, Val::Ip(ip)) => {
+                if a.from != ip {
+                    a.preserve_flow_originator();
+                    a.from = ip;
+                }
+            }
             (StaticAttr::Gw, Val::Ip(gw)) => {
                 let old = a.nh.first();
                 let onlink = old.is_some_and(|n| n.onlink);
@@ -145,7 +150,12 @@ impl StaticAttr {
                 let flags = if onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
                 let iface = match core.neigh_lookup(proto, gw, iface.as_ref(), flags) {
                     Some((scope, iface)) if scope != Scope::Host => iface,
-                    _ => return Err("Invalid gw address".into()),
+                    _ => {
+                        if Core::valid_neighbor(gw, iface.as_ref(), flags) {
+                            core.missing_hop(MissingHop::Gateway(gw, iface, flags));
+                        }
+                        return Err("Invalid gw address".into());
+                    }
                 };
                 let keep = old.map_or((0, 0), |n| (n.weight, n.labels_orig));
                 a.nh = [Nexthop {
@@ -154,10 +164,11 @@ impl StaticAttr {
                     onlink,
                     weight: keep.0,
                     labels_orig: keep.1,
+                    implicit_null: false,
                     labels: Default::default()
                 }].into();
                 a.dest = Rtd::Unicast;
-                a.hostentry = None;
+                a.clear_resolution();
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
@@ -168,11 +179,14 @@ impl StaticAttr {
                 let keep = keep.map(|n| Nexthop { onlink: n.onlink, weight: n.weight, ..Nexthop::default() });
                 a.nh.clear();
                 a.nh.extend(keep);
-                a.hostentry = None;
+                a.clear_resolution();
                 r.flags -= RteFlags::WATCHED;
             }
             (StaticAttr::Ifname, Val::String(name)) => {
-                let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
+                let Some(iface) = core.if_find_by_name(&name) else {
+                    core.missing_hop(MissingHop::Interface(name));
+                    return Err("Invalid iface name".into());
+                };
                 let keep = a.nh.first().map_or((false, 0, 0), |n| (n.onlink, n.weight, n.labels_orig));
                 a.nh = [Nexthop {
                     gw: IpAddr::NONE,
@@ -180,10 +194,11 @@ impl StaticAttr {
                     onlink: keep.0,
                     weight: keep.1,
                     labels_orig: keep.2,
+                    implicit_null: false,
                     labels: Default::default()
                 }].into();
                 a.dest = Rtd::Unicast;
-                a.hostentry = None;
+                a.clear_resolution();
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::GwMpls, Val::Int(label)) => {
@@ -235,8 +250,17 @@ fn set_onlink(a: &mut Rta, on: bool) {
 fn set_labels(a: &mut Rta, labels: impl Iterator<Item = u32>) {
     let hostentry = a.hostentry.is_some();
     if let Some(n) = a.nh.first_mut() {
+        n.implicit_null = false;
         n.labels = labels.collect();
         n.labels_orig = if hostentry { n.labels.len() as u8 } else { 0 };
+    }
+}
+
+impl Rta {
+    /// Preserve validation and propagation facts before the first policy write.
+    fn before_write(&mut self, id: crate::attrs::EaCode) {
+        self.preserve_flow_attr(id);
+        self.eattrs.preserve_propagation(id);
     }
 }
 
@@ -288,8 +312,7 @@ impl DynAttr {
         r: &mut Rte,
         change: impl FnOnce(&Val) -> Result<Val, E>,
     ) -> Result<bool, E> {
-        let found = r.attrs.eattrs.iter().enumerate().find(|(_, e)| e.id == self.code);
-        let Some((i, e)) = found.filter(|(_, e)| !e.undef && e.ty == self.ty) else { return Ok(false) };
+        let Some(e) = r.attrs.eattrs.find(self.code).filter(|e| e.ty == self.ty) else { return Ok(false) };
         let Some(old) = e.val.adata().filter(|d| !d.is_empty()) else { return Ok(false) };
         let kind = match self.ty {
             EaType::AsPath => Val::Path,
@@ -307,7 +330,9 @@ impl DynAttr {
         if new.ptr_eq(old) && e.flags == self.flags {
             return Ok(true);
         }
-        if let Some(e) = r.attrs_mut().eattrs.iter_mut().nth(i) {
+        let a = r.attrs_mut();
+        a.before_write(self.code);
+        if let Some(e) = a.eattrs.iter_mut().find(|e| e.id == self.code) {
             (e.val, e.flags, e.fresh) = (new.into(), self.flags, true);
         }
         Ok(true)
@@ -337,7 +362,9 @@ impl DynAttr {
             _ => return,
         };
         let (id, flags, ty) = (self.code, self.flags, self.ty);
-        r.attrs_mut().eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
+        let a = r.attrs_mut();
+        a.before_write(id);
+        a.eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
     }
 
     /// `FI_EA_UNSET`. Only one flag of a bitfield is cleared, unless it is the
@@ -349,6 +376,8 @@ impl DynAttr {
                 return self.set(r, Val::Bool(false));
             }
         }
-        r.attrs_mut().eattrs.unset(self.code, true);
+        let a = r.attrs_mut();
+        a.before_write(self.code);
+        a.eattrs.unset(self.code, true);
     }
 }

@@ -164,8 +164,23 @@ impl BgpProto {
         if c.gr_active != GrActive::None && core.timer_active(c.refresh_timer) {
             cli_msg!(cli, -1006, "    Stale timer:    {}", remains(core, c.refresh_timer, "-"));
         }
-        let state = core.channels[c.id].state;
+        let ch = &core.channels[c.id];
+        if c.conf.import_table || ch.in_table.is_some() {
+            let input = match ch.input_state {
+                InputState::Retired => "Retired",
+                InputState::Filling => "Filling",
+                InputState::Refilling => "Filling (incomplete)",
+                InputState::Complete => "Complete",
+                InputState::Gap => "Incomplete",
+                InputState::Limited => "Incomplete (receive limit)",
+            };
+            cli_msg!(cli, -1006, "    Import table:   {input}");
+        }
+        let state = ch.state;
         if state == ChState::Up {
+            if !self.route_refresh && core.channel_has_input_gap(c.id) {
+                cli_msg!(cli, -1006, "    Input refill:   Unavailable (no Route Refresh)");
+            }
             let link = if c.link_addr.is_zero() { String::new() } else { format!(" {}", c.link_addr) };
             cli_msg!(cli, -1006, "    BGP Next hop:   {}{link}", c.next_hop_addr);
         }

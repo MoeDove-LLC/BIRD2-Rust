@@ -1,12 +1,11 @@
 """OSPF: address families, templates and announcements of restarts over a bad link."""
 
-import os
 import re
-import sys
 import time
 
 from netlab import check
-from scenarios.ospf_state import BOTH, FAST, V2, V3, acknowledged, area, conf, full, gr_conf, has_routes, leave, two
+from scenarios.ospf_networks import configure
+from scenarios.ospf_state import BOTH, FAST, V2, V3, acknowledged, area, conf, full, gr_conf, has_routes, leave, lossy_link, two
 
 FAMILIES = (("ipv6", 0), ("ipv6 multicast", 32), ("ipv4", 64), ("ipv4 multicast", 96))
 
@@ -49,7 +48,7 @@ def test_template(lab, a, b):
         full(lab, n, 1, ("o2",))
         has_routes(lab, n, (o,), ("o2",))
     check("Cost: 44" in n1.show("show ospf interface o2"), n1.show("show ospf interface o2"))
-    n1.reconfigure(conf(1, "", v2=False, v3=False) + template + own)
+    configure(n1, conf(1, "", v2=False, v3=False) + template + own)
     lab.wait(lambda: "Cost: 55" in n1.show("show ospf interface o2"), 5, "own options before those of the template")
     check("changed state from Full" not in n1.log(), "adjacency was lost")
 
@@ -59,13 +58,8 @@ test_template.new_only = True
 
 def test_restart_with_loss(lab, a, b):
     """The first announcement of a restart is lost."""
-    n1, n2, sw = lab.node("n1"), lab.node("n2"), lab.node("sw")
-    for i, n in enumerate((n1, n2), 1):
-        lab.link(n, sw, names=("eth0", f"p{i}"))
-        n.ip("addr", "add", f"192.0.2.{i}/24", "dev", "eth0")
-        sw.ip("link", "set", f"p{i}", "promisc", "on")
-    tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "lossy.py")
-    wire = sw.popen(sys.executable, tool, "p1", "p2", ".")
+    n1, n2, connect = lossy_link(lab)
+    wire = connect(".")
     ar = area(opts="type ptp;").replace("dead count 4", "dead count 10")
     for i, (n, impl) in enumerate(((n1, a), (n2, b)), 1):
         n.start(impl, gr_conf(i, ar))
@@ -74,9 +68,8 @@ def test_restart_with_loss(lab, a, b):
     acknowledged(lab, n2, BOTH, "1.1.1.1")
     acknowledged(lab, n1, BOTH, "2.2.2.2")
     # Each packet of a type is lost for the first time
-    wire.terminate()
-    wire.wait()
-    sw.popen(sys.executable, tool, "p1", "p2", "x...")
+    lab.stop_helper(wire)
+    connect("x...")
     leave(n1)
     for p in BOTH:
         lab.wait(lambda: re.search(rf"{p}: Neighbor \S+ on \S+ started graceful restart", n2.log()), 5, f"{p}: help")

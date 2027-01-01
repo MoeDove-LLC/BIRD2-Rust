@@ -22,8 +22,9 @@ import time
 import distance_vector
 import meter
 import ospf_area
-from ospf_area import TESTED, V2, V3, Speaker, ip
-from phases import Meter, check, parse_arguments, run_loads, start_measured
+from benchmark import count as route_count
+from ospf_area import TESTED, V2, Speaker
+from phases import check, parse_arguments, phase_sample, plan, run_loads, start_measured
 
 HEAD = "router id 10.255.0.1; protocol device { scan time 3600; }\n"
 
@@ -52,50 +53,29 @@ class Links:
             os.system(f"ip link del l{i} 2> /dev/null")
 
 
-class Reader:
-    """Flow control for speakers"""
-
-    def __init__(self, pid):
-        self.pid = pid
-
-    wait_for_reader = meter.Meter.wait_for_reader
-
-
 def count(node, proto):
-    return int(node.show(f"show route count protocol {proto}").split()[0])
+    return route_count(node, f"protocol {proto}")
 
 
-def settle(m, quiet):
+def settle(m, quiet, deadline=None):
     """Wait until there is only little regular work, as checks of a large database every
     second."""
-    m.last_activity, samples = time.monotonic(), []
-    end = m.last_activity + 300
-    while True:
-        samples.append((time.monotonic(), m.cpu_time()))
-        (before, cpu), (now, new) = samples[max(0, len(samples) - 2)], samples[-1]
-        if new - cpu > 0.2 * (now - before):
-            m.last_activity = now
-        old = next((x for x in reversed(samples) if x[0] <= now - quiet), None)
-        if old and new - old[1] < 0.02 * quiet:
-            break
-        check(now < end, "the daemon is still busy")
-        time.sleep(0.02)
-    m.end = m.cpu_time(), m.read()
+    end = m.node.lab.phase_deadline = m.t + 300 if deadline is None else deadline
+    m.last_activity = meter.wait_quiet(m, (time.monotonic(), m.cpu_time()), quiet, 0.02, end)
+    m.end = phase_sample(m)
+    check(time.monotonic() < end, "the daemon is still busy")
 
 
 def phase(m, what, action, condition=None, quiet=1.2, timeout=120, seen_by=()):
-    """The phase ends with the last change `seen_by` speakers, or with the last activity of
-    the daemon."""
+    """Measure the daemon's activity and when speakers saw their last change."""
     m.restart()
+    end = m.node.lab.phase_deadline = m.t + timeout
     action()
-    end = time.monotonic() + timeout
     while condition and not condition():
         check(time.monotonic() < end, f"{what}: timeout")
         time.sleep(0.1)
-    settle(m, quiet)
-    if seen_by:
-        m.last_activity = max(s.last_change for s in seen_by)
-    m.report(what)
+    settle(m, quiet, end)
+    m.report(what, delivered=max((s.last_change for s in seen_by), default=None))
 
 
 # OSPF
@@ -146,7 +126,7 @@ class Speakers:
         index = lambda i: int(node.ip("-o", "link", "show", f"l{i}").split(":")[0])
         self.list = [Speaker(fmt, i, index(i)) for i, fmt in enumerate(formats)]
         for s in self.list:
-            s.meter = Reader(m.pid)
+            s.meter = m
 
     def __enter__(self):
         return self.list
@@ -386,7 +366,7 @@ class Neighbor:
     """One of many neighbors on the link l0"""
 
     def __init__(self, fmt, number, m):
-        self.fmt, self.number, self.reader = fmt, number, Reader(m.pid)
+        self.fmt, self.number, self.reader = fmt, number, m
         self.sk = socket.socket(socket.AF_INET6 if fmt.ng else socket.AF_INET, socket.SOCK_DGRAM)
         self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         index = socket.if_nametoindex("l0")
@@ -536,14 +516,29 @@ def babel_interfaces(args, node, impl):
     return vectors(args, node, impl, "babel", 2, 2000, ifaces=scaled(args, 100))
 
 
-LOADS = (
-    ospf_areas, ospf_forwarding, ospf_ids, ospf_attributes, ospf_ecmp, ospf_large_lsas, ospf_neighbors, ospf_interfaces,
-    ospf_instances, rip_neighbors, rip_single_path, rip_random, rip_interfaces, rip_instances, babel_neighbors, babel_random,
-    babel_interfaces, babel_instances,
+INSTANCES = plan("start", "static routes exported", "nothing for 20 s", "static routes withdrawn", "configure", "protocols disabled")
+VECTORS = plan(
+    "equal metrics", "the same again", "random metrics and tags", "one after another is worse", "one after another is better",
+    "one after another withdraws", "nothing for 30 s", "protocol disabled",
 )
+LOADS = {
+    ospf_areas: plan("databases learned", "10 changes in the backbone", "10 changes in another area", "nothing for 5 s", "protocol disabled"),
+    ospf_forwarding: plan("database learned", "10 changes of links", "10 changes of external routes"),
+    ospf_ids: plan("exported", "withdrawn", delivery=True),
+    ospf_attributes: plan("exported", "withdrawn", "exported again", "withdrawn again", delivery=True),
+    ospf_ecmp: plan("database learned", "20 changes of links"),
+    ospf_large_lsas: plan("database learned", "10 changes of a leaf", "10 changes of all networks"),
+    ospf_neighbors: plan("nothing for 5 s", "a half of neighbors lost"),
+    ospf_interfaces: plan("start", "nothing for 20 s", "10 interfaces go down", "they come up", "protocol restarted")
+                     + plan("static routes exported", delivery=True),
+    ospf_instances: INSTANCES, rip_neighbors: VECTORS, rip_single_path: VECTORS, rip_random: VECTORS, rip_interfaces: VECTORS,
+    rip_instances: INSTANCES, babel_neighbors: VECTORS, babel_random: VECTORS, babel_interfaces: VECTORS, babel_instances: INSTANCES,
+}
 
 if __name__ == "__main__":
     # The original needs space on its stack for every changed route of OSPF.
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
-    run_loads(parse_arguments(__doc__, LOADS, size=100), LOADS)
+    args = parse_arguments(__doc__, LOADS, size=100)
+    LOADS[ospf_neighbors] += plan("database flooded", "all changed", delivery=scaled(args, 40) > 1)
+    run_loads(args, LOADS)

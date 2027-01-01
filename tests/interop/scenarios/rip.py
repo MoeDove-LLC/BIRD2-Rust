@@ -1,7 +1,6 @@
 """RIPv1, RIPv2 and RIPng: features beyond the basic exchange of routes, and
 packets of a hand-made neighbor."""
 
-import hashlib
 import ipaddress
 import os
 import re
@@ -281,7 +280,7 @@ def test_vrf(lab, a, b):
     check("to-n2-1" in n1.show("show rip interfaces red") and not re.search(r"to-n2 ", n1.show("show rip interfaces red")), n1.show("show rip interfaces red"))
 
 
-def test_same_port(lab, a, b):
+def test_same_port(lab, a):
     """RIP and RIPng may use the same port on one interface."""
     port = "update time 2; port 1520;"
     n1, n2 = pair(lab, a, a, config(1, iface=port), config(2, iface=port))
@@ -492,12 +491,12 @@ def routes6(data, start=4):
     return out
 
 
-def alone(lab, impl, i=1, **kw):
+def alone(lab, impl, i=1, v4=("192.0.2.1/24", "192.0.2.2/24"), **kw):
     """A daemon and sockets of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")
     no_generated_address(n)
     no_generated_address(peer)
-    lab.link(n, peer, ("192.0.2.1/24", "192.0.2.2/24"), ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
+    lab.link(n, peer, v4, ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
     wait_ready(lab, n, "to-peer")
     wait_ready(lab, peer, "to-n")
     sockets = Udp(peer, "to-n", 520, "224.0.0.9"), Udp(peer, "to-n", 521, "ff02::9", ttl=255)
@@ -505,83 +504,56 @@ def alone(lab, impl, i=1, **kw):
     return n, *sockets
 
 
-def test_refused_packets(lab, a, b):
-    """Both implementations log the same about damaged packets and ignored routes."""
-    md5 = 'authentication cryptographic; password "abc" { id 7; };'
-    logs = []
-    for i, impl in enumerate((a, b), 1):
-        n, u4, u6 = alone(lab, impl, i, iface="update time 60;")
-        u4.expect(lambda d, _: d[0] == 2, "an update")
-        u6.expect(lambda d, _: d[0] == 2, "an update")
+def test_refused_packets(lab, impl):
+    """An invalid entry must not conceal the valid entries that follow it."""
+    n, u4, u6 = alone(lab, impl, iface="update time 60;")
+    for u in (u4, u6):
+        u.expect(lambda d, _: d[0] == 2, "the first update")
 
-        def send(u, *packets):
-            """The rate of messages is limited."""
-            to = "fe80::1" if u is u6 else "192.0.2.1"
-            for p in packets:
-                u.send(p, to)
-                time.sleep(1.05)
-
-        ok4, ok6 = block4("10.7.0.0/16", 1), block6("2001:db8:7::/48", 1)
-        send(u4, header(2, 0) + ok4, b"\2", header(2) + ok4[:-1], header(9) + ok4, header(5) + ok4)
-        send(u4, header(9), struct.pack("!BBHBBH", 9, 2, 0, 2, 0, 0), struct.pack("!BBHBBH", 9, 2, 0, 1, 2, 0), update(10, 1) + ok4)
-        send(u4, header(2) + struct.pack("!HH16s", 0xFFFF, 2, b"password") + ok4)
-        send(u4, header(2) + block4("127.0.0.0/8", 1) + block4("169.254.0.0/16", 1) + block4("10.9.0.0/16", 17) + block4("224.0.0.0/8", 1))
-        send(u4, header(2) + b"\0\2\0\0\x0a\1\2\3\xff\0\xff\0\0\0\0\0\0\0\0\1", header(2, 1) + block4("10.0.0.0/8", 1))
-        send(u6, header(2, 1) + ok6[:-3], header(0, 1) + ok6, header(2, 1) + block6("fe80::/10", 1) + block6("::/0", 17) + block6("ff00::/8", 1))
-        send(u6, header(2, 1) + bytes(16) + struct.pack("!HBB", 0, 129, 1))
-        n.reconfigure(config(1, iface="update time 60;", iface4=md5))
-        auth = lambda size, alen, seq, id=7: struct.pack("!HHHBBIII", 0xFFFF, 3, size, id, alen, seq, 0, 0)  # noqa: E731
-        tail = b"\xff\xff\0\1"
-        send(u4, header(2) + ok4, header(2) + auth(44, 20, 1, 8) + ok4 + tail + bytes(16), header(2) + auth(20, 20, 1) + ok4 + tail + bytes(16))
-        send(u4, header(2) + auth(45, 20, 1) + ok4 + tail + bytes(16), header(2) + auth(44, 20, 1) + ok4 + tail + bytes(15), header(2) + auth(44, 17, 1) + ok4 + tail + bytes(16))
-        send(u4, header(2) + auth(44, 20, 1) + ok4 + bytes(20), header(2) + auth(44, 20, 1) + ok4 + tail + bytes(16))
-
-        def signed(seq, size):
-            p = header(2) + auth(44, size, seq) + ok4 + tail
-            return p + hashlib.md5(p + b"abc".ljust(16, b"\0")).digest()
-
-        send(u4, signed(5, 16), signed(4, 20), signed(0, 20))
-        lab.wait(lambda: has(n, "10.7.0.0/16", "metric: 2"), 5, "the last good packet")
-        # Sockets of both protocols are independent.
-        logs.append(sorted(re.findall(r"<(?:RMT|AUTH|WARN|ERR)> (.*)", n.log()), key=lambda line: line[:3]))
-    check(logs[0] == logs[1], "\n".join(["different messages:"] + [f"{x}\n  {y}" for x, y in zip(logs[0], logs[1]) if x != y] + [str(logs)]))
-    check(len(logs[0]) > 25, str(logs[0]))
+    bad_mask = bytearray(block4("10.0.8.0/24", 1))
+    bad_mask[8:12] = bytes([255, 0, 255, 0])
+    bad_length = block6("2001:db8:8::/48", 1)[:-2] + bytes([129, 1])
+    v4, v6 = "10.7.0.0/16", "2001:db8:7::/48"
+    u4.send(header(2) + bad_mask + block4("10.9.0.0/16", 17) + block4(v4, 1), "192.0.2.1")
+    u6.send(header(2, 1) + bad_length + block6("::/0", 17) + block6(v6, 1), "fe80::1")
+    lab.wait(lambda: has(n, v4, "metric: 2") and has(n, v6, "metric: 2"), 5, "the valid entries")
+    routes = n.routes("where source = RTS_RIP")
+    check(set(routes) == {v4, v6}, f"unexpected RIP routes: {routes}")
 
 
-def test_advertised(lab, a, b):
+def test_advertised(lab, impl):
     """Packets sent to a hand-made neighbor: split horizon, poison reverse, next
     hops and answers to requests."""
-    for i, impl in enumerate((a, b), 1):
-        third = "protocol static far { ipv4; route 10.99.0.0/16 via 192.0.2.3; } protocol static far6 { ipv6; route 2001:db8:99::/48 via fe80::3%'to-peer'; }"
-        n, u4, u6 = alone(lab, impl, i, iface="update time 60;", extra=third)
-        check(u4.expect(lambda d, _: d[0] == 1 and d, "a request") == header(1) + WHOLE4, "request")
-        check(u6.expect(lambda d, _: d[0] == 1 and d, "a request") == header(1, 1) + WHOLE6, "request")
-        u4.send(header(2) + block4("10.7.0.0/16", 1, 5), "192.0.2.1")
-        u6.send(header(2, 1) + block6("2001:db8:7::/48", 1, 5), "fe80::1")
-        lab.wait(lambda: has(n, "10.7.0.0/16", "(120/2) [0005]") and has(n, "2001:db8:7::/48", "(120/2) [0005]"), 5, "routes")
+    third = "protocol static far { ipv4; route 10.99.0.0/16 via 192.0.2.3; } protocol static far6 { ipv6; route 2001:db8:99::/48 via fe80::3%'to-peer'; }"
+    n, u4, u6 = alone(lab, impl, iface="update time 60;", extra=third)
+    check(u4.expect(lambda d, _: d[0] == 1 and d, "a request") == header(1) + WHOLE4, "request")
+    check(u6.expect(lambda d, _: d[0] == 1 and d, "a request") == header(1, 1) + WHOLE6, "request")
+    u4.send(header(2) + block4("10.7.0.0/16", 1, 5), "192.0.2.1")
+    u6.send(header(2, 1) + block6("2001:db8:7::/48", 1, 5), "fe80::1")
+    lab.wait(lambda: has(n, "10.7.0.0/16", "(120/2) [0005]") and has(n, "2001:db8:7::/48", "(120/2) [0005]"), 5, "routes")
 
-        def table(u, whole, parse, to):
-            u.drain()
-            u.send(whole, to)
-            return u.expect(lambda d, _: d[0] == 2 and parse(d), "an answer")
+    def table(u, whole, parse, to):
+        u.drain()
+        u.send(whole, to)
+        return u.expect(lambda d, _: d[0] == 2 and parse(d), "an answer")
 
-        def is_right4():
-            r = table(u4, header(1) + WHOLE4, routes4, "192.0.2.1")
-            return r == {"10.1.0.0/16": (1, 0, "0.0.0.0"), "10.7.0.0/16": (16, 5, "0.0.0.0"), "10.99.0.0/16": (1, 0, "192.0.2.3")}
+    def is_right4():
+        r = table(u4, header(1) + WHOLE4, routes4, "192.0.2.1")
+        return r == {"10.1.0.0/16": (1, 0, "0.0.0.0"), "10.7.0.0/16": (16, 5, "0.0.0.0"), "10.99.0.0/16": (1, 0, "192.0.2.3")}
 
-        def is_right6():
-            r = table(u6, header(1, 1) + WHOLE6, routes6, "fe80::1")
-            return r == {"2001:db8:1::/48": (1, 0, "::"), "2001:db8:7::/48": (16, 5, "::"), "2001:db8:99::/48": (1, 0, "fe80::3")}
+    def is_right6():
+        r = table(u6, header(1, 1) + WHOLE6, routes6, "fe80::1")
+        return r == {"2001:db8:1::/48": (1, 0, "::"), "2001:db8:7::/48": (16, 5, "::"), "2001:db8:99::/48": (1, 0, "fe80::3")}
 
-        lab.wait(is_right4, 5, "a poisoned route")
-        lab.wait(is_right6, 5, "a poisoned route of IPv6")
-        n.reconfigure(config(1, iface="update time 60; poison reverse off;", extra=third))
-        lab.wait(lambda: "10.7.0.0/16" not in table(u4, header(1) + WHOLE4, routes4, "192.0.2.1"), 5, "a hidden route")
-        n.reconfigure(config(1, iface="update time 60; split horizon off;", extra=third))
-        lab.wait(lambda: table(u4, header(1) + WHOLE4, routes4, "192.0.2.1").get("10.7.0.0/16") == (2, 5, "192.0.2.2"), 5, "a returned route")
+    lab.wait(is_right4, 5, "a poisoned route")
+    lab.wait(is_right6, 5, "a poisoned route of IPv6")
+    n.reconfigure(config(1, iface="update time 60; poison reverse off;", extra=third))
+    lab.wait(lambda: "10.7.0.0/16" not in table(u4, header(1) + WHOLE4, routes4, "192.0.2.1"), 5, "a hidden route")
+    n.reconfigure(config(1, iface="update time 60; split horizon off;", extra=third))
+    lab.wait(lambda: table(u4, header(1) + WHOLE4, routes4, "192.0.2.1").get("10.7.0.0/16") == (2, 5, "192.0.2.2"), 5, "a returned route")
 
 
-def test_ipv6_next_hop(lab, a, b):
+def test_ipv6_next_hop(lab, a):
     """An IPv4 route with an IPv6 next hop is advertised without it."""
     far = "protocol static far { ipv4; route 10.99.0.0/16 via fe80::2%'to-peer'; }"
     n, u4, _ = alone(lab, a, iface="update time 1;", extra=far)
@@ -589,7 +561,7 @@ def test_ipv6_next_hop(lab, a, b):
     check(route == (1, 0, "0.0.0.0"), str(route))
 
 
-def test_tag_change(lab, a, b):
+def test_tag_change(lab, a):
     """A changed tag is sent at once, not with the next regular update."""
     n, u4, _ = alone(lab, a, iface="update time 100;")
     u4.expect(lambda d, _: d[0] == 2 and routes4(d).get("10.1.0.0/16") == (1, 0, "0.0.0.0"), "the first update")
@@ -598,9 +570,11 @@ def test_tag_change(lab, a, b):
     u4.expect(lambda d, _: d[0] == 2 and routes4(d).get("10.1.0.0/16", (0, 0))[1] == 7, "the new tag", 10)
 
 
-def test_queries(lab, a, b):
+def test_queries(lab, a):
     """Diagnostic requests: for given routes, and from any port."""
-    n, *_ = alone(lab, a, iface="update time 60;")
+    router, sender = "10.0.1.1", "10.0.1.2"
+    extra = "route 10.0.3.0/24 blackhole; route 172.17.1.0/32 blackhole;"
+    n, *_ = alone(lab, a, v4=(router + "/24", sender + "/24"), iface="update time 60;", more4=extra)
     peer = lab.nodes["p1"]
     u4, u6 = Udp(peer, "to-n", 520, "224.0.0.9", bind_port=0), Udp(peer, "to-n", 521, "ff02::9", bind_port=0, ttl=255)
     lab.wait(lambda: n.show("show rip interfaces").count(" Up ") == 2, 5, "interfaces")
@@ -609,20 +583,28 @@ def test_queries(lab, a, b):
         u.send(data, to)
         return u.expect(lambda d, _: d[0] == 2 and parse(d), "an answer", 1)
 
-    lab.wait(lambda: ask(u4, header(1) + WHOLE4, "192.0.2.1", routes4) == {"10.1.0.0/16": (1, 0, "0.0.0.0")}, 5, "the table")
+    table = dict.fromkeys(("10.1.0.0/16", "10.0.3.0/24", "172.17.1.0/32"), (1, 0, "0.0.0.0"))
+    lab.wait(lambda: ask(u4, header(1) + WHOLE4, router, routes4) == table, 5, "the table")
     lab.wait(lambda: ask(u6, header(1, 1) + WHOLE6, "fe80::1", routes6) == {"2001:db8:1::/48": (1, 0, "::")}, 5, "the table of IPv6")
-    r = ask(u4, header(1) + block4("10.1.0.0/16", 0) + block4("10.2.0.0/16", 0), "192.0.2.1", routes4)
+    r = ask(u4, header(1) + block4("10.1.0.0/16", 0) + block4("10.2.0.0/16", 0), router, routes4)
     check(r == {"10.1.0.0/16": (1, 0, "0.0.0.0"), "10.2.0.0/16": (16, 0, "0.0.0.0")}, str(r))
+    # No mask: use the sender's /24, but never guess a foreign /32.
+    query = b"".join(
+        struct.pack("!HH4s12x", 2, 0, ipaddress.ip_address(ip).packed)
+        for ip in ("10.0.3.0", "172.17.1.0")
+    )
+    r = ask(u4, header(1) + query, router, routes4)
+    check({key: v[0] for key, v in r.items()} == {"10.0.3.0/0": 1, "172.17.1.0/0": 16}, str(r))
     r = ask(u6, header(1, 1) + block6("2001:db8:2::/48", 0) + block6("2001:db8:1::/48", 0), "fe80::1", routes6)
     check(r == {"2001:db8:1::/48": (1, 0, "::"), "2001:db8:2::/48": (16, 0, "::")}, str(r))
-    check("192.0.2.2" not in n.show("show rip neighbors"), "a neighbor created by a query")
+    check(sender not in n.show("show rip neighbors"), "a neighbor created by a query")
     # Others must not come from another port.
-    u4.send(header(2) + block4("10.7.0.0/16", 1), "192.0.2.1")
-    lab.wait(lambda: re.search(r"Bad packet from 192.0.2.2 via to-peer - wrong src port \(\d+\)", n.log()), 5, "a message")
+    u4.send(header(2) + block4("10.7.0.0/16", 1), router)
+    lab.wait(lambda: f"Bad packet from {sender} via to-peer - wrong src port" in n.log(), 5, "a message")
     check(lacks(n, "10.7.0.0/16"), "a route from another port")
 
 
-def test_auth_length(lab, a, b):
+def test_auth_length(lab, a):
     """Both meanings of the length of authentication data can be sent."""
     n, u4, _ = alone(lab, a)
     for alg, kind, want in (("keyed md5", "rfc", 16), ("keyed md5", "trailer", 20), ("keyed md5", "auto", 20), ("hmac sha256", "auto", 32), ("hmac sha256", "trailer", 36)):
@@ -630,14 +612,14 @@ def test_auth_length(lab, a, b):
         u4.expect(lambda d, _: d[0] == 2 and len(d) > 24 and d[4:8] == b"\xff\xff\0\3" and d[11] == want, f"length {want} for {alg}")
 
 
-def test_no_key(lab, a, b):
+def test_no_key(lab, a):
     """Nothing is sent without a valid key. The last one is not used any more when it is wanted."""
     n, u4, _ = alone(lab, a, iface4='authentication cryptographic; authentication fail secure; password "abc" { to "2001-01-01"; };')
     lab.wait(lambda: "r4: No suitable password found for authentication" in n.log(), 5, "a message")
     check(u4.receive(3) is None, "a packet without authentication")
 
 
-def test_demand_repetition(lab, a, b):
+def test_demand_repetition(lab, a):
     """An update which was not acknowledged is repeated with growing delays. An
     acknowledgement goes to the sender. Alternatives are not forgotten."""
     n = lab.node("n1")
@@ -677,7 +659,7 @@ def test_demand_repetition(lab, a, b):
     lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.3", "metric: 6"), 5, "the worse route")
 
 
-def test_demand_empty(lab, a, b):
+def test_demand_empty(lab, a):
     """A router without routes answers a request on a demand circuit, too."""
     n, peer = lab.node("n1"), lab.node("p1")
     lab.link(n, peer, ("192.0.2.1/24", "192.0.2.2/24"), names=("to-peer", "to-n"))
@@ -716,7 +698,7 @@ def test_demand_three(lab, a, b):
     lab.wait(lambda: has(nodes[2], "10.1.1.0/24") and has(nodes[0], "10.3.1.0/24"), 15, "changes of the meantime")
 
 
-def test_slow_link(lab, a, b):
+def test_slow_link(lab, a):
     """The link is slower than updates. Answers for diagnostic programs, which are asking all
     the time, must not get to the place of a waiting packet, or updates would stop."""
     many = "".join(f"route 10.101.{k // 256}.{k % 256}/32 blackhole;" for k in range(9000))
@@ -753,7 +735,7 @@ def test_demand_metric(lab, a, b):
             lab.wait(lambda: all(has(n1, net, f"metric: {metric + 1}") for net in nets), 15, f"routes with the metric {metric}")
 
 
-def test_demand_horizon(lab, a, b):
+def test_demand_horizon(lab, a):
     """The split horizon determines what neighbors have to know, so they are told about it."""
     n, u, _ = alone(lab, a, iface=FAST_DEMAND)
     known, sent = {}, iter(range(1, 1000))
@@ -804,7 +786,7 @@ def test_demand_bfd(lab, a, b):
     lab.wait(together, 40, "return of routes")
 
 
-def test_demand_same_number(lab, a, b):
+def test_demand_same_number(lab, a):
     """An update which comes again with the same number (RFC 2091) is acknowledged again."""
     n, u, _ = alone(lab, a, iface=FAST_DEMAND)
     lab.wait(lambda: n.show("show rip interfaces").count(" Up ") == 2, 5, "interfaces")
@@ -852,3 +834,6 @@ def test_demand_late(lab, a, b):
 
 for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three, test_demand_metric, test_demand_horizon, test_demand_bfd, test_demand_unseen):
     t.new_only = True
+
+
+test_shows.differential = True

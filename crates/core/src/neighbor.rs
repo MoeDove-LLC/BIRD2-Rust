@@ -43,6 +43,8 @@ pub struct Neighbor {
     pub scope: Cell<Option<Scope>>,
     /// Free for use by the protocol.
     pub data: Cell<u64>,
+    /// Maximum prefix length for extra subnet notifications.
+    watched_pxlen: Cell<Option<u8>>,
     /// Order of creation.
     seq: u64,
     /// Order of notifications, see [`NeighCache::move_to_end`].
@@ -57,6 +59,16 @@ impl Neighbor {
     }
     pub fn is_reachable(&self) -> bool {
         self.scope.get().is_some()
+    }
+    /// Also notify when a covering subnet up to this length is added or
+    /// removed on the current interface. The best address is unaffected.
+    pub fn watch_subnets(&self, max_len: u8) {
+        self.watched_pxlen.set(Some(max_len));
+    }
+    fn watches_subnet(&self, a: &Ifa) -> bool {
+        self.watched_pxlen.get().is_some_and(|len| {
+            a.prefix.pxlen() <= len && !a.has(IfFlags::IA_PEER) && a.prefix.contains(self.addr)
+        })
     }
     fn is_on(&self, i: &Rc<Iface>) -> bool {
         self.iface.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, i))
@@ -200,6 +212,10 @@ impl NeighCache {
         list.retain(|n| n.is_on(i));
         list
     }
+    fn at_address(&self, addr: IpAddr) -> Vec<Rc<Neighbor>> {
+        let same = self.by_addr.range((addr, 0)..=(addr, u64::MAX));
+        self.to_notify(same.map(|(_, seq)| seq))
+    }
     /// All entries which are connected to the interface or might be there.
     fn near_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
         let mut seqs: BTreeSet<u64> = self.linked(i).copied().collect();
@@ -256,22 +272,21 @@ fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     }
     let mut best: Option<&Rc<Ifa>> = None;
     for b in addrs.iter() {
-        let matches = if b.flags.get().contains(IfFlags::IA_PEER) {
-            a == b.opposite
-        } else {
-            b.prefix.contains(a)
-        };
-        if !matches || !ifa_better(Some(b), best) {
+        let matches = if b.has(IfFlags::IA_PEER) { a == b.opposite } else { b.prefix.contains(a) };
+        if !matches {
             continue;
         }
-        let special = a == b.prefix.prefix() || a == b.brd;
-        if a.is_ip4() && !b.flags.get().contains(IfFlags::IA_PEER) && b.prefix.pxlen() < 31 && special {
-            // Address of the network or broadcast
+        // A broadcast address remains reserved even on overlapping links.
+        if a == b.brd && b.is_ipv4_subnet() {
             return none;
         }
-        best = Some(b);
+        if ifa_better(Some(b), best) {
+            best = Some(b);
+        }
     }
     match best {
+        // The network address of a shorter prefix may be a host on a /31.
+        Some(b) if a == b.prefix.prefix() && b.is_ipv4_subnet() => none,
         Some(b) => on(b.scope, Some(b)),
         None if flags.contains(NeighFlags::ONLINK) => match a.classify() {
             Some((_, scope)) => on(scope, None),
@@ -310,28 +325,41 @@ impl Core {
         })
     }
 
+    pub(crate) fn valid_neighbor(a: IpAddr, iface: Option<&Rc<Iface>>, flags: NeighFlags) -> bool {
+        if flags.contains(NeighFlags::IFACE) {
+            return a.is_zero() && iface.is_some();
+        }
+        match a.classify() {
+            Some((AddrClass::Host, Scope::Host)) => false,
+            Some((AddrClass::Host, Scope::Link)) => iface.is_some(),
+            Some((AddrClass::Host, _)) => !flags.contains(NeighFlags::ONLINK) || iface.is_some(),
+            _ => false,
+        }
+    }
+
     /// Where is the address connected now? Returns `None` for an address which
     /// cannot be a neighbor.
     fn neigh_reach(&self, pid: ProtoId, a: IpAddr, iface: Option<&Rc<Iface>>, flags: NeighFlags) -> Option<Reach> {
-        if flags.contains(NeighFlags::IFACE) {
-            if !a.is_zero() || iface.is_none() {
-                return None;
-            }
-        } else {
-            match a.classify() {
-                Some((AddrClass::Host, Scope::Host)) => return None,
-                Some((AddrClass::Host, Scope::Link)) if iface.is_none() => return None,
-                Some((AddrClass::Host, _)) => {}
-                _ => return None,
-            }
-        }
-        if flags.contains(NeighFlags::ONLINK) && iface.is_none() {
+        if !Self::valid_neighbor(a, iface, flags) {
             return None;
         }
         Some(match iface {
             Some(i) => if_connected(a, i, flags),
             None => self.if_connected_any(pid, a, flags),
         })
+    }
+
+    fn neigh_current(
+        &self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<Reach> {
+        match self.neigh_cached(pid, a, iface, flags) {
+            Some(n) => Some(n.reach()),
+            None => self.neigh_reach(pid, a, iface, flags),
+        }
     }
 
     /// Scope and interface of a neighbor connected now, without creating an
@@ -344,11 +372,21 @@ impl Core {
         iface: Option<&Rc<Iface>>,
         flags: NeighFlags,
     ) -> Option<(Scope, Option<Rc<Iface>>)> {
-        let r = match self.neigh_cached(pid, a, iface, flags) {
-            Some(n) => n.reach(),
-            None => self.neigh_reach(pid, a, iface, flags)?,
-        };
+        let r = self.neigh_current(pid, a, iface, flags)?;
         Some((r.scope?, r.iface))
+    }
+
+    /// Like [`Core::neigh_lookup`], but return the matching local address.
+    /// An on-link neighbor may be reachable without one.
+    pub fn neigh_lookup_ifa(
+        &self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<(Scope, Option<Rc<Ifa>>)> {
+        let r = self.neigh_current(pid, a, iface, flags)?;
+        Some((r.scope?, r.ifa))
     }
 
     /// Find or create an entry (`neigh_find`). Returns `None` for an address
@@ -384,6 +422,7 @@ impl Core {
             ifa: RefCell::new(r.ifa),
             scope: Cell::new(r.scope),
             data: Cell::new(0),
+            watched_pxlen: Cell::new(None),
             seq: 0,
             turn: Cell::new(0),
             link: Cell::new(None),
@@ -414,7 +453,7 @@ impl Core {
 
     /// Reconsider an entry after a change of the given interface: it goes up,
     /// down, down and up, or it is just notified (`neigh_update`).
-    fn neigh_update(&mut self, n: &Rc<Neighbor>, i: &Rc<Iface>) {
+    fn neigh_update(&mut self, n: &Rc<Neighbor>, i: &Rc<Iface>, added: Option<&Ifa>) {
         if n.ifreq.as_ref().is_some_and(|x| !Rc::ptr_eq(x, i)) {
             return;
         }
@@ -429,9 +468,14 @@ impl Core {
         let mut new = if is_foreign { Reach::default() } else { if_connected(n.addr, i, n.flags) };
         let sticky = n.flags.contains(NeighFlags::STICKY);
         if n.is_on(i) {
-            // A neighbor going down may be reachable elsewhere.
-            if new.scope.is_none() && n.ifreq.is_none() && sticky {
-                new = self.if_connected_any(n.proto, n.addr, n.flags);
+            // A shorter prefix may still reach the neighbor, but another
+            // interface may now be better. Keep this one on ties. A change
+            // of scope already retires a non-sticky neighbor below.
+            if n.ifreq.is_none() && (sticky || old.scope == new.scope) && old.better_than(&new) {
+                let best = self.if_connected_any(n.proto, n.addr, n.flags);
+                if best.better_than(&new) {
+                    new = best;
+                }
             }
         } else if !new.better_than(&old) {
             return;
@@ -444,6 +488,8 @@ impl Core {
             };
             if !same_ifa {
                 self.neighbors.set_reach(n, &new);
+            }
+            if !same_ifa || added.is_some_and(|a| n.watches_subnet(a)) {
                 self.neigh_send_notify(n);
             }
             return;
@@ -465,21 +511,27 @@ impl Core {
     }
     /// Entries which may be better off after an interface or its address
     /// appeared: first those connected elsewhere, then unreachable ones.
-    fn neigh_update_all(&mut self, i: &Rc<Iface>, near: Vec<Rc<Neighbor>>) {
+    fn neigh_update_all(&mut self, i: &Rc<Iface>, near: Vec<Rc<Neighbor>>, added: Option<&Ifa>) {
         let (reachable, others): (Vec<_>, Vec<_>) = near.into_iter().partition(|n| n.is_reachable());
         for n in reachable.into_iter().chain(others) {
-            self.neigh_update(&n, i);
+            self.neigh_update(&n, i, added);
         }
     }
     pub(crate) fn neigh_if_up(&mut self, i: &Rc<Iface>) {
-        self.neigh_update_all(i, self.neighbors.near_iface(i))
+        self.neigh_update_all(i, self.neighbors.near_iface(i), None)
     }
     pub(crate) fn neigh_ifa_up(&mut self, i: &Rc<Iface>, a: &Ifa) {
-        self.neigh_update_all(i, self.neighbors.near_address(a))
+        let near = if i.is_up() {
+            self.neighbors.near_address(a)
+        } else {
+            // Only the local address is reachable on a down interface.
+            self.neighbors.at_address(a.ip)
+        };
+        self.neigh_update_all(i, near, Some(a))
     }
     pub(crate) fn neigh_if_down(&mut self, i: &Rc<Iface>) {
         for n in self.neighbors.on_iface(i) {
-            self.neigh_update(&n, i);
+            self.neigh_update(&n, i, None);
         }
     }
     /// The link state has changed; protocols decide what it means.
@@ -493,7 +545,16 @@ impl Core {
         for n in self.neighbors.on_iface(i) {
             let affected = n.ifa.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, a));
             if affected {
-                self.neigh_update(&n, i);
+                self.neigh_update(&n, i, None);
+            } else if n.watches_subnet(a) {
+                self.neigh_send_notify(&n);
+            }
+        }
+        // Removing a subnet can make its reserved addresses usable again.
+        // Such neighbors were not necessarily reachable on this interface.
+        if i.is_up() {
+            for addr in a.reserved_addresses() {
+                self.neigh_update_all(i, self.neighbors.at_address(addr), None);
             }
         }
     }

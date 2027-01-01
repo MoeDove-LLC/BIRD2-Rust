@@ -13,8 +13,7 @@ use crate::channel::ChState;
 use crate::conf::Config;
 use crate::evloop::{Owner, TimerId};
 use crate::log::Level;
-use crate::iface::same_iface;
-use crate::{die, log_info, trace};
+use crate::{log_info, trace};
 use std::collections::HashMap;
 
 /// State of the module besides instances.
@@ -33,7 +32,19 @@ pub struct ProtoState {
 /// once.
 const RESTART_DELAY: Btime = Btime::millis(250);
 
+impl ProtoConfig {
+    fn compatible_with(&self, new: &ProtoConfig) -> bool {
+        self.class.id == new.class.id
+            && self.net_type == new.net_type
+            && IfaceRef::same_for_reconfigure(&self.vrf, &new.vrf)
+            && self.vrf_set == new.vrf_set
+    }
+}
+
 impl ProtoSlot {
+    fn can_reconfigure(&self, nc: &ProtoConfig) -> bool {
+        self.state != PState::Down && nc.disabled == self.disabled && self.cf.compatible_with(nc)
+    }
     /// Down with nothing left to flush (`proto_is_done`).
     fn is_done(&self) -> bool {
         self.state == PState::Down && self.active_channels == 0
@@ -77,7 +88,7 @@ impl Core {
             main_channel: None,
             main_source: None,
             src_info: None,
-            vrf: cf.vrf.clone(),
+            vrf: cf.vrf.as_ref().map(|v| v.published()),
             vrf_set: cf.vrf_set,
             mpls_channel: None,
             mpls_map: None,
@@ -162,14 +173,25 @@ impl Core {
                 if let Some(state) = self.with_inst(pid, |p, core| p.shutdown(core)) {
                     self.proto_notify_state(pid, state);
                 }
+            } else {
+                // A disable can supersede a restart while the old instance
+                // is already stopping. There will be no second stop hook.
+                self.proto_check_recovery(pid);
             }
         } else if !p.active {
             trace!(self, pid, D_STATES, "Starting");
             // A spawned protocol takes part in the recovery of the one which has spawned it.
             let parent = self.protos[pid].cf.parent.as_ref().and_then(|p| self.protos.get(p.proto.get()));
-            let is_recovering = self.pstate.recovery.is_starting() || parent.is_some_and(|p| p.gr_recovery);
+            let is_recovering =
+                self.pstate.recovery.is_starting() || parent.is_some_and(|p| p.gr_recovery) || p.gr_recovery;
+            let before = (p.class.id == ProtoClassId::Device).then(|| self.if_generation());
             self.protos[pid].gr_recovery = is_recovering;
             if let Some(state) = self.with_inst(pid, |p, core| p.start(core)) {
+                // Bind the first scan before the device becomes active. Its
+                // start event can run after another configuration has committed.
+                if let (Some(before), Some(config)) = (before, &self.config) {
+                    config.refresh_ifaces_after_scan(self, before);
+                }
                 self.proto_notify_state(pid, state);
             }
         }
@@ -298,14 +320,14 @@ impl Core {
         for ch in self.protos[pid].channels.clone() {
             if !self.channels[ch].disabled {
                 self.channel_set_state(ch, ChState::Up);
+            } else if self.channels[ch].state == ChState::Start {
+                // The returning peer no longer advertises this family.
+                self.channel_discard_input(ch);
             }
         }
     }
     fn proto_active_channels(&self, pid: ProtoId) -> Vec<ChannelId> {
-        let active = |ch: &ChannelId| {
-            let c = &self.channels[*ch];
-            !c.disabled && c.is_active()
-        };
+        let active = |ch: &ChannelId| self.channels[*ch].is_active();
         self.protos[pid].channels.iter().copied().filter(active).collect()
     }
     fn proto_pause_channels(&mut self, pid: ProtoId) {
@@ -313,24 +335,32 @@ impl Core {
             self.channel_set_state(ch, ChState::Start);
         }
     }
+    fn proto_check_recovery(&mut self, pid: ProtoId) {
+        let p = &self.protos[pid];
+        // During replacement it is the successor's configuration that matters.
+        let leaving =
+            if p.reconfiguring { p.cf_new.as_ref().is_none_or(|cf| cf.disabled) } else { p.disabled };
+        if p.gr_recovery && leaving && !self.config.as_ref().is_some_and(|c| c.shutdown) {
+            for ch in p.channels.clone() {
+                self.channel_graceful_restart_unlock(ch);
+            }
+            self.protos[pid].gr_recovery = false;
+        }
+    }
     fn proto_do_stop(&mut self, pid: ProtoId) {
         let p = &mut self.protos[pid];
         p.down_sched = None;
-        p.gr_recovery = false;
         p.do_stop = true;
         p.main_source = None;
         let event = p.event;
-        // Nobody should wait for its recovery any more.
-        let is_disabled = p.disabled && p.down_code != DownCode::CmdRestart;
-        let is_shutdown = self.config.as_ref().is_some_and(|c| c.shutdown);
-        let is_leaving = !is_shutdown && (is_disabled || p.reconfiguring && p.cf_new.is_none());
         self.event_schedule(event);
-        for ch in self.protos[pid].channels.clone().into_iter().filter(|_| is_leaving) {
-            self.channel_graceful_restart_unlock(ch);
-        }
+        self.proto_check_recovery(pid);
         for ch in self.proto_active_channels(pid) {
             self.channel_set_state(ch, ChState::Flushing);
         }
+        // A restart of the same instance keeps its original deadline.
+        let p = &mut self.protos[pid];
+        p.gr_recovery = p.channels.iter().any(|ch| self.channels[*ch].gr_lock);
     }
     fn proto_do_down(&mut self, pid: ProtoId) {
         let p = &mut self.protos[pid];
@@ -408,10 +438,15 @@ impl Core {
                 self.proto_rethink_goal(pid);
                 continue;
             }
-            // The protocol may disable itself during the shutdown.
-            self.protos[pid].is_restarting = true;
-            self.proto_rethink_goal(pid);
-            self.protos[pid].is_restarting = false;
+            self.proto_restart(pid);
+        }
+    }
+    pub(super) fn proto_restart(&mut self, pid: ProtoId) {
+        // The protocol may disable itself during shutdown.
+        self.protos[pid].is_restarting = true;
+        self.proto_rethink_goal(pid);
+        if let Some(p) = self.protos.get_mut(pid) {
+            p.is_restarting = false;
             self.proto_rethink_goal(pid);
         }
     }
@@ -422,14 +457,14 @@ impl Core {
     /// Switch protocols to a new configuration, which is the running one already
     /// (`protos_commit`). `force_restart` restarts even protocols which could
     /// change their options; `soft` does not reload routes after a change of
-    /// filters.
+    /// filters. Cold startup can still fail after scanning the interfaces.
     pub(crate) fn protos_commit(
         &mut self,
         new: &Rc<Config>,
         old: Option<&Rc<Config>>,
         force_restart: bool,
         soft: bool,
-    ) {
+    ) -> Result<(), String> {
         if old.is_none() && self.params.graceful_recovery {
             self.graceful_restart_recovery();
         }
@@ -442,7 +477,10 @@ impl Core {
                 order.sort_by_key(|pid| !self.protos[*pid].class.id.makes_paths());
             }
             for pid in order {
+                // Enabling or reconfiguring device may scan before later instances switch.
+                let before = self.if_generation();
                 self.proto_commit(pid, new, old, force_restart);
+                new.refresh_ifaces_after_scan(self, before);
                 self.run_deferred();
             }
         }
@@ -456,9 +494,11 @@ impl Core {
         if new.router_id.get() == 0 && !new.shutdown {
             let id = self.if_choose_router_id(new.router_id_from.as_ref(), 0);
             if id == 0 {
-                die!("Cannot determine router ID, please configure it manually");
+                return Err("Cannot determine router ID, please configure it manually".into());
             }
             new.router_id.set(id);
+            // Cold startup can only finish automatic RD assignment after the scan.
+            self.prepare_rds(new)?;
         }
         for pid in self.proto_order.clone() {
             self.proto_rethink_goal(pid);
@@ -469,6 +509,7 @@ impl Core {
         if old.is_none() {
             self.graceful_restart_init();
         }
+        Ok(())
     }
 
     /// New configuration of an existing instance.
@@ -486,6 +527,64 @@ impl Core {
         let mut cf = parent.duplicate(&p.name);
         cf.parent = Some(parent);
         Some(Rc::new(cf))
+    }
+    pub(crate) fn check_soft_reconfiguration(
+        &self,
+        new: &Config,
+        timed: bool,
+        hostname: &str,
+    ) -> Result<(), String> {
+        // A soft change can leave old SAFI 129 paths in place, hiding unicast
+        // routes even if the VRF is added by a later commit. Undo is soft too.
+        if let Some(old) = self.config.as_ref().filter(|old| old.vpn_multicast != new.vpn_multicast) {
+            for t in new.tables.iter().filter(|t| t.addr_type.is_vpn()) {
+                if old.vpn_multicast.contains(&t.name) == new.vpn_multicast.contains(&t.name) {
+                    continue;
+                }
+                let before = old.root_scope.find(&t.name).and_then(|s| s.table());
+                if before.is_some_and(|o| o.addr_type == t.addr_type) {
+                    return Err(format!("{}: SAFI 129 role changed, use configure without soft", t.name));
+                }
+            }
+        }
+        let router_id =
+            std::cell::LazyCell::new(|| self.config_router_id(new, self.config.as_deref(), &|_, _| {}));
+        for &pid in &self.proto_order {
+            let p = &self.protos[pid];
+            // The slot may still run A after publishing B. A further change
+            // would undo to B, even if B has no running instance yet.
+            let current = if p.reconfiguring {
+                let Some(cf) = &p.cf_new else { continue };
+                cf
+            } else {
+                &p.cf
+            };
+            let Some(check) = current.check_soft else { continue };
+            let live = !p.reconfiguring && !p.disabled && matches!(p.state, PState::Up | PState::Start);
+            let check_undo = timed && !current.disabled;
+            if !live && !check_undo {
+                continue;
+            }
+            let Some(cf) = self.proto_new_config(pid, new) else { continue };
+            if cf.class.id != current.class.id || cf.disabled {
+                continue;
+            }
+            let undo = check_undo.then(|| SoftUndo {
+                protos: &new.protos,
+                router_id: *router_id,
+                hostname,
+                restart: if p.reconfiguring {
+                    !current.compatible_with(&cf)
+                } else {
+                    !p.can_reconfigure(&cf)
+                        || p.down_sched.is_some()
+                        || p.is_restarting
+                        || p.state == PState::Stop
+                },
+            });
+            check(self, current, &cf, live.then_some(pid), undo)?;
+        }
+        Ok(())
     }
     /// Reconfigure, restart or remove one instance.
     fn proto_commit(&mut self, pid: ProtoId, new: &Rc<Config>, old: &Rc<Config>, force_restart: bool) {
@@ -532,14 +631,7 @@ impl Core {
     /// be restarted (`proto_reconfigure`).
     fn proto_reconfigure(&mut self, pid: ProtoId, nc: &Rc<ProtoConfig>) -> bool {
         let p = &mut self.protos[pid];
-        let oc = p.cf.clone();
-        if p.state == PState::Down
-            || nc.class.id != oc.class.id
-            || nc.net_type != oc.net_type
-            || nc.disabled != p.disabled
-            || !same_iface(nc.vrf.as_ref(), oc.vrf.as_ref())
-            || nc.vrf_set != oc.vrf_set
-        {
+        if !p.can_reconfigure(nc) {
             return false;
         }
         p.name = nc.name.clone();

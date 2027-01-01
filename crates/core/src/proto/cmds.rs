@@ -1,8 +1,8 @@
 //! Commands of the CLI for protocols.
 
 use super::*;
+use crate::channel::{ChState, InputState};
 use crate::dump::Dump;
-use crate::channel::ChState;
 use crate::{cli_msg, log_info};
 use std::fmt::Write;
 
@@ -191,16 +191,10 @@ impl Core {
             return;
         }
         log_info!("Restarting protocol {}", p.name);
-        p.disabled = true;
         p.down_code = DownCode::CmdRestart;
         cli_msg!(cli, -12, "{}: restarted", p.name);
         self.proto_set_message(pid, msg.clone());
-        self.proto_rethink_goal(pid);
-        // The start follows after all channels are flushed.
-        if let Some(p) = self.protos.get_mut(pid) {
-            p.disabled = false;
-            self.proto_rethink_goal(pid);
-        }
+        self.proto_restart(pid);
     }
     fn proto_cmd_reload(&mut self, cli: &CliRef, pid: ProtoId, dir: ReloadDir) {
         let p = &self.protos[pid];
@@ -208,12 +202,19 @@ impl Core {
             cli_msg!(cli, -8, "{}: already disabled", p.name);
             return;
         }
-        if p.state != PState::Up {
+        let paused = p.state == PState::Start && dir == ReloadDir::In;
+        let state = if paused { ChState::Start } else { ChState::Up };
+        let running = |ch: &ChannelId| self.channels[*ch].state == state && !self.channels[*ch].disabled;
+        let channels: Vec<_> = p.channels.iter().copied().filter(running).collect();
+        if p.state != PState::Up && (!paused || channels.is_empty()) {
             cli_msg!(cli, -8, "{}: is not UP", p.name);
             return;
         }
-        let is_up = |c: &ChannelId| self.channels[*c].state == ChState::Up;
-        let channels: Vec<_> = p.channels.iter().copied().filter(is_up).collect();
+        let incomplete = |ch: &ChannelId| self.channels[*ch].input_state != InputState::Complete;
+        if paused && channels.iter().any(incomplete) {
+            cli_msg!(cli, -8006, "{}: reload failed (no complete import table)", p.name);
+            return;
+        }
         if dir != ReloadDir::Out && channels.iter().any(|c| !self.channels[*c].reloadable) {
             cli_msg!(cli, -8006, "{}: reload failed", p.name);
             return;

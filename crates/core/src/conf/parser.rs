@@ -21,10 +21,10 @@
 use super::keywords::{meaning, AttrNames, Word};
 use super::lexer::{is_same, Lexer, Pos, Tok};
 use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
-use super::{CfError, CfResult, Config};
+use super::{CfError, CfResult, Config, IfaceRef, ProtoConfig};
 use crate::filter::block::Block;
 use crate::filter::{AttrDef, Line, Ty, Val};
-use crate::iface::Iface;
+use crate::log::Level;
 use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::{MS, S, US};
@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Parser<'a> {
-    pub core: &'a mut Core,
+    pub(crate) core: &'a Core,
     /// Configuration being built. For CLI commands, an empty one whose scope
     /// is a child of the scope of the running configuration.
     pub cf: Config,
@@ -42,7 +42,14 @@ pub struct Parser<'a> {
     /// Options made by `parse_start` for the current protocol, when they were
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
+    pub(super) declarations: HashMap<Rc<str>, Rc<ProtoConfig>>,
+    pub(super) iface_names: HashMap<Rc<str>, Rc<IfaceRef>>,
+    table_orders: Vec<TableOrder>,
     pub(super) labelled: Vec<super::igp::Labelled>,
+    pub(super) vpn_imports: Vec<(Rc<str>, Rc<TableConfig>)>,
+    pub(super) read_mode: super::ReadMode,
+    /// Held by the configuration command until its outcome is known.
+    pub(crate) report: Option<crate::cli::ConfigReport>,
     /// What has to be checked when everything is known, with the place for its messages.
     end_checks: Vec<(Pos, EndCheck)>,
     pub(crate) lex: Lexer,
@@ -54,7 +61,7 @@ pub struct Parser<'a> {
     pub(crate) last: Pos,
     /// How far sequences of keywords starting by the current token matched.
     partial: Option<Partial>,
-    attr_names: Rc<AttrNames>,
+    attr_names: &'a AttrNames,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
     /// Memory for commands of the next filter
@@ -64,6 +71,14 @@ pub struct Parser<'a> {
 }
 
 type EndCheck = Box<dyn FnOnce(&mut Parser<'_>) -> CfResult>;
+
+/// A requirement on the final table options, with the protocol's source position.
+struct TableOrder {
+    table: Rc<TableConfig>,
+    sorted: bool,
+    error: &'static str,
+    pos: Pos,
+}
 
 /// The longest incomplete match of a sequence of keywords.
 struct Partial {
@@ -75,16 +90,21 @@ struct Partial {
 
 impl<'a> Parser<'a> {
     /// Start with the first token of the input.
-    pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
+    pub(crate) fn new(core: &'a Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
         let scope = cf.root_scope.clone();
-        let attr_names = core.conf.attr_names.take().unwrap_or_else(|| Rc::new(AttrNames::new(&core.classes)));
-        core.conf.attr_names = Some(attr_names.clone());
+        let attr_names = core.conf.attr_names.get_or_init(|| AttrNames::new(&core.classes));
         let mut p = Parser {
             core,
             cf,
             scope,
             replaced_spec: None,
+            declarations: HashMap::new(),
+            iface_names: HashMap::new(),
+            table_orders: vec![],
             labelled: vec![],
+            vpn_imports: vec![],
+            read_mode: super::ReadMode::ParseOnly,
+            report: None,
             end_checks: vec![],
             lex,
             tok: Tok::End,
@@ -117,10 +137,12 @@ impl<'a> Parser<'a> {
         self.end_checks.push((self.last, Box::new(check)));
     }
     pub(super) fn run_end_checks(&mut self) -> CfResult {
+        let last = self.last;
         for (place, check) in std::mem::take(&mut self.end_checks) {
             self.last = place;
             check(self)?;
         }
+        self.last = last;
         Ok(())
     }
 
@@ -138,7 +160,7 @@ impl<'a> Parser<'a> {
         self.error_at(self.last, msg.to_string())
     }
     fn error_at(&self, pos: Pos, msg: String) -> Box<CfError> {
-        let file = self.lex.files.get(pos.file as usize).cloned().unwrap_or_default();
+        let file = self.lex.files.get(pos.file as usize).map(ToString::to_string).unwrap_or_default();
         Box::new(CfError { msg, file, line: pos.line, col: pos.col })
     }
     /// Report following errors at the current token, not at the last consumed
@@ -205,15 +227,28 @@ impl<'a> Parser<'a> {
             p => *p = Some(Partial { len, expecting: smallvec![next] }),
         }
     }
-    /// Log a warning about the last consumed token (`cf_warn`).
+    /// Report a warning about the last consumed token (`cf_warn`).
     #[cold]
     #[inline(never)]
     pub fn warn(&self, msg: impl std::fmt::Display) {
         let e = self.error("");
         if e.file.is_empty() {
-            crate::log_warn!("{msg}");
+            self.warn_plain(msg);
         } else {
-            crate::log_warn!("{}:{}:{}: {msg}", e.file, e.line, e.col);
+            self.warn_plain(format_args!("{}:{}:{}: {msg}", e.file, e.line, e.col));
+        }
+    }
+
+    /// A warning about the configuration as a whole, without a token position.
+    pub fn warn_plain(&self, msg: impl std::fmt::Display) {
+        self.diagnose(Level::Warn, format_args!("{msg}"));
+    }
+
+    pub(crate) fn diagnose(&self, level: Level, msg: std::fmt::Arguments<'_>) {
+        match &self.report {
+            Some(report) => report.borrow_mut().push(level, msg),
+            None if self.lex.cli => crate::log::log_msg(level, msg),
+            None => crate::log::diagnostic(level, msg),
         }
     }
 
@@ -391,10 +426,7 @@ impl<'a> Parser<'a> {
     /// Evaluate a term which cannot depend on a route (`cf_eval`).
     pub fn const_term(&mut self) -> CfResult<Val> {
         let (line, _) = self.term_line()?;
-        match self.core.f_eval(&line) {
-            Ok(v) => Ok(v),
-            Err(_) => self.err("Runtime error while evaluating expression; see log for details"),
-        }
+        self.eval_constant(&line)
     }
     /// Value of the current literal selected by `f`, or of an expression with
     /// the result accepted by `g`.
@@ -486,12 +518,12 @@ impl<'a> Parser<'a> {
         self.value(ip_token, |v| if let Val::Ip(a) = v { Some(*a) } else { None }, "IP address expected")
     }
     /// `[%iface]`
-    pub fn ipa_scope(&mut self) -> CfResult<Option<Rc<Iface>>> {
+    pub fn ipa_scope(&mut self) -> CfResult<Option<Rc<IfaceRef>>> {
         if !self.eat("%")? {
             return Ok(None);
         }
         let s = self.symbol()?;
-        Ok(Some(self.core.if_get_by_name(&s.name)))
+        Ok(Some(self.iface_ref(s.name.clone())))
     }
     /// Number or IPv4 address, as for router IDs.
     pub fn idval(&mut self) -> CfResult<u32> {
@@ -671,6 +703,18 @@ impl<'a> Parser<'a> {
             Some(t) => Ok(t),
             None => self.err("Table name required"),
         }
+    }
+    /// The master table may be declared or changed after the protocol.
+    pub fn require_table_order(&mut self, table: &Rc<TableConfig>, sorted: bool, error: &'static str) {
+        self.table_orders.push(TableOrder { table: table.clone(), sorted, error, pos: self.last });
+    }
+    pub(super) fn check_table_orders(&self) -> CfResult {
+        for r in &self.table_orders {
+            if r.table.opts.borrow().sorted != r.sorted {
+                return Err(self.error_at(r.pos, r.error.into()));
+            }
+        }
+        Ok(())
     }
     /// Commands of the filter language in braces, such as those setting attributes
     /// of a static route.

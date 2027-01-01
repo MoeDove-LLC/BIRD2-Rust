@@ -109,22 +109,14 @@ impl IfaceConfig {
 }
 
 /// Session which exists regardless of other protocols (`struct bfd_neighbor`).
-#[derive(Clone, Debug)]
+/// Equality (`bfd_same_neighbor`) includes the interface binding once published.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NeighborConfig {
     pub addr: IpAddr,
     /// `NONE` for the address of the interface.
     pub local: IpAddr,
-    pub iface: Option<Rc<Iface>>,
+    pub iface: Option<Rc<IfaceRef>>,
     pub multihop: bool,
-}
-/// `bfd_same_neighbor`
-impl PartialEq for NeighborConfig {
-    fn eq(&self, o: &NeighborConfig) -> bool {
-        self.addr == o.addr
-            && self.local == o.local
-            && same_iface(self.iface.as_ref(), o.iface.as_ref())
-            && self.multihop == o.multihop
-    }
 }
 
 /// Protection against packets of remote attackers, RFC 5082.
@@ -329,7 +321,7 @@ fn neighbor(p: &mut Parser<'_>) -> CfResult<NeighborConfig> {
     let addr = p.ipa()?;
     let iface = if p.eat_kw("dev")? {
         let name = p.text()?;
-        Some(p.core.if_get_by_name(&name))
+        Some(p.iface_ref(name))
     } else {
         p.ipa_scope()?
     };

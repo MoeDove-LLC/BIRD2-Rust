@@ -7,6 +7,8 @@ use bird_proto_bgp::BGP;
 use bird_proto_mrt::MRT;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 struct Dir(PathBuf);
@@ -244,46 +246,40 @@ fn periodic_dump() {
     let mut l = lab();
     let conf = |period, options: &str| {
         format!(
-            "{ROUTES} protocol mrt m {{ debug all; table \"master*\"; filename \"{}\"; period {period}; {options} }}",
+            "{ROUTES} protocol mrt m {{ table \"master*\"; filename \"{}\"; period {period}; {options} }}",
             d.path("%N")
         )
     };
-    l.configure(&conf(1, ""));
-    assert_eq!(l.state("m"), "up");
-    l.wait(Btime::millis(500));
-    assert!(d.files().is_empty());
-    l.wait(Btime::millis(700));
-    assert_eq!(d.files(), ["master4", "master6"]);
-    let log = l.log();
-    assert!(
-        log.contains(&"m: RIB table dump started".into()) && log.contains(&"m: RIB table dump done".into())
-    );
-
-    // Time which has passed counts for another period.
     l.configure(&conf(100, ""));
-    assert!(l.log().contains(&"m: Changing period from 1 to 100 s".into()));
+    assert_eq!(l.state("m"), "up");
+    assert!(d.files().is_empty());
+    Lab::skip_time(Btime::secs(101));
+    l.settle();
+    assert_eq!(d.files(), ["master4", "master6"]);
+    // Time which has passed counts for another period.
+    l.configure(&conf(200, ""));
     let count = d.records("master4").len();
-    l.wait(Btime::millis(1100));
+    Lab::skip_time(Btime::secs(50));
+    l.settle();
     assert_eq!(d.records("master4").len(), count);
-    l.configure(&conf(2, ""));
-    l.wait(Btime::millis(1100));
+    l.configure(&conf(100, ""));
+    Lab::skip_time(Btime::secs(60));
+    l.settle();
     assert_eq!(d.records("master4").len(), 2 * count);
 
     l.configure(&conf(100, "dump on start;").replace(" m {", " n {"));
-    l.settle();
-    l.wait(Btime::millis(20));
     assert_eq!(d.records("master4").len(), 3 * count);
+}
+
+fn routes(count: usize) -> String {
+    (0..count).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect()
 }
 
 #[test]
 fn large_table_and_shutdown() {
     let d = Dir::new("large");
     let mut l = lab();
-    let mut conf = String::from("router id 1.2.3.4; protocol static { ipv4; ");
-    for i in 0..10000 {
-        conf += &format!("route 10.{}.{}.0/24 blackhole;", i >> 8, i & 255);
-    }
-    conf += "}\n";
+    let conf = format!("router id 1.2.3.4; protocol static {{ ipv4; {} }}", routes(10000));
     let mrt = format!("protocol mrt m {{ filename \"{}\"; dump on start; }}", d.path("a"));
     l.configure(&(conf.clone() + "ipv6 table master6;"));
     l.configure(&(conf.clone() + &mrt));
@@ -300,15 +296,12 @@ fn large_table_and_shutdown() {
 fn common_file() {
     let d = Dir::new("common");
     let mut l = lab();
-    let routes = |t: &str| {
-        let list: String =
-            (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect();
+    let list = routes(5000);
+    let config = |t: &str| {
         let dump = format!("protocol mrt {{ table {t}; filename \"{}\"; dump on start; }}", d.path("a"));
         format!("ipv4 table {t}; protocol static {{ ipv4 {{ table {t}; }}; {list} }} {dump}\n")
     };
-    l.configure(&(routes("t1") + &routes("t2")));
-    l.wait(Btime::millis(100));
-    l.settle();
+    l.configure(&(config("t1") + &config("t2")));
     let r = texts(&d, "a");
     let count = |name: &str| {
         let begin = r.iter().position(|t| t.starts_with("peers") && t.contains(name)).expect(name);
@@ -361,4 +354,160 @@ fn log_of_messages() {
     l.configure("protocol static x { ipv4; }");
     send(&mut l, "x");
     assert_eq!(kinds(&d).len(), 1);
+}
+
+#[test]
+fn a_log_file_cannot_be_a_second_log_or_a_table_dump() {
+    let d = Dir::new("streams");
+    let mut l = lab();
+    let global = format!("mrtdump \"{}\"; mrtdump protocols all; {ROUTES}", d.path("global"));
+    l.configure(&global);
+    std::fs::hard_link(d.path("global"), d.path("alias")).unwrap();
+    let s4 = l.proto("s4").id;
+    let send = |l: &mut Lab| {
+        l.run(|core| core.bgp_message(s4, &BgpPeer::default(), false, false, b"received"));
+        l.settle();
+    };
+    send(&mut l);
+    assert_eq!(d.records("global").len(), 1);
+    let cmd = format!("mrt dump table master4 to \"{}\"", d.path("alias"));
+    assert!(l.cli(&cmd).contains("MRT writer already active"));
+    let options = format!(
+        "protocol mrt m {{ table master4; filename \"{}\"; dump on start;
+        messages to \"{}\"; }}",
+        d.path("alias"),
+        d.path("alias")
+    );
+    l.configure(&format!("{global} {options}"));
+    send(&mut l);
+    let log = l.log_level(Level::Err);
+    assert_eq!(log.iter().filter(|s| s.contains("MRT writer already active")).count(), 2, "{log:?}");
+    assert_eq!(d.records("global").len(), 2);
+    // Removing the global option must release the inode even with no further BGP messages.
+    l.configure(ROUTES);
+    assert_eq!(l.cli(&cmd), "0000 \n");
+    assert_eq!(d.records("global").len(), 5);
+}
+
+fn start_dump(l: &mut Lab, d: &Dir, command: &str) -> UnixStream {
+    use bird_core::conf::CliConfig;
+    let path = d.path("ctl");
+    let socket = CliConfig { name: path.clone(), restricted: false, uid: 0, gid: 0, mode: 0o660 };
+    l.core.cli_init(socket).unwrap();
+    let mut client = UnixStream::connect(path).unwrap();
+    writeln!(client, "{command}").unwrap();
+    client
+}
+
+#[test]
+fn stalled_dump_releases_removed_tables_even_after_first_timeout() {
+    use bird_core::conf::{CommitResult, Reconfig};
+
+    for late in [false, true] {
+        let d = Dir::new("stalled");
+        let mut l = lab();
+        let active =
+            format!("ipv4 table stage2; protocol static {{ ipv4 {{ table stage2; }}; {} }}", routes(10000));
+        let remaining = format!("{active} ipv4 table stage3;");
+        l.configure(&format!("ipv4 table stage1; {remaining}"));
+        let cmd = format!("mrt dump table \"stage*\" to \"{}\"", d.path("%N"));
+        let _client = start_dump(&mut l, &d, &cmd);
+        l.run_until("first table published", |_| std::path::Path::new(&d.path("stage1")).exists());
+        let cli = l.core.cli.sessions[0].clone();
+        let sock = cli.sock.get();
+        assert_eq!(l.commit(&remaining, Reconfig::Hard), CommitResult::Done);
+        assert_eq!(l.commit(&active, Reconfig::Hard), CommitResult::Progress);
+
+        if late {
+            Lab::skip_time(Btime::secs(11));
+            l.core.run_once(Btime::ZERO);
+            assert_eq!(cli.sock.get(), sock, "closed a connection with no pending replies");
+            assert_eq!(l.core.config_status().0, CommitResult::Progress);
+        }
+
+        // Supply error replies on this session until the unread socket backs up.
+        let errors =
+            format!("Unable to open MRT file '{}': File name too long\n", "x".repeat(900)).repeat(128);
+        let blocked = (0..64).any(|_| {
+            cli.msg(-8009, format_args!("{errors}"));
+            l.core.run_once(Btime::ZERO);
+            !l.core.sk_tx_buffer_empty(sock)
+        });
+        assert!(blocked, "the reader never stalled");
+        Lab::skip_time(Btime::secs(11));
+        l.run_until("table released", |core| core.config_status().0 == CommitResult::Done);
+        assert!(cli.sock.get().is_none());
+        assert_eq!(d.files(), ["ctl", "stage1"]);
+    }
+}
+
+fn add_large_entry(l: &mut Lab, id: u8, len: usize) {
+    use bird_proto_bgp::attrs::{bgp_ea, BAF_OPTIONAL};
+
+    let pid = l.proto("s4").id;
+    let ch = l.proto("s4").channels[0];
+    let net = NetAddr::ip4(Ip4::new(10, 0, 0, 0), 8);
+    let src = l.core.rt_get_source(pid, id.into());
+    let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole);
+    a.eattrs.set_data(bgp_ea(200), BAF_OPTIONAL, EaType::Opaque, &vec![id; len - 4]);
+    l.core.rte_update(ch, &net, Some(Rte::new(a, &src)), &src);
+}
+
+fn large_table() -> Lab {
+    let mut l = lab();
+    l.configure("protocol static s4 { ipv4; }");
+    for id in 1..=20 {
+        add_large_entry(&mut l, id, 65535);
+    }
+    l
+}
+
+#[test]
+fn shutdown_finishes_a_cli_append_in_progress() {
+    let d = Dir::new("shutdown");
+    let mut l = large_table();
+    let target = d.path("dump");
+    let cmd = format!("mrt dump table master4 to \"{target}\"");
+    assert_eq!(l.cli(&cmd), "0000 \n");
+    let size = || std::fs::metadata(&target).unwrap().len();
+    let initial = size();
+    let count = d.records("dump").len();
+    let _client = start_dump(&mut l, &d, &cmd);
+    l.run_until("append started", |_| size() > initial);
+    l.core.sysdep.shutdown_done = Some(Core::sysdep_shutdown_done);
+    l.run(|core| core.order_shutdown(false));
+    if !l.core.exit {
+        l.run_until("shutdown", |core| core.exit);
+    }
+    l.run(Core::cli_shutdown);
+    assert_eq!(size(), 2 * initial);
+    assert_eq!(d.records("dump").len(), 2 * count);
+    assert_eq!(d.files(), ["dump"]);
+}
+
+#[test]
+fn long_rib_entries_split_and_oversized_attributes_abort_the_table() {
+    let d = Dir::new("long-entries");
+    let mut l = large_table();
+    let cmd = format!("mrt dump table master4 always add path to \"{}\"", d.path("a"));
+    assert_eq!(l.cli(&cmd), "0000 \n");
+    let records = d.records("a");
+    let mut ids = vec![];
+    for (seq, record) in records[1..].iter().enumerate() {
+        let mut b = Reader(&record.body);
+        assert_eq!((record.subtype, b.u32(), b.u8(), b.u8()), (8, seq as u32, 8, 10));
+        for _ in 0..b.u16() {
+            b.take(10); // Peer, time, path identifier
+            assert_eq!(b.u16(), 65535);
+            ids.push(b.take(65535)[4]);
+        }
+        assert!(b.0.is_empty());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=20).collect::<Vec<_>>());
+    let before = std::fs::read(d.path("a")).unwrap();
+    add_large_entry(&mut l, 21, 65536);
+    assert!(l.cli(&cmd).contains("Attribute list too long"));
+    assert!(std::fs::read(d.path("a")).unwrap() == before);
+    assert!(records.len() > 2, "expected multiple RIB records");
 }

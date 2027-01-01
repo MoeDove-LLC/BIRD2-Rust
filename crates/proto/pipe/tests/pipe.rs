@@ -19,6 +19,152 @@ fn configure(l: &mut Lab, text: &str) {
 }
 
 #[test]
+fn policy_recovery_uses_the_opposite_input_in_each_direction() {
+    let mut l = lab(r#"protocol pipe p {
+        table t1; peer table t2;
+        import filter { ifname = "exit0"; accept; };
+        export filter { gw = 192.0.2.2; accept; };
+    }"#);
+    let a = "10.1.0.0/16 blackhole [s1]";
+    let b = "10.2.0.0/16 unreachable [s1]";
+    let c = "10.3.0.0/16 blackhole [s2]";
+    assert_eq!(l.routes("t1"), [a, b]);
+    assert_eq!(l.routes("t2"), [c]);
+    for index in [1, 2] {
+        l.iface("exit0", index, &["192.0.2.1/24"]);
+        assert_eq!(l.routes("t1"), [a, b, "10.3.0.0/16 unicast %exit0 [s2]"]);
+        assert_eq!(
+            l.routes("t2"),
+            ["10.1.0.0/16 unicast 192.0.2.2%exit0 [s1]", "10.2.0.0/16 unicast 192.0.2.2%exit0 [s1]", c,]
+        );
+        l.iface_delete("exit0");
+        // Re-evaluation now fails although these routes were previously exported.
+        l.command("reload out p");
+        assert_eq!(l.routes("t1"), [a, b]);
+        assert_eq!(l.routes("t2"), [c]);
+    }
+}
+
+#[test]
+fn policy_recovery_runs_the_current_filter_only_for_waiting_paths() {
+    use bird_core::conf::Reconfig;
+
+    let config = |extra, gw, other| {
+        format!(
+            "ipv4 table t;
+        protocol static s {{ ipv4; route 192.0.2.0/24 blackhole; route 10.1.0.0/16 blackhole; {extra} }}
+        protocol pipe p {{ table master4; peer table t; import none;
+            export filter {{ if net.len = 16 then {{ gw = {gw}; accept; }} {other}; }};
+        }}"
+        )
+    };
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    let control = "192.0.2.0/24 blackhole [s]";
+    l.configure(&config("route 10.2.0.0/16 blackhole;", "192.0.2.2", "accept"));
+    assert_eq!(l.routes("t"), [control]);
+    l.configure(&config("", "192.0.2.2", "accept"));
+    // A broad refeed would also rewrite the control route. Inspecting it
+    // while its new gateway is missing must not subscribe it to recovery.
+    l.commit(&config("", "192.0.2.3", "gw = 192.0.2.4; accept"), Reconfig::Soft);
+    l.settle();
+    let shown = l.cli("show route table master4 noexport p");
+    assert!(shown.contains("192.0.2.0/24"), "{shown}");
+    l.iface("exit0", 1, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("t"), ["10.1.0.0/16 unicast 192.0.2.3%exit0 [s]", control]);
+    l.command("reload out p");
+    assert_eq!(
+        l.routes("t"),
+        ["10.1.0.0/16 unicast 192.0.2.3%exit0 [s]", "192.0.2.0/24 unicast 192.0.2.4%exit0 [s]",]
+    );
+}
+
+#[test]
+fn policy_recovery_of_a_backup_keeps_the_existing_quota_occupant() {
+    let expected = ["10.1.0.0/16 unreachable [s2]", "10.1.0.0/16 unicast 192.0.2.2%exit0 [s1]"];
+    for limit in [1, 2] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.configure(&format!(
+            "ipv4 table t;
+            protocol static s1 {{ ipv4 {{ preference 150; }}; route 10.1.0.0/16 blackhole; }}
+            protocol static s2 {{ ipv4 {{ preference 200; }}; route 10.1.0.0/16 unreachable; }}
+            protocol pipe p {{ table master4; peer table t; import none;
+                export limit {limit} action block;
+                export filter {{ if preference = 150 then gw = 192.0.2.2; accept; }};
+            }}"
+        ));
+        assert_eq!(l.routes("t"), expected[..1]);
+        l.iface("exit0", 1, &["192.0.2.1/24"]);
+        assert_eq!(l.routes("t"), expected[..limit]);
+    }
+}
+
+#[test]
+fn policy_recovery_rechecks_the_new_egress_before_forwarding() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("exit0", 1, &["192.0.2.1/24"]);
+    l.configure(
+        r#"ipv4 table t;
+        protocol static s { ipv4; route 10.1.0.0/16 blackhole; }
+        protocol pipe p { table master4; peer table t; import none;
+            export filter { gw = 192.0.2.2; if ifname = "exit0" then accept; reject; };
+        }"#,
+    );
+    assert_eq!(l.routes("t"), ["10.1.0.0/16 unicast 192.0.2.2%exit0 [s]"]);
+    l.iface_delete("exit0");
+    l.iface("exit1", 2, &["192.0.2.1/24"]);
+    assert!(l.routes("t").is_empty(), "{:?}", l.routes("t"));
+}
+
+#[test]
+fn policy_rechecks_replacement_with_the_same_name() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("exit0", 4, &["192.0.2.1/24"]);
+    l.configure(
+        "ipv4 table t;
+         protocol static s { ipv4;
+             route 10.1.0.0/16 blackhole { gw = 192.0.2.9; if ifindex != 4 then reject; };
+             route 10.2.0.0/16 blackhole;
+         }
+         protocol pipe p { table master4; peer table t; import none;
+             export filter {
+                 if net != 10.2.0.0/16 then reject;
+                 gw = 192.0.2.9;
+                 if ifindex = 4 then accept;
+                 reject;
+             };
+         }",
+    );
+    let direct = "10.2.0.0/16 blackhole [s]";
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 unicast 192.0.2.9%exit0 [s]", direct]);
+    assert_eq!(l.routes("t"), ["10.2.0.0/16 unicast 192.0.2.9%exit0 [s]"]);
+    l.iface("exit0", 5, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), [direct]);
+    assert!(l.routes("t").is_empty());
+}
+
+#[test]
+fn inherited_next_hop_changes_only_with_the_source() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("good", 4, &["192.0.2.1/24"]);
+    let config = r#"ipv4 table a; ipv4 table b; ipv4 table c;
+        protocol static s { ipv4 { table a; import filter {
+            gw = 192.0.2.9;
+            if ifname = "bad" then reject;
+            accept;
+        }; }; route 10.1.0.0/16 blackhole; }
+        protocol pipe copy1 { table a; peer table b; import none; export all; }
+        protocol pipe probe { table b; peer table c; import none; export where ifname = "bad"; }"#;
+    l.configure(config);
+    assert_eq!(l.routes("b"), ["10.1.0.0/16 unicast 192.0.2.9%good [s]"]);
+    l.iface("bad", 5, &["192.0.2.2/28"]);
+    assert!(l.routes("b").is_empty());
+    // A transient export followed by immediate withdrawal is a leak too.
+    assert_eq!(l.channel("probe").stats.exp_updates_accepted, 0);
+    l.configure(&config.replace("then reject", "then accept"));
+    assert_eq!(l.routes("c"), ["10.1.0.0/16 unicast 192.0.2.9%bad [s]"]);
+}
+
+#[test]
 fn both_directions() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; import all; export all; }");
     assert_eq!(l.state("p"), "up");
@@ -145,13 +291,79 @@ fn reload() {
 }
 
 #[test]
+fn reload_when_an_empty_list_becomes_defined() {
+    for (ty, empty, clear) in [
+        ("clist", "-empty-", ".add((1,1)).delete((1,1))"),
+        ("eclist", "--empty--", ".add((rt,1,1)).delete((rt,1,1))"),
+        ("lclist", "---empty---", ".add((1,2,3)).delete((1,2,3))"),
+        ("bgppath", "+empty+", ".prepend(1).delete(1)"),
+    ] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        // The pipe exports the fixed route of s2, independently of the import by s.
+        for suffix in ["", clear, ""] {
+            let text = format!(
+                "function maker() -> {ty} {{ return {empty}{suffix}; }}
+                 function known() -> bool {{ return defined(maker()); }}
+                 filter named {{ if known() then accept; reject; }}
+                 protocol static s {{ ipv4 {{ import filter named; }}; route 10.0.0.0/16 blackhole; }}
+                 protocol pipe p {{ table t2; peer table t3; import none; export where known(); }}"
+            );
+            configure(&mut l, &text);
+            assert_eq!(l.cli(&format!("eval maker() = {empty}")), "0023 TRUE\n");
+            let n = usize::from(!suffix.is_empty());
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [s]"][..n], "{ty}");
+            assert_eq!(l.routes("t3"), ["10.3.0.0/16 blackhole [s2]"][..n], "{ty}");
+            let updates = |l: &Lab| {
+                (l.channel("s").stats.imp_updates_received, l.channel("p").stats.exp_updates_received)
+            };
+            let before = updates(&l);
+            configure(&mut l, &text);
+            assert_eq!(updates(&l), before, "{ty}");
+        }
+    }
+}
+
+#[test]
 fn limits() {
-    let mut l = lab("protocol pipe p { table t1; peer table t2; export all; export limit 1 action block; }");
-    assert_eq!(l.routes("t2").len(), 2);
-    let text = l.cli("show protocols all p");
-    assert!(text.contains("     Export limit:   1 [HIT]\n       Action:       block\n"), "{text}");
-    configure(&mut l, "protocol pipe p { table t1; peer table t2; export all; }");
-    assert_eq!(l.routes("t2").len(), 3);
+    use bird_core::conf::Reconfig;
+
+    let directions = [("t1", "t2", "export", "import"), ("t2", "t1", "import", "export")];
+    for (from, to, direction, reverse) in directions {
+        let pipe = |limit: &str, back: &str| {
+            format!(
+                "protocol pipe p {{ table {from}; peer table {to}; {direction} all; {reverse} {back};
+                    {direction} limit {limit}; }}"
+            )
+        };
+        let blocked = "1 action block";
+        let expected =
+            ["10.1.0.0/16 blackhole [s1]", "10.2.0.0/16 unreachable [s1]", "10.3.0.0/16 blackhole [s2]"];
+        for limit in ["1 action warn", "off", "2 action block"] {
+            let mut l = lab(&pipe(blocked, "all"));
+            assert_eq!(l.routes("t1"), expected);
+            assert_eq!(l.routes("t2").len(), 2);
+            assert!(l.cli("show protocols all p").contains("1 [HIT]"));
+            // A replay in the other direction would now withdraw the route of s2.
+            l.commit(&format!("{STATICS} {}", pipe(blocked, "none")), Reconfig::Soft);
+            l.settle();
+            configure(&mut l, &pipe(limit, "none"));
+            assert_eq!(l.routes("t2"), expected, "{direction} {limit}");
+            assert_eq!(l.routes("t1"), expected);
+            l.command("reload p");
+            assert_eq!(l.routes("t1"), expected[..2]);
+        }
+
+        let mut l = lab(&pipe(blocked, "all"));
+        let limited = l.routes("t2");
+        let text = pipe("off", "all");
+        l.commit(&format!("{STATICS} {text}"), Reconfig::Soft);
+        l.settle();
+        assert_eq!(l.routes("t2"), limited);
+        configure(&mut l, &text);
+        assert_eq!(l.routes("t2"), limited);
+        l.command("reload p");
+        assert_eq!(l.routes("t2"), expected);
+    }
 }
 
 /// Large tables are walked quicker in the order of insertion, but limits accept the first
@@ -267,6 +479,35 @@ fn recursive_routes() {
     assert_eq!(copies(&l)[1], "10.9.0.0/16 unreachable [bgp1]");
 }
 
+/// Each copy through near and far uses the very same chain. At the
+/// 128-entry limit the two lookups add two entries, not two chains.
+#[test]
+fn shared_lookup_chain() {
+    for width in [126, 127] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.iface("lan", 1, &["192.168.0.1/24"]);
+        let tables = (1..=width).map(|i| format!("ipv4 table u{i};")).collect::<String>();
+        let chain = (1..=width).map(|i| format!("u{i}")).collect::<Vec<_>>().join(", ");
+        l.configure(&format!("{tables}
+            ipv4 table src; ipv4 table near; ipv4 table far; ipv4 table mid; ipv4 table last;
+            protocol static anchor {{ ipv4 {{ table u{width}; }}; route 10.0.0.0/24 via 192.168.0.2; }}
+            protocol static branch {{ ipv4 {{ table src; }}; igp table {chain}; route 10.0.1.0/24 recursive 10.0.0.1; }}
+            protocol pipe p1 {{ table src; peer table near; import none; export all; }}
+            protocol pipe p2 {{ table src; peer table far; import none; export all; }}
+            protocol static joiner {{ ipv4 {{ table mid; }}; igp table near, far; route 10.0.2.0/24 recursive 10.0.1.1; }}
+            protocol pipe p3 {{ table mid; peer table last; import none; export all; }}
+            protocol static leaf {{ ipv4; igp table last; route 192.0.2.0/24 recursive 10.0.2.1; }}"));
+        let reached = |l: &Lab| l.routes("master4") == ["192.0.2.0/24 unicast 192.168.0.2%lan [leaf]"];
+        assert_eq!(reached(&l), width == 126);
+        l.command("disable p1");
+        assert_eq!(reached(&l), width == 126);
+        l.command("disable anchor");
+        assert!(!reached(&l));
+        l.command("enable anchor");
+        assert_eq!(reached(&l), width == 126);
+    }
+}
+
 /// Copies of recursive routes may stay for longer than the table which resolves the original.
 #[test]
 fn removal_of_the_igp_table() {
@@ -323,6 +564,15 @@ fn next_hops_of_filters() {
         assert_eq!(used(l, "t3"), if is_lost { &all[..0] } else { &all[2..3] });
     };
     check(&mut l, false);
+    // A more specific prefix wins while the first one is still present.
+    // The pipe's filter uses the original protocol's lookup context.
+    l.iface("eth2", 3, &["192.168.1.5/28"]);
+    assert!(l.routes("t1")[0].contains("192.168.1.2%eth2"));
+    assert!(l.routes("t2")[0].contains("192.168.1.2%eth2"));
+    assert!(l.routes("t3")[0].contains("192.168.1.3%eth2"));
+    assert!(l.routes("t1")[1].contains("%eth1"));
+    l.iface_delete("eth2");
+    assert!(l.routes("t3")[0].contains("192.168.1.3%eth1"));
     // The interface disappears, fails, loses its link or its address.
     l.iface_delete("eth1");
     check(&mut l, true);
@@ -360,4 +610,95 @@ fn next_hops_of_filters() {
     assert_eq!(used(&mut l, "t1"), [all[0], all[2], all[3]]);
     l.iface_flags("eth1", 2, UP, &["192.168.7.1/24"]);
     check(&mut l, false);
+}
+
+/// A single authorization change can release one place and fill it with
+/// another prefix. A genuine excess must still stop the limited protocol.
+#[test]
+fn replace_an_authorized_prefix() {
+    let (a, b) = ("198.51.100.0/24", "203.0.113.0/24");
+    let check = "where roa_check(auth, net, 65001) = ROA_VALID";
+    for (import, first, second) in [(true, a, b), (true, b, a), (false, a, b), (false, b, a)] {
+        let (inbound, outbound, limited) = if import {
+            (format!("{check}; import limit 1 action disable"), "all".into(), "s")
+        } else {
+            ("all".into(), format!("{check}; export limit 1 action disable"), "p")
+        };
+        let config = |auth: &[&str]| {
+            let roas: String = auth.iter().map(|n| format!("route {n} max 24 as 65001;")).collect();
+            format!(
+                "roa4 table auth {{ min settle time 1 ms; max settle time 2 ms; }}
+                 protocol static vrps {{ roa4 {{ table auth; }}; {roas} }}
+                 protocol static s {{ ipv4 {{ import {inbound}; }};
+                     route {first} blackhole; route {second} blackhole;
+                 }}
+                 ipv4 table sink;
+                 protocol pipe p {{ table master4; peer table sink; import none; export {outbound}; }}"
+            )
+        };
+        let mut l = Lab::new(&[&STATIC, &PIPE]);
+        for prefix in [a, b, a] {
+            l.configure(&config(&[prefix]));
+            Lab::skip_time(Btime::secs(1));
+            l.settle();
+            assert_eq!(l.state(limited), "up");
+            assert_eq!(l.routes("sink"), [format!("{prefix} blackhole [s]")], "{limited}");
+            if import {
+                assert_eq!(l.routes("master4"), l.routes("sink"));
+            } else {
+                assert_eq!(l.routes("master4").len(), 2);
+            }
+        }
+        l.configure(&config(&[a, b]));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state(limited), "down");
+    }
+}
+
+/// A single new address can move one gateway and make another reachable.
+/// Only a real excess should disable the channel, in either prefix order.
+#[test]
+fn gateway_recovery_releases_an_import_slot() {
+    let routes = "route 10.1.0.0/16 blackhole; route 10.2.0.0/16 blackhole;";
+    for pipe in [false, true] {
+        for old in [1, 2] {
+            for excess in [false, true] {
+                let reject = if excess { "" } else { r#"if ifname = "near" then reject;"# };
+                let policy = format!(
+                    "import limit 1 action disable;
+                     import filter {{
+                         if net = 10.{old}.0.0/16 then {{ gw = 192.0.2.6; {reject} }}
+                         else gw = 192.0.2.8;
+                         accept;
+                     }};"
+                );
+                let config = if pipe {
+                    format!(
+                        "ipv4 table raw;
+                         protocol static originator {{ ipv4 {{ table raw; }}; {routes} }}
+                         protocol pipe p {{ table master4; peer table raw; {policy} export none; }}"
+                    )
+                } else {
+                    format!("protocol static originator {{ ipv4 {{ {policy} }}; {routes} }}")
+                };
+                let mut l = Lab::new(&[&STATIC, &PIPE]);
+                // .8 is the network address of the /30 on wide.
+                l.iface("wide", 1, &["192.0.2.1/24", "192.0.2.9/30"]);
+                l.iface("near", 2, &["203.0.113.1/24"]);
+                l.configure(&config);
+                let before = format!("10.{old}.0.0/16 unicast 192.0.2.6%wide [originator]");
+                assert_eq!(l.routes("master4"), [before]);
+                l.iface("near", 2, &["203.0.113.1/24", "192.0.2.2/28"]);
+                let name = if pipe { "p" } else { "originator" };
+                if excess {
+                    assert_eq!(l.state(name), "down");
+                } else {
+                    assert_eq!(l.state(name), "up");
+                    let after = format!("10.{}.0.0/16 unicast 192.0.2.8%near [originator]", 3 - old);
+                    assert_eq!(l.routes("master4"), [after]);
+                }
+            }
+        }
+    }
 }

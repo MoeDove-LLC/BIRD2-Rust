@@ -52,7 +52,7 @@ use crate::log::RateLimit;
 use crate::proto::{ProtoClassId, ProtoId};
 use crate::table::{Rte, RteFlags};
 use crate::{cli_msg, log_warn, Core};
-use bird_lib::{Btime, NetAddr, NetType};
+use bird_lib::{Btime, NetAddr};
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -207,11 +207,13 @@ pub(crate) struct Key {
     net: NetAddr,
     proto: ProtoId,
     private_id: u64,
+    // The protocol can disappear before a pipe's history is displayed.
+    class: ProtoClassId,
 }
 
 impl Key {
     fn new(n: &NetAddr, src: &RteSrc) -> Key {
-        Key { net: n.clone(), proto: src.proto, private_id: src.private_id }
+        Key { net: n.clone(), proto: src.proto, private_id: src.private_id, class: src.class.id }
     }
 }
 
@@ -604,7 +606,7 @@ impl Damping {
 /// Hash of attributes as announced by the neighbor. Properties which the router
 /// adds itself are left out: a change of a recursive next hop, of the IGP metric, of
 /// the configured preference or of the validity of a flow specification is not a flap.
-fn attr_hash(a: &Rta, ty: NetType) -> u64 {
+fn attr_hash(a: &Rta) -> u64 {
     let mut h = DefaultHasher::new();
     (a.source, a.scope, a.from).hash(&mut h);
     match &a.hostentry {
@@ -617,10 +619,7 @@ fn attr_hash(a: &Rta, ty: NetType) -> u64 {
             }
         }
         None => {
-            // That of a flow specification is the result of its validation.
-            if !ty.is_flow() {
-                a.dest.hash(&mut h);
-            }
+            a.dest.hash(&mut h);
             for nh in &a.nh {
                 (nh.gw, nh.onlink, nh.weight, &nh.labels[..]).hash(&mut h);
                 // By name, for an interface may be created again.
@@ -684,30 +683,56 @@ impl Core {
         self.damping_channel_down(ch);
     }
 
+    /// A local policy retry can change attributes before the route reaches
+    /// the importing channel. Start a new comparison for just that path,
+    /// keeping the accumulated penalty and its release time.
+    pub fn damping_refresh_route(&mut self, ch: ChannelId, n: &NetAddr, src: &RteSrc) {
+        let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
+        let key = Key::new(n, src);
+        let hash = d.histories.hash(&key);
+        d.announced.remove(hash);
+        // A replacement blocked by a missing gateway may have withdrawn
+        // the old version. Resolving that gateway is not a readvertisement.
+        if let Some(h) = d.histories.place(hash, &key).and_then(|p| d.histories.get_mut(p)) {
+            h.withdrawn = false;
+        }
+    }
+
     /// What an announcement of a route means for [`Core::damping_import`], `None`
     /// for a channel without damping. To be called before the import filter.
-    pub(crate) fn damping_event(&self, ch: ChannelId, n: &NetAddr, r: &Rte) -> Option<FlapEvent> {
+    pub(crate) fn damping_event(&self, ch: ChannelId, r: &Rte) -> Option<FlapEvent> {
         self.channels[ch].damping.as_ref()?;
         if r.attrs.source == Rts::Babel && r.attrs.dest == Rtd::Unreachable {
             // The route is lost and will be withdrawn after a while.
             return Some(FlapEvent::Withdraw);
         }
-        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs, n.net_type()) })
+        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs) })
     }
     /// Account an announcement of a route by the protocol and mark the route
-    /// when it is to be suppressed. Repeated import of the same route, as during
-    /// a reload, has no effect on the history. Routes rejected by the filter are
-    /// accounted too, as the neighbor announces them, but never marked.
-    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, event: FlapEvent) {
+    /// when it is to be suppressed. A local replay has no event and must
+    /// not restore an announcement cleared on restart or refresh.
+    pub(crate) fn damping_import(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        r: &mut Rte,
+        event: Option<FlapEvent>,
+    ) {
         let now = self.now();
         let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
         // `damping = false` in the import filter.
         if r.attrs.eattrs.get_int(EA_DAMPING, 1) == 0 {
             d.exempt(n, &r.src);
         } else {
-            // An unreachable route has to be used if the lost one was.
-            let may_suppress = event != FlapEvent::Withdraw || d.is_suppressed(n, &r.src);
-            if d.update(now, n, &r.src, event) && may_suppress && !r.is_filtered() {
+            let suppressed = match event {
+                Some(event) => {
+                    // An unreachable route has to be used if the lost one was.
+                    let may_suppress = event != FlapEvent::Withdraw || d.is_suppressed(n, &r.src);
+                    d.update(now, n, &r.src, event) && may_suppress
+                }
+                None => d.is_suppressed(n, &r.src),
+            };
+            if suppressed && !r.is_filtered() {
                 r.flags |= RteFlags::DAMPED;
             }
         }
@@ -901,7 +926,7 @@ impl Core {
             -CODE_ROW,
             "{:<20} {:<10} {:<16} {:>8.0} {:>6} {:>8}  {}",
             key.net,
-            key.private_id,
+            RteSrc::source_number(key.class, key.private_id),
             format!("{}.{}", self.protos[c.proto].name, c.name),
             s.penalty,
             s.flaps,
@@ -936,9 +961,6 @@ impl Core {
 mod tests {
     use super::*;
 
-    fn attr_hash(a: &Rta) -> u64 {
-        super::attr_hash(a, NetType::Ip4)
-    }
     use crate::attrs::{EaType, Eattr, Nexthop};
     use bird_lib::{Ip4, IpAddr, Scope};
     use std::cell::RefCell;

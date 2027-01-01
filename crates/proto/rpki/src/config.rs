@@ -38,7 +38,7 @@ pub struct Backup {
 }
 
 /// One of cache servers.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Server {
     pub host: Rc<str>,
     pub port: u16,

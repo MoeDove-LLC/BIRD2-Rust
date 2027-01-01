@@ -5,28 +5,25 @@ import glob
 import os
 import random
 import re
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 from netlab import check
+from scenarios import rounds
 
 CASES = os.path.join(os.path.dirname(__file__), "../../../crates/bird/tests/config/*.txt")
 TOKEN = re.compile(r'"[^"\n]*"|/\*.*?\*/|#[^\n]*|[\w.:]+|\s+|\.\.|&&|\|\||[<>!=]=|!~|->|\+\+|\[=|=\]|.', re.S)
 CHARACTERS = ["\r", "\n", "\0", "\xff", "é", "\t", " ", '"', "'", ";", "{", "}", "#", "/*", "*/", "\\", "%", "@", ":", ".", "0"]
-# Refused by us on purpose, see `REFUSED` in crates/bird/tests/config.rs
-REFUSED = "Channel not specified|Merge by clause not specified|VLAN tag \\d+ collision|This static attribute is read-only"
 
 
 def recorded_cases():
-    """Configurations of the tests of messages which the original accepts and which
-    include no files."""
+    """Start from common, self-contained inputs. config.rs checks intentional differences."""
     cases = []
     for name in sorted(glob.glob(CASES)):
         with open(name) as f:
-            for case in f.read().split("\n== ")[1:]:
+            for case in re.split(r"^== ", f.read(), flags=re.M)[1:]:
                 text = case.partition("\n")[2]
                 # Positions of warnings end by a colon.
-                if not re.search(r"^-- |^<< \S+:\d+:\d+ ", text, re.M):
+                if not re.search(r"^-- |^(?:<<|>>) \S+:\d+:\d+ ", text, re.M):
                     cases.append(re.sub(r"^(<<|>>).*\n?", "", text, flags=re.M))
     return [c for c in cases if c.strip()]
 
@@ -54,36 +51,34 @@ def damaged(rnd, text, words):
     return "".join(tokens)
 
 
-def parse(lab, impl, path):
-    """Exit code and messages. Crashes of the original are not interesting."""
-    env = dict(os.environ, LD_LIBRARY_PATH=lab.ref_libs or "") if impl == "ref" else None
-    cmd = [lab.binaries[impl], "-p", "-c", path]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=60, cwd=os.path.dirname(path))
-    check(impl == "ref" or r.returncode in (0, 1), f"{impl} ended with {r.returncode}: {r.stdout[-1000:]}\n{open(path, 'rb').read()}")
-    return r.returncode, r.stdout.decode(errors="replace")
+def programs(default):
+    count = rounds("BIRD_PROGRAMS", default)
+    return count, random.Random(int(os.environ.get("BIRD_SEED", 1)))
 
 
 def test_damaged(lab, a, b):
-    node = lab.node("n1")
-    rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
+    count, rnd = programs(3000)
     cases = recorded_cases()
+    check(cases, "no configuration fixtures")
     words = [t for c in cases for t in TOKEN.findall(c) if t.strip()]
-    texts = [damaged(rnd, rnd.choice(cases), words) for _ in range(int(os.environ.get("BIRD_PROGRAMS", 3000)))]
+    parsers = {impl: lab.config_parser(impl) for impl in (a, b)}
 
-    def compare(i):
-        path = node.path(f"{i}.conf")
-        with open(path, "w", encoding="latin1", errors="replace") as f:
-            f.write(texts[i])
-        results = {impl: parse(lab, impl, path) for impl in (a, b)}
-        os.unlink(path)
-        (ref, _), (new, message) = results.get("ref", (1, "")), results.get("new", (0, ""))
-        # New options and allowed omissions are errors of the original.
-        if ref == 0 and new == 1 and not re.search(REFUSED, message):
-            return f"accepted by the original, but here: {message}\n{texts[i]}"
-        return ref
+    def compare(text):
+        new, message = parsers["new"](text)
+        if parsers["ref"](text)[0]:
+            return False
+        if new:
+            return f"accepted by the original, but here: {message}\n{text}"
+        return True
 
+    texts = (damaged(rnd, rnd.choice(cases), words) for _ in range(count))
     with ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(compare, range(len(texts))))
+        results = list(pool.map(compare, texts))
     failed = [r for r in results if isinstance(r, str)]
-    check(not failed, f"{len(failed)} of {len(texts)}, the shortest one is\n{min(failed, key=len, default='')}")
-    return f"{results.count(0)} of {len(texts)} accepted"
+    check(not failed, f"{len(failed)} of {count} differ, the shortest one is\n{min(failed, key=len, default='')}")
+    accepted = results.count(True)
+    check(accepted, "the original accepted no inputs")
+    return f"{accepted} of {count} accepted by the original"
+
+
+test_damaged.differential = True

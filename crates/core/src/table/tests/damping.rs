@@ -370,11 +370,11 @@ fn routes_refused_by_limits() {
         let t = w.ip4_table();
         let a = w.source(t, "a");
         w.core.damping_configure(a, Some(&Rc::new(DampingConfig::default())));
-        let l = Limit { action: LimitAction::Block, limit: 2, ..Limit::default() };
+        let l = Limit { action: LimitAction::Block, limit: 2 };
         if is_import {
-            w.core.channels[a].in_limit = l;
+            w.core.channels[a].in_limit = l.into();
         } else {
-            w.core.channels[a].rx_limit = l;
+            w.core.channels[a].rx_limit = l.into();
         }
         (0..100).for_each(|i| w.update(a, &net(i), 0, 1));
         let count = |w: &World| {

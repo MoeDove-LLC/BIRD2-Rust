@@ -149,3 +149,6 @@ def test_same_changes(lab, a, b):
     for r in routers:
         r.stop()
     lab.wait(lambda: same("at the end", start), 5, "the last advertisements")
+
+
+test_same_changes.differential = True

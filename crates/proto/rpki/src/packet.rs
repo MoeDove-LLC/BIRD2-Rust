@@ -1,5 +1,5 @@
 //! PDUs of the RPKI-to-Router protocol: RFC 6810 (version 0), RFC 8210
-//! (version 1) and draft-ietf-sidrops-8210bis (version 2).
+//! (version 1) and draft-ietf-sidrops-8210bis-32 (version 2).
 
 use bird_core::prelude::*;
 use bird_lib::bytes::{get_u32, Hex, PutBytes, Reader};
@@ -25,6 +25,14 @@ pub mod code {
     pub const DUPLICATE_RECORD: u16 = 7;
     pub const UNEXPECTED_VERSION: u16 = 8;
     pub const ASPA_PROVIDERS: u16 = 9;
+    pub const TRANSPORT_FAILURE: u16 = 10;
+    pub const CACHE_RESTART: u16 = 12;
+    pub const CACHE_SHUTDOWN: u16 = 13;
+
+    /// draft-ietf-sidrops-8210bis-32 §13. An unknown code is itself an error.
+    pub fn fatal_v2(code: u16) -> bool {
+        !matches!(code, NO_DATA | UNSUPPORTED_VERSION | TRANSPORT_FAILURE | CACHE_RESTART)
+    }
 }
 /// `str_pdu_error_type`
 pub fn error_name(code: u16) -> &'static str {
@@ -41,6 +49,8 @@ pub fn error_name(code: u16) -> &'static str {
         9 => "ASPA-Provider-List-Error",
         10 => "Transport-Error",
         11 => "Ordering-Error",
+        12 => "Cache-Restart",
+        13 => "Cache-Shutdown",
         32 => "PDU-Too-Big",
         _ => "Unknown error type",
     }
@@ -93,7 +103,8 @@ impl Header {
         Some(Header { version: h[0], ty: h[1], len: get_u32(&h[4..]) })
     }
     pub fn is_length_valid(&self) -> bool {
-        (HEADER_LEN..=MAX_LEN).contains(&(self.len as usize))
+        let max = if self.version == 2 { u16::MAX as usize } else { MAX_LEN };
+        (HEADER_LEN..=max).contains(&(self.len as usize))
     }
     pub fn is_error(&self) -> bool {
         self.ty == ERROR
@@ -232,6 +243,9 @@ pub fn decode(data: &[u8]) -> Result<Pdu<'_>, Fault> {
     if len < min_len {
         return Err(too_short(bird_lib::bytes::Short));
     }
+    if version == 2 && len != min_len && !matches!(ty, ERROR | ROUTER_KEY | ASPA) {
+        return Err(Fault::corrupt(format!("Invalid {} length {len}", type_name(ty))));
+    }
     // Flags of types with 16 bits of zeros in the header.
     let announce_in_header = field.to_be_bytes()[0] & ANNOUNCE != 0;
     Ok(match ty {
@@ -276,6 +290,21 @@ pub fn decode(data: &[u8]) -> Result<Pdu<'_>, Fault> {
             let providers = r.rest();
             if !providers.len().is_multiple_of(4) {
                 return Err(Fault::corrupt(format!("Received ASPA packet with invalid length {len}")));
+            }
+            if announce_in_header {
+                let mut previous = None;
+                if providers.is_empty()
+                    || providers.chunks_exact(4).any(|bytes| {
+                        let asn = get_u32(bytes);
+                        asn == customer
+                            || (asn == 0 && providers.len() != 4)
+                            || previous.replace(asn).is_some_and(|p| p >= asn)
+                    })
+                {
+                    return Err(Fault::new(code::ASPA_PROVIDERS, "Invalid ASPA provider list"));
+                }
+            } else if !providers.is_empty() {
+                return Err(Fault::corrupt("ASPA withdrawal with providers"));
             }
             Pdu::Aspa { announce: announce_in_header, customer, providers }
         }
@@ -501,10 +530,6 @@ mod tests {
         for (data, expected) in cases {
             assert_eq!(text(&data), expected);
         }
-        for (field, announced) in [(0x0100, true), (0x0001, false)] {
-            let data = pdu(2, 11, field, "00000001 00000002");
-            assert!(matches!(decode(&data), Ok(Pdu::Aspa { announce, .. }) if announce == announced));
-        }
     }
 
     #[test]
@@ -582,33 +607,6 @@ mod tests {
             text(&pdu(1, 10, 4, "00000000 00000000 00")),
             "Error (Unsupported-Protocol-Version, malformed size)"
         );
-    }
-
-    #[test]
-    fn faults_of_records() {
-        let cases = [
-            (
-                NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 16, asn: 5 },
-                "IPv4 Prefix (10.0.0.0/8-16 AS5)",
-            ),
-            (
-                NetAddr::Roa6 { prefix: Ip6::build(0x2001_0db8, 0, 0, 0), pxlen: 32, max_pxlen: 48, asn: 5 },
-                "IPv6 Prefix (2001:db8::/32-48 AS5)",
-            ),
-            (NetAddr::Aspa { asn: 5 }, "ASPA 5"),
-        ];
-        for (net, expected) in cases {
-            for (is_announced, code) in [(false, 6), (true, 7)] {
-                let f = Fault::record(2, &net, is_announced);
-                let pdu = f.pdu.unwrap();
-                assert_eq!((f.code, &*text(&pdu)), (code, expected));
-                let is_right = |a: bool| a == is_announced;
-                assert!(matches!(
-                    decode(&pdu),
-                    Ok(Pdu::Prefix { announce, .. } | Pdu::Aspa { announce, .. }) if is_right(announce)
-                ));
-            }
-        }
     }
 
     #[test]

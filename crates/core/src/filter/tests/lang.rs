@@ -208,6 +208,7 @@ fn additions() {
         ("nothing(2)", "= (void); # <INFO> two"),
         ("17 % 5 * 2", "= 4"),
         ("5 % 0", "= filter preevaluation, line 1: Mother told me not to divide by 0"),
+        ("aspa_check_session(master4)", "= Table type must be ASPA"),
         ("COMMUNITIES ~ [(rt, 1.2.3.4, *)]", "= TRUE"),
         ("COMMUNITIES ~ [(rt, 1.2.3.4, 6..7)]", "= FALSE"),
         ("COMMUNITIES ~ [(rt, 1.2.3.5, *)]", "= FALSE"),
@@ -376,6 +377,8 @@ const BODIES: &[&str] = &[
     "return aspa_check(a1, bgp_path, true);",
     "return aspa_check(a1, bgp_path, false);",
     "return aspa_check(a2, bgp_path, true);",
+    "return aspa_check_session(a1);",
+    "return aspa_check_session(a2);",
     "bt_assert(x = 1);",
     "bt_assert(x  =  y);",
 ];
@@ -391,10 +394,16 @@ fn sameness() {
         defs.to_string() + &bodies.enumerate().map(f).collect::<String>()
     };
     let mut core = core();
-    let (cf, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
-    let cf = cf.unwrap();
-    let (again, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
-    let again = again.unwrap();
+    let text = functions(&mut BODIES.iter().copied());
+    let (cf, _) = log_capture(|| parse(&mut core, &text));
+    let cf = Rc::new(cf.unwrap());
+    let shorthand = text
+        .replace("aspa_check(a1, bgp_path, true)", "aspa_check_upstream(a1)")
+        .replace("aspa_check(a1, bgp_path, false)", "aspa_check_downstream(a1)");
+    let (again, _) = log_capture(|| parse(&mut core, &shorthand));
+    let again = Rc::new(again.unwrap());
+    core.rt_commit(&cf, None);
+    core.rt_commit(&again, Some(&cf));
     filter_commit(&again, Some(&cf));
     let line = |cf: &Config, i: usize| match &*cf.root_scope.find(&format!("f{i}")).unwrap().class.borrow() {
         SymClass::Function(f) => f.body.get().unwrap().clone(),
@@ -418,6 +427,8 @@ fn sameness() {
     };
     let f = "function f(int x) -> int { return x; }";
     assert_eq!(change(f, f), [true]);
+    let unbound = "roa4 table r; function valid() -> bool { return roa_check(r) = ROA_VALID; }";
+    assert_eq!(change(unbound, unbound), [false]);
     assert_eq!(change(f, "function f(int y) -> int { return y; }"), [true]);
     assert_eq!(change(f, "function f(int x; int y) -> int { return x; }"), [false]);
     assert_eq!(change(f, "function g(int x) -> int { return x; }"), [false]);
@@ -429,6 +440,11 @@ fn sameness() {
     let chain = |n| format!("function a() {{ return {n}; }} function b() {{ return a(); }} filter c {{ b(); accept; }}");
     assert_eq!(change(&chain(1), &chain(1)), [true; 3]);
     assert_eq!(change(&chain(1), &chain(2)), [false; 3]);
+
+    let quad = Val::Quad(0x0102_0304);
+    let ip = quad.convert(Ty::Ip).unwrap();
+    assert!(quad.same(&ip));
+    assert!(!Expr::constant(quad, 1).line().same(&Expr::constant(ip, 1).line()));
 }
 
 /// Tables whose changes reload channels are found even in called functions.
@@ -526,7 +542,7 @@ fn common_attributes() {
     let mut merge = |text: &str| {
         let keys: Vec<_> = text.split(' ').map(|k| grouping_key(&mut core, k).unwrap().unwrap()).collect();
         let mut to = Rta::new(Rts::Aggregated, Scope::Universe, Rtd::Unreachable);
-        copy_common(&keys, &r.attrs, &mut to);
+        copy_common(&keys, std::iter::once(&r), &mut to);
         let nh = to.nh.first().map(|n| format!("{} {} {:?}", n.gw, n.weight, &n.labels[..]));
         (to.dest, to.scope, to.pref, to.eattrs.iter().count(), nh)
     };
@@ -571,7 +587,7 @@ fn plain_route(net: [u8; 4], pxlen: u8) -> (NetAddr, Rte) {
 #[test]
 fn route_objects() {
     use bird_lib::time::Btime;
-    let mut core = with("attribute int color; attribute lclist colors;");
+    let core = with("attribute int color; attribute lclist colors;");
     let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
     let cf = Config::new("", core.now(), scope);
     let text = "int n = 0; {
@@ -581,10 +597,11 @@ fn route_objects() {
             r.net = 10.0.0.0/8;
         }
         color = n; accept; }";
-    let mut parse = |text: &str| {
+    let parse = |text: &str| {
         let scope = cf.root_scope.child(None, false);
         let cf = Config::new("", Btime(0), scope);
-        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true)).unwrap();
+        let lexer = crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true);
+        let mut p = Parser::new(&core, cf, lexer).unwrap();
         parse::body_with_args(&mut p, &[("routes", Ty::RoutesBlock)]).map_err(|e| e.msg)
     };
     // Only the current route may be modified
@@ -798,6 +815,32 @@ fn defined_lists() {
     let f = core.config.as_ref().unwrap().root_scope.find("f").unwrap().filter().unwrap();
     let (_, log) = log_capture(|| core.f_run(&FilterRef::Filter(f), &n, &mut r, false));
     assert_eq!(log[0].1, "TRUE(clist )");
+}
+
+#[test]
+fn candidate_filename_leaves_active_set_cache_alone() {
+    use crate::conf::lexer::Lexer;
+    let mut core = with(
+        r#"function numbers(int x) -> int set { return [(x)]; }
+           function candidate_path() -> string { print "candidate-filename"; return format(numbers(2)); }"#,
+    );
+    let active = core.config.clone().unwrap();
+    let cf = Config::new("", core.now(), active.root_scope.child(None, false));
+    let mut p = Parser::new(&core, cf, Lexer::new("", b"numbers(1)"[..].into(), true)).unwrap();
+    let line = p.term_line().unwrap().0;
+    let cached = |core: &Core| match core.f_eval(&line).unwrap() {
+        Val::Set(Some(v)) => v,
+        _ => panic!(),
+    };
+    let before = cached(&core);
+    let ring = crate::log::EchoRing::new(!0, 65536, core.waker());
+    let (reply, log) = log_capture(|| core.cli_run("configure check (candidate_path()) garbage"));
+    assert!(reply.contains("<INFO> candidate-filename") && reply.contains("9001 "), "{reply}");
+    assert!(log.is_empty());
+    assert!(!std::iter::from_fn(|| ring.pop()).any(|s| s == "candidate-filename"));
+    assert!(Rc::ptr_eq(&before, &cached(&core)));
+    assert_eq!(core.cli_run("eval 2 ~ numbers(2)"), "0023 TRUE\n");
+    assert!(!Rc::ptr_eq(&before, &cached(&core)));
 }
 
 /// Items of sets may have variables: the set has the values which they have when the code

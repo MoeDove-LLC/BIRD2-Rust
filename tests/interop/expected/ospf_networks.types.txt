@@ -1,6 +1,6 @@
 # r1: show ospf o2
 o2:
-RFC1583 compatibility: enabled
+RFC1583 compatibility: disabled
 Stub router: No
 RT scheduler tick: 2
 Number of areas: 1
@@ -284,7 +284,7 @@ Table t4:
 
 # r1: show ospf o3
 o3:
-RFC1583 compatibility: enabled
+RFC1583 compatibility: disabled
 Stub router: No
 RT scheduler tick: 2
 Number of areas: 1
@@ -587,7 +587,7 @@ Table t4:
 
 # r1: show ospf o34
 o34:
-RFC1583 compatibility: enabled
+RFC1583 compatibility: disabled
 Stub router: No
 RT scheduler tick: 2
 Number of areas: 1

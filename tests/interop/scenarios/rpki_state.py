@@ -6,6 +6,7 @@ import re
 import time
 
 from netlab import check
+from scenarios import rounds
 from scenarios.services import tool
 
 CONF = """
@@ -32,11 +33,6 @@ def router(lab, i=0):
 
 def cache(srv, *args):
     return tool(srv, "rtr_cache.py", srv.path("data"), *args)
-
-
-def stop(proc):
-    proc.terminate()
-    proc.wait(5)
 
 
 def tables(n):
@@ -70,7 +66,7 @@ def test_versions(lab, a, b):
             check(f"Protocol version: {version}" in n.show("show protocols all r"), "wrong version")
             out.append(tables(n))
             n.stop()
-            stop(c)
+            lab.stop_helper(c)
         return out
 
     both(lab, a, b, run)
@@ -102,7 +98,7 @@ def test_lost_cache(lab, a, b):
         n.start(impl, CONF % "")
         lab.wait_up(n, "r", "Established")
         lab.wait(has(n, 2, 1, 1), 10, "data")
-        stop(c)
+        lab.stop_helper(c)
         lab.wait(lambda: n.proto_state("r")[0] == "start", 10, "loss of the cache")
         check(has(n, 2, 1, 1)(), "data were lost with the cache")
         srv.write("data", "4 10.1.0.0/16 24 65001\naspa 65001 65010\n")
@@ -129,7 +125,7 @@ def test_cache_without_data(lab, a, b):
     both(lab, a, b, run)
 
 
-def test_backup(lab, a, b):
+def test_backup(lab, a):
     """Backup servers, reload and reconfiguration without a loss of routes."""
     n, srv = router(lab)
     srv.ip("addr", "add", "192.0.2.3/24", "dev", srv.ip("-br", "link").split("\n")[1].split("@")[0])
@@ -143,11 +139,11 @@ def test_backup(lab, a, b):
     n.reconfigure("debug channels all;\n" + CONF % "")
     lab.wait_up(n, "r", "Established")
     lab.wait(lambda: "192.0.2.2" in n.show("show protocols all r"), 10, "the other server")
-    n.cli("reload in r")
+    n.protocol_command("reload in r")
     lab.wait_up(n, "r", "Established")
     check(has(n, 2, 1, 1)(), "wrong data after reload")
     check("removed" not in n.log(), "routes were lost during reconfiguration")
-    stop(c)
+    lab.stop_helper(c)
 
 
 test_backup.new_only = True
@@ -166,7 +162,7 @@ def certificates(node):
         ssl("x509", "-req", "-in", f(name + ".csr"), *issuer, "-extfile", f(name + ".ext"), "-out", f(name + ".pem"), "-days", "30")
 
 
-def test_tls(lab, a, b):
+def test_tls(lab, a):
     """TLS with certificates of both sides, after a wrong name of the server."""
     n, srv = router(lab)
     certificates(srv)
@@ -219,7 +215,9 @@ def many_routers(count, rnd=None):
 def damaged(lab, a, change):
     """Whatever a cache sends, the tables are right after it is in order again, and
     memory is not lost."""
-    count, seed, duration = (int(os.environ.get(n, d)) for n, d in (("RPKI_COUNT", 30), ("RPKI_SEED", 1), ("RPKI_TIME", 12)))
+    count = rounds("RPKI_COUNT", 30)
+    duration = rounds("RPKI_TIME", 12)
+    seed = int(os.environ.get("RPKI_SEED", 1))
     n, srv = router(lab)
     srv.write("data", DATA + "".join(f"4 11.{i}.0.0/16 {16 + i % 9} {65100 + i}\naspa {66000 + i} {i + 1} {i + 7}\n" for i in range(20)))
     tool(srv, "rtr_fuzz.py", srv.path("data"), seed)
@@ -257,11 +255,11 @@ def damaged(lab, a, change):
     return f"memory +{grown} kB"
 
 
-def test_damaged_data(lab, a, b):
+def test_damaged_data(lab, a):
     return damaged(lab, a, False)
 
 
-def test_changes_of_configuration(lab, a, b):
+def test_changes_of_configuration(lab, a):
     """The same with changes of options in every state of a connection."""
     return damaged(lab, a, True)
 

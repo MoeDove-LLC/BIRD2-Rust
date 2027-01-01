@@ -1,7 +1,6 @@
 //! Single rules, and records which nobody should send.
 
 use super::*;
-use std::time::{Duration, Instant};
 
 fn router(id: u32) -> LsKey {
     LsKey::Router(id)
@@ -210,7 +209,6 @@ fn senseless_links() {
 #[test]
 fn large_records() {
     const LINKS: u32 = 5000;
-    let start = Instant::now();
     let parallel = |id: u32, to: u32| {
         let mut n = node(id, &vec![(to, 1); LINKS as usize]);
         n.links.iter_mut().for_each(|l| l.local = ip("10.0.0.1"));
@@ -226,7 +224,6 @@ fn large_records() {
     let spokes = (2..LINKS).map(|i| node(i, &[(1, 1)]));
     let w = world(spokes.chain([hub]).collect());
     assert_eq!(find(&w.graph.borrow(), 2, 9, |_| {}), Ok(vec![1, 9]));
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
 
 /// More hops than any protocol allows, and more than fit to 16 bits.

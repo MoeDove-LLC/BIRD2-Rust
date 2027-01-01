@@ -139,7 +139,7 @@ class Sim:
         self.lab, self.verbose = lab, verbose
         self.clock = frozen.Clock(lab)
         self.ver = r.choice([2, 2, 3])
-        self.rfc1583 = "yes" if seed % 2 else "no"
+        self.rfc1583 = "yes" if self.ver == 2 and seed % 2 else "no"
         self.auth = r.choice(AUTHS)
         self.area1 = r.choice(["", "", "nssa;", "stub;"])
         self.vauth = self.auth if self.ver == 2 else ""
@@ -337,7 +337,6 @@ class Sim:
             return
         if kind == "kill":
             x.stop(signal.SIGKILL)
-            x.node.proc.wait(10)
             return self.note(f"r{x.n} ({x.impl}) killed")
         if kind == "term":
             x.stop(signal.SIGTERM)
@@ -389,6 +388,8 @@ class Sim:
             time.sleep(0.01)
             if time.monotonic() > end:
                 raise Failure(f"r{x.n} ({x.impl}) does not end")
+        if x.node.proc.returncode:
+            raise Failure(f"r{x.n} ({x.impl}) exited with {x.node.proc.returncode}")
 
     def heal(self):
         self.loss = self.dup = self.late = self.replay = 0

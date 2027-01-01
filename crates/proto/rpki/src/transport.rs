@@ -61,6 +61,10 @@ impl Rpki {
     pub fn open_connection(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Opening a connection");
         let server = self.current_server();
+        // This attempt consumes the previous failure, even if reconfiguration
+        // has since removed the last backup.
+        self.failed.remove(&server);
+        self.prune_timing(core);
         self.is_origin = self.origin.as_ref() == Some(&server);
         self.addrs.clear();
         self.start_connect_timer(core);
@@ -112,7 +116,7 @@ impl Rpki {
         self.transport_failed(core, &error);
     }
     fn start_connect_timer(&mut self, core: &mut Core) {
-        let retry = self.intervals.retry;
+        let retry = self.retry_interval();
         let is_last = self.addrs.is_empty() && self.server + 1 >= self.config().servers().count();
         self.connect_time = if is_last { retry } else { retry.min(SHORT_TIME) };
         core.timer_start(self.retry_timer, Btime::secs(self.connect_time.into()));

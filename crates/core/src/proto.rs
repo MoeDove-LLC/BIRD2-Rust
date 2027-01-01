@@ -13,7 +13,7 @@ use crate::arena::Id;
 use crate::attrs::{Eattr, Rta, RteSrc};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::cli::{CliCommand, CliRef};
-use crate::conf::{CfResult, Parser, ProtoConfig};
+use crate::conf::{CfResult, IfaceRef, Parser, ProtoConfig};
 use crate::evloop::EventId;
 use crate::filter::{AttrDef, FilterRef};
 use crate::iface::{IfChange, Ifa, Iface};
@@ -204,6 +204,24 @@ pub enum AttrText {
     Hidden,
 }
 
+/// Compare the published and candidate declarations. The ID belongs to
+/// the published instance, if it is running. A retiring one cannot supply
+/// input for a later change.
+pub type SoftCheck =
+    fn(&Core, &ProtoConfig, &ProtoConfig, Option<ProtoId>, Option<SoftUndo<'_>>) -> Result<(), String>;
+
+/// Additional checks for a new timed soft configuration. The old policy
+/// must still have the inputs it needs when the timer expires.
+#[derive(Clone, Copy)]
+pub struct SoftUndo<'a> {
+    /// Candidate declarations and global defaults, before publication.
+    pub protos: &'a [Rc<ProtoConfig>],
+    pub router_id: u32,
+    pub hostname: &'a str,
+    /// A restart or stop is already known before protocol-specific checks.
+    pub restart: bool,
+}
+
 /// A running instance of a protocol.
 ///
 /// Methods are called with the instance taken out of `core.protos`; the shared
@@ -249,6 +267,9 @@ pub trait Proto: Any {
     /// copy of it for another thread.
     fn debug_changed(&mut self, core: &mut Core) {}
 
+    /// Visit the protocol-specific interface references used by this instance.
+    /// The core visits the common VRF option separately.
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {}
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {}
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {}
     fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {}
@@ -280,11 +301,51 @@ pub trait Proto: Any {
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process
     }
+    /// A real export may depend on future changes, even for a candidate
+    /// rejected before the filter. Previews use `preexport` directly.
+    fn preexport_update(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        self.preexport(core, ch, n, r)
+    }
+    /// Can this candidate be sent after the export filter? This runs before
+    /// choosing a secondary path, recording an export or charging its limit.
+    /// A silent check is a preview and must not stage a notification.
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        true
+    }
+    /// A private attribute of the prepared candidate for the export table.
+    /// Called only after the export limit has accepted the route.
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        None
+    }
+    /// Paired channel importing these exports in a local table. A complete
+    /// feed can release places under the import limit of this channel.
+    fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
+        None
+    }
+    /// Where can an exported ROA or ASPA be written, and which validation
+    /// tables can the protocol consult on the way between the two filters?
+    fn validation_destination(
+        &self,
+        core: &Core,
+        ch: ChannelId,
+        reads: &mut Vec<Rc<crate::table::TableConfig>>,
+    ) -> Option<ChannelId> {
+        self.feed_destination(core, ch)
+    }
+    /// Which path occupies a place at the destination? Protocols translating
+    /// the route key must look up the translated key without creating it.
+    fn input_at<'a>(&self, core: &'a Core, dst: ChannelId, n: &NetAddr, r: &Rte) -> Option<&'a Rte> {
+        core.channel_input(dst, n, &r.src)
+    }
     /// Announce all routes of a channel again. Called only when
     /// [`Channel::reloadable`] is set, which is up to the protocol.
     ///
     /// [`Channel::reloadable`]: crate::channel::Channel::reloadable
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {}
+    /// Request missing peer input without a local reload or reopening limits.
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {}
+    /// Recompute selected configured routes whose policy can now set a next hop.
+    fn retry_routes(&mut self, core: &mut Core, paths: &dyn Fn(&NetAddr, u64) -> bool) {}
     /// The route was exported to this kernel protocol, but it is missing in the
     /// kernel (`krt_get_sync_error`). Asked by `show route` for protocols listed
     /// in `TableConfig::krt_attached`.
@@ -353,6 +414,9 @@ pub struct RteHooks {
     /// Is the first route better? Called for routes of the same class with equal
     /// preference (`rte_better`).
     pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
+    /// True only if the second route normally wins but the first should be
+    /// retained as incumbent. Both are valid and have equal class and preference.
+    pub retain_best: Option<fn(&Rte, &Rte) -> bool>,
     pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
     pub recalculate: Option<Recalculate>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
@@ -361,13 +425,40 @@ pub struct RteHooks {
     /// Append the text at the end of the route line of `show route`
     /// (`get_route_info`). More lines may follow, which begin with a tabulator.
     pub route_info: Option<fn(&Core, &Rte, &mut String)>,
+    /// Local origin of the receiving session, or effective origin when
+    /// exporting the given candidate to this session (RFC 8893).
+    pub roa_origin: Option<fn(&RteSrc, Option<&Rte>) -> Option<u32>>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }
+impl RteHooks {
+    /// Default for protocol classes with no route-specific behavior.
+    pub const EMPTY: Self = Self {
+        better: None,
+        retain_best: None,
+        mergable: None,
+        recalculate: None,
+        modify: None,
+        igp_metric: None,
+        route_info: None,
+        roa_origin: None,
+        attr_text: None,
+    };
+}
+
+/// Protocol-specific selection when a pairwise comparison is insufficient.
+#[derive(Clone, Copy)]
+pub enum Recalculate {
+    Groups(GroupSelection),
+    /// Order the valid routes of a class and preference as a set. The first
+    /// slot must hold the winner. Sorted tables also require the full order.
+    Order(fn(&mut [&mut Rte], bool)),
+}
+
 /// Selection of the best route in two levels: among routes of one group and then among the
 /// best ones of groups, as for deterministic MED.
 #[derive(Clone, Copy)]
-pub struct Recalculate {
+pub struct GroupSelection {
     /// Are groups needed after a change of one route? Otherwise its comparison with the best
     /// one is enough, as for others. Gets routes of the network before the change, the index
     /// of the old version and the new one. It is called for every change, except for
@@ -568,13 +659,36 @@ impl Core {
     }
 }
 
-/// Is `new` better than `old`? (`rte_better`)
+/// A path marked LLGR_STALE loses to every fresh alternative for this
+/// prefix (RFC 9494 section 4.4). A local static route may set communities
+/// just for export. A pipe preserves the source of a learned path.
+pub(crate) fn rte_preference(r: &Rte) -> (bool, u16) {
+    let stale = matches!(r.src.class.id, ProtoClassId::Bgp | ProtoClassId::L3vpn | ProtoClassId::Aggregator)
+        && r.attrs.eattrs.llgr_stale();
+    (!stale, r.attrs.pref)
+}
+
+/// Ordinary ranking (`rte_better`). The table applies [`RteHooks::retain_best`]
+/// separately when comparing with the previous winner.
 pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> bool {
     let Some(old) = old.filter(|r| r.is_valid()) else { return new.is_valid() };
     if !new.is_valid() {
         return false;
     }
-    match new.attrs.pref.cmp(&old.attrs.pref) {
+    // Equal-preference BGP paths already compare these criteria in the
+    // protocol hook, which reads all the relevant attributes in one pass.
+    if new.src.class.id == ProtoClassId::Bgp
+        && old.src.class.id == ProtoClassId::Bgp
+        && new.attrs.pref == old.attrs.pref
+    {
+        return new.src.class.rte.better.is_some_and(|f| f(core, n, new, old));
+    }
+    // Only failed lookups yield to any usable path. An explicit discard
+    // is a valid policy choice with its configured preference.
+    if new.attrs.resolution_failed != old.attrs.resolution_failed {
+        return !new.attrs.resolution_failed;
+    }
+    match rte_preference(new).cmp(&rte_preference(old)) {
         Ordering::Greater => return true,
         Ordering::Less => return false,
         Ordering::Equal => {}

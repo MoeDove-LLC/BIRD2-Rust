@@ -1,9 +1,9 @@
 """Dumps of tables with random routes. MRT_ROUNDS and MRT_SEED make longer or other tests."""
 
-import os
 import random
 
 from netlab import check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios._mrt_model import table_dump
 from scenarios.bgp_update import CHANNELS
@@ -13,7 +13,7 @@ from scenarios.bmp_random import World
 def test_tables(lab, a, b):
     """IPv4 and IPv6 tables are the same as those of the original, tables of other
     families have the routes which BGP announces."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("MRT_ROUNDS", 8), ("MRT_SEED", 1)))
+    rounds, seed = seeded_rounds("MRT", 8)
     worlds = [World(lab, str(i), impl, seed, "") for i, impl in enumerate((a, b))]
     different, count = [], 0
     for r in range(rounds):

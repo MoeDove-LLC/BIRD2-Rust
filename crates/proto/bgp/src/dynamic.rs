@@ -86,9 +86,9 @@ impl BgpProto {
         if !self.is_dynamic() {
             return;
         }
-        let child = self.children(core).find(|c| {
-            c.remote_ip == addr && c.conf.iface.as_ref().is_none_or(|i| i.index.get() == ifindex)
-        });
+        let child = self
+            .children(core)
+            .find(|c| c.remote_ip == addr && c.iface.as_ref().is_none_or(|i| i.index.get() == ifindex));
         let child = child.map(|c| (c.id, c.claimed));
         match (is_present, child) {
             (true, Some((_, true))) | (false, None | Some((_, false))) => {}
@@ -123,7 +123,7 @@ impl BgpProto {
         let Some(iface) = core.if_find_by_index(ifindex) else { return false };
         self.is_dynamic()
             && cf.remote_range.as_ref().is_none_or(|r| r.contains(addr))
-            && cf.iface.as_ref().is_none_or(|i| i.index.get() == ifindex)
+            && self.iface.as_ref().is_none_or(|i| i.index.get() == ifindex)
             && cf.ipatt.as_ref().is_none_or(|p| p.matches(&iface, None))
     }
     /// Neighbors which came during the reconfiguration or above the limit can be used
@@ -176,10 +176,10 @@ impl BgpProto {
     /// this instance. `None` when its interface is not allowed any more.
     pub(crate) fn bind_child_config(&self, new: &ProtoConfig) -> Option<ProtoConfig> {
         let (old, conf) = (&self.conf, new.spec::<Rc<BgpConfig>>());
-        let iface = old.iface.as_ref();
+        let iface = self.iface.as_ref();
         let is_allowed = match (&conf.ipatt, &conf.iface) {
             (Some(patt), _) => iface.is_some_and(|i| patt.matches(i, None)),
-            (None, Some(new)) => same_iface(iface, Some(new)),
+            (None, Some(_)) => IfaceRef::same_for_reconfigure(&old.iface, &conf.iface),
             (None, None) => true,
         };
         if !is_allowed {
@@ -197,6 +197,6 @@ impl BgpProto {
 fn bind_config(cf: &mut ProtoConfig, ends: &Ends) {
     let c = Rc::make_mut(cf.spec_mut::<Rc<BgpConfig>>());
     (c.remote_ip, c.local_ip) = (ends.remote, ends.local);
-    (c.iface, c.ipatt) = (ends.iface.clone(), None);
+    (c.iface, c.ipatt) = (ends.iface.as_ref().map(IfaceRef::bound), None);
     cf.channels.retain(|c| c.net_type != NetType::Neighbor);
 }

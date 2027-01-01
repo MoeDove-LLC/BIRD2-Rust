@@ -88,6 +88,14 @@ impl Drop for Dir {
 }
 
 #[test]
+fn superseded_interface_names_leave_no_slots() {
+    let options: String = (0..256).map(|n| format!(r#"vrf "unused{n}";"#)).collect();
+    let cf = parse(&format!(r#"protocol dummy {{ {options} vrf "red"; }}"#)).unwrap();
+    assert_eq!(cf.iface_refs.len(), 1);
+    assert_eq!(&*cf.iface_refs[0].upgrade().unwrap().name, "red");
+}
+
+#[test]
 fn global_options() {
     let cf = parse_with_proto(
         "router id 1.2.3.4; hostname \"abc\"; define a = 5; watchdog timeout 1500 ms; watchdog warning 7 ms;
@@ -105,7 +113,7 @@ fn global_options() {
     assert_eq!((p.debug, p.mrtdump, &*p.name), (D_STATES | D_EVENTS, !0, "dummy1"));
     assert_eq!(cf.tables.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["master4", "master6", "t4"]);
     let o = cf.tables[2].opts.borrow();
-    assert_eq!((o.trie_used, o.gc_threshold, o.gc_period), (true, 5, Btime::secs(7)));
+    assert_eq!((o.trie, o.gc_threshold, o.gc_period), (Some(true), 5, Btime::secs(7)));
     // The period depends on the number of tables, but it is at least 10 s.
     assert_eq!(cf.tables[0].opts.borrow().gc_period, Btime::secs(10));
 }
@@ -169,6 +177,179 @@ fn log_targets() {
 }
 
 #[test]
+fn check_output_paths() {
+    let dir = Dir::new();
+    let mut core = core();
+    let conf = dir.0.join("main.conf");
+    let part = dir.0.join("part.conf");
+    let ring = dir.0.join("ring");
+    let first = dir.file("first.mrt");
+    let last = dir.file("last.mrt");
+    std::fs::write(&conf, "include \"part.conf\";\nprotocol dummy { disabled; }").unwrap();
+    std::fs::write(&ring, "keep").unwrap();
+    core.params.config_name = conf.clone();
+
+    for path in [dir.file(""), dir.file("missing/log"), dir.file("ring/child")] {
+        for output in [
+            format!(r#"log "{path}" all;"#),
+            format!(r#"log fixed "{path}" 16384 all;"#),
+            format!(r#"mrtdump "{path}"; mrtdump "{last}";"#),
+        ] {
+            std::fs::write(&part, format!("\n{output}")).unwrap();
+            let reply = core.cli_run("configure check");
+            let err = core.config_parse_file(&conf).unwrap_err();
+            assert!(reply.contains(&format!("8002 {err}")), "{reply} {err}");
+            let (candidate, _) = core.config_parse_sources(&conf).unwrap();
+            assert_eq!(candidate.check_output_files().unwrap_err(), err);
+            assert_eq!(err.file, dir.file("part.conf"));
+            assert_eq!(err.line, 2);
+            assert!(err.msg.contains(&path), "{err}");
+            assert!(!Path::new(&last).exists());
+        }
+    }
+
+    let outputs =
+        format!(r#"log fixed "{}" 16384 all; mrtdump "{first}"; mrtdump "{last}";"#, ring.display());
+    std::fs::write(&part, &outputs).unwrap();
+    // A short nonempty file cannot hold a ring. Checking it must leave its bytes alone.
+    assert!(core.cli_run("configure check").contains("8002"));
+    assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
+    std::fs::write(&ring, []).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+    let contents = [b'x'; 4096];
+    std::fs::write(&ring, contents).unwrap();
+    let (cf, _) = core.config_parse_sources(&conf).unwrap();
+    assert_eq!(cf.outputs[1].target, OutputTarget::Mrt(first.as_str().into()));
+    assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
+    cf.check_output_files().unwrap();
+    assert_eq!(std::fs::read(&ring).unwrap(), contents);
+    assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
+    // Reading a candidate also checks every declaration without opening it.
+    let cf = core.config_read_file(&conf).unwrap();
+    assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
+    assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
+
+    // A device is usable for append, but cannot store a fixed-size log.
+    std::fs::write(&part, r#"log "/dev/null" all;"#).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+    std::fs::write(&part, r#"log fixed "/dev/null" 16384 all;"#).unwrap();
+    let reply = core.cli_run("configure check");
+    let err = core.config_parse_file(&conf).unwrap_err();
+    assert!(reply.contains(&format!("8002 {err}")), "{reply} {err}");
+    assert_eq!(err.file, dir.file("part.conf"));
+    core.params.parse_only = true;
+    core.config_parse_file(&conf).unwrap();
+    let (candidate, _) = core.config_parse_sources(&conf).unwrap();
+    assert_eq!(candidate.check_output_files().unwrap_err(), err);
+}
+
+#[test]
+fn output_declarations() {
+    use std::os::fd::AsRawFd;
+    use OutputTarget::{Cli, Log, Mrt};
+    let dir = Dir::new();
+    let main = dir.file("main.conf");
+    let part = dir.file("part.conf");
+    let plain = dir.file("plain");
+    let ring = dir.file("ring");
+    let first = dir.file("first");
+    let last = dir.file("last");
+    // Keep the control path short even with a long TMPDIR.
+    let directory = std::fs::File::open(&dir.0).unwrap();
+    let ctl = format!("/proc/self/fd/{}/ctl", directory.as_raw_fd());
+    let text = format!(
+        "define dump_path = \"{last}\";\nlog stderr all;\ninclude \"part.conf\";\n\
+         mrtdump dump_path;\nprotocol dummy {{}}"
+    );
+    let include = format!(
+        "log \"{plain}\" all;\nmrtdump dump_path;\ncli \"{ctl}\" {{\n restrict;\n}};\n\
+         mrtdump \"{first}\";\nlog fixed \"{ring}\" 16384 all;"
+    );
+    std::fs::write(&part, include).unwrap();
+    let mut core = core();
+    core.params.parse_only = true;
+    let cf = core.config_parse_str(&main, &text).unwrap();
+    let mrt = || Mrt(last.as_str().into());
+    let expected = [
+        (Log(0), &main, 2),
+        (Log(1), &part, 1),
+        (mrt(), &part, 2),
+        (Cli(0), &part, 3),
+        (Mrt(first.as_str().into()), &part, 6),
+        (Log(2), &part, 7),
+        (mrt(), &main, 4),
+    ];
+    assert_eq!(cf.outputs.len(), expected.len());
+    for (output, (target, file, line)) in cf.outputs.iter().zip(expected) {
+        assert_eq!(output.target, target);
+        let e = output.error("failed");
+        assert_eq!((&e.file, e.line), (file, line));
+    }
+    assert!(cf.cli[0].restricted);
+    assert_eq!(cf.output_error(&mrt(), "failed").line, 4);
+    assert_eq!(cf.output_error(&Cli(0), "failed").line, 3);
+    cf.check_output_files().unwrap();
+    for path in [&plain, &ring, &first, &last, &ctl] {
+        assert!(!Path::new(path).exists());
+    }
+    // An occupied name can be rejected without opening a listener. Keep
+    // the location of the name in the include, even with a multiline block.
+    std::fs::write(&main, &text).unwrap();
+    core.params.config_name = PathBuf::from(&main);
+    std::fs::write(&ctl, "keep").unwrap();
+    core.config_parse_file(Path::new(&main)).unwrap(); // -p
+    core.params.parse_only = false;
+    let conflict = cf.check_output_files().unwrap_err();
+    assert_eq!((&conflict.file, conflict.line), (&part, 3));
+    assert!(conflict.msg.contains(&ctl));
+    let reply = core.cli_run("configure check");
+    assert!(reply.contains(&format!("8002 {conflict}")), "{reply}");
+    assert_eq!(std::fs::read(&ctl).unwrap(), b"keep");
+    std::fs::remove_file(&ctl).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+
+    // While waiting for commit the source changes and a superseded output becomes invalid.
+    std::fs::write(&part, "").unwrap();
+    std::fs::create_dir(&first).unwrap();
+    let error = cf.check_output_files().unwrap_err();
+    assert_eq!((error.file, error.line), (part, 6));
+    assert!(error.msg.contains(&first));
+
+    // Shutdown keeps the active targets without requesting any files again.
+    let shutdown = cf.for_shutdown(false);
+    shutdown.check_output_files().unwrap();
+    assert_eq!(shutdown.output_error(&Log(1), "failed").to_string(), "failed");
+}
+
+#[test]
+fn output_declarations_require_their_targets() {
+    for (statement, error) in [
+        ("log stderr all;", "test.conf:2:5 Missing log target"),
+        (r#"cli "ctl";"#, "test.conf:2:9 Missing CLI target"),
+    ] {
+        let mut core = core();
+        core.params.parse_only = true;
+        let text = format!("router id 1;\n{statement}\nprotocol dummy {{ disabled; }}");
+        let mut cf = core.config_parse_str("test.conf", &text).unwrap();
+        cf.logs.clear();
+        cf.cli.clear();
+        assert_eq!(cf.check_output_files().unwrap_err().to_string(), error);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Rejected);
+        assert_eq!(core.config_generation(), 0);
+    }
+}
+
+#[test]
+fn output_declarations_optional_for_manual_config() {
+    let mut core = Core::new(vec![]);
+    let mut cf = Config::new("manual", core.now(), Scope::root());
+    cf.router_id.set(1);
+    cf.logs.push(LogConfig { target: crate::log::LogTarget::Stderr, mask: !0, terminal: false });
+    cf.cli.push(CliConfig { name: "ctl".into(), restricted: false, uid: 0, gid: 0, mode: 0o660 });
+    assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+}
+
+#[test]
 fn literals() {
     let cf = parse_with_proto(
         "define i = 0x1F; define t = \"a\\b\"; define q = 1.2.3.4; define b = 01:23:45:67:89:ab:cd:ef:01:02:03:04:05:06:07:08;
@@ -183,6 +364,21 @@ fn literals() {
     );
     assert!(matches!(constant(&cf, "h"), Val::Bytestring(b) if b[..] == [1, 2, 3]));
     assert!(matches!(constant(&cf, "an-odd.name"), Val::Int(7)));
+}
+
+#[test]
+fn igp_tables_before_publication() {
+    let c = core();
+    let cf = c.config_parse_str("test", "ipv4 table alpha; ipv4 table beta; protocol dummy {}").unwrap();
+    let lists = "beta, master6, alpha; alpha, beta, alpha;";
+    let mut p = Parser::new(&c, cf, Lexer::new("test", lists.as_bytes().into(), false)).unwrap();
+    let mut igp = IgpTables::default();
+    igp.parse(&mut p, "wrong family").unwrap();
+    assert_eq!(igp.ip4.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["beta", "alpha"]);
+    assert_eq!(igp.ip6[0].name, "master6");
+    assert!(igp.ip4.iter().all(|t| t.table.get().is_none()));
+    p.expect(";").unwrap();
+    assert_eq!(igp.parse(&mut p, "wrong family").unwrap_err().msg, "IGP table alpha is given twice");
 }
 
 #[test]
@@ -386,7 +582,7 @@ fn include_positions() {
     write("main.conf", "include \"part-*.conf\";\n  foo;\n");
     write("part-1.conf", "router id 5;\n");
     write("part-2.conf", "hostname \"x\";\n");
-    let mut core = core();
+    let core = core();
     let e = core.config_parse_file(&dir.0.join("main.conf")).err().unwrap();
     assert_eq!((e.file, e.line, e.col), (dir.file("main.conf"), 2, 3));
     write("part-2.conf", "\n\n   bar");
@@ -406,7 +602,7 @@ fn commands() {
         core.config_parse_str("t.conf", "define a = 5; define show = 6; protocol dummy p { ipv4; }").unwrap();
     core.config = Some(Rc::new(cf));
     let cli = crate::cli::Cli::detached();
-    let mut check = |line: &str, error: &str| {
+    let check = |line: &str, error: &str| {
         let e = core.cli_parse(&cli, line).err().map(|e| e.to_string());
         assert_eq!(e.as_deref().unwrap_or(""), error, "{line}");
     };
@@ -438,13 +634,66 @@ fn other_encodings() {
     let text = b"define a = \"\xe9\xff\"; define same = \"\xe9\xff\" = a && \"\xe9\xff\" ~ \"?\xff\" && !(\"\xe8\xff\" ~ a);
         protocol opts { password \"k\xedl\"; interface \"\xe9*\"; }";
     let lexer = Lexer::new("t.conf", text[..].into(), false);
-    let cf = core().config_parse_text("t.conf", lexer).unwrap();
+    let (cf, _) = core().config_parse_text("t.conf", lexer, ReadMode::Load, None).unwrap();
     let Val::String(a) = constant(&cf, "a") else { panic!() };
     assert_eq!(*bird_lib::text::encode(&a), *b"\xe9\xff");
     assert!(matches!(constant(&cf, "same"), Val::Bool(true)));
     let o = cf.protos[0].spec::<Options>();
     assert_eq!(*o.passwords[0].key, *b"k\xedl");
     assert_eq!(bird_lib::text::encode(o.ifaces[0].0[0].pattern.as_deref().unwrap())[..], *b"\xe9*");
+}
+
+#[test]
+fn candidate_router_id_diagnostics() {
+    use crate::iface::{IfFlags, Ifa};
+    use crate::log::log_capture;
+    static AUTO: ProtoClass = ProtoClass {
+        postconfig: |p, cf| {
+            p.cf.reserve_rd(cf, None);
+            Ok(())
+        },
+        ..crate::testutil::DUMMY_CLASS
+    };
+    let mut core = Core::new(vec![&AUTO]);
+    let active = Rc::new(Config::new("active", core.now(), Scope::root()));
+    active.router_id.set(7);
+    core.config = Some(active.clone());
+    let dir = Dir::new();
+    core.params.config_name = dir.0.join("bird.conf");
+    std::fs::write(
+        &core.params.config_name,
+        r#"router id from "candidate0";
+           function constant_value() -> int { print "candidate-constant"; return 9; }
+           define status = constant_value();
+           protocol dummy { disabled; }"#,
+    )
+    .unwrap();
+    let check = |core: &mut Core, message: &str| {
+        let (reply, log) = log_capture(|| core.cli_run("configure check"));
+        assert!(reply.contains(message) && reply.ends_with("0020 Configuration OK\n"), "{reply}");
+        assert!(reply.contains("<INFO> candidate-constant"), "{reply}");
+        assert!(reply.contains("Symbol 'status' overrides existing keyword"), "{reply}");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(active.router_id.get(), 7);
+        let path = core.params.config_name.clone();
+        let (load, log) = log_capture(|| core.config_parse_file(&path));
+        load.unwrap();
+        assert!(!log.iter().any(|(_, text)| text.contains("router ID")), "{log:?}");
+    };
+    check(&mut core, "<WARN> Cannot determine router ID, using old one");
+    let iface = core.if_get_by_name("candidate0");
+    iface.flags.set(IfFlags::ADMIN_UP);
+    let ip = IpAddr::parse("192.0.2.1").unwrap();
+    iface.addrs.borrow_mut().push(Rc::new(Ifa {
+        iface: Rc::downgrade(&iface),
+        prefix: NetAddr::host(ip),
+        ip,
+        brd: IpAddr::NONE,
+        opposite: IpAddr::NONE,
+        scope: bird_lib::Scope::Universe,
+        flags: Cell::default(),
+    }));
+    check(&mut core, "<INFO> Chosen router ID 192.0.2.1 according to interface candidate0");
 }
 
 /// Included files are found next to the configuration in any directory.

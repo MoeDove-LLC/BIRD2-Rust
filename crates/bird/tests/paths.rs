@@ -288,3 +288,65 @@ fn labelled_channels_without_paths() {
     let two = "protocol paths ldp1 { ipv4 { table lsp4; }; } protocol paths ldp2 { ipv6 { table lsp6; }; }";
     assert_eq!(warnings(two, "vpn6 mpls { table v6; igp table lsp6; };", "multihop;"), none);
 }
+
+/// A failed VPN next hop installs local protection. Policy can reject it,
+/// but rewriting a gateway on import or through a pipe cannot make it a path.
+#[test]
+fn vpn_protection_is_local() {
+    let mut l = lab();
+    l.configure(&format!(
+        "{TABLES} ipv4 table mirror; vpn4 table vpn_in; vpn4 table onward;
+         protocol static pe1 {{ vpn4 {{ table vpn_in; }}; igp table lsp4;
+            route 7:1 10.1.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,1)); }};
+            route 7:2 10.2.0.0/16 unreachable {{ bgp_ext_community.add((rt,1,1)); }};
+            route 7:3 10.3.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,2)); }};
+            route 7:4 10.4.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,1)); }}; }}
+         protocol l3vpn site {{ ipv4 {{ table lu4; import filter {{
+              if net = 10.4.0.0/16 then reject;
+              if net = 10.1.0.0/16 then gw = 10.0.0.3;
+              accept;
+         }}; }}; vpn4 {{ table vpn_in; }}; mpls {{ table mt; }};
+            rd 5:6; import target (rt,1,1); export target none; }}
+         protocol pipe copy1 {{ table lu4; peer table mirror; import none;
+            export filter {{ if net = 10.1.0.0/16 then gw = 10.0.0.4; accept; }}; }}
+         protocol l3vpn relay {{ ipv4 {{ table mirror; }}; vpn4 {{ table onward; }}; mpls {{ table mt; }};
+            rd 5:7; import target none; export target (rt,1,2); }}
+         protocol static service {{ ipv4 {{ table services; }}; igp table mirror;
+            route 172.16.0.0/16 recursive 10.1.0.1; }}"
+    ));
+    let expected = ["10.1.0.0/16 unreachable [site]", "10.2.0.0/16 unreachable [site]"];
+    assert_eq!(l.routes("lu4"), expected);
+    assert_eq!(l.routes("mirror"), expected);
+    assert_eq!(l.routes("services"), ["172.16.0.0/16 unreachable [service]"]);
+    assert_eq!(l.routes("onward"), ["5:7 10.2.0.0/16 unreachable [relay]"]);
+}
+
+/// A path protocol ranks the routes it accepted, including cases where the
+/// route suppressing a lower-cost peer on MED did not pass its filter.
+#[test]
+fn best_exported_vpn_path() {
+    let mut l = lab();
+    let route = |rd, asn, med, cost| {
+        format!(
+            "route 7:{rd} 10.1.0.0/16 via 10.0.0.{rd} {{
+                 bgp_ext_community.add((rt,1,1)); bgp_path.prepend({asn});
+                 bgp_med = {med}; igp_metric = {cost};
+             }};"
+        )
+    };
+    l.configure(&format!(
+        "{TABLES} vpn4 table vpn_in;
+         protocol static pe {{ vpn4 {{ table vpn_in; }}; {} {} {} }}
+         protocol l3vpn site {{ ipv4 {{ table lu4; }}; vpn4 {{ table vpn_in; }}; mpls {{ table mt; }};
+            rd 5:6; import target (rt,1,1); export target none; }}
+         protocol pipe follow {{ table lu4; peer table lsp4; import none; export where igp_metric != 30; }}",
+        route(2, 65001, 1, 30),
+        route(3, 65001, 2, 10),
+        route(4, 65002, 0, 20),
+    ));
+    let live = l.table("lu4").fib.iter().next().unwrap();
+    let follow = l.proto("follow").channels[0];
+    let best = l.core.rt_best_exported(follow, &live.addr).unwrap();
+    assert_eq!(live.best().unwrap().attrs.nh[0].gw.to_string(), "10.0.0.4");
+    assert_eq!(best.attrs.nh[0].gw.to_string(), "10.0.0.3");
+}

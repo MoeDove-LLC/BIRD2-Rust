@@ -20,6 +20,7 @@
 //! | [`compare`] | selection of the best route |
 
 pub mod af;
+mod aggregate;
 pub mod attrs;
 mod auth;
 pub mod caps;
@@ -76,11 +77,16 @@ pub static BGP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(BgpProto::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(compare::better),
+        retain_best: Some(compare::retain_best),
         mergable: Some(compare::mergable),
-        recalculate: Some(Recalculate { is_needed: compare::is_group_needed, select: compare::recalculate }),
+        recalculate: Some(Recalculate::Groups(GroupSelection {
+            is_needed: compare::is_group_needed,
+            select: compare::recalculate,
+        })),
         modify: Some(compare::modify),
         igp_metric: Some(compare::igp_metric),
         route_info: Some(compare::route_info),
+        roa_origin: Some(export::roa_origin),
         attr_text: Some(attrs::attr_text),
     },
     commands: &[show::STATISTICS],

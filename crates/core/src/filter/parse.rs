@@ -17,6 +17,7 @@ use crate::conf::symbols::Name;
 use crate::conf::{CfResult, Parser, SymClass, SymRef, Symbol, TestSame, TestSuite};
 use crate::proto::ProtoClassId;
 use crate::trie::Trie;
+use bird_lib::NetType;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -39,9 +40,22 @@ fn eval(p: &mut Parser<'_>, e: Expr) -> CfResult<Val> {
     if let Some(v) = e.as_const() {
         return Ok(v.clone());
     }
-    match p.core.f_eval(&e.line()) {
-        Ok(v) => Ok(v),
-        Err(_) => p.err("Runtime error while evaluating expression; see log for details"),
+    p.eval_constant(&e.line())
+}
+
+impl Parser<'_> {
+    pub(crate) fn eval_constant(&self, line: &Line) -> CfResult<Val> {
+        use super::interp::{run, EvalMode};
+        let report = |level, msg: std::fmt::Arguments<'_>| self.diagnose(level, msg);
+        let mode =
+            if self.lex.cli && self.report.is_none() { EvalMode::Runtime } else { EvalMode::Config(&report) };
+        run(self.core, line, None, &[], mode).map_err(|_| {
+            if self.report.is_some() {
+                self.error("Runtime error while evaluating expression")
+            } else {
+                self.error("Runtime error while evaluating expression; see log for details")
+            }
+        })
     }
 }
 fn int(p: &Parser<'_>, v: Val) -> CfResult<u32> {
@@ -215,10 +229,12 @@ fn define_attribute(p: &mut Parser<'_>) -> CfResult {
     let Some(ea) = methods::attr_type(ty) else {
         return p.err("Custom route attribute of unsupported type");
     };
-    let Some(ca) = p.core.custom_attr(&s.name, ea) else {
+    // Report a duplicate even when its first declaration took the last slot.
+    let s = p.define(&s, SymClass::Void)?;
+    let Some(attr) = p.cf.pending_attrs.reserve(p.core, &s.name, ea) else {
         return p.err("Too many custom attributes.");
     };
-    p.define(&s, SymClass::Attribute(DynAttr::new(ea, ty, ca.code)))?;
+    *s.class.borrow_mut() = SymClass::Attribute(DynAttr::new(ea, ty, attr.code));
     Ok(())
 }
 
@@ -738,7 +754,11 @@ fn named_term(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
             let [obj, arg] = arguments(p)?;
             method_x(p, name, obj, arg)
         }
-        "roa_check" | "aspa_check" | "aspa_check_downstream" | "aspa_check_upstream" => table_check(p, name),
+        "roa_check"
+        | "aspa_check"
+        | "aspa_check_downstream"
+        | "aspa_check_upstream"
+        | "aspa_check_session" => table_check(p, name),
         _ => p.syntax_error(),
     }
 }
@@ -771,6 +791,16 @@ fn table_check(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
             let upstream = term(p)?;
             after_term(p, ")")?;
             at(p, Expr::aspa_check(table, path, upstream, line(p)))
+        }
+        "aspa_check_session" => {
+            p.advance()?;
+            p.expect("(")?;
+            let table = p.rtable()?;
+            if table.addr_type != NetType::Aspa {
+                return p.err("Table type must be ASPA");
+            }
+            p.expect(")")?;
+            Ok(Expr::aspa_session(table, line(p)))
         }
         // Shortcuts for the path of a BGP route
         "aspa_check_downstream" | "aspa_check_upstream" => {

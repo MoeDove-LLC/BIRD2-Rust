@@ -135,10 +135,13 @@ static OLD_KERNEL: ProtoClass = ProtoClass {
         let labels = cf.spec::<Vec<u32>>();
         labels.iter().for_each(|l| core.mpls_label_found(*l));
         // Routes are removed while nobody can get their labels.
-        let hook = |core: &mut Core, n: &MplsNotice| {
+        let first = labels.first().copied();
+        let hook = move |core: &mut Core, n: &MplsNotice| {
             assert!(matches!(n, MplsNotice::Relabelled) && !core.mpls_recovers());
-            let text = core.cli_run("show mpls labels 1000");
-            assert!(text.contains("in the kernel since before the restart"), "{text}");
+            if let Some(label) = first {
+                let text = core.cli_run(&format!("show mpls labels {label}"));
+                assert!(text.contains("in the kernel since before the restart"), "{text}");
+            }
             log_info!("Old routes are removed");
         };
         core.mpls_serve(id, MplsKernel::default(), Rc::new(hook));
@@ -235,7 +238,47 @@ fn one_label_for_two_protocols() {
     free(&mut l, "b", 100, 0);
     assert_eq!(l.log().last().unwrap(), "b.mpls: Returned label 100 is not leased");
     free(&mut l, "a", 100, 30);
+    assert!(take(&mut l, "b", b, 100).is_err());
+    Lab::skip_time(Btime::secs(31));
+    l.settle();
     assert_eq!(take(&mut l, "b", b, 100), Ok(()));
+}
+
+#[test]
+fn overlapping_domains() {
+    let mut l = lab("mpls domain other; protocol lessee a { mpls; }
+        protocol lessee b { mpls { domain other; }; }");
+    let a = range(&mut l, "a", None);
+    let b = range(&mut l, "b", None);
+    assert_eq!(new_label(&mut l, "a", a), Some(1000));
+    assert!(take(&mut l, "b", b, 1000).is_err());
+    assert_eq!(new_label(&mut l, "b", b), Some(1001));
+    free(&mut l, "a", 1000, 0);
+    assert!(take(&mut l, "b", b, 1000).is_ok());
+}
+
+#[test]
+fn lease_release_wakes_waiting_classes() {
+    for cleanup in [false, true] {
+        let mut l = lab("protocol lessee a { mpls; }
+            protocol lessee b { disabled; ipv4 { import all; }; mpls { label range small; }; routes 1; }");
+        let r = range(&mut l, "a", Some("small"));
+        for label in 500..503 {
+            assert_eq!(new_label(&mut l, "a", r), Some(label));
+        }
+        l.command("enable b");
+        assert!(labels_of_routes(&l).is_empty());
+        if cleanup {
+            l.command("disable a");
+        } else {
+            free(&mut l, "a", 501, 30);
+            l.settle();
+            assert!(labels_of_routes(&l).is_empty());
+            free(&mut l, "a", 500, 0);
+            l.settle();
+        }
+        assert_eq!(labels_of_routes(&l), [500]);
+    }
 }
 
 #[test]
@@ -410,11 +453,14 @@ fn labels_from_before_a_restart() {
     let mut l = restart(true);
     assert_eq!((labels_of_routes(&l), l.core.mpls_recovers()), (vec![1001, 1004], true));
     let r = range(&mut l, "sr", None);
-    assert_eq!((take(&mut l, "sr", r, 1002), new_label(&mut l, "sr", r)), (Ok(()), Some(1005)));
+    assert_eq!(
+        (take(&mut l, "sr", r, 1002), new_label(&mut l, "sr", r)),
+        (Err(LabelTaken { by: None }), Some(1005))
+    );
     assert!(l
         .cli("show mpls labels 1000")
         .contains("---              in the kernel since before the restart\n"));
-    assert_eq!(used(&mut l, "dynamic"), "4");
+    assert_eq!(used(&mut l, "dynamic"), "3");
     // Neighbors get new labels only when the recovery is over.
     let slow = channel(&l, "slow");
     l.run(|core| core.channel_graceful_restart_unlock(slow));
@@ -425,13 +471,13 @@ fn labels_from_before_a_restart() {
     l.wait(Btime::millis(5));
     assert!(!l.core.mpls_recovers() && l.log().contains(&"Old routes are removed".into()));
     assert!(l.cli("show mpls labels 1000").contains("---              free\n"));
-    assert_eq!([new_label(&mut l, "sr", r), new_label(&mut l, "sr", r)], [Some(1000), Some(1003)]);
+    assert_eq!([new_label(&mut l, "sr", r), new_label(&mut l, "sr", r)], [Some(1000), Some(1002)]);
     // It is too late now.
     l.run(|core| core.mpls_label_found(1010));
-    assert_eq!([new_label(&mut l, "sr", r), new_label(&mut l, "sr", r)], [Some(1007), Some(1008)]);
+    assert_eq!([new_label(&mut l, "sr", r), new_label(&mut l, "sr", r)], [Some(1003), Some(1007)]);
 }
 
-/// Routes are not refused because of labels which nobody uses any more.
+/// Exhaustion cannot authorize aliases for the previous daemon’s labels.
 #[test]
 fn restart_in_a_small_range() {
     let mut l = Lab::new(&[&LESSEE, &OLD_KERNEL]);
@@ -442,9 +488,15 @@ fn restart_in_a_small_range() {
         protocol old k {{ mpls; label 500; label 501; }}
         protocol lessee c {{ ipv4 {{ import all; }}; mpls {{ label range small; }}; routes 3; recover; }}"
     ));
+    assert_eq!(labels_of_routes(&l), [502]);
+    assert!(l.log().iter().any(|m| m.contains("Label allocation in range small failed")));
+    for ch in l.proto("c").channels.clone() {
+        l.run(|core| core.channel_graceful_restart_unlock(ch));
+    }
+    l.settle();
+    Lab::skip_time(Btime::secs(61));
+    l.settle();
     assert_eq!(labels_of_routes(&l), [500, 501, 502]);
-    let warnings = l.log().iter().filter(|m| m.starts_with("MPLS range small is too small")).count();
-    assert_eq!(warnings, 1);
 }
 
 #[test]
@@ -494,7 +546,7 @@ fn show_labels() {
          \tvia 10.9.0.2 on eth0\n \
          \tnot in the kernel\n \
          MPLS domain e:\n \
-         1000    ---              free\n\
+         1000    ---              used by another domain\n\
          0000 \n"
     );
     l.configure("protocol lessee x { ipv4; }");

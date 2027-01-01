@@ -172,7 +172,38 @@ fn done_result(m: &Msg<'_>) -> Result<(), NlError> {
             let msg = m.data.get(4..).filter(|_| with_text).and_then(ack_text);
             Err(NlError { errno: code.saturating_neg(), msg })
         }
-        _ => Ok(()),
+        Some(0) => Ok(()),
+        None if m.data.is_empty() => Ok(()),
+        _ => Err(NlError::new(libc::EPROTO)),
+    }
+}
+
+struct Dump {
+    interrupted: bool,
+    missing_is_empty: bool,
+}
+
+impl Dump {
+    fn reply(&mut self, m: &Msg<'_>, f: &mut impl FnMut(&Msg<'_>)) -> Option<Result<(), DumpError>> {
+        self.interrupted |= m.flags as i32 & libc::NLM_F_DUMP_INTR != 0;
+        let result = match m.ty as i32 {
+            libc::NLMSG_DONE => done_result(m),
+            // A positive ACK only confirms receipt of the request.
+            libc::NLMSG_ERROR => Err(ack_result(m).err()?),
+            libc::NLMSG_OVERRUN => Err(NlError::new(libc::ENOBUFS)),
+            libc::NLMSG_NOOP => return None,
+            _ => {
+                self.missing_is_empty = false;
+                f(m);
+                return None;
+            }
+        };
+        if let Err(e) = result {
+            if !(self.missing_is_empty && e.errno == libc::ENOENT) {
+                return Some(Err(DumpError::Failed(e)));
+            }
+        }
+        Some(if self.interrupted { Err(DumpError::Interrupted) } else { Ok(()) })
     }
 }
 
@@ -203,20 +234,43 @@ impl Batch {
         self.buf.resize(align(self.buf.len()), 0);
         Ok(())
     }
-    /// Number messages from the given number on. Only the last one is always answered.
+    /// Each result must come from the kernel, including successful writes.
     fn finish(&mut self, seq: u32) {
         const ACK: u16 = libc::NLM_F_ACK as u16;
         for (i, start) in self.starts.iter().enumerate() {
             let head = &mut self.buf[*start..*start + HEADER];
             let flags = u16::from_ne_bytes([head[6], head[7]]);
-            let flags = if i + 1 == self.starts.len() { flags | ACK } else { flags & !ACK };
-            head[6..8].copy_from_slice(&flags.to_ne_bytes());
+            head[6..8].copy_from_slice(&(flags | ACK).to_ne_bytes());
             head[8..12].copy_from_slice(&seq.wrapping_add(i as u32).to_ne_bytes());
         }
     }
     fn clear(&mut self) {
         self.buf.clear();
         self.starts.clear();
+    }
+}
+
+/// Keep acknowledgements small enough for the default receive buffer.
+const ACK_WINDOW: usize = 64;
+
+type Ack = Option<Result<(), NlError>>;
+
+/// Each synchronous batch has a consecutive range of sequence numbers. A
+/// late message or an ACK for the last request cannot fill in a missing one.
+fn note_acks(first: u32, replies: &mut [Ack], data: &[u8]) -> Result<(), NlError> {
+    let mut msgs = Msgs::new(data);
+    for m in &mut msgs {
+        let i = m.seq.wrapping_sub(first) as usize;
+        if m.ty as i32 == libc::NLMSG_ERROR {
+            if let Some(slot) = replies.get_mut(i) {
+                *slot = Some(ack_result(&m));
+            }
+        }
+    }
+    if msgs.remnant() == 0 {
+        Ok(())
+    } else {
+        Err(NlError::new(libc::EMSGSIZE))
     }
 }
 
@@ -281,18 +335,25 @@ impl NlSocket {
                 return Err(NlError::new(libc::EMSGSIZE));
             };
             let mut msgs = Msgs::new(&self.buf[..len]);
+            let mut reply = None;
             for m in &mut msgs {
                 if m.seq != self.seq {
                     self.warnings.push(format!(
                         "nl_get_reply: Ignoring out of sequence netlink packet ({:x} != {:x})",
                         m.seq, self.seq
                     ));
-                } else if let Some(r) = f(&m) {
-                    return Ok(r);
+                } else if reply.is_none() {
+                    reply = f(&m);
+                } else {
+                    return Err(NlError::new(libc::EPROTO));
                 }
             }
             if msgs.remnant() > 0 {
                 self.warnings.push(format!("nl_get_reply: Found packet remnant of size {}", msgs.remnant()));
+                return Err(NlError::new(libc::EMSGSIZE));
+            }
+            if let Some(r) = reply {
+                return Ok(r);
             }
         }
     }
@@ -314,35 +375,34 @@ impl NlSocket {
         batch.finish(first);
         self.seq = first.wrapping_add(count as u32 - 1);
         let mut errors = vec![];
-        let result = self.send_data(&batch.buf).and_then(|()| self.batch_replies(first, count, &mut errors));
-        batch.clear();
-        if let Err(e) = result {
-            // It is not known what the kernel has done with the rest.
-            let next = errors.last().map_or(0, |(i, _)| i + 1);
-            errors.extend((next..count).map(|i| (i, e.clone())));
+        for start in (0..count).step_by(ACK_WINDOW) {
+            let stop = count.min(start + ACK_WINDOW);
+            let end = batch.starts.get(stop).copied().unwrap_or(batch.buf.len());
+            let data = &batch.buf[batch.starts[start]..end];
+            let mut replies: [Ack; ACK_WINDOW] = std::array::from_fn(|_| None);
+            let replies = &mut replies[..stop - start];
+            let seq = first.wrapping_add(start as u32);
+            let result = self.send_data(data).and_then(|()| self.batch_replies(seq, replies));
+            let missing = result.err().unwrap_or_else(|| NlError::new(libc::ENOMSG));
+            for (i, reply) in replies.iter_mut().enumerate() {
+                if let Err(e) = reply.take().unwrap_or_else(|| Err(missing.clone())) {
+                    errors.push((start + i, e));
+                }
+            }
         }
+        batch.clear();
         errors
     }
-    fn batch_replies(&mut self, first: u32, count: usize, errors: &mut Vec<(usize, NlError)>) -> Result<(), NlError> {
-        loop {
+    fn batch_replies(&mut self, first: u32, replies: &mut [Ack]) -> Result<(), NlError> {
+        while replies.last().is_some_and(Option::is_none) {
             let Some(len) = receive(self.fd.as_raw_fd(), &mut self.buf)? else {
                 self.warnings.push("nl_get_reply: got truncated reply".into());
                 self.buf.resize(self.buf.len() * 2, 0);
                 return Err(NlError::new(libc::EMSGSIZE));
             };
-            for m in Msgs::new(&self.buf[..len]).filter(|m| m.ty as i32 == libc::NLMSG_ERROR) {
-                let i = m.seq.wrapping_sub(first) as usize;
-                if i >= count {
-                    continue;
-                }
-                if let Err(e) = ack_result(&m) {
-                    errors.push((i, e));
-                }
-                if i == count - 1 {
-                    return Ok(());
-                }
-            }
+            note_acks(first, replies, &self.buf[..len])?;
         }
+        Ok(())
     }
 
     /// Ask for one object; `parse` is called with the answer.
@@ -350,7 +410,7 @@ impl NlSocket {
         self.send(&mut req)?;
         self.replies(|m| {
             Some(match m.ty as i32 {
-                libc::NLMSG_ERROR => Err(ack_result(m).err().unwrap_or(NlError::new(libc::ENOENT))),
+                libc::NLMSG_ERROR => Err(ack_result(m).err().unwrap_or(NlError::new(libc::EPROTO))),
                 _ => Ok(parse(m)),
             })
         })?
@@ -359,29 +419,9 @@ impl NlSocket {
     /// Request a list of objects and pass them to `f` as they come. A routing
     /// table which does not exist yet is the same as an empty one.
     pub fn dump(&mut self, mut req: Request, mut f: impl FnMut(&Msg<'_>)) -> Result<(), DumpError> {
-        let mut interrupted = false;
-        let result = self.send(&mut req).and_then(|()| {
-            self.replies(|m| {
-                interrupted |= m.flags as i32 & libc::NLM_F_DUMP_INTR != 0;
-                match m.ty as i32 {
-                    libc::NLMSG_DONE => Some(done_result(m)),
-                    libc::NLMSG_ERROR => Some(ack_result(m)),
-                    _ => {
-                        f(m);
-                        None
-                    }
-                }
-            })?
-        });
-        match result {
-            Err(e) if e.errno != libc::ENOENT => return Err(DumpError::Failed(e)),
-            _ => {}
-        }
-        if interrupted {
-            Err(DumpError::Interrupted)
-        } else {
-            Ok(())
-        }
+        self.send(&mut req).map_err(DumpError::Failed)?;
+        let mut dump = Dump { interrupted: false, missing_is_empty: req.missing_is_empty };
+        self.replies(|m| dump.reply(m, &mut f)).map_err(DumpError::Failed)?
     }
 }
 
@@ -466,10 +506,10 @@ impl EventSocket {
 
     /// Do not receive notifications about changes which were made by this daemon. They would
     /// only fill the buffer during many changes and wake up the daemon. These are routes and next
-    /// hop objects changed through the socket with the given port, any routes with the given origin
-    /// (`RTPROT_*`), and entries of forwarding databases which were learned externally.
+    /// hop objects changed through the socket with the given port, and externally learned
+    /// forwarding database entries. Other writers can use the same route protocol.
     /// Neighbors which are not in the database of a bridge are left out too.
-    pub fn ignore_own_changes(&self, port: u32, origin: u8) -> io::Result<()> {
+    pub fn ignore_own_changes(&self, port: u32) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
         const LOAD_HALF: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
@@ -483,13 +523,11 @@ impl EventSocket {
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
             is(libc::RTM_NEWROUTE, 6),
             is(libc::RTM_DELROUTE, 5),
-            is(RTM_NEWNEXTHOP, 6),
-            is(RTM_DELNEXTHOP, 5),
-            is(libc::RTM_NEWNEIGH, 6),
-            is(libc::RTM_DELNEIGH, 5),
+            is(RTM_NEWNEXTHOP, 4),
+            is(RTM_DELNEXTHOP, 3),
+            is(libc::RTM_NEWNEIGH, 4),
+            is(libc::RTM_DELNEIGH, 3),
             op(RETURN, 0, 0, u32::MAX),
-            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
-            op(JUMP_EQ, 6, 0, origin.into()),
             op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
             op(JUMP_EQ, 4, 5, port.to_be()),
             op(LOAD_BYTE, 0, 0, HEADER as u32), // ndm_family
@@ -571,6 +609,67 @@ mod tests {
 
     fn msg(flags: i32, data: &[u8]) -> Msg<'_> {
         Msg { ty: libc::NLMSG_ERROR as u16, flags: flags as u16, seq: 1, pid: 0, data }
+    }
+
+    #[test]
+    fn batch_requests_each_ack() {
+        let mut batch = Batch::default();
+        for _ in 0..3 {
+            batch.push(Request::new(libc::RTM_NEWROUTE, 0, &[])).unwrap();
+        }
+        batch.finish(u32::MAX);
+        let acks = Msgs::new(&batch.buf)
+            .filter(|m| m.flags as i32 & libc::NLM_F_ACK != 0)
+            .map(|m| m.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(acks, [u32::MAX, 0, 1]);
+
+        let mut replies = [None, None, None];
+        let mut ack = |seq, code: i32| {
+            let mut r = Request::new(libc::NLMSG_ERROR as u16, 0, &(-code).to_ne_bytes());
+            note_acks(u32::MAX, &mut replies, r.finish(seq).unwrap()).unwrap();
+        };
+        ack(u32::MAX - 1, 0);
+        ack(0, libc::EEXIST);
+        ack(1, 0);
+        assert_eq!(replies, [None, Some(Err(NlError::new(libc::EEXIST))), Some(Ok(()))]);
+    }
+
+    #[test]
+    fn dump_completion() {
+        let mut discard = |_: &Msg<'_>| {};
+        let mut dump = Dump { interrupted: false, missing_is_empty: false };
+        let ack = msg(0, &[0; 4]);
+        let done = Msg { ty: libc::NLMSG_DONE as u16, ..ack };
+        let interrupted = libc::NLM_F_DUMP_INTR as u16;
+        assert_eq!(dump.reply(&ack, &mut discard), None);
+        assert_eq!(
+            dump.reply(&Msg { flags: interrupted, ..done }, &mut discard),
+            Some(Err(DumpError::Interrupted))
+        );
+        let row = Msg { ty: libc::RTM_NEWROUTE, flags: interrupted, ..ack };
+        let errno = (-libc::ENOENT).to_ne_bytes();
+        let missing = msg(0, &errno);
+        for (specific, with_row) in [(false, false), (true, false), (true, true)] {
+            let mut dump = Dump { interrupted: false, missing_is_empty: specific };
+            if with_row {
+                assert_eq!(dump.reply(&row, &mut discard), None);
+            }
+            let result = dump.reply(&missing, &mut discard).unwrap();
+            assert_eq!(result.is_ok(), specific && !with_row);
+        }
+        let mut dump = Dump { interrupted: false, missing_is_empty: false };
+        assert_eq!(dump.reply(&row, &mut discard), None);
+        assert_eq!(dump.reply(&done, &mut discard), Some(Err(DumpError::Interrupted)));
+    }
+
+    #[test]
+    fn dump_status() {
+        for data in [&[0; 3][..], &[1, 0, 0, 0]] {
+            assert!(done_result(&msg(0, data)).is_err());
+        }
+        assert!(done_result(&msg(0, &[])).is_ok());
+        assert!(done_result(&msg(0, &0i32.to_ne_bytes())).is_ok());
     }
 
     #[test]

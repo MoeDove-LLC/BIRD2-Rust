@@ -5,6 +5,7 @@ mod codec;
 mod exchange;
 mod fuzz;
 mod indirect;
+mod origin;
 mod paths;
 mod prefix_sid;
 mod received;
@@ -12,12 +13,30 @@ mod rfc;
 mod selection;
 mod sessions;
 
+use crate::caps::Caps;
 use crate::proto::{BgpProto, LabelStacks, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use crate::BGP;
 use bird_core::prelude::*;
 use bird_core::table::RaMode;
 use bird_testkit::Lab;
 use std::any::Any;
+
+/// The stand-ins skip both incoming connection lookup (local port) and
+/// the object lock for static neighbors (remote port).
+pub(crate) fn assert_distinct_ports(lab: &Lab, names: impl IntoIterator<Item = impl AsRef<str>>) {
+    use std::collections::BTreeSet;
+
+    let mut addresses = BTreeSet::new();
+    let mut local = BTreeSet::new();
+    let mut remote = BTreeSet::new();
+    for name in names {
+        let cf = lab.proto(name.as_ref()).cf.spec::<Rc<crate::config::BgpConfig>>();
+        addresses.insert((cf.local_ip, cf.remote_ip));
+        assert!(local.insert(cf.local_port), "duplicate local port {}", cf.local_port);
+        assert!(remote.insert(cf.remote_port), "duplicate remote port {}", cf.remote_port);
+    }
+    assert_eq!(addresses.len(), 1);
+}
 
 /// The protocol with an open session from its start.
 struct Offline(BgpProto);
@@ -45,7 +64,6 @@ impl Proto for Offline {
         }
         p.as4_session = conf.enable_as4;
         p.conn = Some(Side::Out);
-        p.conns[Side::Out].remote_caps.llgr_aware = conf.llgr_time != 1;
         if conf.multihop.is_none() {
             p.neigh = core.neigh_find(p.id, p.remote_ip, None, NeighFlags::STICKY);
         }
@@ -66,6 +84,9 @@ impl Proto for Offline {
         }
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
+            if p.channels[i].conf.export_table {
+                core.channel_setup_out_table(p.channels[i].id);
+            }
             if p.channels[i].conf.import_table {
                 core.channel_setup_in_table(p.channels[i].id);
                 core.channels[p.channels[i].id].reloadable = true;
@@ -73,7 +94,6 @@ impl Proto for Offline {
         }
         core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);
-        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         PState::Up
     }
     fn rt_notify(
@@ -89,11 +109,23 @@ impl Proto for Offline {
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         self.0.preexport(core, ch, n, r)
     }
+    fn preexport_update(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        self.0.preexport_update(core, ch, n, r)
+    }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.0.reconfigure(core, new)
     }
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        self.0.postexport(core, ch, n, r, silent)
+    }
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        self.0.export_table_attr(ch, r)
+    }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         self.0.reload_routes(core, ch)
+    }
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        self.0.refill_routes(core, ch)
     }
     fn channel_reconfigure(
         &mut self,
@@ -116,7 +148,7 @@ impl Wire {
     /// Interfaces `eth0` with 10.0.0.1/24 and 2001:db8::1/64, `eth1` with
     /// 10.0.1.1/24.
     fn new(others: &[&'static ProtoClass], config: &str) -> Wire {
-        let bgp = ProtoClass {
+        static OFFLINE: ProtoClass = ProtoClass {
             init: |core, pid, cf| {
                 let mut p = BgpProto::new(core, pid, cf);
                 p.remote_id = p.remote_ip.to_ip4().0;
@@ -124,7 +156,7 @@ impl Wire {
             },
             ..BGP
         };
-        let mut classes: Vec<&'static ProtoClass> = vec![Box::leak(Box::new(bgp))];
+        let mut classes = vec![&OFFLINE];
         classes.extend(others);
         let mut lab = Lab::new(&classes);
         lab.iface("eth0", 1, &["10.0.0.1/24", "2001:db8::1/64", "fe80::1/64"]);
@@ -142,6 +174,16 @@ impl Wire {
     }
     fn info(&mut self, name: &str) -> Rc<SessionInfo> {
         self.with(name, |p, _| p.info.clone())
+    }
+
+    /// Declare the peer's OPEN before injecting routes.
+    fn peer_caps(&mut self, name: &str, mut caps: Caps) {
+        caps.finish();
+        self.with(name, |p, _| {
+            let conn = &mut p.conns[Side::Out];
+            conn.ext_messages = p.conf.enable_extended_messages && caps.ext_messages;
+            conn.remote_caps = caps;
+        });
     }
 
     /// Whole UPDATE with the given body
@@ -223,4 +265,30 @@ fn hex(text: &str) -> Vec<u8> {
 fn update(withdrawn: &str, attrs: &str, announced: &str) -> Vec<u8> {
     let (w, a, n) = (hex(withdrawn), hex(attrs), hex(announced));
     [&(w.len() as u16).to_be_bytes()[..], &w, &(a.len() as u16).to_be_bytes(), &a, &n].concat()
+}
+
+/// Split the three sections independently of the production decoder.
+fn update_sections(body: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let (withdrawn, rest) = body[2..].split_at(field_length(body));
+    let (attrs, announced) = rest[2..].split_at(field_length(rest));
+    (withdrawn, attrs, announced)
+}
+
+fn field_length(buf: &[u8]) -> usize {
+    usize::from(u16::from_be_bytes([buf[0], buf[1]]))
+}
+
+/// Read a whole path attribute, including its short or extended header.
+fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
+    let (_, mut attrs, _) = update_sections(body);
+    while !attrs.is_empty() {
+        let len =
+            if attrs[0] & 0x10 != 0 { 4 + field_length(&attrs[2..]) } else { 3 + usize::from(attrs[2]) };
+        let (attr, rest) = attrs.split_at(len);
+        if attr[1] == code {
+            return Some(attr.to_vec());
+        }
+        attrs = rest;
+    }
+    None
 }

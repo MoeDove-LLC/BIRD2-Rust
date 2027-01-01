@@ -143,12 +143,13 @@ impl Model {
         let kinds = [Kind::Normal, Kind::Stub, Kind::Nssa];
         let mut list = vec![Kind::Normal];
         (0..rnd.below(4)).for_each(|_| list.push(kinds[rnd.below(3)]));
+        let is_v2 = rnd.chance(50);
         let mut m = Model {
-            is_v2: rnd.chance(50),
+            is_v2,
             costs: vec![],
             weights: vec![],
             has_summaries: false,
-            rfc1583: rnd.chance(30),
+            rfc1583: rnd.chance(30) && is_v2,
             ecmp: false,
             merge_external: false,
             discard_routes: false,
@@ -174,7 +175,8 @@ impl Model {
             };
             self.kinds.iter().map(&mut choose).collect()
         };
-        (self.ranges, self.ext_ranges) = (ranges(&NETS[5..7], 40), ranges(&EXT_NETS[3..5], 40));
+        (self.ranges, self.ext_ranges) =
+            (ranges(&[NETS[5], NETS[6], "10.50.0.0/21"], 40), ranges(&EXT_NETS[3..5], 40));
         let mut pairs = || self.kinds.iter().map(|_| [rnd.metric(), rnd.metric()]).collect();
         (self.costs, self.weights) = (pairs(), pairs());
         self.has_summaries = rnd.chance(70);
@@ -490,9 +492,9 @@ impl<'a> Oracle<'a> {
         (0..count).for_each(|a| o.intra_area(a));
         o.inter_area();
         (1..count).for_each(|a| o.transit(a));
-        let internal = o.routes.clone();
+        o.protect_ranges();
         if m.is_abr() {
-            o.summaries(&internal);
+            o.summaries();
         }
         o.externals();
         if m.is_abr() {
@@ -609,8 +611,28 @@ impl<'a> Oracle<'a> {
         }
     }
 
+    /// Check each configured range against the intra-area routes directly,
+    /// independently of the grouping into summary LSAs.
+    fn protect_ranges(&mut self) {
+        for (area, ranges) in self.m.ranges.iter().enumerate() {
+            for range in ranges.keys().map(|n| net(n)).filter(|n| n.pxlen() > 0) {
+                let active = self
+                    .routes
+                    .iter()
+                    .any(|(n, r)| r.kind == 0 && r.area == area && !r.hops.is_empty() && n.is_in(&range));
+                if !active || self.routes.get(&range).is_some_and(|r| r.kind == 0) {
+                    continue;
+                }
+                self.routes.remove(&range);
+                if self.m.discard_routes {
+                    self.routes.insert(range, Route::discard(1));
+                }
+            }
+        }
+    }
+
     /// Summary LSAs (12.4.3 of RFC 2328)
-    fn summaries(&mut self, internal: &BTreeMap<NetAddr, Route>) {
+    fn summaries(&mut self) {
         let m = self.m;
         // Metrics of ranges by their areas
         let mut ranges: BTreeMap<(usize, NetAddr), u32> = BTreeMap::new();
@@ -618,19 +640,10 @@ impl<'a> Oracle<'a> {
             let all = m.ranges[r.area].keys().map(|range| net(range)).filter(|range| n.is_in(range));
             all.max_by_key(NetAddr::pxlen).filter(|_| r.kind == 0)
         };
-        for (n, r) in internal {
+        for (n, r) in &self.routes {
             if let Some(range) = range_of(n, r) {
                 let metric = ranges.entry((r.area, range)).or_default();
                 *metric = r.metric1.max(*metric);
-            }
-        }
-        // A range replaces an inter-area route.
-        for (_, range) in ranges.keys() {
-            if self.routes.get(range).is_some_and(|r| r.kind == 1) {
-                self.routes.remove(range);
-            }
-            if m.discard_routes && !self.routes.contains_key(range) {
-                self.routes.insert(range.clone(), Route::discard(1));
             }
         }
         for a in 0..m.areas.len() {

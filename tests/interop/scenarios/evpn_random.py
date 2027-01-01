@@ -2,11 +2,11 @@
 and configuration: at the end, everything is as after a fresh start. EVPN_ROUNDS and
 EVPN_SEED make longer or other tests."""
 
-import os
 import random
 import re
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios.bgp_update import Speaker, shown
 from scenarios.vpn import BRIDGE_CMD
@@ -195,7 +195,7 @@ class World:
 
 
 def run(lab, a, vlans):
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("EVPN_ROUNDS", 30), ("EVPN_SEED", 1)))
+    rounds, seed = seeded_rounds("EVPN", 30)
     rnd = random.Random(seed)
     w = World(lab, rnd, vlans)
     r = Router(lab, "n1", vlans)
@@ -233,11 +233,11 @@ def run(lab, a, vlans):
     return f"{len(state['fdb'])} entries, {len(state['etab'])} addresses"
 
 
-def test_bridge(lab, a, b):
+def test_bridge(lab, a):
     return run(lab, a, False)
 
 
-def test_vlans(lab, a, b):
+def test_vlans(lab, a):
     return run(lab, a, True)
 
 

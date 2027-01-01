@@ -438,6 +438,59 @@ fn errors() {
     );
 }
 
+#[test]
+fn show_indirect_without_protocol() {
+    let mut l = lab();
+    l.configure("protocol static { ipv4; }");
+    let cli = bird_core::cli::Cli::detached();
+    for line in ["show indirect", "restrict"] {
+        let run = l.core.cli_parse(&cli, line).unwrap();
+        run(&mut l.core, &cli);
+    }
+    assert_eq!(
+        cli.take_output(),
+        "8003 There is no protocol indirect, so 'gateway indirect' is the same as 'gateway recursive'\n\
+         0016 Access restricted\n"
+    );
+}
+
+#[test]
+fn show_indirect_provider() {
+    let reply = |status: &str, rows: &str| {
+        let header = "Router                     Label     Metric    Routes  Looked for in";
+        format!("1040-{status}\n {header}\n{rows}0000 \n")
+    };
+    let idle = "protocol indirect idle { disabled; mpls { table mtab; }; }";
+    let active = config(10, "", "route 10.1.0.0/16 recursive 192.0.2.1;");
+    let expected = reply(
+        "i: 1 router",
+        " 192.0.2.1                    100        ---         1  master4\n \tvia 10.0.1.2 on eth1\n",
+    );
+    let mut l = lab();
+    l.configure(&active);
+    assert_eq!(l.cli("show indirect"), expected);
+    l.configure(&format!("{active} {idle}"));
+    assert_eq!(l.cli("show indirect"), expected);
+
+    let mut l = lab();
+    l.configure(&active.replace("protocol indirect i", &format!("{idle} protocol indirect i")));
+    assert_eq!(l.cli("show indirect"), expected);
+    // The first instance can be up but still waiting for the second one to finish.
+    l.command("enable idle");
+    l.advance(Btime::secs(2));
+    assert_eq!(l.state("idle"), "up");
+    assert_eq!(l.cli("show indirect"), expected);
+
+    let mut l = Lab::new(CLASSES);
+    let disabled = format!("mpls domain d; mpls table mtab; {idle}");
+    l.configure(&disabled);
+    assert_eq!(l.cli("show indirect"), reply("idle: disabled", ""));
+    l.configure(&format!("{disabled} protocol indirect i {{ mpls {{ table mtab; }}; }}"));
+    assert_eq!(l.cli("show indirect"), reply("i: Interface lo is down", ""));
+    l.iface_flags("lo", 1, LOOPBACK, &["192.0.2.200/32"]);
+    assert_eq!(l.cli("show indirect"), reply("i: 0 routers", ""));
+}
+
 /// What an administrator sees
 #[test]
 fn commands() {
@@ -449,11 +502,6 @@ fn commands() {
             |s: &str| s.get(if s.starts_with(' ') { 1 } else { 5 }..).unwrap_or("").trim_end().to_string();
         out.lines().map(line).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
     };
-    l.configure("protocol static { ipv4; }");
-    assert_eq!(
-        text(&mut l, "show indirect"),
-        "There is no protocol indirect, so 'gateway indirect' is the same as 'gateway recursive'"
-    );
     let vpn = "vpn4 table vpntab; ipv4 table red4; ipv4 table lsp4;
          protocol paths { ipv4 { table lsp4; }; path 192.0.2.1/32 via 10.0.1.7 mpls 77 metric 20; }
          protocol static v { vpn4 { table vpntab; }; igp table lsp4; gateway indirect; route 1:1 10.9.0.0/16 recursive 192.0.2.1 mpls 300; }";

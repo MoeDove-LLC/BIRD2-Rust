@@ -10,26 +10,33 @@ import sys
 import time
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
+from scenarios import _bgp_dependencies as deps
 from scenarios import _bgp_messages as msgs
 from scenarios import bgp
-
-SPEAKER = os.path.join(os.path.dirname(__file__), "../tools/bgp_speaker.py")
+from scenarios._damping import NET, check_suppressed, damped_pair, flap
 
 
 class Speaker:
-    """Raw neighbors in the namespace of a node, see `tools/bgp_speaker.py`."""
+    """One JSON reply per request from a synchronous or live BGP peer."""
 
-    def __init__(self, node):
-        self.proc = node.popen(sys.executable, SPEAKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __init__(self, node, tool="bgp_speaker.py"):
+        path = os.path.join(os.path.dirname(__file__), "../tools", tool)
+        self.proc = node.popen(sys.executable, path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
-    def ask(self, *command):
+    def ask(self, *command, responses=None):
+        self.expected = len(command[1]) if command and command[0] in ("together", "sequence") else responses
         self.proc.stdin.write(json.dumps(command) + "\n")
         self.proc.stdin.flush()
 
     def answer(self):
         line = self.proc.stdout.readline()
-        check(line, "the raw neighbor has ended")
-        return json.loads(line)
+        check(line.endswith("\n"), "the raw neighbor ended before a complete reply")
+        reply = json.loads(line)
+        if self.expected is not None:
+            check(isinstance(reply, list) and len(reply) == self.expected,
+                  f"expected {self.expected} answers from the raw neighbor")
+        return reply
 
     def do(self, *command):
         self.ask(*command)
@@ -72,11 +79,15 @@ protocol bgp o{k} from common{k} {{ neighbor 10.1.0.{40 + k} as {out_asn}; {out_
     return conf
 
 
+def table_dump(node):
+    return "\n".join(text for _, text in node.route_reply("all table all"))
+
+
 def shown(node):
     """Routes of all tables without times, and without the default LOCAL_PREF: the
     original forgets it when a wrong one was received. Marks of routes suppressed by
     `deterministic med` are left out, too: here they are shown just when MED decides."""
-    text = node.show("show route all table all").replace("\tBGP.local_pref: 100\n", "")
+    text = table_dump(node).replace("\tBGP.local_pref: 100\n", "")
     text = re.sub(r" \((\d+)-(\S*)\) \[", r" (\1\2) [", text)
     return {t[0]: t[1] for t in re.findall(r"^Table (\S+):\n(.*?)(?=^Table |\Z)", re.sub(r" \d\d:\d\d:\d\d\.\d+", "", text), re.M | re.S)}
 
@@ -107,7 +118,7 @@ def both(speakers, commands):
     """Answers to commands from the neighbors of both daemons, as pairs."""
     for s in speakers:
         s.ask("together", commands)
-    return list(zip(*(s.answer() for s in speakers)))
+    return list(zip(*(s.answer() for s in speakers), strict=True))
 
 
 def comparable(node, routes):
@@ -127,7 +138,7 @@ def test_random_messages(lab, a, b):
     routes and what is announced to others. For a longer test, there are the variables
     BGP_ROUNDS and BGP_SEED; it may find known defects of the original, see
     `docs/DIFFERENCES.md`."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 20), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 20)
     nodes, speakers = twins(lab, a, b)
     rnd = random.Random(seed)
     different, count, refused, shown_nets, sent_nets = [], 0, 0, 0, 0
@@ -141,7 +152,7 @@ def test_random_messages(lab, a, b):
             if "add_path" not in options and rnd.random() < 0.8:
                 m = msgs.damaged(rnd, m)
             sent[k] = m.hex()
-        for (x, y), (k, m) in zip(both(speakers, [("send", f"i{k}", [m]) for k, m in sent.items()]), sent.items()):
+        for (x, y), (k, m) in zip(both(speakers, [("send", f"i{k}", [m]) for k, m in sent.items()]), sent.items(), strict=True):
             count += 1
             refused += x is not None
             if x != y:
@@ -167,6 +178,7 @@ def test_random_messages(lab, a, b):
 
 
 test_random_messages.weight = 5
+test_random_messages.differential = True
 
 
 # Options of the sessions of a table from which the best route is chosen, options of
@@ -193,13 +205,16 @@ CHOICES = ["0c0b10", "180b0202", "200b030303"]
 
 
 def selecting_daemon():
+    # Both implementations resolve an explicit blackhole. The random
+    # candidates also use 10.99.4.1, which has no route. The different
+    # treatment of an explicit unreachable is checked in random_dependences.
     conf = """router id 10.1.0.1;
 protocol device { scan time 1; }
 protocol static hops {
   ipv4;
   route 10.99.1.0/24 via 10.1.0.9 { igp_metric = 10; };
   route 10.99.2.0/24 via 10.1.0.8 { igp_metric = 20; };
-  route 10.99.3.0/24 unreachable;
+  route 10.99.3.0/24 blackhole;
 }
 """
     for v, (opts, table, out) in enumerate(SELECTIONS):
@@ -255,7 +270,7 @@ def candidate(rnd, v, j):
 def test_random_selection(lab, a, b):
     """Both implementations choose the same routes among those of several neighbors,
     whatever the order of changes is."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 60), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 60)
     nodes, speakers = [], []
     for name, impl in (("n1", a), ("n2", b)):
         n, p = lab.node(name), lab.node("p" + name[1:])
@@ -300,112 +315,64 @@ def test_random_selection(lab, a, b):
 
 
 test_random_selection.weight = 5
+test_random_selection.differential = True
 
 
-# Neighbors whose unicast routes decide about flowspec rules of the others.
-RULERS = [(65002, "direct;"), (65003, "direct;"), (65004, "multihop;"), (65001, "direct;")]
-RULES = ["0501180b0202", "0401100b02", "0501180b0303", "0301080b"]
-UNICAST = ["180b0202", "100b02", "200b020201", "180b0303", "080b"]
-
-
-def depending_daemon(copts="", hole="route 10.99.2.0/24 unreachable;"):
-    conf = """router id 10.1.0.1;
-protocol device { scan time 1; }
-ipv4 table prefixes { trie; }; flow4 table rules; ipv4 table hops;
-protocol static h0 { ipv4 { table hops; }; route 10.99.0.0/16 via 10.1.0.9; }
-protocol static h1 { ipv4 { table hops; }; route 10.99.1.0/24 via 10.1.0.8; """ + hole + """ }
-protocol static h2 { ipv4 { table hops; }; route 10.99.1.0/25 via 10.1.0.7 { igp_metric = 5; }; }
-"""
-    for j, (asn, session) in enumerate(RULERS):
-        conf += f"""
-protocol bgp i{j} {{
-  local 10.1.0.1 as 65001; neighbor 10.1.0.{10 + j} as {asn}; {session} passive; error wait time 1, 1; hold time 240;
-  ipv4 {{ table prefixes; igp table hops; gateway recursive; /*new allow unresolved next hop;*/ import all; export none; {copts} }};
-  flow4 {{ table rules; base table prefixes; validate; import all; export none; {copts} }};
-}}
-"""
-    return conf + """
-protocol bgp o {
-  local 10.1.0.1 as 65001; neighbor 10.1.0.40 as 65009; passive; error wait time 1, 1; hold time 240;
-  ipv4 { table prefixes; igp table hops; import none; export all; };
-  flow4 { table rules; import none; export all; };
-}
-"""
-
-
-def dependence_step(rnd):
-    """Neighbor and its message, or an instance to be switched."""
-    if rnd.random() < 0.2:
-        return rnd.choice(["h0", "h1", "h2", "reload"]), None
-    j = rnd.randrange(len(RULERS))
-    fam = rnd.choice([msgs.IP4, msgs.FLOW4])
-    nets = "".join(rnd.sample(UNICAST, 2) if fam == msgs.IP4 else rnd.sample(RULES, 2))
-    if rnd.random() < 0.3:
-        return j, msgs.Message(nets) if fam == msgs.IP4 else msgs.Message(attrs=[msgs.unreach(fam, [nets])])
-    path = [] if RULERS[j][0] == 65001 else [RULERS[j][0]]
-    path = path + rnd.choice([[], [7], [65002]])
-    attrs = [msgs.ORIGIN, (0x40, 2, (f"02{len(path):02x}" + "".join(f"{x:08x}" for x in path)) if path else "")]
-    if RULERS[j][0] == 65001:
-        attrs.append(msgs.LOCAL_PREF)
-        if rnd.random() < 0.5:
-            attrs.append((0x80, 9, rnd.choice(["0a01000a", "0a01000b"])))
-    if fam == msgs.FLOW4:
-        return j, msgs.Message(attrs=[*attrs, msgs.reach(fam, [nets])])
-    return j, msgs.Message("", [*attrs, (0x40, 3, rnd.choice(["0a630101", "0a630181", "0a630201", "0a630301"]))], nets)
-
-
-def test_random_dependences(lab, a, b, copts=("", ""), hole=()):
-    """Recursive next hops follow changes of the IGP table, and validation of flowspec
-    rules follows unicast routes, in the same way."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 60), ("BGP_SEED", 1)))
+def test_random_dependences(lab, a, b, copts=("", ""), hole=True):
+    """IGP changes affect unicast selection and the rules eligible for export."""
+    rounds, seed = seeded_rounds("BGP", 60)
     nodes, speakers = [], []
     for name, impl, options in (("n1", a, copts[0]), ("n2", b, copts[1])):
         n, p = lab.node(name), lab.node("p" + name[1:])
         lab.link(n, p, ("10.1.0.1/16", "10.1.1.1/16"), names=("eth0", "eth0"))
         commands = []
-        for j, asn in [*((10 + j, asn) for j, (asn, _) in enumerate(RULERS)), (40, 65009)]:
+        for j, asn in [*((10 + j, asn) for j, (asn, _) in enumerate(deps.RULERS)), (40, 65009)]:
             p.ip("addr", "add", f"10.1.0.{j}/16", "dev", "eth0")
             commands.append(("open", "o" if j == 40 else f"i{j - 10}", f"10.1.0.{j}", "10.1.0.1", asn, [msgs.IP4, msgs.FLOW4], []))
-        n.start(impl, depending_daemon(options, *hole))
+        n.start(impl, deps.daemon(options, hole))
         s = Speaker(p)
         s.do("together", commands)
         nodes.append(n)
         speakers.append(s)
-    rnd, history, off, rules = random.Random(seed), [], set(), 0
+    rnd, history, off = random.Random(seed), [], set()
+    received = {msgs.IP4: {}, msgs.FLOW4: {}}
+    state = []
+
+    def converged():
+        state[:] = [shown(n) for n in nodes]
+        left, x = deps.verify(a, state[0], received, off)
+        right, y = deps.verify(b, state[1], received, off)
+        check(left == right, "different candidates or attributes")
+        return x, y
+
     for r in range(rounds):
         for _ in range(rnd.randint(1, 3)):
-            who, m = dependence_step(rnd)
+            who, m = deps.step(rnd, received, off, hole)
             history.append(f"{who} {m.hex() if m else 'switched'}")
             if m:
                 x, y = both(speakers, [("send", f"i{who}", [m.hex()])])[0]
                 check(x == y is None, f"notifications {x} {y} after {m.hex()}")
             elif who == "reload":
-                nodes[0].cli("reload in all")
+                reply = nodes[0].cli("reload in all")
+                reloaded = {line.split(":")[0] for code, line in reply if code == 15}
+                check(all(f"i{j}" in reloaded for j in range(len(deps.RULERS))), reply)
             else:
-                off ^= {who}
                 for n in nodes:
                     n.cli(("disable " if who in off else "enable ") + who)
-                    # Next hops are resolved by an event. It is done before later commands.
-                    n.session(["show status"] * 3)
-        state = []
-
-        def same():
-            state[:] = [shown(n) for n in nodes]
-            return state[0] == state[1]
-
+                # Resolve this change before the next one can hide it.
+                lab.wait(converged, 6, f"next hops after toggling {who} in round {r}")
         try:
-            lab.wait(same, 6, "the same routes")
+            expect = lab.wait(converged, 6, "unicast and FlowSpec routes")
             exported = both(speakers, [("routes", "o", [msgs.IP4, msgs.FLOW4])])[0]
-            check(exported[0] == exported[1], f"exported\n{exported[0]}\n{exported[1]}")
+            for impl, actual, wanted in zip((a, b), exported, expect):
+                check(actual == wanted, f"{impl} exported {actual}, expected {wanted}")
         except Failure as e:
             nodes[0].write("different", "\n".join([*history, *map(str, state)]))
             raise Failure(f"round {r}, {e}:\n{state[0]}\n{state[1]}") from None
-        rules += state[0]["rules"].count("Type: BGP")
-    check(rules > rounds, f"{rules} rules")
-    return f"{len(history)} changes, {rules} rules"
 
 
 test_random_dependences.weight = 5
+test_random_dependences.differential = True
 
 
 def test_import_table(lab, a, b):
@@ -416,7 +383,7 @@ def test_import_table(lab, a, b):
     There is no unreachable IGP route: routes depending on it keep its metric when it
     disappears, but not when they are received again. That would be another difference,
     as repeated routes stop at the import table."""
-    return test_random_dependences(lab, a, b, ("import table;", "import table;" if b == "new" else ""), ("",))
+    return test_random_dependences(lab, a, b, ("import table;", "import table;" if b == "new" else ""), hole=False)
 
 
 test_import_table.weight = 5
@@ -547,30 +514,20 @@ def test_advertisement_interval(lab, a, b):
 def test_damping_and_refresh(lab, a, b):
     """Routes announced again after requests, or loaded from an import table, are not
     flaps, and suppressed routes stay suppressed."""
-    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
     damp = "import table; import damping { half life 6; reuse 750; suppress 1500; max suppress time 60; withdraw penalty 1000; change penalty 500; };"
-    n1.start(a, c1.replace("ipv4 { import all;", "ipv4 { import all; " + damp))
-    n2.start(b, c2 + "protocol static flappy { ipv4; route 10.77.0.0/16 blackhole; }\n")
-    for n in (n1, n2):
-        lab.wait_up(n, "b1", "Established")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 10, "the flapping route")
+    n1, n2, *_ = damped_pair(lab, a, b, damp)
     for _ in range(5):
-        n1.cli("reload in b1")
-        n2.cli("reload out b1")
+        n1.protocol_command("reload in b1")
+        n2.protocol_command("reload out b1")
     bgp.exchange(lab, n1, n2)
     check(not n1.routes("damped"), "routes were suppressed without flaps")
-    for _ in range(2):
-        n2.cli("disable flappy")
-        lab.wait(lambda: "10.77.0.0/16" not in n1.routes("all") and "10.77.0.0/16" not in n1.routes("damped"), 5, "withdraw")
-        n2.cli("enable flappy")
-        lab.wait(lambda: "10.77.0.0/16" in n1.routes() or "10.77.0.0/16" in n1.routes("damped"), 5, "return")
-    check("10.77.0.0/16" not in n1.routes(), "not suppressed")
+    flap(lab, n1, n2, 2)
+    check_suppressed(n1.routes(), n1.routes("damped"))
     for cmd, n in (("reload in b1", n1), ("reload out b1", n2)):
-        n.cli(cmd)
+        n.protocol_command(cmd)
         lab.wait(lambda: "10.2.0.0/16" in n1.routes("protocol b1"), 5, "stable routes")
-        check("10.77.0.0/16" not in n1.routes(), f"released by `{cmd}`")
-        check("10.77.0.0/16" in "\n".join(n1.routes("import table b1.ipv4")), "not in the import table")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 30, "reuse of the route")
+        check_suppressed(n1.routes(), n1.routes("damped"), n1.routes("import table b1.ipv4"))
+    lab.wait(lambda: NET in n1.routes(), 30, "reuse of the route")
 
 
 for t in (test_evpn_prefix, test_advertisement_interval, test_damping_and_refresh):

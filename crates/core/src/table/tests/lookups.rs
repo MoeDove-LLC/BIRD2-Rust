@@ -5,6 +5,8 @@ use crate::aspath;
 use crate::attrs::{EaType, EA_ASPA_PROVIDERS};
 use bird_lib::{Ip6, Rd};
 
+mod session;
+
 fn ip4(text: &str) -> NetAddr {
     let (a, l) = text.split_once('/').unwrap();
     NetAddr::ip4(Ip4::parse(a).unwrap(), l.parse().unwrap())
@@ -21,7 +23,7 @@ fn addr6(text: &str) -> Ip6 {
 fn both(ty: NetType, f: impl Fn(&mut World, TableId, ChannelId)) {
     for trie_used in [false, true] {
         let mut w = World::new();
-        let t = w.table("t", ty, |o| o.trie_used = trie_used);
+        let t = w.table("t", ty, |o| o.trie = Some(trie_used));
         let ch = w.source(t, "source");
         f(&mut w, t, ch);
     }
@@ -106,7 +108,7 @@ fn longest_match_vpn_and_sadr() {
 #[test]
 fn trie_with_shared_prefixes() {
     let mut w = World::new();
-    let t = w.table("roa", NetType::Roa4, |o| o.trie_used = true);
+    let t = w.table("roa", NetType::Roa4, |o| o.trie = Some(true));
     let ch = w.source(t, "source");
     let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 8, asn };
     add(&mut w, ch, &roa(1), Rtd::None);
@@ -118,6 +120,58 @@ fn trie_with_shared_prefixes() {
     assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 2), Roa::Unknown);
     assert!(w.core.tables[t].trie.as_ref().unwrap().is_empty());
     assert!(w.core.tables[t].trie_refs.is_empty());
+}
+
+/// A channel flush withdraws one covering ROA at a time, regardless of walk order.
+#[test]
+fn validation_during_prune() {
+    both(NetType::Roa4, |w, t, ch| {
+        w.core.traces_routes = false;
+        let listener = w.listener(t, RaMode::Any);
+        for asn in [65001, 65002] {
+            add(w, ch, &NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn }, Rtd::None);
+        }
+        w.core.run_deferred();
+        w.fake(listener.ch, |p| {
+            p.react = Some(|core, to, _| {
+                let c = &core.channels[to];
+                let expected = if c.stats.exp_routes == 0 { Roa::Unknown } else { Roa::Invalid };
+                assert_eq!(core.tables[c.table].roa_check(&ip4("10.0.0.0/8"), 65003), expected);
+            });
+        });
+        w.core.protos[w.core.channels[ch].proto].active_channels = 1;
+        w.core.channel_close(ch);
+        w.run_table(t);
+        assert_eq!(w.stats(listener.ch).exp_withdraws_accepted, 2);
+    });
+}
+
+#[test]
+fn roa_refresh() {
+    both(NetType::Roa4, |w, t, a| {
+        let b = w.source(t, "b");
+        let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn };
+        let check = |w: &World, asn| w.core.tables[t].roa_check(&ip4("10.1.2.0/24"), asn);
+        for asn in [1, 2, 3] {
+            add(w, a, &roa(asn), Rtd::None);
+        }
+        add(w, b, &roa(2), Rtd::None);
+        w.core.rt_refresh_begin(t, a);
+        add(w, a, &roa(3), Rtd::None);
+        assert_eq!(check(w, 1), Roa::Valid);
+        w.core.rt_refresh_end(t, a);
+
+        // The first route is still waiting for pruning. The second source counts.
+        let best = w.core.tables[t].fib.find(&roa(2)).unwrap().best().unwrap();
+        assert!(best.flags.contains(RteFlags::DISCARD));
+        assert_eq!((check(w, 1), check(w, 2), check(w, 3)), (Roa::Invalid, Roa::Valid, Roa::Valid));
+        w.withdraw(b, &roa(2), 0);
+        assert_eq!(check(w, 2), Roa::Invalid);
+        w.withdraw(a, &roa(3), 0);
+        assert_eq!(check(w, 1), Roa::Unknown);
+        w.run_table(t);
+        assert_eq!(check(w, 1), Roa::Unknown);
+    });
 }
 
 /// `t_roa_check` of `filter/test.conf`
@@ -191,17 +245,19 @@ fn roa_as0() {
     });
 }
 
+fn add_aspa(w: &mut World, ch: ChannelId, asn: u32, providers: &[u32]) {
+    let data: Vec<u8> = providers.iter().flat_map(|a| a.to_be_bytes()).collect();
+    let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
+    a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &data);
+    let src = w.src(ch, 0);
+    w.core.rte_update(ch, &NetAddr::Aspa { asn }, Some(Rte::new(a, &src)), &src);
+}
 /// Table of authorizations; no provider means `transit`.
 fn aspa_table(w: &mut World, list: &[(u32, &[u32])]) -> TableId {
     let t = w.table("at", NetType::Aspa, |_| {});
     let ch = w.source(t, "source");
     for (asn, providers) in list {
-        let providers = if providers.is_empty() { &[0] } else { *providers };
-        let data: Vec<u8> = providers.iter().flat_map(|a| a.to_be_bytes()).collect();
-        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
-        a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &data);
-        let src = w.src(ch, 0);
-        w.core.rte_update(ch, &NetAddr::Aspa { asn: *asn }, Some(Rte::new(a, &src)), &src);
+        add_aspa(w, ch, *asn, if providers.is_empty() { &[0] } else { providers });
     }
     t
 }
@@ -210,6 +266,22 @@ fn path(asns: &[u32]) -> Vec<u8> {
     let mut p = vec![aspath::AS_PATH_SEQUENCE, asns.len() as u8];
     p.extend(asns.iter().rev().flat_map(|a| a.to_be_bytes()));
     p
+}
+
+#[test]
+fn aspa_refresh() {
+    let mut w = World::new();
+    let t = w.table("at", NetType::Aspa, |_| {});
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    let check = |w: &World, provider| w.core.tables[t].aspa_check(&path(&[1, provider]), true);
+    add_aspa(&mut w, a, 1, &[2]);
+    add_aspa(&mut w, b, 1, &[3]);
+    w.core.rt_refresh_begin(t, a);
+    assert_eq!((check(&w, 2), check(&w, 3)), (Aspa::Valid, Aspa::Valid));
+    w.core.rt_refresh_end(t, a);
+    assert_eq!((check(&w, 2), check(&w, 3)), (Aspa::Invalid, Aspa::Valid));
+    w.withdraw(b, &NetAddr::Aspa { asn: 1 }, 0);
+    assert_eq!(check(&w, 2), Aspa::Unknown);
 }
 
 /// `t_aspa_check` of `filter/test.conf`
@@ -398,18 +470,51 @@ fn trie_needed_later() {
             Some(std::iter::from_fn(|| trie.walk_next(&mut walk)).map(|n| n.to_string()).collect::<Vec<_>>())
         };
         assert_eq!(walk(&w), None);
-        let with = |used, needed| table_config("t", ty, |o| (o.trie_used, o.trie_needed) = (used, needed));
-        assert!(w.core.rt_reconfigure(t, &with(false, true)));
+        let with = |trie, needed| table_config("t", ty, |o| (o.trie, o.trie_needed) = (trie, needed));
+        let off = with(Some(false), false);
+        let needed = with(None, true);
+        let previous = w.core.tables[t].config.clone();
+        assert!(!needed.same_table(&off));
+        assert!(!previous.same_table(&needed));
+        assert_eq!(w.core.tables[t].change_for(&needed), TableChange::AddTrie);
+        assert_eq!(w.core.tables[t].change_for(&off), TableChange::Reuse);
+        assert!(w.core.tables[t].can_reconfigure(&needed));
+        assert_eq!(walk(&w), None);
+        assert!(w.core.rt_reconfigure(t, &needed));
+        assert!(previous.same_table(&needed));
         assert_eq!(walk(&w).unwrap(), nets[..2]);
+        // Explicitly enabling the same index changes the table identity.
+        let on = with(Some(true), false);
+        assert_eq!(w.core.tables[t].change_for(&on), TableChange::Replace);
+        assert_eq!(w.core.tables[t].change_for(&off), TableChange::DropTrie);
         // It is kept up to date.
         for rd in [1, 2] {
             w.withdraw(ch, &net(rd, nets[1]), 0);
             w.core.run_deferred();
         }
         assert_eq!(walk(&w).unwrap(), nets[..1]);
-        assert!(w.core.rt_reconfigure(t, &with(false, false)));
+        // A reconfiguration can drop a requirement before old validating
+        // channels have left. Keep the index until the last user retires.
+        if ty == NetType::Ip4 {
+            let flow = w.table("flows", NetType::Flow4, |_| {});
+            w.core.rt_flowspec_link(t, flow);
+            w.core.rt_flowspec_link(t, flow);
+            assert_eq!(w.core.tables[t].change_for(&off), TableChange::Reuse);
+            assert!(w.core.rt_reconfigure(t, &with(None, false)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w).unwrap(), nets[..1]);
+            // Rollback restores the requirement while the old user is leaving.
+            assert!(w.core.rt_reconfigure(t, &with(None, true)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w).unwrap(), nets[..1]);
+            w.core.rt_flowspec_link(t, flow);
+            assert!(w.core.rt_reconfigure(t, &with(None, false)));
+            w.core.rt_flowspec_unlink(t, flow);
+            assert_eq!(walk(&w), None);
+        }
+        assert!(w.core.rt_reconfigure(t, &with(None, false)));
         assert_eq!(walk(&w), None);
         // As in the original, the table is created again when the user changes his mind.
-        assert!(!w.core.rt_reconfigure(t, &with(true, false)));
+        assert!(!w.core.rt_reconfigure(t, &with(Some(true), false)));
     }
 }

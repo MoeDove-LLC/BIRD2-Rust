@@ -72,7 +72,7 @@ def test_options(lab, a, b):
     check("10.0.1.0/24" not in results[0][8][0], "route of an interface without link")
 
 
-def test_changes(lab, a, b):
+def test_changes(lab, a):
     """Routes follow addresses and interfaces."""
     n = lab.node("n1")
     setup(n)
@@ -95,7 +95,7 @@ def test_changes(lab, a, b):
     lab.wait(lambda: nets(n) == PREFIXES, 10, "return of the route with the link")
 
 
-def test_links(lab, a, b):
+def test_links(lab, a):
     """Routes need a link by default, RFC 1812 5.3.12.3, whatever the kind of the interface."""
     n = lab.node("n1")
     setup(n)
@@ -139,7 +139,7 @@ def test_links(lab, a, b):
 test_links.new_only = True
 
 
-def test_defects(lab, a, b):
+def test_defects(lab, a):
     """Behaviour which is wrong in the original, see DIFFERENCES.md."""
     n = lab.node("n1")
     setup(n)

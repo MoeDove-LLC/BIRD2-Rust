@@ -2,6 +2,11 @@
 //! route sources (`nest/rt-attr.c`).
 
 mod index;
+mod input;
+mod propagation;
+
+pub use input::*;
+pub use propagation::*;
 
 use crate::dump::Dump;
 use crate::filter::{AttrDef, Ty};
@@ -137,6 +142,8 @@ pub struct Nexthop {
     pub weight: u8,
     /// Number of labels before a hostentry was applied.
     pub labels_orig: u8,
+    /// The downstream LSR advertised implicit null for this hop's FEC.
+    pub implicit_null: bool,
     pub labels: SmallVec<[u32; 2]>,
 }
 
@@ -148,13 +155,14 @@ impl Default for Nexthop {
             onlink: false,
             weight: 0,
             labels_orig: 0,
+            implicit_null: false,
             labels: SmallVec::new(),
         }
     }
 }
 
 impl Nexthop {
-    /// Equality ignoring `labels_orig` (`nexthop_equal`).
+    /// Equality ignoring label provenance (`nexthop_equal`).
     pub fn equal(&self, o: &Nexthop) -> bool {
         self.gw == o.gw
             && same_iface(self.iface.as_ref(), o.iface.as_ref())
@@ -165,7 +173,7 @@ impl Nexthop {
 }
 impl PartialEq for Nexthop {
     fn eq(&self, o: &Nexthop) -> bool {
-        self.equal(o) && self.labels_orig == o.labels_orig
+        self.equal(o) && self.labels_orig == o.labels_orig && self.implicit_null == o.implicit_null
     }
 }
 impl Eq for Nexthop {}
@@ -173,7 +181,10 @@ impl Eq for Nexthop {}
 impl Hash for Nexthop {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.gw.hash(h);
-        let marks = (self.onlink as u64) << 16 | (self.weight as u64) << 8 | self.labels_orig as u64;
+        let marks = (self.implicit_null as u64) << 17
+            | (self.onlink as u64) << 16
+            | (self.weight as u64) << 8
+            | self.labels_orig as u64;
         h.write_u64(marks << 32 | self.labels.len() as u64);
         self.labels.iter().for_each(|l| h.write_u32(*l));
         self.iface.as_ref().map(Rc::as_ptr).hash(h);
@@ -267,6 +278,19 @@ pub const EA_MPLS_POLICY: EaCode = ea_code(ProtoClassId::None, 2);
 pub const EA_KRT_MTU: EaCode = ea_code(ProtoClassId::Kernel, 0x22);
 pub const EA_BGP_ORIGIN: EaCode = ea_code(ProtoClassId::Bgp, 1);
 pub const EA_BGP_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 8);
+/// Frozen input session, contributing sessions and the unique reflection path
+/// of an aggregate. Local metadata only, never sent as BGP attributes.
+pub const EA_BGP_INPUT: EaCode = ea_code(ProtoClassId::Aggregator, 1);
+pub const EA_AGG_INPUTS: EaCode = ea_code(ProtoClassId::Aggregator, 2);
+pub const EA_AGG_REFLECTION: EaCode = ea_code(ProtoClassId::Aggregator, 3);
+const EA_RECEIVED_MED: EaCode = ea_code(ProtoClassId::Aggregator, 4);
+/// The two low bits of the input flags carry the received ORIGIN.
+pub const INPUT_ORIGIN: u8 = 3;
+pub const INPUT_INTERNAL: u8 = 4;
+pub const INPUT_RR_CLIENT: u8 = 8;
+pub const INPUT_RR_CHANGED: u8 = 16;
+/// Long-lived stale BGP route (RFC 9494).
+pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
 /// Tables choose receivers of VPN routes by it.
 pub const EA_BGP_EXT_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 16);
 pub const EA_MPLS_CLASS: EaCode = ea_code(ProtoClassId::None, 3);
@@ -282,6 +306,19 @@ pub const EA_EVPN_GATEWAY: EaCode = ea_code(ProtoClassId::None, 7);
 /// Labels received or sent by BGP with a network, shown as `BGP.mpls_label_stack`. The
 /// code is not among those of BGP, as all of them may be received.
 pub const EA_BGP_LABEL_STACK: EaCode = ea_code(ProtoClassId::None, 8);
+
+/// Private validation inputs, saved only before a filter changes them.
+pub(crate) const EA_FLOW_FIRST_AS: EaCode = ea_code(ProtoClassId::None, 9);
+pub(crate) const EA_FLOW_LOCAL: EaCode = ea_code(ProtoClassId::None, 10);
+pub(crate) const EA_FLOW_ORIGINATOR: EaCode = ea_code(ProtoClassId::None, 11);
+const EA_PROPAGATION: EaCode = ea_code(ProtoClassId::None, 12);
+const EA_RECEIVED_OTC: EaCode = ea_code(ProtoClassId::None, 13);
+const EA_OTC_CONFED: EaCode = ea_code(ProtoClassId::None, 14);
+/// Pairs of originating confederation ID and local or observed member AS.
+pub const EA_OTC_MEMBERS: EaCode = ea_code(ProtoClassId::None, 15);
+/// The next hop sent by BGP and its effects on other attributes, kept only
+/// in the private export table when they differ from the filter's result.
+pub const EA_BGP_SENT_NEXT_HOP: EaCode = ea_code(ProtoClassId::None, 16);
 
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
@@ -570,6 +607,12 @@ pub struct Rta {
     pub source: Rts,
     pub scope: Scope,
     pub dest: Rtd,
+    /// Resolution or label processing failed. An explicit unreachable
+    /// destination is a policy choice. Channel eligibility lives on the Rte.
+    pub resolution_failed: bool,
+    /// The original stack is for the remote endpoint, so forwarding
+    /// through another router needs an outer transport label.
+    pub requires_transport: bool,
     pub pref: u16,
     pub nh: Nexthops,
     #[doc(hidden)]
@@ -586,16 +629,27 @@ impl Rta {
             source,
             scope,
             dest,
+            resolution_failed: false,
+            requires_transport: false,
             pref: 0,
             nh: Nexthops::new(),
             mark: CacheMark::default(),
         }
     }
-    /// Has the route come from a BGP neighbor? Its attributes stay with it on the way through another
-    /// protocol such as `l3vpn`. Those which a user has given to an own route are marked as originated.
+    /// The caller has replaced the recursive forwarding decision.
+    pub fn clear_resolution(&mut self) {
+        self.hostentry = None;
+        self.resolution_failed = false;
+        self.requires_transport = false;
+    }
+    /// Session and aggregate input records survive L3VPN conversion even
+    /// when policy removes the received ORIGIN and communities.
     pub fn is_from_bgp_neighbor(&self) -> bool {
-        let is_received = |id| self.eattrs.find(id).is_some_and(|a| !a.originated);
-        is_received(EA_BGP_ORIGIN) || is_received(EA_BGP_COMMUNITY)
+        self.eattrs.iter().filter(|a| !a.undef).any(|a| match a.id {
+            EA_BGP_INPUT | EA_AGG_INPUTS => true,
+            EA_BGP_ORIGIN | EA_BGP_COMMUNITY => !a.originated,
+            _ => false,
+        })
     }
     /// Route which only says that packets have to be dropped when there is no more specific
     /// one, see [`Rta::is_discard`].
@@ -605,7 +659,20 @@ impl Rta {
     /// It is a rule for forwarding on this host and not a path to the network, so it is exported
     /// just to other tables and to the kernel.
     pub fn is_discard(&self) -> bool {
-        self.dest == Rtd::Unreachable && self.scope == Scope::Host
+        self.dest == Rtd::Unreachable
+            && self.scope == Scope::Host
+            && (!self.resolution_failed || self.source == Rts::L3vpn)
+    }
+    pub(crate) fn is_vpn_protection(&self) -> bool {
+        self.source == Rts::L3vpn && self.resolution_failed && self.is_discard()
+    }
+    /// A missing service path must not fall through to a less specific route.
+    pub fn protect_vpn(&mut self) {
+        self.clear_resolution();
+        self.resolution_failed = true;
+        self.scope = Scope::Host;
+        self.dest = Rtd::Unreachable;
+        self.nh.clear();
     }
     pub fn is_reachable(&self) -> bool {
         self.dest == Rtd::Unicast
@@ -654,6 +721,8 @@ impl Clone for Rta {
         self.hostentry.clone_from(&from.hostentry);
         self.nh.clone_from(&from.nh);
         (self.source, self.scope, self.dest) = (from.source, from.scope, from.dest);
+        self.resolution_failed = from.resolution_failed;
+        self.requires_transport = from.requires_transport;
         (self.pref, self.igp_metric, self.from) = (from.pref, from.igp_metric, from.from);
         self.mark.set(0);
     }
@@ -664,6 +733,8 @@ impl PartialEq for Rta {
         self.source == o.source
             && self.scope == o.scope
             && self.dest == o.dest
+            && self.resolution_failed == o.resolution_failed
+            && self.requires_transport == o.requires_transport
             && self.pref == o.pref
             && self.igp_metric == o.igp_metric
             && self.from == o.from
@@ -683,6 +754,8 @@ impl Hash for Rta {
     fn hash<H: Hasher>(&self, h: &mut H) {
         let kind = (self.source as u64) << 16 | (self.scope as u64) << 8 | self.dest as u64;
         h.write_u64(kind << 40 ^ (self.pref as u64) << 32 ^ self.igp_metric as u64);
+        self.resolution_failed.hash(h);
+        self.requires_transport.hash(h);
         self.from.hash(h);
         self.hostentry.as_ref().map(Rc::as_ptr).hash(h);
         self.nh.hash(h);
@@ -852,6 +925,46 @@ pub struct RteSrc {
 }
 
 impl RteSrc {
+    // The same prefix can be received on several SAFIs in one table. Use the
+    // reserved octet between AFI and SAFI to distinguish path zero from no ID.
+    const ADD_PATH: u64 = 1 << 40;
+
+    pub fn bgp_source_key(afi: u16, safi: u8, path_id: Option<u32>) -> u64 {
+        let family = (u64::from(afi) << 48) | (u64::from(safi) << 32);
+        family | path_id.map_or(0, |id| Self::ADD_PATH | u64::from(id))
+    }
+
+    /// Original BGP family, even after a route has passed through a pipe.
+    pub fn bgp_family(&self) -> Option<(u16, u8)> {
+        let afi = (self.private_id >> 48) as u16;
+        (self.class.id == ProtoClassId::Bgp && afi != 0).then_some((afi, (self.private_id >> 32) as u8))
+    }
+
+    /// IP tables can contain labelled and multicast paths as well. Only
+    /// unicast BGP inputs and routes with no known SAFI use OTC here.
+    pub fn uses_unicast_otc(&self) -> bool {
+        self.bgp_family().is_none_or(|(afi, safi)| matches!(afi, 1 | 2) && safi == 1)
+    }
+
+    /// Identifier carried by a received NLRI, including an explicit zero.
+    pub fn bgp_path_id(&self) -> Option<u32> {
+        (self.class.id == ProtoClassId::Bgp && self.private_id & Self::ADD_PATH != 0)
+            .then_some(self.private_id as u32)
+    }
+
+    /// Keep the internal family and encoding out of the CLI's source column.
+    pub(crate) fn source_number(class: ProtoClassId, key: u64) -> u64 {
+        if class == ProtoClassId::Bgp {
+            u64::from(key as u32)
+        } else {
+            key
+        }
+    }
+
+    pub(crate) fn local_id(&self) -> u64 {
+        Self::source_number(self.class.id, self.private_id)
+    }
+
     /// Published object of a known type.
     pub fn info<T: 'static>(&self) -> Option<Rc<T>> {
         self.info.borrow().clone()?.downcast().ok()
@@ -864,7 +977,7 @@ impl RteSrc {
 }
 impl std::fmt::Debug for RteSrc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.proto_name.borrow(), self.private_id)
+        write!(f, "{}:{}", self.proto_name.borrow(), self.local_id())
     }
 }
 
@@ -918,14 +1031,76 @@ impl SrcTable {
 /// Custom attributes defined by `attribute`, by index in their code. They are
 /// never removed: routes may keep an attribute whose definition is gone.
 #[derive(Default)]
-pub struct CustomAttrs {
-    pub list: Vec<Rc<CustomAttr>>,
+pub(crate) struct CustomAttrs {
+    list: Vec<Rc<CustomAttr>>,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CustomAttr {
     pub name: String,
     pub ty: EaType,
     pub code: EaCode,
+}
+
+impl CustomAttr {
+    fn index(&self) -> usize {
+        (self.code & !EA_CUSTOM_BIT) as usize
+    }
+}
+
+/// Only new definitions belong to a candidate. Both reused codes and the
+/// starting index for new codes depend on the existing registry, if any.
+#[derive(Debug, Default)]
+pub(crate) struct PendingAttrs {
+    /// The first entry identifies its registry for as long as the registry lives.
+    owner: Option<Weak<CustomAttr>>,
+    added: SmallVec<[Rc<CustomAttr>; 2]>,
+}
+
+impl PendingAttrs {
+    /// Reuse a published definition or reserve its number (`ca_lookup`).
+    /// The parser rejects duplicate names before reserving them.
+    pub(crate) fn reserve(&mut self, core: &Core, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
+        let current = core.custom_attrs();
+        if let Some(first) = current.first() {
+            self.owner.get_or_insert_with(|| Rc::downgrade(first));
+            if let Some(a) = current.iter().find(|a| a.name == name && a.ty == ty) {
+                return Some(a.clone());
+            }
+        }
+        let index = current.len() + self.added.len();
+        let id = u16::try_from(index).ok().filter(|i| *i < EA_CUSTOM_BIT)?;
+        let a = Rc::new(CustomAttr { name: name.into(), ty, code: id | EA_CUSTOM_BIT });
+        self.added.push(a.clone());
+        Some(a)
+    }
+
+    /// A candidate may have been overtaken. Filters and grouping keys already
+    /// contain the assigned codes, so any overlap must agree before comparison.
+    pub(crate) fn check(&self, core: &Core) -> Result<(), String> {
+        let current = core.custom_attrs();
+        if self.owner.as_ref().is_some_and(|owner| Some(owner.as_ptr()) != current.first().map(Rc::as_ptr)) {
+            return Err("Custom attributes belong to another instance, reparse the file".into());
+        }
+        let Some(first) = self.added.first() else { return Ok(()) };
+        let Some(added) = current.get(first.index()..) else {
+            return Err("Missing custom attribute definitions".into());
+        };
+        for (a, b) in self.added.iter().zip(added) {
+            if a != b {
+                return Err(format!("Stale number for custom attribute '{}', reparse the file", a.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish(&mut self, current: &mut CustomAttrs) {
+        let Some(first) = self.added.first() else { return };
+        let shared = current.list.len() - first.index();
+        current.list.extend(std::mem::take(&mut self.added).into_iter().skip(shared));
+        // Even a candidate parsed against an empty registry now depends on the
+        // receiving registry. An earlier commit may have supplied its first entry.
+        self.owner = current.list.first().map(Rc::downgrade);
+    }
 }
 
 impl Core {
@@ -1030,16 +1205,16 @@ impl Core {
             self.rtas.sweep();
         }
     }
-    /// Find or register a custom attribute (`ca_lookup`). `None` means `Too many
-    /// custom attributes.`
+    /// Published custom attributes in order of their codes.
+    pub fn custom_attrs(&self) -> &[Rc<CustomAttr>] {
+        &self.custom_attrs.list
+    }
+    /// Find or immediately register a custom attribute. Returns `None` if
+    /// there is no free number for a new definition.
     pub fn custom_attr(&mut self, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
-        let list = &mut self.custom_attrs.list;
-        if let Some(a) = list.iter().find(|a| a.name == name && a.ty == ty) {
-            return Some(a.clone());
-        }
-        let id = u16::try_from(list.len()).ok().filter(|i| *i < EA_CUSTOM_BIT)?;
-        let a = Rc::new(CustomAttr { name: name.into(), ty, code: id | EA_CUSTOM_BIT });
-        list.push(a.clone());
+        let mut pending = PendingAttrs::default();
+        let a = pending.reserve(self, name, ty)?;
+        pending.publish(&mut self.custom_attrs);
         Some(a)
     }
 
@@ -1063,7 +1238,7 @@ impl Core {
         let class = e.id >> 8;
         let start = out.len();
         let text = if e.id & EA_CUSTOM_BIT != 0 {
-            match self.custom_attrs.list.get((e.id & !EA_CUSTOM_BIT) as usize) {
+            match self.custom_attrs().get((e.id & !EA_CUSTOM_BIT) as usize) {
                 Some(a) => AttrText::Name(a.name.to_string().into()),
                 None => {
                     let _ = write!(out, "{class:02x}.");
@@ -1173,7 +1348,24 @@ pub fn ea_format_bitfield(data: u32, names: &[&str], min: usize, max: usize) -> 
 pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
     let labels = list.find(EA_BGP_LABEL_STACK);
     let split = ea_code(ProtoClassId::Bgp, u8::MAX);
-    let others = |e: &&Eattr| e.id != EA_BGP_LABEL_STACK;
+    let others = |e: &&Eattr| {
+        !matches!(
+            e.id,
+            EA_BGP_LABEL_STACK
+                | EA_FLOW_FIRST_AS
+                | EA_FLOW_LOCAL
+                | EA_FLOW_ORIGINATOR
+                | EA_PROPAGATION
+                | EA_RECEIVED_OTC
+                | EA_OTC_CONFED
+                | EA_OTC_MEMBERS
+                | EA_BGP_SENT_NEXT_HOP
+                | EA_RECEIVED_MED
+                | EA_BGP_INPUT
+                | EA_AGG_INPUTS
+                | EA_AGG_REFLECTION
+        )
+    };
     let first = list.iter().filter(others).filter(move |e| e.id <= split);
     let last = list.iter().filter(move |e| e.id > split);
     first.chain(labels).chain(last).filter(|e| !e.undef)
@@ -1289,6 +1481,9 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::{CommitResult, Config, Reconfig, SymClass};
+    use crate::filter::{copy_common, route_key, FilterRef, FilterResult, RouteKey};
+    use crate::proto::ProtoClass;
 
     fn nh(gw: &str, weight: u8, labels: &[u32]) -> Nexthop {
         Nexthop { gw: IpAddr::parse(gw).unwrap(), weight, labels: labels.into(), ..Nexthop::default() }
@@ -1384,14 +1579,17 @@ mod tests {
         assert!(Rc::ptr_eq(&a, &core.rta_lookup(a.clone())));
 
         // Every field is significant, for the hash and for the comparison.
-        let changes: [fn(&mut Rta); 9] = [
+        let changes: &[fn(&mut Rta)] = &[
             |a| a.pref = 7,
             |a| a.igp_metric = 7,
             |a| a.from = IpAddr::parse("1.2.3.4").unwrap(),
             |a| a.source = Rts::Static,
             |a| a.dest = Rtd::Blackhole,
+            |a| a.resolution_failed = true,
+            |a| a.requires_transport = true,
             |a| a.nh[0].labels.push(16),
             |a| a.nh[0].labels_orig = 1,
+            |a| a.nh[0].implicit_null = true,
             |a| a.eattrs.set_data(0x0408, 0xc0, EaType::IntSet, &[0, 1, 0, 2]),
             |a| a.eattrs.iter_mut().for_each(|e| e.originated = true),
         ];
@@ -1490,6 +1688,211 @@ mod tests {
     }
     impl crate::proto::Proto for Idle {
         crate::proto_common!();
+    }
+
+    fn attr_core() -> Core {
+        static IDLE: ProtoClass = ProtoClass {
+            id: ProtoClassId::Bgp,
+            init: |_, id, _| Box::new(Idle { id }),
+            parse_item: |p, cf| {
+                if !p.eat_kw("key")? {
+                    return Ok(false);
+                }
+                cf.spec = Box::new(route_key(p)?.unwrap());
+                Ok(true)
+            },
+            ..crate::testutil::DUMMY_CLASS
+        };
+        Core::new(vec![&IDLE])
+    }
+
+    fn candidate(core: &Core, text: &str) -> Config {
+        let text = format!("router id 1; {text} protocol dummy {{ disabled; }}");
+        core.config_parse_str("test", &text).unwrap()
+    }
+
+    fn attr_code(cf: &Config, name: &str) -> EaCode {
+        match *cf.root_scope.find(name).unwrap().class.borrow() {
+            SymClass::Attribute(a) => a.code,
+            _ => panic!("expected attribute {name}"),
+        }
+    }
+
+    #[test]
+    fn custom_attributes_checks() {
+        let mut core = attr_core();
+        core.params.config_name = crate::testutil::temp_dir("attrs").join("check.conf");
+        let input = "attribute int tone; protocol dummy {}";
+        for (tail, expected) in [
+            ("", "0020 "),
+            ("wrong;", "8002 "),
+            ("attribute int tone;", "Symbol 'tone' already defined"),
+            ("attribute string tone;", "Symbol 'tone' already defined"),
+        ] {
+            std::fs::write(&core.params.config_name, format!("{input} {tail}")).unwrap();
+            for _ in 0..2 {
+                let output = core.cli_run("configure check");
+                assert!(output.contains(expected), "{output}");
+                assert!(core.custom_attrs().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn custom_attributes_overlapping_candidates() {
+        let mut core = attr_core();
+        let prefix = candidate(&core, "attribute int shade;");
+        let full = candidate(&core, "attribute int shade; attribute int color;");
+        let stale = [
+            candidate(&core, "attribute int shade; attribute string color;"),
+            candidate(&core, "attribute int shade; attribute int other;"),
+        ];
+        // The first entry already belongs to the receiver when the prefix
+        // is published. Undo must accept that same registry.
+        let shade = core.custom_attr("shade", EaType::Int).unwrap();
+        assert_eq!(core.config_commit(prefix, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let previous = core.config.clone().unwrap();
+        assert_eq!(core.config_commit(full, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        for cf in stale {
+            assert_eq!(core.config_commit(cf, Reconfig::Soft, Btime::secs(60)), CommitResult::Rejected);
+        }
+        let names: Vec<_> = core.custom_attrs().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["shade", "color"]);
+        assert_eq!(core.config_status(), (CommitResult::Done, None));
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert!(Rc::ptr_eq(&core.custom_attrs()[0], &shade));
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &previous));
+        assert!(previous.root_scope.find("color").is_none());
+    }
+
+    #[test]
+    fn custom_attributes_from_another_core() {
+        let shade = "attribute int shade;";
+        let color = "attribute int color;";
+        let (portable, plain, reused, appended) = {
+            let mut core = attr_core();
+            let portable = candidate(&core, color);
+            let first = candidate(&core, shade);
+            assert_eq!(core.config_commit(first, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            (portable, candidate(&core, ""), candidate(&core, shade), candidate(&core, color))
+        };
+
+        let mut core = attr_core();
+        assert_eq!(core.config_commit(plain, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        assert_eq!(core.config_commit(portable, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let active = core.config.as_ref().unwrap().clone();
+        assert_eq!(attr_code(&active, "color"), attr_code(&reused, "shade"));
+        assert_ne!(attr_code(&active, "color"), attr_code(&appended, "color"));
+        let results = [reused, appended].map(|cf| core.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+        assert_eq!(results, [CommitResult::Rejected; 2]);
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &active));
+        assert_eq!(core.custom_attrs().len(), 1);
+        let local = candidate(&core, color);
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert_eq!(core.config_commit(local, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+    }
+
+    #[test]
+    fn custom_attributes_recovered_after_publication() {
+        let published = {
+            let mut core = attr_core();
+            let cf = candidate(&core, "attribute int shade;");
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            core.config.clone().unwrap()
+        };
+        let cf = Rc::into_inner(published).unwrap();
+        let mut core = attr_core();
+        let other = core.custom_attr("other", EaType::String).unwrap();
+        assert_eq!(attr_code(&cf, "shade"), other.code);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Rejected);
+        assert!(core.config.is_none());
+        assert_eq!(core.custom_attrs(), &[other]);
+    }
+
+    #[test]
+    fn custom_attributes_publish_and_undo() {
+        let mut core = attr_core();
+        let text = "router id 1; attribute int shade; attribute int color;
+            filter paint { color = 7; shade = 9; accept; }
+            protocol dummy { disabled; key color; }";
+        let cf = core.config_parse_str("test", text).unwrap();
+        let color = attr_code(&cf, "color");
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let active = core.config.as_ref().unwrap().clone();
+        let src = core.rt_get_source(active.protos[0].proto.get(), 0);
+        let mut route = Rte::new(Rta::new_discard(Rts::Static), &src);
+        let net = bird_lib::NetAddr::ip4(bird_lib::Ip4(0x0a000000), 8);
+        let filter = active.root_scope.find("paint").unwrap().filter().unwrap();
+        assert_eq!(core.f_run(&FilterRef::Filter(filter), &net, &mut route, false), FilterResult::Accept);
+        let keys = std::slice::from_ref(active.protos[0].spec::<RouteKey>());
+        let mut merged = Rta::new_discard(Rts::Aggregated);
+        copy_common(keys, std::iter::once(&route), &mut merged);
+        assert_eq!(merged.eattrs.get_int(color, 0), 7);
+
+        let typed = candidate(&core, "attribute string color;");
+        let other = attr_code(&typed, "color");
+        assert_ne!(color, other);
+        assert_eq!(core.config_commit(typed, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let shown: Vec<_> = shown_attrs(&route.attrs.eattrs).flat_map(|e| core.ea_format(e)).collect();
+        assert_eq!(shown, ["shade: 9", "color: 7"]);
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert_eq!(attr_code(core.config.as_ref().unwrap(), "color"), color);
+        let next = candidate(&core, "attribute int fresh; attribute string color;");
+        assert_eq!(attr_code(&next, "color"), other);
+    }
+
+    #[test]
+    fn custom_attributes_queue() {
+        for immediate in [None, Some("queued"), Some("other")] {
+            let mut core = attr_core();
+            let change = |core: &mut Core, name: &str| {
+                let cf = candidate(core, &format!("attribute int {name};"));
+                core.config_commit(cf, Reconfig::Hard, Btime::ZERO)
+            };
+            assert_eq!(change(&mut core, "original"), CommitResult::Done);
+            let old = core.config.as_ref().unwrap().clone();
+            core.config_add_obstacle(&old);
+            assert_eq!(change(&mut core, "active"), CommitResult::Progress);
+            assert_eq!(change(&mut core, "replaced"), CommitResult::Queued);
+            assert_eq!(change(&mut core, "cancelled"), CommitResult::Queued);
+            assert_eq!(core.config_undo(), CommitResult::Unqueued);
+            assert_eq!(change(&mut core, "queued"), CommitResult::Queued);
+            assert_eq!(core.custom_attrs().len(), 2);
+            let registered = immediate.map(|name| core.custom_attr(name, EaType::Int).unwrap());
+            core.config_del_obstacle(&old);
+            core.run_events(crate::evloop::Class::Normal, usize::MAX);
+            assert_eq!(core.custom_attrs().len(), 3);
+            let last = core.custom_attrs().last().unwrap();
+            assert_eq!(last.name, immediate.unwrap_or("queued"));
+            if let Some(a) = registered {
+                assert!(Rc::ptr_eq(last, &a));
+            }
+            assert_eq!(core.config_generation(), if immediate == Some("other") { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn custom_attributes_limit_and_explicit_bgp() {
+        let mut core = attr_core();
+        let mut text = String::new();
+        for i in 0..EA_CUSTOM_BIT - 1 {
+            write!(text, "attribute int field{i};").unwrap();
+        }
+        let cf = candidate(&core, &text);
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let err = core.config_parse_str("test", "attribute int last; attribute int last;").unwrap_err();
+        assert_eq!(err.msg, "Symbol 'last' already defined");
+        let cf = candidate(&core, "attribute int last;");
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        let err = core.config_parse_str("test", "attribute string last;").unwrap_err();
+        assert_eq!(err.msg, "Too many custom attributes.");
+        let cf = candidate(&core, "attribute int last; attribute bgp 99 bytestring extra;");
+        assert_eq!(attr_code(&cf, "last"), u16::MAX);
+        assert_eq!(attr_code(&cf, "extra"), ea_code(ProtoClassId::Bgp, 99));
+        assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+        assert_eq!(core.custom_attr("last", EaType::Int).unwrap().code, u16::MAX);
+        assert!(core.custom_attr("last", EaType::String).is_none());
+        assert_eq!(core.custom_attrs().len(), EA_CUSTOM_BIT as usize);
     }
 
     #[test]

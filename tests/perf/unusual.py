@@ -8,30 +8,20 @@ tables, protocols and routes with the same key, long lists, unusual orders.
 The size is a multiple of the usual one in percents, so that growth of times can be seen.
 """
 
+import ipaddress
 import os
 import random
 
+from benchmark import count
 from bgp_table import attributes, networks
 from kernel_table import batch, prepare, in_kernel
-from phases import check, drain, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
 
 def scaled(args, n):
     return max(1, n * args.size // 100)
-
-
-def count(node, what=""):
-    return int(node.show(f"show route count {what}").split()[0])
-
-
-def step(node, meter, what, *commands, quiet=0.5):
-    meter.restart()
-    last = drain(node, *commands)[1]
-    check(last[:4] in ("0000", "0014", "0003", "0004", "0020", "0009", "0011", "0015", "0010"), f"{commands[0]}: {last}")
-    meter.wait_idle(quiet)
-    meter.report(what)
 
 
 def kernel_tables(args, node, impl):
@@ -50,15 +40,17 @@ def kernel_tables(args, node, impl):
     meter.report("start")
     batch(node, "add", foreign)
     meter.wait_idle(1.5)
-    check(count(node, "table t0") == routes + 1, "not learned")
+    check(count(node, table="t0") == routes + 1, "not learned")
     meter.report("routes of others are learned")
     batch(node, "del", foreign)
     meter.wait_idle(1.5)
-    check(count(node, "table t0") == 1, "not forgotten")
+    check(count(node, table="t0") == 1, "not forgotten")
     meter.report("they are deleted")
-    step(node, meter, "configure", "configure")
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "show route table all", *["show route table all"] * 20)
+    meter.commands("configure", "configure")
+    meter.commands("show protocols all", *["show protocols all"] * 5)
+    keys = {"master4": set(), "master6": set()}
+    keys.update({f"t{i}": "192.0.2.0/24" for i in range(tables)})
+    meter.commands("show route table all", *["show route table all"] * 20, networks=keys, hops=1)
     return [meter]
 
 
@@ -71,15 +63,13 @@ def installed(args, node, impl, family, routes, options=""):
     )
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
-    meter.restart()
     show = ["-6"] if family == "ipv6" else []
     wanted = lambda: len(node.ip(*show, "-o", "route", "show", "proto", "bird").splitlines())
-    step(node, meter, "routes are installed", "enable routes")
+    meter.commands("routes are installed", "enable routes")
     check(wanted() == len(routes), f"some routes were not installed: {wanted()} of {len(routes)}")
-    meter.restart()
     # A scan is caused by the end of a feed.
-    step(node, meter, "refeed and a scan", "reload out k")
-    step(node, meter, "routes are removed", "disable routes")
+    meter.commands("refeed and a scan", "reload out k")
+    meter.commands("routes are removed", "disable routes")
     check(wanted() == 0, "some routes were not removed")
     return [meter]
 
@@ -117,14 +107,19 @@ def many_tables(args, node, impl):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
     meter.report("start")
-    check(count(node, "table t1") == routes + 1, "routes are missing")
+    check(count(node, table="t1") == routes + 1, "routes are missing")
     ip = nets[5].split("/")[0]
-    step(node, meter, "show route for, in all tables", *[f"show route for {ip} table all"] * 20)
-    step(node, meter, "show route count table all", *["show route count table all"] * 5)
-    step(node, meter, "show protocols all", *["show protocols all"] * 5)
-    step(node, meter, "configure", "configure")
-    step(node, meter, "reload", "reload in static1", quiet=1.5)
-    step(node, meter, "routes are removed", "disable static1", quiet=1.5)
+    best = next(net for net in reversed(nets) if net.startswith(ip + "/"))
+    matches = {"master4": best, **{f"t{i}": best for i in range(tables)}}
+    meter.commands("show route for, in all tables", *[f"show route for {ip} table all"] * 20, networks=matches)
+    counts = {"master4": (routes,) * 3, "master6": (0, 0, 0)}
+    keys = len(set(nets) | {"192.0.2.0/24"})
+    counts.update({f"t{i}": (routes + 1, routes + 1, keys) for i in range(tables)})
+    meter.commands("show route count table all", *["show route count table all"] * 5, tables=counts)
+    meter.commands("show protocols all", *["show protocols all"] * 5)
+    meter.commands("configure", "configure")
+    meter.commands("reload", "reload in static1", quiet=1.5)
+    meter.commands("routes are removed", "disable static1", quiet=1.5)
     return [meter]
 
 
@@ -136,11 +131,11 @@ def roas(args, node, impl, records, routes, family="4"):
     )
     meter = start_measured(node, impl, config)
     meter.wait_idle(1)
-    meter.restart()
-    step(node, meter, "records are added", "enable records", quiet=1)
-    step(node, meter, "routes are checked", "enable routes", quiet=1)
-    step(node, meter, "show route of the ROA table", *[f"show route table r{family}"] * 3)
-    step(node, meter, "records are removed", "disable records", quiet=1.5)
+    meter.commands("records are added", "enable records", quiet=1)
+    meter.commands("routes are checked", "enable routes", quiet=1)
+    keys = {f"{ipaddress.ip_network(net)}-{limit} AS{asn}" for net, _, limit, _, asn in map(str.split, records)}
+    meter.commands("show route of the ROA table", *[f"show route table r{family}"] * 3, networks={f"r{family}": keys})
+    meter.commands("records are removed", "disable records", quiet=1.5)
     return [meter]
 
 
@@ -176,7 +171,7 @@ def static_order(args, node, impl):
         "other next hops": [route(n, i + 1) for i, n in enumerate(nets)], "every second one": routes[::2],
     }.items():
         node.write("bird.conf", log + config(new))
-        step(node, meter, what, "configure", quiet=1)
+        meter.commands(what, "configure", quiet=1)
     return [meter]
 
 
@@ -188,9 +183,9 @@ def static_multipath(args, node, impl):
     meter = start_measured(node, impl, HEAD + "protocol static { ipv4;\n" + "\n".join(f"route {n}{hops(i)};" for i, n in enumerate(nets)) + "}\n")
     meter.wait_idle(1)
     meter.report("start")
-    step(node, meter, "show route all", "show route all")
-    step(node, meter, "show static", "show static")
-    step(node, meter, "configure", "configure")
+    meter.commands("show route all", "show route all", networks=set(nets), hops=32)
+    meter.commands("show static", "show static")
+    meter.commands("configure", "configure")
     meter.restart()
     node.ip("link", "set", "eth0", "down")
     meter.wait_idle(1.5)
@@ -215,16 +210,13 @@ def definitions(args, node, impl):
     return config_phases(node, impl, "\n".join(text))
 
 
-def config_phases(node, impl, config, changed=None):
+def config_phases(node, impl, config):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1)
     meter.report("start")
-    step(node, meter, "configure check", "configure check", quiet=1)
-    step(node, meter, "configure without changes", "configure", quiet=1)
-    if changed:
-        node.write("bird.conf", f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n' + changed)
-        step(node, meter, "configure with a change", "configure", quiet=1)
-    step(node, meter, "show symbols", *["show symbols"] * 5)
+    meter.commands("configure check", "configure check", quiet=1)
+    meter.commands("configure without changes", "configure", quiet=1)
+    meter.commands("show symbols", *["show symbols"] * 5)
     return [meter]
 
 
@@ -262,14 +254,14 @@ def bgp_protocols(args, node, impl):
     meter = start_measured(node, impl, text)
     meter.wait_idle(1)
     meter.report("start")
-    step(node, meter, "configure without changes", "configure", quiet=1)
-    step(node, meter, "show protocols", *["show protocols"] * 10)
-    step(node, meter, "show protocols all", *["show protocols all"] * 3)
-    step(node, meter, "show protocols of one", *[f"show protocols all b{i}" for i in range(0, n, max(1, n // 500))])
-    step(node, meter, "restart all", "restart all", quiet=1.5)
-    step(node, meter, "disable a pattern", 'disable "b*1"', quiet=1.5)
+    meter.commands("configure without changes", "configure", quiet=1)
+    meter.commands("show protocols", *["show protocols"] * 10)
+    meter.commands("show protocols all", *["show protocols all"] * 3)
+    meter.commands("show protocols of one", *[f"show protocols all b{i}" for i in range(0, n, max(1, n // 500))])
+    meter.commands("restart all", "restart all", quiet=1.5)
+    meter.commands("disable a pattern", 'disable "b*1"', quiet=1.5)
     node.write("bird.conf", f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n' + HEAD)
-    step(node, meter, "all are removed", "configure", quiet=1.5)
+    meter.commands("all are removed", "configure", quiet=1.5)
     return [meter]
 
 
@@ -286,16 +278,18 @@ def table_work(args, node, impl, routes):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
     meter.report("start")
-    step(node, meter, "show route", "show route")
-    step(node, meter, "show route all", "show route all")
-    step(node, meter, "show route count", *["show route count"] * 5)
-    step(node, meter, "mrt dump", f'mrt dump table "master4" to "{dumps}/dump"', quiet=1.5)
-    step(node, meter, "pipe is enabled", "enable p", quiet=1.5)
-    step(node, meter, "reload of the static protocol", "reload in s", quiet=1.5)
-    step(node, meter, "routes go to the kernel", "enable k", quiet=1.5)
+    keys = {route.split()[1] for route in routes}
+    meter.commands("show route", "show route", networks=keys, hops=1)
+    meter.commands("show route all", "show route all", networks=keys, hops=1)
+    counts = {"master4": (len(routes), len(routes), len(keys)), "master6": (0, 0, 0)}
+    meter.commands("show route count", *["show route count"] * 5, tables=counts)
+    meter.commands("mrt dump", f'mrt dump table "master4" to "{dumps}/dump"', quiet=1.5)
+    meter.commands("pipe is enabled", "enable p", quiet=1.5)
+    meter.commands("reload of the static protocol", "reload in s", quiet=1.5)
+    meter.commands("routes go to the kernel", "enable k", quiet=1.5)
     check(in_kernel(node, "proto", "bird") == len(routes), "some routes were not installed")
-    step(node, meter, "routes are removed from the kernel", "disable k", quiet=1.5)
-    step(node, meter, "routes are removed", "disable s", quiet=2)
+    meter.commands("routes are removed from the kernel", "disable k", quiet=1.5)
+    meter.commands("routes are removed", "disable s", quiet=2)
     return [meter]
 
 
@@ -324,10 +318,26 @@ def nested_prefixes(args, node, impl):
     return table_work(args, node, impl, [f"route {text(*n)} via 10.0.0.{2 + i // 5 % 50};" for i, n in enumerate(sorted(nets))])
 
 
-LOADS = (
-    kernel_tables, kernel_ipv6, kernel_multipath, kernel_metrics, many_tables, roa_same_prefix, roa_ipv6, static_order,
-    static_multipath, definitions, sets, bgp_protocols, random_order, equal_attributes, nested_prefixes,
+KERNEL = plan("routes are installed", "refeed and a scan", "routes are removed")
+ROA = plan("records are added", "routes are checked", "show route of the ROA table", "records are removed")
+CONFIG = plan("start", "configure check", "configure without changes", "show symbols")
+TABLE = plan(
+    "start", "show route", "show route all", "show route count", "mrt dump", "pipe is enabled", "reload of the static protocol",
+    "routes go to the kernel", "routes are removed from the kernel", "routes are removed",
 )
+LOADS = {
+    kernel_tables: plan("start", "routes of others are learned", "they are deleted", "configure", "show protocols all", "show route table all"),
+    kernel_ipv6: KERNEL, kernel_multipath: KERNEL, kernel_metrics: KERNEL,
+    many_tables: plan("start", "show route for, in all tables", "show route count table all", "show protocols all",
+                      "configure", "reload", "routes are removed"),
+    roa_same_prefix: ROA, roa_ipv6: ROA,
+    static_order: plan("start", "reversed order", "random order", "one more at the beginning", "other next hops", "every second one"),
+    static_multipath: plan("start", "show route all", "show static", "configure", "the interface goes down", "it comes up"),
+    definitions: CONFIG, sets: CONFIG,
+    bgp_protocols: plan("start", "configure without changes", "show protocols", "show protocols all", "show protocols of one",
+                        "restart all", "disable a pattern", "all are removed"),
+    random_order: TABLE, equal_attributes: TABLE, nested_prefixes: TABLE,
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, size=100), LOADS)

@@ -304,6 +304,157 @@ fn import_limit_block() {
     assert_eq!(hits(&mut l), ["Protocol f1 hits route import limit (2), action: block"]);
 }
 
+/// Attach the input table before the slow-starting fake announces its routes.
+fn retained_input(text: &str) -> Lab {
+    static RETAINED: ProtoClass = ProtoClass { id: ProtoClassId::Bgp, ..FAKE };
+    let mut l = Lab::new(&[&RETAINED]);
+    l.configure(text);
+    let ch = l.proto("f1").channels[0];
+    l.run(|core| core.channel_setup_in_table(ch));
+    finish(&mut l, "f1");
+    hooks();
+    l
+}
+
+fn retained_config(options: &str, routes: u32) -> String {
+    format!("protocol fake f1 {{ slow start; ipv4 {{ {options}; }}; routes {routes}; }}")
+}
+
+#[test]
+fn receive_limit_relaxation_after_soft_changes() {
+    let config = |limit| retained_config(&format!("receive limit {limit}"), 2);
+    for (soft, warn) in [(false, "1 action warn"), (true, "3 action warn")] {
+        for limit in [warn, "off", "4 action block"] {
+            let mut l = retained_input(&config("1 action block"));
+            assert_eq!(l.channel("f1").input_state, InputState::Limited);
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+            if soft {
+                for next in ["2 action block", "3 action block"] {
+                    l.commit(&config(next), Reconfig::Soft);
+                    l.settle();
+                    assert_eq!(hooks(), ["f1: reconfigure"]);
+                    assert_eq!(l.routes("master4").len(), 1);
+                }
+                l.configure(&config("3 action block"));
+                assert_eq!(hooks(), ["f1: reconfigure"]);
+            }
+            l.configure(&config(limit));
+            assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 refill"], "{soft} {limit}");
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]", "10.1.0.0/16 blackhole [f1]"]);
+            assert_eq!(l.channel("f1").input_state, InputState::Limited);
+            l.configure(&config(limit));
+            assert_eq!(hooks(), ["f1: reconfigure"]);
+        }
+    }
+}
+
+#[test]
+fn receive_limit_refill_preserves_a_soft_import_change() {
+    let mut l = retained_input(&retained_config("receive limit 1 action block", 2));
+    l.commit(&retained_config("receive limit 2 action block; import none", 2), Reconfig::Soft);
+    l.settle();
+    l.configure(&retained_config("receive limit off; import none", 2));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: reconfigure", "f1: ipv4 refill"]);
+    assert_eq!(l.core.tables[l.channel("f1").in_table.unwrap()].rt_count, 2);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+}
+
+#[test]
+fn receive_limit_retry_preserves_a_soft_import_change() {
+    for complete in [false, true] {
+        let mut l = retained_input(&retained_config("receive limit 2 action block", 3));
+        let policy = retained_config("receive limit 2 action block; import none", 3);
+        l.commit(&policy, Reconfig::Soft);
+        l.settle();
+        let pid = l.proto("f1").id;
+        l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+        let ch = l.proto("f1").channels[0];
+        if complete {
+            // A completed feed can leave an earlier refusal on the limit.
+            let mark = l.core.channel_begin_refresh(ch, None);
+            l.core.channel_complete_refresh(ch, mark);
+        }
+        l.configure(&policy);
+        assert_eq!(hooks_with("refill").len(), usize::from(!complete));
+        let input = l.core.channels[ch].in_table.unwrap();
+        assert_eq!(l.core.tables[input].rt_count, if complete { 1 } else { 2 });
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [f1]"]);
+    }
+}
+
+#[test]
+fn receive_limit_relaxation_during_an_import_change() {
+    for refilling in [false, true] {
+        let mut l = retained_input(&retained_config("receive limit 1 action block", 2));
+        let ch = l.proto("f1").channels[0];
+        if refilling {
+            l.core.channel_begin_refresh(ch, None);
+        }
+        l.configure(&retained_config("receive limit off; import where net = 10.1.0.0/16", 2));
+        assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 refill"]);
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [f1]"]);
+        assert!(l.channel("f1").input_state.has_gap());
+    }
+}
+
+#[test]
+fn receive_limit_retry_needs_a_gap_and_a_free_place() {
+    let config = |limit, routes| retained_config(&format!("receive limit {limit} action block"), routes);
+    let mut l = retained_input(&config(1, 1));
+    l.configure(&config(2, 1));
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+
+    let mut l = retained_input(&config(2, 3));
+    l.configure(&config(1, 3));
+    l.configure(&config(2, 3));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: reconfigure"]);
+    assert_eq!(l.routes("master4").len(), 2);
+    let pid = l.proto("f1").id;
+    l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+    // An actual refusal and a newly vacant place allow an ordinary same-config retry.
+    l.configure(&config(2, 3));
+    assert_eq!(hooks_with("refill"), ["f1: ipv4 refill"]);
+    assert_eq!(l.routes("master4").len(), 2);
+}
+
+#[test]
+fn import_limit_retry_uses_the_complete_input_table() {
+    let config = |limit| retained_config(&format!("import limit {limit} action block"), 2);
+    let mut l = retained_input(&config(1));
+    assert_eq!(l.channel("f1").input_state, InputState::Complete);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+    l.configure(&config(2));
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]", "10.1.0.0/16 blackhole [f1]"]);
+}
+
+#[test]
+fn receive_limit_gap_does_not_turn_revalidation_into_a_refill() {
+    for routes in [1, 2] {
+        let mut l = retained_input(&format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake vrps {{ roa4 {{ table r; }}; }}
+             protocol fake f1 {{ slow start; ipv4 {{
+                 receive limit 1 action block;
+                 import where roa_check(r, net, 1) = ROA_VALID;
+             }}; routes {routes}; }}"
+        ));
+        let pid = l.proto("f1").id;
+        let ch = l.proto("f1").channels[0];
+        let input = l.channel("f1").in_table.unwrap();
+        assert_eq!(l.core.tables[input].rt_count, 1);
+        change_roa(&mut l, "vrps", true);
+        assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+        l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+        assert_eq!(l.core.channel_lacks_routes(ch), routes == 2);
+        change_roa(&mut l, "vrps", false);
+        assert!(hooks().is_empty());
+        assert!(l.routes("master4").is_empty());
+        assert_eq!(l.core.tables[input].rt_count, 0);
+        assert_eq!(l.core.channel_lacks_routes(ch), routes == 2);
+    }
+}
+
 #[test]
 fn import_limit_disable() {
     let mut l = lab(&limited("import limit 3 action disable", 5));
@@ -525,55 +676,257 @@ fn locks_are_shared() {
 }
 
 #[test]
-fn reload_after_a_change_of_roa() {
-    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 5 ms; };
-        filter valid { if roa_check(r, net, 1) = ROA_VALID then accept; reject; }
-        protocol fake f1 { ipv4 { import filter valid; }; routes 1; }
-        protocol fake f2 { ipv4 { export filter valid; }; }
-        protocol fake f3 { ipv4 { import filter valid; rpki reload off; }; }
-        protocol fake f4 { roa4 { table r; }; }");
-    assert!(l.routes("master4").is_empty());
-    hooks();
-    let pid = l.proto("f4").id;
-    let change = |l: &mut Lab, add: bool| {
-        l.run(|core| {
-            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
-            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
-            core.rte_update_main(pid, &n, a);
-        });
-        l.wait(Btime::millis(20));
-        hooks_with("load").into_iter().chain(hooks_with("feed")).collect::<Vec<_>>()
-    };
-    assert_eq!(change(&mut l, true), ["f1: ipv4 reload"]);
-    assert_eq!(l.routes("master4").len(), 1);
-    change(&mut l, false);
-    assert!(l.routes("master4").is_empty());
+fn candidate_table_bindings() {
+    let mut l = Lab::new(&[&FAKE]);
+    let config = "roa4 table alpha; roa4 table beta;
+        function checked() -> bool { return roa_check(alpha, net, 1) = ROA_VALID; }
+        filter valid { if checked() then accept; reject; }
+        protocol fake f1 { ipv4 {
+            import where checked() || roa_check(alpha, net, 1) = ROA_VALID
+                                   || roa_check(beta, net, 1) = ROA_VALID;
+            export filter valid;
+        }; }
+        protocol fake vrps { roa4; }";
+    let text = format!("router id 10.0.0.1; {config}");
+    let cf = l.run(|c| c.config_parse_str("test.conf", &text)).unwrap();
+    let alpha = cf.root_scope.find("alpha").unwrap().table().unwrap();
+    let beta = cf.root_scope.find("beta").unwrap().table().unwrap();
+    let vrps = &cf.protos[1].channels[0];
+    assert!(Rc::ptr_eq(&alpha, vrps.table.as_ref().unwrap()));
+    let f = &cf.protos[0].channels[0];
+    let incoming = f.in_filter.roa_tables();
+    assert_eq!(incoming.len(), 2);
+    assert!(incoming.iter().any(|t| Rc::ptr_eq(t, &alpha)));
+    assert!(incoming.iter().any(|t| Rc::ptr_eq(t, &beta)));
+    assert!(Rc::ptr_eq(&f.out_filter.roa_tables()[0], &alpha));
+    assert!(cf.tables.iter().all(|t| t.table.get().is_none()));
+    assert!(l.core.tables.is_empty());
+    l.run(|c| c.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+    l.settle();
+    let first = l.channel("vrps").table;
+    assert_eq!(first, alpha.table.get());
+    assert!(l.core.tables[first].can_reconfigure(&alpha));
+
+    l.configure(&config.replace("table alpha;", "table alpha { trie on; };"));
+    let second = l.channel("vrps").table;
+    assert_ne!(first, second);
+    assert!(!l.core.tables.contains(first));
+    assert!(!l.core.tables[second].can_reconfigure(&alpha));
+    assert!(alpha.table.get().is_none());
+    l.run(Core::config_undo);
+    l.settle();
+    let restored = l.channel("vrps").table;
+    assert_eq!(restored, alpha.table.get());
+    assert_ne!(restored, first);
+    assert!(!l.core.tables.contains(second));
 }
 
 #[test]
-fn reloads_after_changes_of_roa_are_limited() {
-    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 1 ms; };
-        protocol fake f1 { ipv4 { import where roa_check(r, net, 1) != ROA_INVALID; rpki reload interval 1; }; }
-        protocol fake f2 { roa4 { table r; }; }");
-    let pid = l.proto("f2").id;
-    let change = |l: &mut Lab, add: bool| {
-        l.run(|core| {
-            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
-            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
-            core.rte_update_main(pid, &n, a);
-        });
-        l.wait(Btime::millis(20));
-        hooks_with("reload").len()
+fn candidate_table_order() {
+    for (family, table, selected) in [
+        ("ipv4", "", "master4"),
+        ("roa4", "", "beta"),
+        ("vpn4", "", "beta"),
+        ("roa4", "{ table alpha; }", "alpha"),
+        ("vpn4", "{ table alpha; }", "alpha"),
+    ] {
+        let config = |a, b| {
+            format!(
+                "{family} table {a}; {family} table {b};
+                 template fake src {{ {family} {table}; }}
+                 protocol fake f1 from src {{}}"
+            )
+        };
+        let mut l = lab(&config("alpha", "beta"));
+        let old = l.channel("f1").table;
+        assert_eq!(l.core.tables[old].name, if selected == "beta" { "alpha" } else { selected });
+        let pid = l.proto("f1").id;
+        let expected = l.table(selected).config.table.get();
+        let text = format!("router id 10.0.0.1; {}", config("beta", "alpha"));
+        let cf = l.run(|c| c.config_parse_str("test.conf", &text)).unwrap();
+        let target = cf.protos[0].channels[0].table.as_ref().unwrap();
+        assert!(l.core.tables[expected].can_reconfigure(target));
+        assert_eq!(l.core.tables[old].can_reconfigure(target), old == expected);
+        assert!(target.table.get().is_none());
+        assert_eq!(l.channel("f1").table, old);
+        l.run(|c| c.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+        l.settle();
+        assert_eq!(l.channel("f1").table, expected);
+        assert_eq!(l.proto("f1").id == pid, expected == old);
+        l.run(Core::config_undo);
+        l.settle();
+        assert_eq!(l.channel("f1").table, old);
+    }
+}
+
+#[test]
+fn reload_when_a_validation_table_is_replaced() {
+    for (kind, option, check) in [
+        ("roa4", "trie", "roa_check(r, net, 1) = ROA_VALID"),
+        ("roa6", "trie", "roa_check(r, 2001:db8::/32, 1) = ROA_VALID"),
+        ("aspa", "sorted", "aspa_check(r, +empty+, true) = ASPA_VALID"),
+    ] {
+        let config = |value| {
+            format!(
+                "{kind} table r {{ {option} {value}; }};
+                 function checked() -> bool {{ return {check}; }}
+                 filter valid {{ if checked() then accept; reject; }}
+                 protocol fake f1 {{ ipv4 {{ import where {check}; export filter valid; }}; }}"
+            )
+        };
+        let mut l = lab(&config("off"));
+        hooks();
+        for (value, changed) in [(Some("off"), false), (Some("on"), true), (None, true)] {
+            if let Some(value) = value {
+                l.configure(&config(value));
+            } else {
+                l.run(Core::config_undo);
+                l.settle();
+            }
+            let events = hooks();
+            for event in ["f1: ipv4 reload", "f1: ipv4 refeed"] {
+                assert_eq!(events.iter().any(|s| s == event), changed, "{kind}, {value:?}: {events:?}");
+            }
+            assert_eq!(l.core.config_status().0, bird_core::conf::CommitResult::Done);
+        }
+    }
+}
+
+/// Publish a VRP covering the fake protocol's routes and pass the settle window.
+fn change_roa(l: &mut Lab, source: &str, add: bool) {
+    let pid = l.proto(source).id;
+    l.run(|core| {
+        let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
+        let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
+        core.rte_update_main(pid, &n, a);
+    });
+    Lab::skip_time(Btime::secs(1));
+    l.settle();
+}
+
+#[test]
+fn validation_follows_the_active_tables_in_both_directions() {
+    // The export side has an independent source so an import reload cannot mask a lost refeed.
+    let config = |table, reload| {
+        format!(
+            "roa4 table r {{ max settle time 5 ms; min settle time 1 ms; }};
+             roa4 table s;
+             ipv4 table received;
+             filter valid {{ if roa_check({table}, net, 1) = ROA_VALID then accept; reject; }}
+             protocol fake f1 {{ ipv4 {{ table received; import filter valid; rpki reload {reload}; }}; routes 1; }}
+             protocol fake f2 {{ ipv4 {{ export filter valid; rpki reload {reload}; }}; }}
+             protocol fake f3 {{ ipv4; routes 1; }}
+             protocol fake vrps {{ roa4 {{ table r; }}; }}"
+        )
     };
+    let check = |l: &Lab, allowed| {
+        assert_eq!(!l.routes("received").is_empty(), allowed);
+        let update = if allowed { "add" } else { "remove" };
+        assert_eq!(hooks_with("10.0.0.0/16"), [format!("f2: ipv4 {update} 10.0.0.0/16")]);
+    };
+    let mut l = lab(&config("r", "off"));
     hooks();
-    assert_eq!(change(&mut l, true), 1);
-    // The next ones are joined together.
-    assert_eq!([change(&mut l, false), change(&mut l, true), change(&mut l, false)], [0, 0, 0]);
-    l.wait(Btime::millis(1000));
-    assert_eq!(hooks_with("reload").len(), 1);
-    // The timer is gone with the channel.
-    change(&mut l, true);
-    l.command("disable f1");
-    l.wait(Btime::millis(1100));
-    assert_eq!(hooks_with("reload").len(), 0);
+    change_roa(&mut l, "vrps", true);
+    assert!(l.routes("received").is_empty());
+    assert!(hooks_with("f2: ipv4 ").is_empty());
+    l.command("reload in f1");
+    l.command("reload out f2");
+    l.settle();
+    check(&l, true);
+    change_roa(&mut l, "vrps", false);
+    assert!(!l.routes("received").is_empty());
+    l.configure(&config("r", "on"));
+    check(&l, false);
+    change_roa(&mut l, "vrps", true);
+    check(&l, true);
+
+    l.commit(&config("s", "on"), Reconfig::Soft);
+    l.settle();
+    check(&l, false);
+    l.run(Core::config_undo);
+    l.settle();
+    check(&l, true);
+    change_roa(&mut l, "vrps", false);
+    check(&l, false);
+}
+
+#[test]
+fn validation_deadlines_survive_reconfiguration() {
+    let config = |interval, export| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake vrps {{ roa4 {{ table r; }}; }}
+             protocol fake f {{ ipv4 {{
+                 import where roa_check(r, net, 1) = ROA_VALID;
+                 export {export}; rpki reload interval {interval};
+             }}; routes 1; }}"
+        )
+    };
+    for (interval, export) in [(60, "all"), (300, "none"), (20, "none"), (5, "none"), (0, "none")] {
+        let mut l = lab(&config(60, "none"));
+        change_roa(&mut l, "vrps", true);
+        assert!(!l.routes("master4").is_empty());
+        change_roa(&mut l, "vrps", false);
+        Lab::skip_time(Btime::secs(9));
+        l.settle();
+        assert!(!l.routes("master4").is_empty());
+        l.configure(&config(interval, export));
+        let deadline = interval.min(60);
+        if deadline > 10 {
+            assert!(!l.routes("master4").is_empty(), "{interval}");
+            Lab::skip_time(Btime::secs(deadline - 8));
+            l.settle();
+        }
+        assert!(l.routes("master4").is_empty(), "{interval}");
+    }
+}
+
+#[test]
+fn delayed_validation_follows_only_retained_sources() {
+    let config = |predicate: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             roa4 table s {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake first {{ roa4 {{ table r; }}; }}
+             protocol fake second {{ roa4 {{ table s; }}; }}
+             protocol fake f {{ ipv4 {{ import where {predicate}; rpki reload interval 60; }}; routes 1; }}"
+        )
+    };
+    let keep = "roa_check(s, net, 1) = ROA_VALID";
+    for both in [false, true] {
+        let mut l = lab(&config(&format!("roa_check(r, net, 1) = ROA_VALID || {keep}")));
+        change_roa(&mut l, "first", true);
+        assert!(!l.routes("master4").is_empty());
+        change_roa(&mut l, "first", false);
+        if both {
+            change_roa(&mut l, "second", true);
+            change_roa(&mut l, "second", false);
+        }
+        l.commit(&config(keep), Reconfig::Soft);
+        l.settle();
+        assert!(!l.routes("master4").is_empty());
+        Lab::skip_time(Btime::secs(62));
+        l.settle();
+        assert_eq!(l.routes("master4").is_empty(), both);
+    }
+}
+
+#[test]
+fn transient_authorization_still_needs_a_final_export_pass() {
+    let mut l = lab(
+        "roa4 table r { min settle time 1 ms; max settle time 5 ms; };
+         protocol fake vrps { roa4 { table r; }; }
+         protocol fake src { disabled; ipv4; routes 1; }
+         protocol fake dst { ipv4 { export where roa_check(r, net, 1) != ROA_VALID; rpki reload interval 60; }; }",
+    );
+    change_roa(&mut l, "vrps", true);
+    change_roa(&mut l, "vrps", false);
+    l.command("enable src");
+    l.settle();
+    assert_eq!(hooks_with("10.0.0.0/16"), ["dst: ipv4 add 10.0.0.0/16"]);
+    change_roa(&mut l, "vrps", true);
+    assert!(hooks_with("10.0.0.0/16").is_empty());
+    Lab::skip_time(Btime::secs(61));
+    l.settle();
+    assert_eq!(hooks_with("10.0.0.0/16"), ["dst: ipv4 remove 10.0.0.0/16"]);
 }

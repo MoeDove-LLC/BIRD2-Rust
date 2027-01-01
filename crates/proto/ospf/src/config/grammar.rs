@@ -28,6 +28,9 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<OspfConfig>();
     if p.eat_kw("rfc1583compat")? {
         c.rfc1583 = p.bool()?;
+        if c.rfc1583 {
+            need_v2(p, c, "RFC1583 compatibility requires OSPFv2")?;
+        }
     } else if p.eat_kw("rfc5838")? {
         c.af_ext = p.bool()?;
         need_v3(p, c, "RFC5838 option requires OSPFv3")?;

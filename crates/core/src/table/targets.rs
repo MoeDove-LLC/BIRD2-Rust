@@ -46,9 +46,12 @@ impl TargetIndex {
     /// Channels for which some of the routes in a change have targets. Others neither accept the
     /// new route nor have exported the old one.
     fn places(&self, c: &Change<'_>) -> Places {
+        self.route_places([c.new, c.old, c.new_best, c.old_best].into_iter().flatten())
+    }
+    fn route_places<'a>(&self, routes: impl Iterator<Item = &'a Rte>) -> Places {
         let mut places = Places::new();
         let mut last: Option<&Rte> = None;
-        for r in [c.new, c.old, c.new_best, c.old_best].into_iter().flatten() {
+        for r in routes {
             if !last.is_some_and(|last| Rc::ptr_eq(&last.attrs, &r.attrs)) {
                 self.add_places(&r.attrs, &mut places);
             }
@@ -61,12 +64,12 @@ impl TargetIndex {
 }
 
 impl ListenerList {
-    pub(super) fn new(items: Vec<Listener>, targets: impl Fn(ChannelId) -> Vec<u64>) -> ListenerList {
+    pub(super) fn new(core: &Core, items: Vec<Listener>) -> ListenerList {
         let mut index = TargetIndex::default();
         for (i, l) in (0..).zip(&items) {
             if l.by_targets {
                 index.is_used = true;
-                index.by_target.extend(targets(l.ch).into_iter().map(|ec| (ec, i)));
+                index.by_target.extend(core.channels[l.ch].targets().into_iter().map(|ec| (ec, i)));
             } else {
                 index.others.push(i);
             }
@@ -74,7 +77,20 @@ impl ListenerList {
         index.by_target.sort_unstable();
         let needs_routes = items.iter().any(|l| l.mode.needs_routes());
         let needs_unresolved = items.iter().any(|l| l.hears_unresolved);
-        ListenerList { items, needs_routes, needs_unresolved, index }
+        let mut writers = items.iter().filter(|l| !core.protos.get(l.proto).is_some_and(|p| p.just_listens));
+        let multiple_writers = writers.nth(1).is_some();
+        ListenerList { items, needs_routes, needs_unresolved, multiple_writers, index }
+    }
+    /// During next-hop failure any of the previous or remaining paths may
+    /// match a VRF. Keep using the target index for these notifications.
+    pub(super) fn for_pending<'a>(&self, paths: impl Iterator<Item = &'a Rte>) -> Option<Places> {
+        if !self.index.is_used {
+            return None;
+        }
+        let mut places = self.index.route_places(paths);
+        places.extend_from_slice(&self.index.others);
+        places.sort_unstable();
+        Some(places)
     }
     /// Channels in the given places or all of them
     #[inline]

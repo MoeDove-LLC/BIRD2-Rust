@@ -1,20 +1,21 @@
 //! Files and remote servers messages are written to.
 
-use super::{lock, log_msg, real_time, Level};
+use super::{check_fixed_log, lock, log_msg, real_time, Level, MIN_FIXED_LOG_SIZE};
+use crate::output::file_id;
 use bird_lib::{text, IpAddr};
 use bird_sys::{errno_of, strerror};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::sync::{Arc, Mutex, Weak};
+use std::os::unix::fs::FileExt;
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::Builder;
 use std::time::Duration;
 
 /// Is the file still the one found under the name?
 fn same_file(f: &File, name: &str) -> bool {
     match (f.metadata(), std::fs::metadata(text::path(name))) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        (Ok(a), Ok(b)) => file_id(&a) == file_id(&b),
         _ => false,
     }
 }
@@ -22,7 +23,7 @@ fn same_file(f: &File, name: &str) -> bool {
 /// Log file with an optional limit of size.
 pub(super) struct FileLog {
     name: String,
-    file: File,
+    pub(super) file: File,
     /// Zero for unlimited size.
     limit: u64,
     backup: String,
@@ -40,10 +41,18 @@ impl FileLog {
     fn open_append(name: &str) -> io::Result<File> {
         File::options().append(true).create(true).open(text::path(name))
     }
-    pub fn open(name: &str, limit: u64, backup: &str) -> io::Result<FileLog> {
-        let file = Self::open_append(name)?;
+    pub fn new(file: File, name: &str, limit: u64, backup: &str) -> FileLog {
         let pos = file_size(&file);
-        Ok(FileLog { name: name.into(), file, limit, backup: backup.into(), pos, failed: false })
+        FileLog { name: name.into(), file, limit, backup: backup.into(), pos, failed: false }
+    }
+    pub fn configure(&mut self, name: &str, limit: u64, backup: &str) {
+        if self.name != name || self.limit != limit || self.backup != backup {
+            name.clone_into(&mut self.name);
+            self.limit = limit;
+            backup.clone_into(&mut self.backup);
+            self.failed = false;
+        }
+        self.pos = file_size(&self.file);
     }
     pub fn in_place(&self) -> bool {
         same_file(&self.file, &self.name)
@@ -77,6 +86,10 @@ impl FileLog {
     /// on to the old file in the worst case.
     fn rotate(&mut self) -> io::Result<()> {
         let name = text::path(&self.name);
+        // An external rotation may have put another file at this path.
+        if !self.in_place() && name.symlink_metadata().is_ok() {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
         let moved = std::fs::rename(&name, text::path(&self.backup)).or_else(|_| std::fs::remove_file(&name));
         match moved.and_then(|()| Self::open_append(&self.name)) {
             Ok(f) => {
@@ -100,42 +113,93 @@ const RING_MARK: &str = "------ end of log, older messages follow ------\n";
 /// Log file of a constant size. The whole space is allocated at the beginning
 /// and lines are never split, the rest of the file is filled by empty lines.
 pub(super) struct RingLog {
-    name: String,
-    file: File,
+    pub(super) file: Arc<File>,
     size: u64,
     pos: u64,
+    /// Empty files and untouched legacy rings need their first position marker.
+    blank: bool,
+    /// Another writer invalidated this file in place. Preserve its contents.
+    lost: bool,
 }
 
 impl RingLog {
-    pub fn open(name: &str, size: u64) -> io::Result<RingLog> {
-        let size = size.max(4096);
-        let file = File::options().read(true).write(true).create(true).truncate(false).open(text::path(name))?;
-        let mut ring = RingLog { name: name.into(), file, size, pos: 0 };
-        if file_size(&ring.file) == size {
-            ring.pos = ring.find_mark()?.unwrap_or(0);
-        } else {
-            ring.file.set_len(0)?;
-            ring.fill(0, size)?;
+    /// Opening an existing file must not modify even a single byte. A
+    /// pre-created empty file can be initialized once the switch is committed.
+    pub fn new(file: File, legacy_size: Option<u64>) -> io::Result<RingLog> {
+        let meta = file.metadata()?;
+        check_fixed_log(&meta)?;
+        let mut ring = RingLog { file: Arc::new(file), size: meta.len(), pos: 0, blank: true, lost: false };
+        if ring.size != 0 {
+            if let Some(pos) = ring.find_mark()? {
+                ring.pos = pos;
+                ring.blank = false;
+            } else if legacy_size.map(|n| n.max(MIN_FIXED_LOG_SIZE)) != Some(ring.size) {
+                return Err(io::Error::other("Unrecognized fixed-size log"));
+            }
         }
         Ok(ring)
     }
-    pub fn in_place(&self) -> bool {
-        same_file(&self.file, &self.name) && file_size(&self.file) == self.size
+
+    /// An active writer may have advanced the mark since preparation.
+    pub fn recheck(&mut self, len: u64) -> bool {
+        let mut mark = [0; RING_MARK.len()];
+        self.lost = if self.size != len {
+            true
+        } else if self.blank {
+            len != 0 && !matches!(self.find_mark(), Ok(None))
+        } else {
+            self.file.read_exact_at(&mut mark, self.pos).is_err() || mark != RING_MARK.as_bytes()
+        };
+        !self.lost
     }
-    fn find_mark(&mut self) -> io::Result<Option<u64>> {
+
+    /// Called only on our own new file or after all rejectable checks. Keep
+    /// messages and the current write position whenever they still fit.
+    pub fn resize(&mut self, limit: u64) -> io::Result<()> {
+        let size = limit.max(MIN_FIXED_LOG_SIZE);
+        if self.size < size {
+            self.fill(self.size, size)?;
+        } else if self.size > size {
+            self.file.set_len(size)?;
+        }
+        if self.blank || self.pos + RING_MARK.len() as u64 > size {
+            self.file.write_all_at(RING_MARK.as_bytes(), 0)?;
+            self.pos = 0;
+            self.blank = false;
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    /// Older writers filled a new file with newlines and left it unmarked
+    /// until the first message. Only that exact content may lack a marker.
+    fn find_mark(&self) -> io::Result<Option<u64>> {
         let mark = RING_MARK.as_bytes();
-        self.file.seek(SeekFrom::Start(0))?;
+        let mut file = self.file.as_ref();
+        file.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::new();
         let mut start = 0;
+        let mut blank = true;
         loop {
-            if (&self.file).take(1 << 20).read_to_end(&mut buf)? == 0 {
-                return Ok(None);
+            if file.take(1 << 20).read_to_end(&mut buf)? == 0 {
+                return if blank && start + buf.len() as u64 == self.size {
+                    Ok(None)
+                } else {
+                    Err(io::Error::other("Unrecognized fixed-size log"))
+                };
             }
-            if let Some(i) = buf.windows(mark.len()).position(|w| w == mark) {
-                return Ok(Some(start + i as u64));
+            if buf.iter().any(|&b| b != b'\n') {
+                blank = false;
+                if let Some(i) = buf
+                    .windows(mark.len())
+                    .enumerate()
+                    .position(|(i, w)| w == mark && (if i == 0 { start == 0 } else { buf[i - 1] == b'\n' }))
+                {
+                    return Ok(Some(start + i as u64));
+                }
             }
-            // The mark may continue in the next part.
-            let done = buf.len().saturating_sub(mark.len() - 1);
+            // Keep the byte before a possible mark split between chunks.
+            let done = buf.len().saturating_sub(mark.len());
             buf.drain(..done);
             start += done as u64;
         }
@@ -153,6 +217,10 @@ impl RingLog {
     }
     pub fn write(&mut self, line: &str) {
         let line = text::encode(line);
+        if self.lost {
+            let _ = io::stderr().write_all(&line);
+            return;
+        }
         let need = (line.len() + RING_MARK.len()) as u64;
         if need > self.size {
             return;
@@ -185,13 +253,16 @@ pub(super) struct UdpLog {
     /// Shared with the thread resolving the name, which ends when this object
     /// is dropped.
     state: Arc<Mutex<UdpState>>,
-    /// Why there is no such thread, although it is needed.
-    problem: Option<String>,
+    /// The resolver must not run or emit diagnostics for an abandoned switch.
+    start: Option<mpsc::Sender<()>>,
 }
 
 fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
-    let any: std::net::IpAddr =
-        if addr.is_ip4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+    let any: std::net::IpAddr = if addr.is_ip4() {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    };
     let sk = UdpSocket::bind((any, 0))?;
     sk.set_nonblocking(true)?;
     sk.connect((addr.to_std(), port))?;
@@ -199,10 +270,15 @@ fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
 }
 
 impl UdpLog {
-    pub fn new(host: &str, addr: IpAddr, port: u16) -> UdpLog {
-        Self::with_thread(host, addr, port, Builder::new())
+    pub fn new(host: &str, addr: IpAddr, port: u16) -> Result<UdpLog, String> {
+        Self::with_thread(host, addr, port, |run| Builder::new().spawn(run).map(drop))
     }
-    fn with_thread(host: &str, addr: IpAddr, port: u16, thread: Builder) -> UdpLog {
+    fn with_thread(
+        host: &str,
+        addr: IpAddr,
+        port: u16,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) -> Result<UdpLog, String> {
         let state = Arc::new(Mutex::new(UdpState::Waiting(vec![])));
         let weak = Arc::downgrade(&state);
         let host = host.to_owned();
@@ -212,22 +288,28 @@ impl UdpLog {
                 .map_err(|e| format!("Cannot resolve hostname '{host}': {e}")),
         };
         // Numeric addresses usually succeed at once and need no thread.
-        let mut problem = None;
+        let mut start = None;
         if addr.is_zero2() || !Self::attempt(&weak, &find, port, false) {
-            let r = thread.spawn(move || {
+            let (tx, rx) = mpsc::channel();
+            spawn(Box::new(move || {
+                if rx.recv().is_err() {
+                    return;
+                }
                 let mut first = true;
                 while !Self::attempt(&weak, &find, port, first) && weak.strong_count() > 0 {
                     first = false;
                     std::thread::sleep(RESOLVE_RETRY);
                 }
-            });
-            problem = r.err().map(|e| format!("Cannot create thread for remote logging: {}", strerror(errno_of(&e))));
+            }))
+            .map_err(|e| format!("Cannot create thread for remote logging: {}", strerror(errno_of(&e))))?;
+            start = Some(tx);
         }
-        UdpLog { state, problem }
+        Ok(UdpLog { state, start })
     }
-    /// Reason why nothing will be sent until the target is opened again.
-    pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
+    pub fn start(&mut self) {
+        if let Some(tx) = self.start.take() {
+            let _ = tx.send(());
+        }
     }
     /// Try to open the socket and return whether there is nothing more to do.
     fn attempt(
@@ -296,7 +378,7 @@ mod tests {
         let name = tmp("rotate");
         let backup = format!("{name}.old");
         std::fs::write(&name, "x".repeat(90) + "\n").unwrap();
-        let mut f = FileLog::open(&name, 100, &backup).unwrap();
+        let mut f = FileLog::new(FileLog::open_append(&name).unwrap(), &name, 100, &backup);
         f.write("nine char\n", "%T");
         assert!(!std::path::Path::new(&backup).exists() || std::fs::metadata(&backup).unwrap().len() == 91);
         f.write("second line\n", "%T");
@@ -310,7 +392,7 @@ mod tests {
     #[test]
     fn failed_rotation_does_not_stop_logging() {
         let name = tmp("norotate");
-        let mut f = FileLog::open(&name, 100, "/nonexistent/backup").unwrap();
+        let mut f = FileLog::new(FileLog::open_append(&name).unwrap(), &name, 100, "/nonexistent/backup");
         // The directory disappears from under the open file, so neither rename
         // nor a new file is possible.
         let dir = std::path::Path::new(&name).parent().unwrap().to_owned();
@@ -330,7 +412,10 @@ mod tests {
     #[test]
     fn ring_file() {
         let name = tmp("ring");
-        let mut f = RingLog::open(&name, 4096).unwrap();
+        let open =
+            || File::options().read(true).write(true).create(true).truncate(false).open(&name).unwrap();
+        let mut f = RingLog::new(open(), None).unwrap();
+        f.resize(4096).unwrap();
         let line = |i: usize| format!("message {i} {}\n", "z".repeat(40));
         for i in 0..30 {
             f.write(&line(i));
@@ -338,7 +423,7 @@ mod tests {
         // Reopening finds the position.
         let pos = f.pos;
         drop(f);
-        let mut f = RingLog::open(&name, 4096).unwrap();
+        let mut f = RingLog::new(open(), None).unwrap();
         assert_eq!(f.pos, pos);
         for i in 30..100 {
             f.write(&line(i));
@@ -362,17 +447,22 @@ mod tests {
             let n = server.recv(&mut buf).unwrap();
             String::from_utf8_lossy(&buf[..n]).into_owned()
         };
-        let mut u = UdpLog::new("", IpAddr::parse("127.0.0.1").unwrap(), port);
+        let mut u = UdpLog::new("", IpAddr::parse("127.0.0.1").unwrap(), port).unwrap();
+        u.start();
         u.write("one\n");
         assert_eq!(recv(), "one\n");
         // A host is resolved by a thread, messages wait for it.
-        let mut u = UdpLog::new("127.0.0.1", IpAddr::NONE, port);
+        let mut u = UdpLog::new("127.0.0.1", IpAddr::NONE, port).unwrap();
+        u.start();
         u.write("two\n");
         assert_eq!(recv(), "two\n");
-        // No resources for the thread
-        let thread = Builder::new().stack_size(1 << 60);
-        let mut u = UdpLog::with_thread("127.0.0.1", IpAddr::NONE, port, thread);
-        u.write("three\n");
-        assert!(u.problem().is_some());
+    }
+
+    #[test]
+    fn resolver_spawn_failure() {
+        let result = UdpLog::with_thread("unused", IpAddr::NONE, 0, |_| {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert!(result.err().unwrap().contains("Cannot create thread for remote logging"));
     }
 }

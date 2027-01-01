@@ -56,7 +56,7 @@ RUST = re.compile(
 # Names in comments: `rte_update3`, `rte_update3()`, `struct rte`
 REFERENCE = re.compile(r"`(?:struct |enum |union )?([A-Za-z_]\w*)(?:\(\))?`")
 FILE_REFERENCE = re.compile(r"`(?:%s)[\w/.-]*\.[chYl]`" % "|".join(CODE_DIRS))
-OUR_TESTS = re.compile(r"/tests/|/tests?\.rs$|_test\.rs$|/testutil\.rs$|^crates/testkit/")
+OUR_TESTS = re.compile(r"/tests/|[/_]tests?\.rs$|/testutil\.rs$|^crates/testkit/")
 DEFINED_BY = {"fn", "struct", "enum", "trait", "const", "static", "mod", "type"}
 
 
@@ -1116,7 +1116,7 @@ def ledger(args):
         book.finish(git, args.rev[0])
         book.write()
         print(f"The base version is {book.base.name} now, followed are {', '.join(f.name for f in book.follow)}.")
-        print("Change the version in Cargo.toml.")
+        print("Keep the bird5 version in Cargo.toml unchanged.")
     elif not args.check:
         source = Source(git, book.base.commit)
         book.update(git, Map([i for same in source.items().values() for i in same[:1]]), args.rev)

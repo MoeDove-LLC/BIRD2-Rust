@@ -5,7 +5,7 @@ use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
 use bird_core::sys::testns::{cmd, has_mpls, lock_settings};
-use bird_proto_kernel::KERNEL;
+use bird_proto_kernel::{DEVICE, KERNEL};
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
 
@@ -21,7 +21,7 @@ fn lab(kernel: &str) -> Lab {
 fn lab_with(config: &str) -> Lab {
     // The module is loaded before the daemon looks for it.
     has_mpls();
-    let mut l = Lab::new(&[&KERNEL, &STATIC, &PATHS]);
+    let mut l = Lab::new(&[&DEVICE, &KERNEL, &STATIC, &PATHS]);
     for i in [0, 1] {
         add_iface(&mut l, i);
     }
@@ -36,6 +36,9 @@ fn config(kernel: &str) -> String {
 }
 fn add_iface(l: &mut Lab, i: u8) {
     cmd(&format!("ip link add d{i} type dummy"));
+    start_iface(l, i);
+}
+fn start_iface(l: &mut Lab, i: u8) {
     cmd(&format!("ip addr add 10.0.{i}.1/24 dev d{i}"));
     cmd(&format!("ip link set d{i} up"));
     let line = cmd(&format!("ip -o link show d{i}"));
@@ -181,33 +184,56 @@ bird_core::sys::netns_tests! {
             return eprintln!("SKIPPED: no MPLS in the kernel");
         }
         let is_open = |i: &str| mpls::get(&mpls::input(i)) == Some(1);
-        let rename = |l: &mut Lab, i: u8, from: &str, to: &str| {
+        let rename = |l: &mut Lab, from: &str, to: &str| {
             let index = l.core.if_find_by_name(from).unwrap().index.get();
             for c in [format!("{from} down"), format!("{from} name {to}"), format!("{to} up")] {
                 cmd(&format!("ip link set {c}"));
             }
-            l.iface_delete(from);
-            l.iface_flags(to, index, UP, &[&format!("10.0.{i}.1/24")]);
+            // Let device observe a change of name without inventing a deletion.
+            l.advance(Btime::secs(2));
+            assert_eq!(l.core.if_find_by_index(index).unwrap().name, to);
         };
-        let mut l = lab("mpls setup;");
+        let mut l = lab_with(&format!("protocol device {{ scan time 1; }} {}", config("mpls setup;")));
         for i in ["d0", "d1"] {
             use_iface(&mut l, i, true);
         }
         let pid = l.proto("ldp").id;
         let [old0, old1] = ["d0", "d1"].map(|i| l.core.if_find_by_name(i).unwrap());
-        rename(&mut l, 0, "d0", "x0");
-        rename(&mut l, 1, "d1", "x1");
+        rename(&mut l, "d0", "x0");
+        rename(&mut l, "d1", "x1");
         // The first one is used under its new name as well, and the other one is not used any more.
         use_iface(&mut l, "x0", true);
         l.run(|core| [&old0, &old1].into_iter().for_each(|i| core.mpls_use_iface(pid, i, false)));
         l.settle();
         assert_eq!((is_open("x0"), is_open("x1")), (true, false));
         // Another interface has the old name.
-        rename(&mut l, 1, "x1", "d0");
+        rename(&mut l, "x1", "d0");
         use_iface(&mut l, "d0", true);
         assert_eq!((is_open("x0"), is_open("d0")), (true, true));
         l.command("disable k");
         assert_eq!((is_open("x0"), is_open("d0"), is_open("lo")), (false, false, false));
+    }
+
+    /// An administrator enabled MPLS on the replacement interface before
+    /// the daemon learned about it. Its setting belongs to the new device.
+    fn replacement_iface() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let mut l = lab("mpls setup;");
+        use_iface(&mut l, "d0", true);
+        assert_eq!(open_ifaces(), ["lo", "d0"]);
+        let index = l.core.if_find_by_name("d0").unwrap().index.get();
+        cmd("ip link del d0");
+        l.iface_delete("d0");
+        l.settle();
+        // Linux permits the new device to reuse both the name and index.
+        cmd(&format!("ip link add d0 index {index} type dummy"));
+        mpls::set(&mpls::input("d0"), 1).unwrap();
+        start_iface(&mut l, 0);
+        l.settle();
+        l.command("disable k");
+        assert_eq!(open_ifaces(), ["d0"]);
     }
 
     /// The kernel has not answered yet when a route changes again.

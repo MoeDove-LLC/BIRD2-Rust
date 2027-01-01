@@ -87,6 +87,10 @@ impl NetType {
     pub const fn is_roa(self) -> bool {
         self.is_in(NetMask::ROA)
     }
+    /// Tables queried by `roa_check` or `aspa_check` in policy.
+    pub const fn is_validation(self) -> bool {
+        self.is_roa() || matches!(self, NetType::Aspa)
+    }
     pub const fn is_flow(self) -> bool {
         self.is_in(NetMask::FLOW)
     }

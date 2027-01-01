@@ -3,6 +3,7 @@
 import os
 import signal
 import time
+from unittest import SkipTest
 
 from cases.ldp import LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
 from netlab import check
@@ -307,7 +308,7 @@ def test_freertr(lab):
     from scenarios import freertr
 
     if not freertr.is_there():
-        return "skipped, freeRtr is not there"
+        raise SkipTest("freeRtr is not there")
     one, two = LOOPBACK.format(1), LOOPBACK.format(2)
     r1, r2, f = router(lab, "r1", one + "/32"), router(lab, "r2", two + "/32"), lab.node("f")
     link(lab, r1, f, ("10.0.1.1/24", "10.0.1.9/24"))
@@ -355,7 +356,7 @@ def test_freertr_in_a_vpn(lab):
     from scenarios import freertr
 
     if not freertr.is_there():
-        return "skipped, freeRtr is not there"
+        raise SkipTest("freeRtr is not there")
     net = Network(lab, 4, [(1, 3), (3, 4)])
     r1, r4, f = net.routers[1], net.routers[4], net.routers[2]
     link(lab, r1, f, ("10.0.8.1/24", "10.0.8.2/24"))

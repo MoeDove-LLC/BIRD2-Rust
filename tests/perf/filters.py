@@ -12,11 +12,15 @@ is used by the export to another table.
 
 import random
 import time
+from ipaddress import ip_network
 
-from bgp_table import Meter, common_arguments, compare, count, networks, static_routes
-from netlab import Lab, check, enter_namespace  # found by bgp_table
+from bgp_table import Meter, compare, networks, static_routes
+from benchmark import Lab, common_arguments, count, counts, enter_namespace, parse_loads, positive
+from netlab import check
+from phases import plan
 
-# Conditions; none of them holds for all routes or for no one.
+CONFIG_PHASE = "configuration"
+
 TESTS = {
     "true": "true",
     "prefix sets": "is_martian() || net ~ CUSTOMERS || net ~ PEERS",
@@ -28,8 +32,10 @@ TESTS = {
     "case": "class() > 2",
 }
 
-# Numbers of routes for which they hold
-PASSED = {}
+MARTIANS = tuple(map(ip_network, (
+    "0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 "
+    "192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3"
+).split()))
 
 
 def wrapped(items):
@@ -37,20 +43,26 @@ def wrapped(items):
     return "[\n  " + ",\n  ".join(items) + "\n]"
 
 
-def definitions(nets, rnd):
+def configuration(nets, rnd):
+    exact, covering = set(), set()
+
     def prefixes(n):
         for x in sorted(rnd.sample(nets, n)):
             length = int(x.split("/")[1])
-            yield rnd.choice([x, x, f"{x}{{{length},24}}", f"{x}+"])
+            item = rnd.choice([x, x, f"{x}{{{length},24}}", f"{x}+"])
+            exact.add(x)
+            if item != x:
+                covering.add(ip_network(x))
+            yield item
 
-    numbers = lambda n: map(str, sorted(rnd.sample(range(70000, 400000), n)))
-    return f"""
-define MARTIANS = [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+, 169.254.0.0/16+, 172.16.0.0/12+,
-  192.0.2.0/24+, 192.168.0.0/16+, 198.18.0.0/15+, 198.51.100.0/24+, 203.0.113.0/24+, 224.0.0.0/3+, 0.0.0.0/0{{25,32}} ];
-define CUSTOMERS = {wrapped(prefixes(len(nets) // 10))};
-define PEERS = {wrapped(prefixes(len(nets) // 5))};
-define CUSTOMER_AS = {wrapped(numbers(3000))};
-define PEER_AS = {wrapped(numbers(30000))};
+    customers, peers = (wrapped(prefixes(len(nets) // d)) for d in (10, 5))
+    customer_as, peer_as = (set(rnd.sample(range(70000, 400000), n)) for n in (3000, 30000))
+    definitions = f"""
+define MARTIANS = [ {', '.join(f'{n}+' for n in MARTIANS)}, 0.0.0.0/0{{25,32}} ];
+define CUSTOMERS = {customers};
+define PEERS = {peers};
+define CUSTOMER_AS = {wrapped(map(str, sorted(customer_as)))};
+define PEER_AS = {wrapped(map(str, sorted(peer_as)))};
 define BAD_AS = [ 0, 23456, 64496..64511, 64512..65534, 65535, 65536..65551, 4200000000..4294967295 ];
 define TRANSIT_AS = [ 174, 701, 1299, 2914, 3257, 3320, 3356, 5511, 6453, 6461, 6762, 6830, 7018, 12956 ];
 
@@ -137,67 +149,103 @@ filter whole {{
   accept;
 }}
 """
+    counts, observe = expected_counts(exact, covering, customer_as, peer_as)
+    config = "\n".join([
+        "router id 192.0.2.1; protocol device {} ipv4 table t1; ipv4 table t2;",
+        definitions,
+        "protocol pipe p { disabled; table t1; peer table t2; import none; export filter whole; }",
+        "protocol static s { disabled; ipv4 { table t1; };", *static_routes(rnd, nets, observe=observe), "}\n",
+    ])
+    return config, counts
 
 
-def run(args, impl, config, tests, has_pipe=True):
-    lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
-    try:
+def expected_counts(exact, covering, customer_as, peer_as):
+    """Only the cases reachable from networks() and static_routes(), before any timing."""
+    counts = dict.fromkeys([*TESTS, "filter of a pipe"], 0)
+
+    def observe(key, prepends, pairs):
+        counts["true"] += 1
+        net = ip_network(key)
+        # Generated lengths are 16..24. Both forms of a covering item extend to /24.
+        martian = any(net.subnet_of(p) for p in MARTIANS)
+        counts["prefix sets"] += martian or key in exact or any(
+            net.supernet(new_prefix=n) in covering for n in range(16, net.prefixlen)
+        )
+        # There are one to four prepends, all in 70000..399999, outside BAD_AS and TRANSIT_AS.
+        path = prepends[::-1]
+        origin = path[-1]
+        bad = (300000 <= origin <= 300100 or (100000, 200000) in zip(path, path[1:])
+               or len(path) >= 3 and path[0] == 70001 and path[2] == 70002)
+        counts["AS sets"] += origin in peer_as or not customer_as.isdisjoint(path)
+        counts["path masks"] += bad
+        counts["filter of a pipe"] += not (martian or bad)
+        counts["case"] += net.prefixlen > 19 and (
+            origin < 100000 or origin in range(100000, 100009, 2) or 150000 <= origin < 200000
+        )
+        # Initial communities have ASN < 65000, and there are no large communities.
+        counts["communities"] += len(pairs) > 4 or any(b == 77 for _, b in pairs)
+        counts["modification"] += sum(not 10000 <= a <= 20000 for a, _ in pairs) >= 2
+        score = sum(i * min(a % 100, 100 - a % 100) for i, a in enumerate(path, 1))
+        counts["functions, loops"] += score + 10 * sum(a > 1000 for a, _ in pairs) > 100
+
+    return counts, observe
+
+
+def run(args, impl, config, tests, expected, *, workload):
+    with Lab.for_run(args) as lab:
         n = lab.node("dut")
         start = time.monotonic()
         n.start(impl, config)
-        print(f"filters, {impl}: {args.routes} routes", flush=True)
-        m = Meter(lab, n)
-        # Everything since the start of the daemon
-        m.t, m.cpu, m.events = start, 0, dict.fromkeys(m.events, 0)
+        print(f"{workload}, {impl}: {args.routes} routes", flush=True)
+        m = Meter(lab, n, started=start)
         lab.wait(lambda: n.show("show status").count("Daemon is up"), 100, "the configuration")
-        m.report("configuration (time only)")
+        m.report(CONFIG_PHASE)
         n.cli("enable s")
-        lab.wait(lambda: count(n, "table t1") == args.routes, 100, "routes")
+        lab.wait(lambda: count(n, table="t1") == args.routes, 100, "routes")
         for name, condition in tests.items():
             if args.names and name not in args.names:
                 continue
+            cmd = f"show route count table t1 where {condition}"
+
+            def verify():
+                for reply in replies:
+                    passed = counts(reply, ["t1"], filtered=True, population=args.routes)["t1"]
+                    if expected[name] is None:
+                        expected[name] = passed
+                    check(passed == expected[name], f"{name}: {passed} routes instead of {expected[name]}")
+
+            replies = [None] * args.rounds
             m.restart()
-            passed = {count(n, f"table t1 where {condition}") for _ in range(args.rounds)}
-            m.report(name)
-            # Both programs have to give the same result.
-            check(passed == PASSED.setdefault(name, passed), f"{name}: {passed} routes instead of {PASSED[name]}")
-            is_useful = len(passed) == 1 and (name == "true" or 0 < min(passed) < args.routes)
-            check(is_useful or not has_pipe, f"{name}: {passed} routes")
-        if not has_pipe or args.names and "filter of a pipe" not in args.names:
+            for i in range(args.rounds):
+                replies[i] = n.cli(cmd)
+            m.report(name, verify=verify)
+        if "filter of a pipe" not in expected or args.names and "filter of a pipe" not in args.names:
             return
+        m.restart()
         for _ in range(args.rounds):
             n.cli("enable p")
             lab.wait(m.is_idle, 100, "the end of the export")
-            passed = count(n, "table t2")
-            check(args.routes / 2 < passed < args.routes, f"{passed} exported routes")
+            count(n, table="t2", population=expected["filter of a pipe"])
             n.cli("disable p")
-            lab.wait(lambda: count(n, "table t2") == 0, 100, "removal of routes")
+            lab.wait(lambda: count(n, table="t2") == 0, 100, "removal of routes")
         m.report("filter of a pipe")
-        check(n.proc.poll() is None, "the daemon has died")
-        m.counters.close()
-    finally:
-        lab.close()
+
+
+def filter_plan(args, names):
+    selected = [name for name in names if not args.names or name in args.names]
+    return plan(CONFIG_PHASE, *selected)
 
 
 def main():
     p = common_arguments(__doc__)
-    p.add_argument("--routes", type=int, default=50_000)
-    p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("names", nargs="*")
-    args = p.parse_args()
+    p.add_argument("--routes", type=positive, default=50_000)
+    p.add_argument("--rounds", type=positive, default=5)
+    names = [*TESTS, "filter of a pipe"]
+    args = parse_loads(p, names)
     enter_namespace()
-    rnd, nets = random.Random(1), networks(args.routes)
-    config = "\n".join(
-        [
-            "router id 192.0.2.1; protocol device {} ipv4 table t1; ipv4 table t2;",
-            definitions(nets, rnd),
-            "protocol pipe p { disabled; table t1; peer table t2; import none; export filter whole; }",
-            "protocol static s { disabled; ipv4 { table t1; };",
-            *static_routes(rnd, nets),
-            "}\n",
-        ]
-    )
-    compare(args, lambda impl: run(args, impl, config, TESTS))
+    config, expected = configuration(networks(args.routes), random.Random(1))
+    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filters"),
+            filter_plan(args, names))
 
 
 if __name__ == "__main__":

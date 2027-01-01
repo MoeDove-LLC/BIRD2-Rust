@@ -109,6 +109,70 @@ impl Monitor {
 }
 
 bird_core::sys::netns_tests! {
+    /// Both candidates stay in the kernel. Replacing the sole permitted prefix
+    /// must work in either direction, regardless of the order of the dump.
+    fn learned_route_limits_on_reload() {
+        for i in [1, 2] {
+            cmd(&format!("ip route add blackhole 192.0.{i}.0/24 table 100 proto static"));
+        }
+        for kind in ["receive", "import"] {
+            let mut lab = Lab::new(&[&KERNEL]);
+            let config = |policy: &str, limit: u32| format!(
+                "protocol kernel k {{ learn; kernel table 100; scan time 0;
+                 ipv4 {{ import {policy}; {kind} limit {limit} action disable; export none; }}; }}"
+            );
+            lab.configure(&config("all", 2));
+            assert_eq!(lab.routes("master4").len(), 2);
+            for i in [1, 2, 1] {
+                let net = format!("192.0.{i}.0/24");
+                lab.configure(&config(&format!("where net = {net}"), 1));
+                assert_eq!(lab.routes("master4"), [format!("{net} blackhole [k]")], "{kind}");
+            }
+            lab.configure(&config("all", 2));
+            assert_eq!(lab.routes("master4").len(), 2);
+            lab.configure(&config("all", 1));
+            assert_eq!(lab.state("k"), "down", "{kind}");
+        }
+    }
+
+    /// A scan may be the first notice of both a deletion and its replacement.
+    fn learned_route_limit_after_missed_notifications() {
+        cmd("ip route add blackhole 192.0.2.0/24 table 100 proto static");
+        let mut lab = Lab::new(&[&KERNEL]);
+        lab.configure(
+            "protocol kernel k { learn; kernel table 100; scan time 1;
+             ipv4 { import all; receive limit 1 action disable; }; }",
+        );
+        assert_eq!(lab.routes("master4"), ["192.0.2.0/24 blackhole [k]"]);
+        lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 100));
+        for (old, new) in [(2, 1), (1, 2)] {
+            cmd(&format!("ip route del blackhole 192.0.{old}.0/24 table 100 proto static"));
+            cmd(&format!("ip route add blackhole 192.0.{new}.0/24 table 100 proto static"));
+            lab.advance(Btime::secs(2));
+            assert_eq!(lab.routes("master4"), [format!("192.0.{new}.0/24 blackhole [k]")]);
+        }
+    }
+
+    /// Changing the learning mode removes kernel-generated routes even on
+    /// a soft reconfiguration. The new filter applies to existing static
+    /// routes only when explicitly reloaded.
+    fn soft_learning_mode_change() {
+        cmd("ip route add blackhole 192.0.1.0/24 table 100 proto kernel");
+        cmd("ip route add blackhole 192.0.2.0/24 table 100 proto static");
+        let mut lab = Lab::new(&[&KERNEL]);
+        lab.configure("protocol kernel k { learn all; kernel table 100; scan time 0; ipv4 { import all; }; }");
+        assert_eq!(lab.routes("master4").len(), 2);
+        lab.commit(
+            "protocol kernel k { learn; kernel table 100; scan time 0;
+             ipv4 { import none; import limit 1 action disable; }; }",
+            Reconfig::Soft,
+        );
+        lab.settle();
+        assert_eq!(lab.routes("master4"), ["192.0.2.0/24 blackhole [k]"]);
+        lab.command("reload in k");
+        assert!(lab.routes("master4").is_empty());
+    }
+
     /// The first scan after the end of an interface may be faster than the kernel, which
     /// does not tell when it removes the routes.
     fn late_removal_of_routes() {
@@ -216,6 +280,60 @@ bird_core::sys::netns_tests! {
         assert_eq!(change(0, 0), []);
     }
 
+    /// A route can disappear without a notification. A new winner with
+    /// identical forwarding still needs an installation of its own.
+    fn equivalent_winner_after_external_delete() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 0; ipv6 { export all; }; }
+             protocol static a { ipv6; route 3000::/16 via \"d0\"; }
+             protocol static b { disabled; ipv6 { preference 210; }; route 3000::/16 via \"d0\"; }",
+        );
+        let installed = || cmd("ip -6 route show proto bird").contains("3000::/16 dev d0");
+        assert!(installed());
+        // Drop route notifications completely, including those about our own writes.
+        s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip6, 254));
+        let mut m = Monitor::new();
+        s.lab.command("enable b");
+        assert!(installed());
+        assert!(m.changes().is_empty(), "the live device route must not flap");
+        cmd("ip -6 route del 3000::/16 dev d0 metric 32");
+        assert!(!installed());
+        s.lab.command("disable b");
+        assert!(installed(), "the new winner must repair a silent deletion");
+    }
+
+    /// Repeated changes to attributes leave the gateway and the RIB unchanged.
+    fn external_mtu_changes() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { learn; scan time 0; ipv4 { export all; }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2 { krt_mtu = 70000; }; }",
+        );
+        // Linux caps RTAX_MTU. A stable readback must not cause a rewrite loop.
+        let installed = || cmd("ip route show proto bird 10.6.0.0/16").contains("mtu 65520");
+        assert!(installed());
+        // Even an identical second change has a fresh notification. A
+        // different change must also be noticed by a scan alone.
+        for (mtu, notified) in [(1300, true), (1300, true), (1200, false)] {
+            if !notified {
+                s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 254));
+            }
+            cmd(&format!("ip route replace 10.6.0.0/16 via 10.0.0.2 proto bird metric 32 mtu {mtu}"));
+            assert!(!installed());
+            if notified {
+                s.lab.wait(Btime::millis(50));
+                s.lab.advance(Btime::secs(2));
+            } else {
+                s.lab.command("reload in k");
+            }
+            assert!(installed(), "MTU {mtu} not repaired");
+        }
+        let mut monitor = Monitor::new();
+        s.lab.command("reload in k");
+        assert!(monitor.changes().is_empty());
+    }
+
     /// Only the last scan tells which routes are missing.
     fn missing_routes_are_installed_again() {
         let mut s = Setup::new();
@@ -244,7 +362,7 @@ bird_core::sys::netns_tests! {
     fn result_of_waiting_requests() {
         let mut s = Setup::new();
         s.lab.configure(
-            "protocol kernel k { learn; scan time 1000; ipv4 { export all; }; }
+            "protocol kernel k { learn; scan time 0; ipv4 { export all; }; }
              protocol static st { disabled; ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }",
         );
         cmd("ip route add 10.7.0.0/16 dev d0 metric 32");
@@ -253,6 +371,19 @@ bird_core::sys::netns_tests! {
         let shown = s.lab.cli("show route protocol st");
         assert!(shown.contains("10.6.0.0/16          unicast [st") && shown.matches(" * (200)").count() == 1, "{shown}");
         assert_eq!(shown.matches(" ! (200)").count(), 1, "the kernel has refused it: {shown}");
+        // Losing the notification about the conflict going away must not
+        // strand a refused route when periodic scans have been disabled.
+        s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 254));
+        cmd("ip route replace unreachable 10.6.0.0/16 proto static metric 32");
+        s.change("st", "10.6.0.0/16", |a| a.nh[0].gw = IpAddr::parse("10.0.0.3").unwrap());
+        assert!(cmd("ip route show proto static").contains("unreachable 10.6.0.0/16"));
+        cmd("ip route del unreachable 10.6.0.0/16 proto static metric 32");
+        cmd("ip route del 10.7.0.0/16 dev d0 metric 32");
+        Lab::skip_time(Btime::secs(10));
+        s.lab.settle();
+        let installed = cmd("ip route show proto bird");
+        assert!(installed.contains("10.6.0.0/16 via 10.0.0.3"));
+        assert!(installed.contains("blackhole 10.7.0.0/16"));
     }
 
     /// Routes of the previous daemon are installed again only when they are different.

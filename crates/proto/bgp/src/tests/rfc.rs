@@ -1,10 +1,31 @@
 //! Behaviour required by RFCs where BIRD 2.20 has another one.
 
-use super::{update, Wire};
+use super::{find_attr, hex, update, Wire};
 use crate::attrs::*;
+use crate::caps::Caps;
 use crate::proto::LabelStacks;
 use bird_core::prelude::*;
 use bird_proto_static::STATIC;
+
+/// RFC 8212. Policies must be configured for the actual neighbor, on every family.
+#[test]
+fn inherited_ebgp_policy() {
+    let config = |policy| {
+        format!(
+            "protocol bgp b0 {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+                ipv4 {{ {policy} }}; ipv6 {{ import none; export all; }}; }}
+             template bgp t from b0 {{ }}
+             protocol bgp b1 from t {{ disabled off; neighbor as 65002; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config("import all; export none;"));
+    for (policy, missing) in [("export none;", "import"), ("import all;", "export")] {
+        let e = w.lab.config_error(&config(policy));
+        assert_eq!(e, format!("EBGP requires explicit {missing} policy"));
+    }
+    w.receive("b1", &update("", "40010100 40020602010000fdea 4003040a000002", "180a0102")).unwrap();
+    assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]"]);
+}
 
 /// Lines of `show route all` about attributes of BGP, without the prefix `BGP.`.
 fn attrs(w: &mut Wire, args: &str) -> Vec<String> {
@@ -98,14 +119,9 @@ fn as_zero_sent() {
     };
     let route = |attrs: &str| vec![update("", attrs, "180a0102")];
     let (msgs, log) = run("", "bgp_path.prepend(0);");
-    assert_eq!(msgs, [update("180a0102", "", "")]);
-    assert_eq!(
-        log,
-        [
-            "b1: Malformed AS_PATH attribute - reserved AS number (0)",
-            "b1: Invalid route 10.1.2.0/24 withdrawn"
-        ]
-    );
+    // The peer never saw the rejected route, so there is nothing to withdraw.
+    assert!(msgs.is_empty());
+    assert!(log.iter().any(|m| m.contains("reserved AS number (0)")), "{log:?}");
     let discarded = ["b1: Discarding AGGREGATOR attribute with reserved AS number (0)".to_string()];
     let (msgs, log) = run("", "bgp_aggregator_id = 1.2.3.4;");
     assert_eq!((msgs, &log[..]), (route("40010100 40020602010000fde9 4003040a000009"), &discarded[..]));
@@ -153,6 +169,36 @@ fn own_cluster() {
     }
 }
 
+/// A non-client's own configuration is unchanged. Its input still depends
+/// on the other sessions of this reflector, even with an import table.
+#[test]
+fn changing_reflector_clusters() {
+    let config = |cluster: &str, other: &str| {
+        format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+             ipv4 {{ import all; import table; export none; }}; }}
+         protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001;
+             rr client; rr cluster id {cluster}; ipv4 {{ import none; export none; }}; }}
+         protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001;
+             rr client; rr cluster id {other}; router id 9.9.9.9; ipv4 {{ import none; export none; }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config("2.2.2.2", "3.3.3.3"));
+    let path = "40010100 400200 4003040a000002 40050400000064 800a0407070707";
+    let route = update("", path, "180a0102");
+    w.receive("b1", &route).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 1);
+    w.lab.configure(&config("2.2.2.2", "7.7.7.7"));
+    assert_eq!(w.lab.routes("master4").len(), 1);
+    w.lab.configure(&config("7.7.7.7", "7.7.7.7"));
+    assert!(w.lab.routes("master4").is_empty());
+    w.receive("b1", &route).unwrap();
+    assert!(w.lab.routes("master4").is_empty());
+    w.lab.configure(&config("2.2.2.2", "3.3.3.3"));
+    w.receive("b1", &route).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 1);
+}
+
 /// RFC 5004 3: older routes are preferred only when they are from outside of the confederation.
 #[test]
 fn older_routes_in_a_confederation() {
@@ -197,7 +243,7 @@ fn repeated_large_communities() {
     let mut l = EaList::new();
     let repeated = super::hex(&list(&[5, 5, 6]))[3..].to_vec();
     set_data(&mut l, BA_LARGE_COMMUNITY, 0, repeated);
-    normalize_exported(&w.info("b2"), &mut l, false, None).unwrap();
+    normalize_exported(&w.info("b2"), &mut l, false, None, false).unwrap();
     let mut out = vec![];
     encode_attrs(&mut out, &l, true, false);
     assert_eq!(out, super::hex(&list(&[5, 6])));
@@ -247,25 +293,38 @@ fn atomic_aggregate() {
 /// passes also attributes which are not transitive.
 #[test]
 fn route_server() {
+    // MED, OVS, link bandwidth, and two unknown attributes.
+    let with_ovs = "80040400000005 c01010 4300000000000002 4004fdea4b800000 80630107 c0640107";
     // Options of the neighbor which sends the route, and of the one which should get it
-    let run = |from: &str, to: &str, more: &str| {
+    let send = |from: &str, to: &str, more: &str, caps: Caps| {
         let config = format!(
             "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {from} ipv4 {{ import all; export none; }}; }}
-             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {to} ipv4 {{ import none; export all; }}; }}"
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; multihop; {to}
+               ipv4 {{ import none; export filter {{
+                 if defined(bgp_ext_community) then bgp_ext_community.add((generic,0x43000000,1));
+                 accept;
+               }}; }};
+             }}"
         );
         let mut w = Wire::new(&[], &config);
+        w.peer_caps("b2", caps);
         let base = "40010100 40020602010000fdea 4003040a000002";
         w.receive("b1", &update("", &format!("{base}{more}"), "180a0102")).unwrap();
-        let msgs = w.sent("b2");
-        let start = update("", base, "").len();
+        if more == with_ovs {
+            let input = attrs(&mut w, "table master4").join(" ");
+            assert!(!input.contains("43000000"), "{input}");
+            assert!(input.contains("0x4004"), "{input}");
+        }
+        let mut msgs = w.sent("b2");
         assert!(msgs.len() <= 1);
-        msgs.first().map(|m| m[start..m.len() - 4].to_vec())
+        msgs.pop()
     };
+    let run = |from: &str, to: &str, more: &str| send(from, to, more, Caps::default());
     let (rs, none) = ("rs client;", "");
     let community = |c: &str| format!("c00804{c}");
     for c in ["ffffff01", "ffffff02", "ffffff03"] {
         let c = community(c);
-        assert_eq!(run(rs, rs, &c), Some(super::hex(&c)));
+        assert_eq!(find_attr(&run(rs, rs, &c).unwrap(), BA_COMMUNITY), Some(hex(&c)));
         assert_eq!(run(rs, "rs client; interpret communities;", &c), None);
         assert_eq!(run(rs, none, &c), None);
         // It is not for clients when it is not from one of them.
@@ -273,21 +332,57 @@ fn route_server() {
         assert!(run(rs, "interpret communities off;", &c).is_some());
     }
     // It is our own mark, whose meaning does not depend on the kind of the neighbor, RFC 9494 4.3.
-    let (stale, not_aware) = (community("ffff0006"), "rs client; long lived stale time 1;");
-    assert!(run(rs, rs, &stale).is_some());
-    assert_eq!(run(rs, not_aware, &stale), None);
-    assert!(run(rs, &format!("{not_aware} interpret communities off;"), &stale).is_some());
+    let stale = community("ffff0006");
+    let peer = |llgr_aware| Caps { announced: true, gr_aware: true, llgr_aware, ..Caps::default() };
+    for to in [rs, none] {
+        assert!(send(rs, to, &stale, peer(true)).is_some());
+        assert_eq!(send(rs, to, &stale, peer(false)), None);
+    }
+    assert_eq!(send(rs, "rs client; interpret communities off;", &stale, peer(false)), None);
 
-    // MED, a community which is not transitive, and unknown attributes
-    let more = "80040400000005 c010104002000100000001 0002000100000002 80630107 c0640107";
-    assert_eq!(
-        run(rs, rs, more),
-        Some(super::hex("80040400000005 c010100002000100000002 4002000100000001 80630107 e0640107"))
-    );
-    let usual = "c010080002000100000002 e0640107";
-    assert_eq!(run(rs, none, more).map(|m| m[4..].to_vec()), Some(super::hex(usual)));
-    // What is not from a client may be only for us.
-    assert_eq!(run(none, rs, more), Some(super::hex(&format!("80040400000005 {usual}"))));
+    // The eBGP ingress strips OVS (RFC 8097 section 2). Export policy
+    // re-adds it so a missing egress check cannot hide behind ingress.
+    for (from, to) in [(rs, rs), (rs, none), (none, rs)] {
+        let transparent = from == rs && to == rs;
+        let sent = run(from, to, with_ovs).unwrap();
+        let attr = |code| find_attr(&sent, code);
+        let path = if transparent { "40020602010000fdea" } else { "40020a02020000fde90000fdea" };
+        let hop = if transparent { "4003040a000002" } else { "4003040a000001" };
+        assert_eq!(attr(BA_AS_PATH), Some(hex(path)));
+        assert_eq!(attr(BA_NEXT_HOP), Some(hex(hop)));
+        assert_eq!(attr(BA_MULTI_EXIT_DISC), transparent.then(|| hex("80040400000005")));
+        assert_eq!(attr(BA_EXT_COMMUNITY), transparent.then(|| hex("c010084004fdea4b800000")));
+        assert_eq!(attr(99), transparent.then(|| hex("80630107")));
+        assert_eq!(attr(100), Some(hex("e0640107")));
+        let rt = "c010080002000100000002";
+        assert_eq!(find_attr(&run(from, to, rt).unwrap(), BA_EXT_COMMUNITY), Some(hex(rt)));
+    }
+}
+
+/// RFC 8097 section 2 applies to eBGP between member ASes too.
+/// Keep other non-transitive communities within the confederation.
+#[test]
+fn origin_validation_in_a_confederation() {
+    for (from_member, to_member) in [(false, false), (true, false), (false, true)] {
+        let src = if from_member { "65011; confederation member" } else { "65001; rr client" };
+        let dst = if to_member { "65012; confederation member" } else { "65001" };
+        let config = format!(
+            "protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as {src};
+               direct; confederation 65000; ipv4 {{ import all; export none; }}; }}
+             protocol bgp dst {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as {dst};
+               direct; confederation 65000; ipv4 {{ import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        let path = if from_member { "40020603010000fdf3" } else { "400200" };
+        let communities = "c01010 4004fdea4b800000 4300000000000002";
+        let attrs_in = format!("40010100 {path} 4003040a000002 40050400000064 {communities}");
+        w.receive("src", &update("", &attrs_in, "180a0102")).unwrap();
+        let input = attrs(&mut w, "table master4").join(" ");
+        assert!(input.contains("0x4004"), "{input}");
+        assert_eq!(input.contains("43000000"), !from_member, "{input}");
+        let expected = if from_member || to_member { "c01008 4004fdea4b800000" } else { communities };
+        assert_eq!(find_attr(&w.sent("dst")[0], BA_EXT_COMMUNITY), Some(hex(expected)), "{src} to {dst}");
+    }
 }
 
 /// RFC 8955 6: flow specifications from external neighbors are validated without any option.
@@ -306,7 +401,7 @@ fn flowspec_is_validated() {
     let path = "40010100 40020602010000fdea";
     // Rules for 10.1.2.0/24 and 10.1.3.0/24
     let rules = "0801180a0102038106 0801180a0103038106";
-    let rules = update("", &format!("{path} 800e17 0001 85 00 00 {rules}"), "");
+    let rules = update("", &format!("800e17 0001 85 00 00 {rules} {path}"), "");
     let run = |others: &str, flow: &str, receiver: &str| {
         let mut w = Wire::new(&[], &config(others, flow));
         // The more specific route is from another AS.
@@ -315,32 +410,29 @@ fn flowspec_is_validated() {
         w.receive(receiver, &rules).unwrap();
         w
     };
-    let shown = |w: &Wire, session: &str, validity: [&str; 2]| {
-        let expected = [2, 3].iter().zip(validity);
-        let expected =
-            expected.map(|(i, dest)| format!("flow4 {{ dst 10.1.{i}.0/24; proto 6; }} {dest}[{session}]"));
-        assert_eq!(w.lab.routes("f4"), expected.collect::<Vec<_>>());
+    let shown = |w: &Wire, validity: [bool; 2]| {
+        let mut rules: Vec<_> = w.lab.table("f4").fib.iter().collect();
+        rules.sort_by_key(|n| &n.addr);
+        assert_eq!(rules.iter().map(|n| n.best().is_some()).collect::<Vec<_>>(), validity);
     };
     let mut w = run("", &flow4(""), "b1");
-    shown(&w, "b1", ["", "unreachable "]);
+    shown(&w, [true, false]);
     // Another best route decides.
     w.receive("b2", &update("190a010300", "", "")).unwrap();
     w.lab.settle();
-    shown(&w, "b1", ["", ""]);
-    shown(&run("", &flow4("validate off;"), "b1"), "b1", ["", ""]);
+    shown(&w, [true, true]);
+    shown(&run("", &flow4("validate off;"), "b1"), [true, true]);
 
     // Internal neighbors have validated them at the border of the AS.
     let internal =
         format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; {} }}", flow4(""));
-    shown(&run(&internal, "", "b3"), "b3", ["", ""]);
+    shown(&run(&internal, "", "b3"), [true, true]);
     // Without unicast routes from the neighbor, nothing is valid.
     let alone =
         format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004; {} }}", flow4(""));
     let mut w = run(&alone, "", "b3");
-    shown(&w, "b3", ["unreachable "; 2]);
-    assert!(
-        w.lab.log()[0].contains("b3.flow4: Flow specifications are valid only for networks of the neighbor")
-    );
+    shown(&w, [false, false]);
+    assert!(w.lab.log().iter().any(|line| line.contains("b3.flow4: No matching unicast channel")));
 
     // The first channel comes to a running daemon, whose routes stay.
     w = run("", "", "b1");
@@ -399,7 +491,7 @@ fn numbers_of_labels() {
     let mut w = Wire::new(&[&STATIC], &config("multiple labels off;"));
     assert_eq!(sent(&mut w), [false, true]);
     let log = w.lab.log();
-    assert!(log.contains(&"b1: Too many MPLS labels for the neighbor (2)".into()), "{log:?}");
+    assert!(log.iter().any(|m| m.contains("Too many MPLS labels for the neighbor")), "{log:?}");
     assert_eq!(w.receive("b1", &ipv4("30 000640 0a0102 30 000651 0a0103 20 00064e 0b")), Ok(()));
     assert_eq!(
         routes(&w, "master4"),

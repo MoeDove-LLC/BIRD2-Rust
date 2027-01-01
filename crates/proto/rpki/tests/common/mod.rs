@@ -101,6 +101,21 @@ impl Peer {
         // Never more than what fits to buffers of the system.
         self.stream.write_all(data).unwrap();
     }
+    /// Stream a transfer larger than both socket buffers, allowing back pressure.
+    pub fn stream(&mut self, lab: &mut Lab, mut data: &[u8]) {
+        let start = Instant::now();
+        while !data.is_empty() {
+            match self.stream.write(data) {
+                Ok(0) => panic!("closed"),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < PATIENCE, "cache blocked");
+                    lab.run(|core| core.run_once(Btime::ZERO));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
     /// Send the same data again and again, without reading anything, until the router closes
     /// the connection.
     pub fn flood(&mut self, lab: &mut Lab, data: &[u8]) {

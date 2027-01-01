@@ -4,6 +4,7 @@ configuration and equal neighbors must produce the same."""
 import glob
 import ipaddress
 import os
+import re
 import socket
 import struct
 
@@ -92,8 +93,7 @@ class Collector:
         self.lab.wait(lambda: ":1790" in self.node.run("ss", "-ltn"), 10, "monitoring station")
 
     def stop(self):
-        self.proc.terminate()
-        self.proc.wait(5)
+        self.lab.stop_helper(self.proc)
 
     def messages(self):
         with open(self.path) as f:
@@ -317,13 +317,17 @@ test_bmp_vrf.new_only = True
 # --- MRT ------------------------------------------------------------------
 
 
-def records(path):
-    data = open(path, "rb").read()
-    while data:
-        _, typ, sub, length = struct.unpack("!IHHI", data[:12])
-        check(len(data) >= 12 + length, f"truncated record in {path}")
-        yield typ, sub, data[12 : 12 + length]
-        data = data[12 + length :]
+def records(path, tail=0):
+    with open(path, "rb") as f:
+        data = f.read()
+    pos, end = 0, len(data) - tail
+    while pos < end:
+        check(pos + 12 <= end, f"truncated header in {path}")
+        _, typ, sub, length = struct.unpack_from("!IHHI", data, pos)
+        pos += 12
+        check(pos + length <= end, f"truncated record in {path}")
+        yield typ, sub, data[pos : pos + length]
+        pos += length
 
 
 def table_dump(path):
@@ -457,32 +461,41 @@ test_mrt_message_file.new_only = True
 
 
 def test_mrt_full_disk(lab, a, b):
-    """Files are readable after the disk was full for some time."""
+    """Account for partial records on ENOSPC and resume on rotation."""
     r, p = pair(lab)
     d = r.path("small")
     os.makedirs(d)
-    sh("mount", "-t", "tmpfs", "-o", "size=64k", "tmpfs", d)
-    # Pages are allocated whole, so records are cut in the middle.
+    page = os.sysconf("SC_PAGE_SIZE")
+    sh("mount", "-t", "tmpfs", "-o", f"size={8 * page}", "tmpfs", d)
     with open(d + "/ballast", "wb") as f:
-        f.write(bytes(40000))
+        f.write(bytes(6 * page))
     p.start(b, NEIGHBOR % ("", ""))
     conf = f"""mrtdump "{d}/global"; mrtdump protocols {{ messages, states }};
         protocol mrt log1 {{ messages to "{d}/log" {{ sent on; }}; }}"""
     r.start(a, conf + ROUTER % ("", ""))
     lab.wait_up(p, "b1", "Established")
 
-    def flap():
-        p.session(["restart s4", "restart s6"] * 30)
+    paths = {d + "/global": 16, d + "/log": 17}
 
-    lab.wait(lambda: flap() or r.log().count("No space left on device") >= 2, 30, "full disk")
-    sizes = [os.path.getsize(f"{d}/{name}") for name in ("global", "log")]
-    os.unlink(d + "/ballast")
-    flap()
-    lab.wait(lambda: os.path.getsize(d + "/log") > sizes[1] + 500 and os.path.getsize(d + "/global") > sizes[0], 10, "new records")
+    def full():
+        p.session(["restart s4", "restart s6"] * 10)
+        return all(f"'{path}' failed: No space left on device" in r.log() for path in paths)
+
+    lab.wait(full, 30, "both MRT outputs to fill")
     r.cli("disable b1")
-    for name in ("global", "log"):
-        kinds = {t for t, _, _ in records(f"{d}/{name}")}
-        check(kinds == ({17} if name == "log" else {16}), f"types of records in {name}: {kinds}")
+    lab.wait(lambda: r.proto_state("b1")[0] == "down", 10, "BGP down")
+    for path, kind in paths.items():
+        m = re.search(rf"'{re.escape(path)}' failed: No space left on device after (\d+) bytes", r.log())
+        tail = int(m[1]) if m else 0
+        check(os.path.getsize(path) == page, f"bytes lost after short write to {path}")
+        check({t for t, _, _ in records(path, tail)} == {kind}, f"damaged records in {path}")
+        os.rename(path, path + ".old")
+
+    os.unlink(d + "/ballast")
+    r.cli("enable b1")
+    lab.wait_up(r, "b1", "Established")
+    for path, kind in paths.items():
+        lab.wait(lambda: {t for t, _, _ in records(path)} == {kind}, 10, f"new MRT records in {path}")
 
 
 test_mrt_full_disk.new_only = True

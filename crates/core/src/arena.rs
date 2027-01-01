@@ -22,6 +22,10 @@ impl<T> Id<T> {
     pub fn is_none(self) -> bool {
         self == Self::NONE
     }
+    /// Process-local identity, including the generation when a slot is reused.
+    pub fn identity(self) -> u64 {
+        (u64::from(self.gen) << 32) | u64::from(self.idx)
+    }
     /// Slot number, for diagnostics.
     pub fn index(self) -> u32 {
         self.idx

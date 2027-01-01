@@ -1,8 +1,7 @@
 #!/bin/sh
 set -e
 
-# This fails, and nothing is removed, when the original does not accept the configuration or
-# does not run.
+# Restore the original before removal. A stopped service stays stopped.
 if [ "$1" = remove ]; then
-    bird2-rust off
+    bird2-rust off --remove
 fi

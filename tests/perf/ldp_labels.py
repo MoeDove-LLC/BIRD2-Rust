@@ -2,7 +2,7 @@
 """Many labels of LDP in the whole daemon: a router with many neighbors, each of which has a label for every
 network. The original has no LDP. With `--ldpd`, that of FRR is measured as well, which has to be in the directory
 OTHERS (see `scenarios/others.py`). The numbers of the state machines alone come from
-`cargo run --release -p bird-proto-ldp --example load`.
+`cargo run --release -p bird-proto-ldp --example ldp_load`.
 
     ldp_labels.py [--new target/release/bird] [--networks 20000] [--neighbors 20] [--repeat 1] [--ldpd]
 """
@@ -15,7 +15,8 @@ import threading
 import time
 
 from meter import Meter, check, enter_namespace
-from netlab import Lab
+from benchmark import Lab, positive
+from phases import memory_sample, process_cpu
 from scenarios import _ldp_speaker as ldp
 from scenarios import others
 from scenarios._raw import inside
@@ -133,17 +134,15 @@ class LdpdMeter(Meter):
             self.pids = [main, *map(int, f.read().split())]
         super().__init__(lab, node)
         # They would be those of one process.
-        self.counters.close()
-        self.counters.fds = {}
+        self.counters.clear()
 
     def cpu_time(self):
-        return sum(time.clock_gettime((~pid << 3) | 2) for pid in self.pids)
+        return sum(process_cpu(pid) for pid in self.pids)
 
-    def memory(self, peak=False):
-        total = 0
-        for self.pid in self.pids:
-            total += super().memory(peak)
-        return total
+    def memory(self):
+        # Individual peaks may occur at different times.
+        current, peaks = zip(*(memory_sample(pid) for pid in self.pids))
+        return sum(current), sum(peaks)
 
 
 class Ldpd:
@@ -223,9 +222,9 @@ def run(args, lab, program):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--new", default="target/release/bird")
-    p.add_argument("--networks", type=int, default=20000)
-    p.add_argument("--neighbors", type=int, default=20)
-    p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--networks", type=positive, default=20000)
+    p.add_argument("--neighbors", type=positive, default=20)
+    p.add_argument("--repeat", type=positive, default=1)
     p.add_argument("--ldpd", action="store_true", help="measure ldpd of FRR, too")
     # Given to all load tests by tools/original.py
     p.add_argument("--ref", help=argparse.SUPPRESS)

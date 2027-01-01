@@ -3,6 +3,8 @@
 import argparse
 import mmap
 import os
+import re
+import signal
 import socket
 import struct
 import subprocess
@@ -52,6 +54,7 @@ class Daemon:
 
     def start(self, config, *opts):
         n = self.node
+        n.impl = self.impl
         conf = n.write("bird.conf", config)
         env = dict(os.environ, LD_PRELOAD=os.environ["FROZEN_LIB"], FROZEN_CLOCK=self.clock.path)
         if self.impl == "ref" and self.lab.ref_libs:
@@ -61,6 +64,7 @@ class Daemon:
         out = open(n.path("stderr"), "a")
         n.proc = n.popen(self.lab.binaries[self.impl], "-f", "-c", conf, "-s", n.path("ctl"), *opts, stderr=out, stdout=out, env=env)
         self.lab.wait(self._connect, 60, f"{n.name} to start")
+        n.note_started(self.impl)
 
     def _connect(self):
         if self.node.proc.poll() is not None:
@@ -69,7 +73,8 @@ class Daemon:
         s.settimeout(60)
         s.connect(self.node.path("ctl"))
         self.ctl = s.makefile("rw", newline="\n")
-        self.node._reply(self.ctl)
+        greeting = self.node._reply(self.ctl)
+        netlab.check(len(greeting) == 1 and greeting[0][0] == 1, f"unexpected greeting: {greeting}")
         return True
 
     def errors(self):
@@ -80,7 +85,10 @@ class Daemon:
         """Lines of the reply."""
         self.ctl.write(text + "\n")
         self.ctl.flush()
-        return [t for _, t in self.node._reply(self.ctl)]
+        reply = self.node._reply(self.ctl)
+        for code, line in reply:
+            netlab.check(code < 8000, f"{self.node.name}: {text}: {code} {line}")
+        return [t for _, t in reply]
 
     def sync(self, times=2):
         """Let the daemon see the time and process everything it has received."""
@@ -99,6 +107,8 @@ class Daemon:
     def stop(self, sig):
         self.ctl = None
         self.node.proc.send_signal(sig)
+        if sig == signal.SIGKILL:
+            self.node.expect_exit(-sig, timeout=10)
 
 
 def packet_socket(dev):
@@ -135,7 +145,7 @@ def wait_link(lab, node, dev, is_up, outer=None):
 def main(description, run, steps):
     """Command line of a randomized test. `run(lab, seed, steps, verbose)` checks one seed; a
     failure is `netlab.Failure`, and a returned string is a remark."""
-    ap = argparse.ArgumentParser(description=description)
+    ap = argparse.ArgumentParser(description=description, allow_abbrev=False)
     ap.add_argument("--new", required=True)
     ap.add_argument("--ref", required=True, help="the original program")
     ap.add_argument("--ref-libs", help="LD_LIBRARY_PATH of the original program")
@@ -146,17 +156,24 @@ def main(description, run, steps):
     ap.add_argument("-v", action="store_true", help="show steps")
     ap.add_argument("--single", type=int, help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if min(args.steps, args.j) < 1:
+        ap.error("--steps and -j must be positive")
+    seeds = re.fullmatch(r"(\d+)(?:-(\d+))?", args.seeds)
+    if not seeds or int(seeds[1]) > int(seeds[2] or seeds[1]):
+        ap.error("--seeds requires a seed or an ascending range")
+    if netlab.same_binary(args.new, args.ref):
+        ap.error("--new and --ref must be distinct binaries")
 
     if args.single is not None:
-        netlab.enter_namespace()
+        netlab.enter_namespace(timeout=3600)
         return run_seed(run, args)
 
     with tempfile.TemporaryDirectory() as tmp:
         lib = os.path.join(tmp, "frozen_clock.so")
         subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-o", lib, os.path.join(HERE, "frozen_clock.c")], check=True)
         os.environ["FROZEN_LIB"] = lib
-        first, _, last = args.seeds.partition("-")
-        todo, running, failed = list(range(int(first), int(last or first) + 1)), [], 0
+        todo = list(range(int(seeds[1]), int(seeds[2] or seeds[1]) + 1))
+        running, failed = [], 0
         while todo or running:
             while todo and len(running) < args.j:
                 running.append(subprocess.Popen([sys.executable, *sys.argv, "--single", str(todo.pop(0))]))
@@ -174,6 +191,10 @@ def run_seed(run, args):
     keep = None
     try:
         remark = run(lab, seed, args.steps, args.v)
+        netlab.check(lab.started == {"ref", "new"}, f"expected both implementations, ran {sorted(lab.started)}")
+        for n in lab.nodes.values():
+            if n.proc and n.proc.poll() is not None:
+                raise netlab.Failure(f"{n.name} exited with {n.proc.returncode}")
         print(f"ok   {seed}: {remark}", flush=True)
         return 0
     except netlab.Failure as e:

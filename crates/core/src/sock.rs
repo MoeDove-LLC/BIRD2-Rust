@@ -441,7 +441,7 @@ impl Core {
         Ok(self.sk_insert(owner, par, af, handle))
     }
 
-    fn sk_insert(&mut self, owner: Owner, par: SockParams, af: Af, handle: OwnedFd) -> SockId {
+    pub(crate) fn sk_insert(&mut self, owner: Owner, par: SockParams, af: Af, handle: OwnedFd) -> SockId {
         let seq = self.sched.new_seq();
         let id = self.socks.insert(Sock {
             owner,

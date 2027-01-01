@@ -4,7 +4,7 @@ use super::state::channel_trace;
 use super::*;
 use crate::cli::CliRef;
 use crate::mpls::MplsChannelSpec;
-use crate::proto::DownCode;
+use crate::proto::{DownCode, ProtoClassId};
 use crate::{log_info, log_warn};
 
 impl LimitAction {
@@ -26,54 +26,89 @@ impl LimitDir {
 }
 
 impl Limit {
+    /// Can the new limit refuse a path that the previous one would admit?
+    pub fn tighter_than(self, previous: Limit) -> bool {
+        self.restricts() && (!previous.restricts() || self.limit < previous.limit)
+    }
+
+    pub(crate) fn restricts(self) -> bool {
+        !matches!(self.action, LimitAction::None | LimitAction::Warn)
+    }
+    /// Whether this policy admits one more path, ignoring any earlier lockout.
+    pub(crate) fn admits(self, count: u32) -> bool {
+        !self.restricts() || count < self.limit
+    }
+}
+
+impl From<Limit> for ChannelLimit {
+    fn from(config: Limit) -> Self {
+        Self { config, ..Self::default() }
+    }
+}
+
+impl ChannelLimit {
+    /// Retry admission on a full replay. Keep the history of actual refusals.
+    pub(crate) fn reopen(&mut self) {
+        if self.state == LimitState::Blocked {
+            self.state = LimitState::Active;
+        }
+    }
     pub(super) fn reset(&mut self) {
         self.state = LimitState::Initial;
         self.has_refused = false;
     }
     fn is_exceeded(&self, count: u32) -> bool {
-        self.action != LimitAction::None && count > self.limit
+        self.config.action != LimitAction::None && count > self.config.limit
     }
     /// Use a limit from a new configuration. Tells whether routes refused earlier would
     /// be accepted now, as the limit was raised or there are fewer routes than before.
     fn reconfigure(&mut self, new: &Limit, count: u32) -> bool {
-        let has_space = new.action == LimitAction::None || count < new.limit;
-        let is_due = self.has_refused && has_space;
-        *self = Limit { has_refused: self.has_refused && !has_space, ..*new };
-        is_due
+        self.config = *new;
+        self.state = LimitState::Initial;
+        new.admits(count) && std::mem::take(&mut self.has_refused)
     }
     /// Lines of `show protocols all` (`channel_show_limit`).
     pub fn show(&self, cli: &CliRef, dsc: &str) {
-        if self.action != LimitAction::None {
+        if self.config.action != LimitAction::None {
             let hit = if self.state == LimitState::Initial { "" } else { " [HIT]" };
-            cli_msg!(cli, -1006, "    {dsc:<16}{}{hit}", self.limit);
-            cli_msg!(cli, -1006, "      Action:       {}", self.action.name());
+            cli_msg!(cli, -1006, "    {dsc:<16}{}{hit}", self.config.limit);
+            cli_msg!(cli, -1006, "      Action:       {}", self.config.action.name());
         }
     }
 }
 
 /// Limits.
 impl Core {
+    /// Pipe exports are imported through the opposite channel.
+    pub(crate) fn pipe_peer(&self, ch: ChannelId) -> Option<ChannelId> {
+        let p = self.protos.get(self.channels.get(ch)?.proto)?;
+        if p.class.id != ProtoClassId::Pipe {
+            return None;
+        }
+        p.channels.iter().copied().find(|id| *id != ch && self.channels.contains(*id))
+    }
+
     /// Take action of a limit which was reached (`channel_notify_limit`).
     pub fn channel_notify_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) {
         let c = &mut self.channels[ch];
         let pid = c.proto;
         let l = c.limit_mut(dir);
-        if l.state == LimitState::Blocked || l.action == LimitAction::None {
+        if l.state == LimitState::Blocked || l.config.action == LimitAction::None {
             return;
         }
         // The action `warn` logs a message every time the limit is hit.
-        if l.state == LimitState::Initial || (l.action == LimitAction::Warn && count == l.limit) {
+        if l.state == LimitState::Initial || (l.config.action == LimitAction::Warn && count == l.config.limit)
+        {
             log_warn!(
                 "Protocol {} hits route {} limit ({}), action: {}",
                 self.protos[pid].name,
                 dir.name(),
-                l.limit,
-                l.action.name()
+                l.config.limit,
+                l.config.action.name()
             );
         }
-        let action = l.action;
-        l.state = if action == LimitAction::Warn { LimitState::Active } else { LimitState::Blocked };
-        l.has_refused |= l.state == LimitState::Blocked;
+        let action = l.config.action;
+        l.state = if l.config.admits(count) { LimitState::Active } else { LimitState::Blocked };
         if matches!(action, LimitAction::Restart | LimitAction::Disable) {
             let code = match dir {
                 LimitDir::Rx => DownCode::RxLimitHit,
@@ -87,15 +122,34 @@ impl Core {
     fn channel_limited_routes(&self, ch: ChannelId) -> [(LimitDir, u32); 3] {
         let c = &self.channels[ch];
         let s = &c.stats;
-        let received = match c.in_table {
-            Some(t) => self.tables[t].rt_count,
-            None => s.imp_routes + s.filt_routes + s.damp_routes,
-        };
+        let received = c.receive_limit_count(self);
         [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
     }
-    /// `channel_verify_limits`
-    fn channel_verify_limits(&mut self, ch: ChannelId) {
+    /// Defer checking retained occupancy across a protocol's asynchronous
+    /// import replay. New paths are still checked at admission.
+    pub fn channel_set_import_pending(&mut self, ch: ChannelId, pending: bool) {
+        let was_pending = std::mem::replace(&mut self.channels[ch].rt.import_pending, pending);
+        if was_pending && !pending {
+            self.rte_updates_done();
+            self.channel_verify_limits(ch);
+        }
+    }
+    /// A lowered limit and a tighter filter may be part of one commit. Check
+    /// retained occupancy only after the corresponding local walk has finished.
+    pub(super) fn channel_verify_limits(&mut self, ch: ChannelId) {
+        let Some(c) = self.channels.get(ch).filter(|c| c.is_active()) else { return };
+        let feeding = |id| self.channels[id].export_state == ExportState::Feeding;
+        let pending = c.rt.import_pending || self.feed_destination(ch).is_some_and(feeding);
+        let retained = c.in_table.is_some();
+        let reloading = c.can_replay() && (c.reload_active.is_some() || self.event_active(c.reload_event));
+        let exporting = feeding(ch);
         for (dir, count) in self.channel_limited_routes(ch) {
+            match dir {
+                LimitDir::Rx if !retained && pending => continue,
+                LimitDir::In if reloading || pending => continue,
+                LimitDir::Out if exporting => continue,
+                _ => {}
+            }
             if self.channels[ch].limit_mut(dir).is_exceeded(count) {
                 self.channel_notify_limit(ch, dir, count);
             }
@@ -103,12 +157,40 @@ impl Core {
     }
 }
 impl Channel {
-    pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut Limit {
+    /// Paths counted against the receive limit, including filtered paths.
+    pub fn receive_limit_count(&self, core: &Core) -> u32 {
+        match self.in_table {
+            Some(t) => core.tables[t].rt_count,
+            None => self.stats.imp_routes + self.stats.filt_routes + self.stats.damp_routes,
+        }
+    }
+
+    pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut ChannelLimit {
         match dir {
             LimitDir::Rx => &mut self.rx_limit,
             LimitDir::In => &mut self.in_limit,
             LimitDir::Out => &mut self.out_limit,
         }
+    }
+}
+
+impl ChannelConfig {
+    /// Domain declarations are matched by name when a configuration is committed.
+    fn mpls_domain(&self) -> Option<&str> {
+        self.spec_opt::<MplsChannelSpec>().map(|s| s.domain.name.as_str())
+    }
+
+    /// Can the channel keep its table, announcement mode and domain? Preflight
+    /// predicts table reuse while a published configuration checks the bound ID.
+    pub fn can_reuse_binding(
+        &self,
+        before: &Self,
+        mode: RaMode,
+        matches_table: impl FnOnce(&TableConfig) -> bool,
+    ) -> bool {
+        self.table.as_deref().is_some_and(matches_table)
+            && (self.ra_mode == RaMode::Undef || self.ra_mode == mode)
+            && self.mpls_domain() == before.mpls_domain()
     }
 }
 
@@ -182,8 +264,7 @@ impl Core {
         let counts = self.channel_limited_routes(ch);
         let c = &mut self.channels[ch];
         c.stale = false;
-        let table = cf.table.as_ref().map(|t| t.table.get());
-        if table != Some(c.table) || (cf.ra_mode != RaMode::Undef && c.ra_mode != cf.ra_mode) {
+        if !cf.can_reuse_binding(&c.cf, c.ra_mode, |t| t.is_bound_to(c.table)) {
             return false;
         }
 
@@ -197,19 +278,29 @@ impl Core {
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();
-        // A reload from the import table resets the limit, but it cannot find these routes.
-        c.rx_limit.has_refused |= c.in_table_lacks;
+        let mut refill = false;
         for (dir, count) in counts {
-            let new = match dir {
-                LimitDir::Rx => &cf.rx_limit,
-                LimitDir::In => &cf.in_limit,
-                LimitDir::Out => &cf.out_limit,
-            };
-            if c.limit_mut(dir).reconfigure(new, count) {
-                match dir {
-                    LimitDir::Out => export_changed = true,
-                    _ => import_changed |= c.reloadable,
+            match dir {
+                LimitDir::Rx => {
+                    let old = c.rx_limit.config;
+                    if !old.admits(count) && c.input_state == InputState::Limited {
+                        c.rx_limit.has_refused = true;
+                    }
+                    let retry = c.rx_limit.reconfigure(&cf.rx_limit, count);
+                    if c.state == ChState::Up
+                        && c.in_table.is_some()
+                        && self.protos[c.proto].class.id == ProtoClassId::Bgp
+                    {
+                        // Request missing paths without replaying an earlier soft filter change.
+                        // A further relaxation can help even if a soft change consumed the retry.
+                        let relaxed = old.tighter_than(cf.rx_limit) && cf.rx_limit.admits(count);
+                        refill = !self.pstate.soft_reconfig && c.input_state.has_gap() && (retry || relaxed);
+                    } else {
+                        import_changed |= retry && c.reloadable;
+                    }
                 }
+                LimitDir::In => import_changed |= c.in_limit.reconfigure(&cf.in_limit, count) && c.reloadable,
+                LimitDir::Out => export_changed |= c.out_limit.reconfigure(&cf.out_limit, count),
             }
         }
         c.merge_limit = cf.merge_limit;
@@ -217,7 +308,6 @@ impl Core {
         c.debug = cf.debug;
         c.in_keep_filtered = cf.in_keep_filtered;
         c.rpki_reload = cf.rpki_reload;
-        self.channel_verify_limits(ch);
         self.damping_configure(ch, cf.damping.as_ref());
 
         let ok = match cf.spec_opt::<MplsChannelSpec>() {
@@ -229,30 +319,43 @@ impl Core {
         }
         self.channels[ch].cf = cf.clone();
 
-        // A channel which is not open has no routes.
-        if self.channels[ch].state == ChState::Up {
-            if import_changed || export_changed || roa_changed {
-                self.channel_roa_unsubscribe(ch);
-                self.channel_roa_subscribe(ch);
-            }
-            if !self.channel_apply_changes(ch, import_changed, export_changed) {
+        let up = self.channels[ch].state == ChState::Up;
+        if up || self.channels[ch].paused_with_input() {
+            let validation = if import_changed || export_changed || roa_changed {
+                self.channel_roa_subscribe(ch)
+            } else {
+                (false, false)
+            };
+            if !self.channel_apply_changes(ch, import_changed, up && export_changed, refill, validation) {
                 return false;
             }
+        }
+        if counts.iter().any(|(dir, n)| self.channels[ch].limit_mut(*dir).is_exceeded(*n)) {
+            // Let the protocol schedule the local reload and both pipe directions.
+            self.defer(move |core| core.channel_verify_limits(ch));
         }
         channel_trace!(self, ch, "Reconfigured");
         true
     }
-    /// Reload routes, or just tell what has changed during a soft
-    /// reconfiguration.
-    fn channel_apply_changes(&mut self, ch: ChannelId, import: bool, export: bool) -> bool {
+    /// A soft policy change affects new routes only. A new validation source
+    /// must also check existing routes, as if its contents had just changed.
+    fn channel_apply_changes(
+        &mut self,
+        ch: ChannelId,
+        import: bool,
+        export: bool,
+        mut refill: bool,
+        (revalidate, refeed): (bool, bool),
+    ) -> bool {
         let c = &self.channels[ch];
         let proto = &self.protos[c.proto].name;
         if self.pstate.soft_reconfig {
             for (_, dir) in [(import, "import"), (export, "export")].iter().filter(|x| x.0) {
                 log_info!("Channel {proto}.{} changed {dir}", c.name);
             }
-            return true;
         }
+        let import = import && !self.pstate.soft_reconfig;
+        let export = export && !self.pstate.soft_reconfig;
         if import && !c.reloadable {
             return false;
         }
@@ -262,10 +365,20 @@ impl Core {
         if export {
             log_info!("Reloading channel {proto}.{} for export", c.name);
         }
-        if import {
+        if import && c.can_replay() {
+            // Apply local policy now. Only the protocol knows whether a feed
+            // is still running after another refusal changed the input state.
+            refill |= c.input_state.has_gap();
+            self.channel_schedule_reload(ch);
+        } else if import {
             self.channel_request_reload(ch);
+        } else if revalidate {
+            self.channel_roa_reload(ch);
         }
-        if export {
+        if refill {
+            self.channel_request_refill(ch);
+        }
+        if export || refeed {
             self.channel_request_feeding(ch);
         }
         true

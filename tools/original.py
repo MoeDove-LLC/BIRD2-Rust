@@ -13,8 +13,14 @@ readline and ncurses.
 of the original removes our recorded difference from it, so that the tests fail
 until the case is reviewed. Steps of `verify` are "tests", "recorded",
 "interop", "random", "repaired" and "load". "random" is a randomized comparison of
-OSPF. "repaired" fails when the original passes a scenario marked as a
-difference, so that the difference can be retired.
+OSPF. "repaired" requires each daemon to satisfy its own expected results on
+the same inputs. It fails if a previously recorded difference disappears.
+
+"load" checks wall time and CPU for each paired phase in each round, plus
+current and peak memory for daemons. Only phases marked for delivery also
+have a delivery time budget. Run indirect.py separately in a test kernel.
+For a standalone paired load test, set BIRD_PERF_RESULTS to a new file to
+keep the plan and unrounded samples.
 """
 
 import argparse
@@ -30,11 +36,13 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections import defaultdict
+from contextlib import contextmanager
+from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "tests/interop")]
+import netlab  # noqa: E402
 import upstream  # noqa: E402
 
 BUILDS = os.path.join(upstream.TARGET, "upstream")
@@ -85,16 +93,20 @@ class Original:
         self.version = f"v{name}" if os.path.isfile(bird) else bird
         print(f"original: {self.version} in {self.bird}")
 
-    def command(self):
-        """Path of a single command, as `libs` must not affect other programs."""
-        if not self.libs:
-            return self.bird
-        path = os.path.join(BUILDS, "bird-with-libs")
-        os.makedirs(BUILDS, exist_ok=True)
-        with open(path, "w") as f:
-            f.write(f'#!/bin/sh\nLD_LIBRARY_PATH={shlex.quote(self.libs)} exec {shlex.quote(self.bird)} "$@"\n')
-        os.chmod(path, 0o755)
-        return path
+    @contextmanager
+    def environment(self, *, record=False):
+        """Give the config tests a private reference command and an explicit mode."""
+        env = {k: v for k, v in os.environ.items() if k not in ("BIRD_BLESS", "BIRD_RECORD")}
+        if record:
+            env["BIRD_RECORD"] = "1"
+        with tempfile.TemporaryDirectory() as directory:
+            command = self.bird
+            if self.libs:
+                command = os.path.join(directory, "bird")
+                with open(command, "w") as f:
+                    f.write(f'#!/bin/sh\nLD_LIBRARY_PATH={shlex.quote(self.libs)} exec {shlex.quote(self.bird)} "$@"\n')
+                os.chmod(command, 0o755)
+            yield dict(env, BIRD_REFERENCE=command)
 
     def source(self, path):
         return self.git("show", f"{self.git.commit(self.version)}:{path}")
@@ -117,9 +129,17 @@ def from_sources(original):
     return files
 
 
+def result_directory():
+    # netlab mounts a private /run over e.g. TMPDIR=/run/user/1000.
+    root = os.path.realpath(tempfile.gettempdir())
+    if os.path.commonpath((root, "/run")) == "/run":
+        root = "/tmp"
+    return tempfile.TemporaryDirectory(dir=root)
+
+
 def from_daemons(original):
     """Files made by running it, which needs namespaces."""
-    with tempfile.TemporaryDirectory() as d:
+    with result_directory() as d:
         out = os.path.join(d, "files")
         cmd = [sys.executable, __file__, "daemons", original.bird, "--out", out]
         subprocess.run(cmd + (["--libs", original.libs] if original.libs else []), check=True)
@@ -128,13 +148,10 @@ def from_daemons(original):
 
 
 def daemons(args):
-    import netlab
-
-    netlab.enter_namespace()
+    netlab.enter_namespace(timeout=600)
     lab = netlab.Lab({"ref": args.bird}, args.libs)
     node = lab.node("ref")
-    # The number of the interface is a part of the logs.
-    node.ip("link", "add", "dum0", "index", 6, "type", "dummy")
+    node.ip("link", "add", "dum0", "type", "dummy")
     for addr in ("10.9.0.1/24", "2001:db8:9::1/64"):
         node.ip("addr", "add", addr, "dev", "dum0", *(["nodad"] if ":" in addr else []))
     node.ip("link", "set", "dum0", "up")
@@ -165,7 +182,14 @@ def filter_log(node, name):
     while log != (log := messages(node)) or not log:
         time.sleep(0.5)
     node.stop()
-    return "".join(f"{line}\n" for line in log)
+    text = "".join(f"{line}\n" for line in log)
+    if name == "routes":
+        # The offline lab assigns index 6. A kernel tunnel may already own it here.
+        index = node.run("cat", "/sys/class/net/dum0/ifindex").strip()
+        seen = set(re.findall(r"ifname dum0 ifindex (\d+) ", text))
+        netlab.check(seen == {index}, f"dum0 has index {index}, logged {seen}")
+        text = text.replace(f"ifname dum0 ifindex {index} ", "ifname dum0 ifindex 6 ")
+    return text
 
 
 def answers(node):
@@ -212,52 +236,158 @@ def record(args):
     original = Original(args.bird, args.libs)
     write(from_sources(original))
     write(from_daemons(original))
-    env = dict(os.environ, BIRD_REFERENCE=original.command(), BIRD_RECORD="1")
-    run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env, check=True)
+    with original.environment(record=True) as env:
+        run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env, check=True)
     paths = [FILTERS, "crates/bird/tests/config", os.path.dirname(EVAL), "crates/lib/src/testdata"]
     run("git", "--no-pager", "diff", "--stat", "-p", "--", *paths, cwd=ROOT, check=True)
 
 
-def worse_results(output):
-    """Rows of a load test where ours needs more than the original. Small
-    differences are noise."""
-    rows, impl = defaultdict(dict), None
-    for line in output.splitlines():
-        if m := re.match(r"(?:(\w+), )?(ref|new):( |$)", line):
-            name, impl = m[1] or "bgp", m[2]
-        elif impl and (m := re.match(r"  (.*?) +([\d.]+) s +cpu +([\d.]+) s +(\d+) MB", line)):
-            rows[name, m[1]][impl] = [float(x) for x in m.groups()[1:]]
-        elif impl and (m := re.match(r"  (.*?) +time +([\d.]+) +cpu +([\d.]+) .*?MB +([\d.]+)", line)):
-            # Lines of `tests/perf/phases.py` with milliseconds
-            rows[name, m[1]][impl] = [float(m[2]) / 1000, float(m[3]) / 1000, float(m[4])]
-    for (name, what), r in rows.items():
-        for unit, noise, ref, new in zip(("s", "s of CPU", "MB"), (0.5, 0.2, 5), r.get("ref", []), r.get("new", [])):
-            if new > ref * 1.1 and new - ref > noise:
-                yield f"{name}, {what}: {new:g} {unit}, the original {ref:g}"
+# Both sets use the same paired runner. The meters report times in different units.
+SECONDS = {
+    "bfd_sessions", "bgp_replay", "bgp_sessions", "bgp_shapes", "bgp_table", "distance_vector",
+    "filter_shapes", "filters", "monitoring", "ospf_area", "radv_ifaces",
+}
+MILLISECONDS = {
+    "config_load", "idle", "igp_shapes", "kernel_table", "monitoring_load", "roa_table",
+    "show_routes", "unusual", "vpn_table",
+}
+# These run without comparable ref/new phase measurements.
+DIAGNOSTICS = {"ldp_labels", "rsvp_lsps", "sr_area"}
+# These assume that the caller has already isolated the kernel.
+TEST_KERNEL = {"indirect"}
+NOISE = {
+    "s": Decimal("0.5"), "delivery s": Decimal("0.5"), "s of CPU": Decimal("0.2"),
+    "MB": 5, "peak MB": 5,
+}
 
 
-def repaired_scenarios(output):
-    """Scenarios which the original passes, except for those without a statement about it."""
-    return re.findall(r"^ok +(\S+) \[ref-ref\]$", output, re.M)
+def load_scripts():
+    scripts = {}
+    for path in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
+        with open(path) as source:
+            if source.readline().startswith("#!"):
+                scripts[os.path.basename(path)[:-3]] = path
+    if mismatch := scripts.keys() ^ (SECONDS | MILLISECONDS | DIAGNOSTICS | TEST_KERNEL):
+        sys.exit(f"missing or unclassified load scripts: {sorted(mismatch)}")
+    return scripts
+
+
+def measurements(script, run, planned, rows):
+    """Require every planned observation, even if both programs omitted it."""
+    ms = script in MILLISECONDS
+    client = (script, run[0]) == ("show_routes", "client")
+    role = "client" if client else "server" if script == "bgp_sessions" else "dut"
+    for group in (planned, rows):
+        if not isinstance(group, list) or not group or any(not isinstance(row, list) or len(row) != 3 for row in group):
+            raise ValueError(f"{run}: missing or invalid measurement rows")
+    required = {}
+    for node, phase, delivery in planned:
+        if node != role or not isinstance(phase, str) or not phase or phase in required or type(delivery) is not bool:
+            raise ValueError(f"{run}: invalid planned measurement: {node}, {phase}")
+        required[phase] = delivery
+    # A CLI can exit before the first post-exec sample. Only server
+    # memory is reliable enough to require in each pair.
+    fields = {"s": "time", "s of CPU": "cpu"} if ms else {"s": "s", "s of CPU": "s of CPU"}
+    if not client:
+        fields.update({"peak MB": "peak" if ms else "MB at most", "MB": "MB"})
+    fields["delivery s"] = "delivery ms" if ms else "delivery s"
+    cells = {}
+    for node, phase, values in rows:
+        if node != role or not isinstance(phase, str) or phase not in required or not isinstance(values, dict):
+            raise ValueError(f"{run}: duplicate or unexpected measurement: {node}, {phase}")
+        delivery = required.pop(phase)
+        for unit, field in fields.items():
+            if unit == "delivery s" and not delivery:
+                continue
+            value = values.get(field)
+            if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or value < 0:
+                raise ValueError(f"{run}: missing or invalid measurement: {node}, {phase}, {unit}")
+            cells[node, phase, unit] = Decimal(value) / 1000 if ms and field in ("time", "cpu", "delivery ms") else value
+    if required:
+        raise ValueError(f"{run}: missing phases: {list(required)}")
+    return cells
+
+
+def worse_results(script, output):
+    """Check one script's complete plan before applying thresholds to each pair."""
+    def unique(items):
+        result = dict(items)
+        if len(items) != len(result):
+            raise ValueError("duplicate field in load results")
+        return result
+
+    def decode(line):
+        data = json.loads(line, parse_float=Decimal, object_pairs_hook=unique)
+        if not isinstance(data, dict) or not isinstance(data.get("options"), dict):
+            raise ValueError("missing load arguments")
+        return data
+
+    records = map(decode, output)
+    plan = next(records, {})
+    loads, options = plan.get("loads"), plan.get("options", {})
+    repeat = options.get("repeat")
+    if (
+        script not in SECONDS | MILLISECONDS or plan.get("script") != script + ".py"
+        or not isinstance(loads, dict) or not loads or not all(loads)
+        or type(repeat) is not int or repeat < 1
+        or not all(isinstance(options.get(side), str) and options[side] for side in ("ref", "new"))
+        or options["ref"] == options["new"] or options.get("only") or plan.get("profiling") is not False
+    ):
+        raise ValueError("missing or invalid load plan")
+    series, worse = {}, []
+    for record in records:
+        key = record.get("load"), record.get("round"), record.get("impl")
+        if record.get("script") != plan["script"] or record.get("options") != options:
+            raise ValueError(f"different script or arguments for {key}")
+        if (not isinstance(key[0], str) or key[0] not in loads or key[2] not in ("ref", "new")
+                or type(key[1]) is not int or key in series):
+            raise ValueError(f"duplicate or invalid round: {key}")
+        series[key] = measurements(script, key, loads[key[0]], record.get("rows"))
+    expected = {(n, i, p) for n in loads for i in range(1, repeat + 1) for p in ("ref", "new")}
+    if missing := expected ^ series.keys():
+        raise ValueError(f"missing or unexpected runs: {missing}")
+    for name in loads:
+        label = script if name == script else f"{script}, {name}"
+        for number in range(1, repeat + 1):
+            ref, new = (series[name, number, impl] for impl in ("ref", "new"))
+            for key, before in ref.items():
+                node, phase, unit = key
+                after = new[key]
+                if 10 * after > 11 * before and after - before > NOISE[unit]:
+                    worse.append(f"{label}, round {number}, {node}, {phase}, {unit}: {after:g}, the original {before:g}")
+    return worse
 
 
 def verify(args):
+    reserved = {"--help", "--list", "--single", "--new", "--ref", "--ref-libs", "--check-repaired"}
+    # argparse also accepts -h at the start of a group of short options.
+    if any(arg.startswith("-h") or arg.partition("=")[0] in reserved for arg in args.interop):
+        sys.exit("verification selects both binaries and must execute the requested scenarios")
     original = Original(args.bird, args.libs)
     new = os.path.join(upstream.TARGET, "release/bird")
     both = ["--ref", original.bird, "--new", new, *(["--ref-libs", original.libs] if original.libs else [])]
     python = [sys.executable, "-u"]
 
     def tests():
-        env = dict(os.environ, BIRD_REFERENCE=original.command())
-        return run("cargo", "test", "-q", "--workspace", "--no-fail-fast", cwd=ROOT, env=env).returncode
+        with original.environment() as env:
+            return run("cargo", "test", "-q", "--workspace", "--no-fail-fast", cwd=ROOT, env=env).returncode
 
     def recorded():
+        # The workspace test already checks every configuration against the running
+        # reference. CI also uses "recorded" without the workspace step.
+        if "tests" not in chosen:
+            with original.environment() as env:
+                status = run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env).returncode
+            if status:
+                return status
         out = differences({**from_sources(original), **from_daemons(original)})
         print("\n".join(out))
         return len(out)
 
-    def interop():
-        return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
+    def interop(*mode):
+        env = os.environ.copy()
+        env.pop("NETLAB_BLESS", None)
+        return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *mode, *both, *args.interop, env=env).returncode
 
     def random():
         scripts = {"ospf_fuzz.py": "1-60", "ospf_net.py": "1-30", "ospf_paths.py": "1-40"}
@@ -265,28 +395,46 @@ def verify(args):
         return sum(run(*cmd).returncode != 0 for cmd in cmds)
 
     def repaired():
-        cmd = [*python, os.path.join(ROOT, "tests/interop/run.py"), "--baseline", "--marked", *both, *args.interop]
-        found = repaired_scenarios(run(*cmd, stdout=subprocess.PIPE, text=True).stdout)
-        print("Marked by `new_only`, but the original passes:", *(found or ["none"]))
-        return found
+        return interop("--check-repaired")
 
     def load():
-        output, failed = "", False
-        for script in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
-            r = run(*python, script, *both, stdout=subprocess.PIPE, text=True)
-            print(r.stdout, end="")
-            output += r.stdout
-            failed |= r.returncode != 0
-        worse = list(worse_results(output))
-        print("\n".join(["", "Worse than the original:", *worse] if worse else ["", "Nowhere worse than the original."]))
-        return failed or worse
+        if os.environ.get("PERF_RECORD", "0") != "0":
+            sys.exit("run profiled loads separately from verification")
+        failed, worse = False, []
+        with result_directory() as directory:
+            for script, path in load_scripts().items():
+                if script in TEST_KERNEL:
+                    print(f"{script}: skipped, run separately in a test kernel")
+                    continue
+                if script in DIAGNOSTICS:
+                    print(f"{script}: separate diagnostic, no paired measurements")
+                    failed |= run(*python, path, *both).returncode != 0
+                    continue
+                results = os.path.join(directory, script + ".jsonl")
+                env = dict(os.environ, BIRD_PERF_RESULTS=results)
+                if run(*python, path, *both, env=env).returncode:
+                    failed = True
+                    continue
+                try:
+                    with open(results) as output:
+                        worse.extend(worse_results(script, output))
+                except (OSError, ValueError) as e:
+                    print(f"Cannot compare {script}: {e}", file=sys.stderr)
+                    failed = True
+        if worse:
+            print("\n".join(["", "Worse than the original:", *worse]))
+        elif not failed:
+            print("\nNo regression above the thresholds in planned paired measurements.")
+        return failed or bool(worse)
 
     steps = {f.__name__: f for f in (tests, recorded, interop, random, repaired, load)}
     if unknown := set(args.step) - set(steps):
         sys.exit(f"no steps {', '.join(sorted(unknown))}")
-    chosen = args.step or list(steps)
-    if {"interop", "random", "load"} & set(chosen):
+    chosen = list(dict.fromkeys(args.step or steps))
+    if {"interop", "random", "load", "repaired"} & set(chosen):
         run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
+        if netlab.same_binary(new, original.bird):
+            sys.exit("comparison requires distinct candidate and reference binaries")
     failed = [n for n in chosen if steps[n]()]
     print(f"\ncompared with the original {original.version}:")
     for n in chosen:

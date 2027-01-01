@@ -214,6 +214,13 @@ attributes of the route in the table, so the attributes to be sent are not made 
 network. Everything they depend on besides the route is compared before that
 (`export::Origins`): who uses something new there has to extend it.
 
+The export table keeps the result of the export filter. After the export limit
+accepts a route, `Proto::export_table_attr` can add a private attribute to the
+table copy. BGP uses this for channels that check the subnet of an IPv6 next
+hop. When needed, it records the next hop from the queue candidate and the
+changes to AIGP and Prefix-SID. BMP can then read the old result while a subnet
+or configuration change is still being fed to the channel.
+
 Walks through a table visit networks in the order of the original, which is given by
 hashes. When all who hear about it have `ProtoSlot::any_order`, as BGP has, they go in
 the order of insertion: networks which came in one message are together there, so they are
@@ -243,12 +250,44 @@ notifications.
 The lexer reads large files in pieces, which end with a line. The grammar is a recursive
 descent parser. A protocol class provides
 `parse_start`, `parse_item` and `postconfig`. Identifiers are resolved when
-parsed: a name defined by the user hides a keyword, as in BIRD. New keywords of
-this implementation thus do not break existing configurations. What depends on protocols which may be defined later is
-checked by `Parser::check_at_end`.
+parsed. A user-defined name can hide a keyword. Complete `configure` subcommands
+take precedence over file expressions. Parentheses select the expression explicitly.
+`Parser::check_at_end` checks references to protocols defined later.
 
-The parsed `Config` is immutable and shared by `Rc`. An old configuration stays
-alive as long as anything refers to it.
+A parser builds a candidate with read-only access to `Core`. Protocol parsers record
+interface names and other declarations in the candidate. Custom attribute numbers
+stay local to the candidate until publication. A `configure check` can inspect file
+metadata without opening the outputs.
+
+Use `Core::custom_attrs()` to inspect published definitions in code order. It
+returns `&[Rc<CustomAttr>]`. The registry itself is private. An embedder can
+call `Core::custom_attr` to register a definition immediately. The parser
+reserves codes in its candidate. Once a candidate has used published
+definitions, their numbers belong to that registry. Parse a fresh candidate for
+another core. Publication checks for intervening registrations before it binds
+the candidate.
+
+A protocol that holds its own `IfaceRef` values lists them in
+`Proto::visit_ifaces`. The core already visits the common VRF option. A device
+scan during startup may fill in missing interfaces. The core can then refresh
+bindings that no active instance uses without changing a running instance's
+view of its interface.
+
+A queued change retains the parsed configuration. For a soft reload the core checks
+the required inputs against the current instances and table bindings on admission
+and again at the front of the queue. It prepares the outputs immediately before
+publication. The new configuration, shared by `Rc`, can be active while old instances
+are still stopping. An undo uses the previous configuration and checks the resources
+needed to apply it.
+
+`SysdepHooks::daemon()` opts into managing the process logger, control listeners
+and event loop limits. Embedded cores leave these alone by default. The `commit`
+hook observes bound tables and filters before protocols switch. On cold startup,
+an automatic router ID may still depend on the first device scan.
+
+Enable `Params::signals` on only one core in the process. It owns the pending
+signal requests independently of the system hooks. Even a direct call to confirm
+or undo a timed change can consume a pending reload before the event loop runs.
 
 ## Threads
 

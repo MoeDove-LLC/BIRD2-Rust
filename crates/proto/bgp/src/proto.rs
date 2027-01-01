@@ -16,6 +16,8 @@ use bird_core::hostcache::Vias;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Weak;
 
 /// Length of the common header of messages.
 pub const HEADER_LENGTH: usize = 19;
@@ -75,6 +77,8 @@ bitflags::bitflags! {
         const BEGIN_REFRESH = 2;
         /// Routes, and an end mark after them.
         const UPDATE = 4;
+        /// Only while the original automatic reason still holds.
+        const REFILL = 8;
     }
 }
 
@@ -201,6 +205,13 @@ pub enum GrActive {
     LongLived,
 }
 
+/// What happens to unconfirmed routes at the scheduled refresh deadline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StaleAction {
+    Discard,
+    LongLived,
+}
+
 /// Progress of the initial and repeated exchange of all routes in one direction
 /// (`BFS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -259,6 +270,8 @@ pub struct BgpChannel {
     /// Routes to be sent.
     pub tx: TxQueue,
     pub(crate) origins: Origins,
+    /// Confederations consulted for this channel, including rejected routes.
+    pub(crate) otc_sources: RefCell<BTreeSet<u32>>,
     pub(crate) received_next_hop: NextHopCache,
     pub(crate) direct_next_hop: DirectCache,
     pub(crate) sent_next_hop: NextHopCache,
@@ -268,6 +281,8 @@ pub struct BgpChannel {
     pub next_hop_addr: IpAddr,
     /// Link-local version of it.
     pub link_addr: IpAddr,
+    /// The widest connected IPv6 subnet shared with the receiver.
+    pub(crate) next_hop_ifa: Option<Rc<Ifa>>,
     /// Both IPv4 and IPv6 next hops are allowed.
     pub ext_next_hop: bool,
     pub add_path_rx: bool,
@@ -275,18 +290,26 @@ pub struct BgpChannel {
     pub labels: LabelStacks,
     pub feed_state: FeedState,
     pub load_state: FeedState,
-    /// Reload from the import table after the end of a refresh.
-    pub(crate) postponed_reload: bool,
+    pub(crate) input_refresh: Option<bird_core::table::InputRefresh>,
+    pub(crate) refill_after: bool,
+    pub(crate) refill_warned: bool,
 
     /// The neighbor could do graceful restart.
     pub gr_ready: bool,
     pub gr_active: GrActive,
+    /// First stale mark of a regular restart, including time disconnected.
+    pub(crate) gr_started: Btime,
+    /// The last established session listed this family for regular GR.
+    pub(crate) gr_listed: bool,
+    /// This recovery may still transition to LLGR when End-of-RIB is missing.
+    pub(crate) llgr_pending: bool,
     /// Time of the long-lived restart in seconds, zero when it is not possible.
     pub llgr_time: u32,
     /// End of the long-lived restart.
     pub(crate) stale_timer: TimerId,
     /// Limit of the time without End-of-RIB or EoRR.
     pub(crate) refresh_timer: TimerId,
+    pub(crate) refresh_action: StaleAction,
     /// That time has passed before the neighbor has announced everything again.
     pub(crate) is_overdue: bool,
     /// Tables are locked and flowspec routes linked.
@@ -309,6 +332,7 @@ impl BgpChannel {
             base_table: conf.base_table.as_ref().map(|t| t.table.get()),
             tx: TxQueue::new(conf.desc.net == NetType::Ip4),
             origins: Origins::default(),
+            otc_sources: RefCell::default(),
             received_next_hop: NextHopCache::default(),
             direct_next_hop: DirectCache::default(),
             sent_next_hop: NextHopCache::default(),
@@ -316,18 +340,25 @@ impl BgpChannel {
             pending: ChanPending::empty(),
             next_hop_addr: IpAddr::NONE,
             link_addr: IpAddr::NONE,
+            next_hop_ifa: None,
             ext_next_hop: false,
             add_path_rx: false,
             add_path_tx: false,
             labels: LabelStacks::SINGLE,
             feed_state: FeedState::None,
             load_state: FeedState::None,
-            postponed_reload: false,
+            input_refresh: None,
+            refill_after: false,
+            refill_warned: false,
             gr_ready: false,
             gr_active: GrActive::None,
+            gr_started: Btime::ZERO,
+            gr_listed: false,
+            llgr_pending: false,
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,
+            refresh_action: StaleAction::Discard,
             is_overdue: false,
             is_prepared: false,
         }
@@ -345,6 +376,38 @@ pub struct Stats {
     pub tx_bytes: u64,
     /// Not reset by a restart.
     pub established_transitions: u64,
+}
+
+/// Member numbers known from any session in the configuration, including
+/// those absent from the path of a particular route (RFC 9234 section 5).
+#[derive(Default)]
+struct Confederations {
+    config: Weak<bird_core::conf::Config>,
+    members: Rc<BTreeMap<u32, BTreeSet<u32>>>,
+}
+
+impl Confederations {
+    fn members(core: &mut Core) -> Rc<BTreeMap<u32, BTreeSet<u32>>> {
+        let Some(config) = core.config.clone() else { return Rc::default() };
+        let index = core.shared_state::<Self>();
+        if !std::ptr::eq(index.config.as_ptr(), &*config) {
+            index.config = Rc::downgrade(&config);
+            let mut map = BTreeMap::<u32, BTreeSet<u32>>::new();
+            for cf in config.protos.iter().filter(|cf| cf.class.id == ProtoClassId::Bgp) {
+                let c = cf.spec::<Rc<BgpConfig>>();
+                if c.confederation == 0 {
+                    continue;
+                }
+                let members = map.entry(c.confederation).or_default();
+                members.insert(c.local_as);
+                if c.confederation_member && c.remote_as != 0 {
+                    members.insert(c.remote_as);
+                }
+            }
+            index.members = Rc::new(map);
+        }
+        index.members.clone()
+    }
 }
 
 /// What functions without access to the instance need to know about the session
@@ -365,6 +428,7 @@ pub struct SessionInfo {
     pub rr_cluster_id: u32,
     /// Received routes which have been in these clusters are ignored.
     pub clusters: Rc<[u32]>,
+    pub(crate) confed_members: Rc<BTreeMap<u32, BTreeSet<u32>>>,
     pub is_internal: bool,
     pub is_interior: bool,
     pub as4_session: bool,
@@ -378,6 +442,11 @@ pub struct SessionInfo {
     messages: Rc<RefCell<RateLimit>>,
 }
 impl SessionInfo {
+    /// Route-server transparency applies only between two clients.
+    pub fn transparent_to(&self, from: Option<&SessionInfo>) -> bool {
+        self.rs_client && from.is_some_and(|s| s.rs_client)
+    }
+
     /// Log something about data from the neighbor. There may be a message for each route or
     /// for a few octets, which should not fill the disk, so just the first 1000 are written
     /// without a limit.
@@ -388,6 +457,15 @@ impl SessionInfo {
     pub fn of(src: &RteSrc) -> Option<Rc<SessionInfo>> {
         src.info::<SessionInfo>()
     }
+    /// Origin for a path within this AS or confederation (RFC 6811 §2).
+    pub fn validation_as(&self) -> u32 {
+        if self.conf.confederation != 0 {
+            self.conf.confederation
+        } else {
+            self.local_as
+        }
+    }
+
     /// What is known from the configuration.
     pub fn configured(slot: &ProtoSlot, conf: &Rc<BgpConfig>) -> SessionInfo {
         SessionInfo {
@@ -402,6 +480,7 @@ impl SessionInfo {
             remote_id: 0,
             rr_cluster_id: 0,
             clusters: [].into(),
+            confed_members: Rc::default(),
             is_internal: conf.is_internal(),
             is_interior: conf.is_interior(),
             as4_session: false,
@@ -424,6 +503,7 @@ pub struct BgpProto {
     pub id: ProtoId,
     pub cf: Rc<ProtoConfig>,
     pub conf: Rc<BgpConfig>,
+    pub(crate) iface: Option<Rc<Iface>>,
     pub local_ip: IpAddr,
     pub remote_ip: IpAddr,
     pub local_as: u32,
@@ -470,6 +550,10 @@ pub struct BgpProto {
     /// Properties of the session as they are published for routes received from it,
     /// see [`BgpProto::publish_info`].
     pub info: Rc<SessionInfo>,
+    /// Shared by received attribute blocks, including ones retained across a restart.
+    pub(crate) input_peer: Adata,
+    /// Projection of the candidate accepted for the next synchronous notification.
+    pub(crate) prepared: Option<crate::export::Prepared>,
 
     pub(crate) listen: Vec<ListenRequest>,
     pub(crate) listen_timer: TimerId,
@@ -531,6 +615,9 @@ impl BgpProto {
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {
             info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
+            iface: conf.iface.as_ref().map(|i| i.published()),
+            input_peer: [].into(),
+            prepared: None,
             id,
             cf: cf.clone(),
             local_ip: conf.local_ip,
@@ -607,9 +694,24 @@ impl BgpProto {
     /// them is changed: before any route is imported or exported, after changes of
     /// the neighbor and after reconfiguration.
     pub(crate) fn publish_info(&mut self, core: &mut Core) {
-        let clusters = self.ignored_clusters(core);
+        self.publish_session(core, self.ignored_clusters(core));
+        // A change to the platform can invalidate a local label without
+        // changing the IP route. Revisit both previous exports and refusals.
+        if self.channels.iter().any(|c| c.desc.is_labelled()) {
+            let refresh = proto_hook(self.id, |p: &mut BgpProto, core| {
+                for c in p.channels.iter().filter(|c| c.active && c.desc.is_labelled()) {
+                    core.channel_request_feeding(c.id);
+                }
+            });
+            core.mpls_watch_kernel(self.id, refresh);
+        }
+    }
+
+    pub(crate) fn publish_session(&mut self, core: &mut Core, clusters: Rc<[u32]>) {
+        let confed_members = Confederations::members(core);
         let slot = &core.protos[self.id];
         self.info = Rc::new(SessionInfo {
+            confed_members,
             local_ip: self.local_ip,
             remote_ip: self.remote_ip,
             local_as: self.local_as,
@@ -628,31 +730,33 @@ impl BgpProto {
             messages: self.info.messages.clone(),
             ..SessionInfo::configured(slot, &self.conf)
         });
-        let asn = if self.conf.confederation != 0 { self.conf.confederation } else { self.local_as };
-        core.protos[self.id].own_as = OwnAs { asn, is_interior: self.is_interior };
+        core.protos[self.id].own_as = OwnAs { asn: self.info.validation_as(), is_interior: self.is_interior };
         // The option is not for sessions with `multihop`.
         core.proto_set_check_link(self.id, self.conf.check_link || self.conf.multihop.is_some());
+        self.input_peer = self.input_identity();
         core.rt_publish_info(self.id, self.info.clone());
     }
     /// Clusters from which the neighbor should not return routes, RFC 4456 8: that of a
     /// client, and all our clusters for other internal neighbors.
-    fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
+    pub(crate) fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
+        let (protos, id) = core.config.as_ref().map_or((&[][..], 0), |c| (&c.protos[..], c.router_id.get()));
+        self.clusters_for(protos, id)
+    }
+    pub(crate) fn clusters_for(&self, protos: &[Rc<ProtoConfig>], router_id: u32) -> Rc<[u32]> {
         if self.rr_client {
             return [self.rr_cluster_id].into();
         }
-        let Some(config) =
-            core.config.as_ref().filter(|_| self.is_internal && !self.conf.allow_local_cluster)
-        else {
+        if !self.is_internal || self.conf.allow_local_cluster {
             return [].into();
-        };
+        }
         let own_cluster = |cf: &Rc<ProtoConfig>| {
             let c = (cf.class.id == ProtoClassId::Bgp).then(|| cf.spec::<Rc<BgpConfig>>())?;
             // Sessions with another router ID belong to another reflector.
-            let id = core.proto_router_id(cf);
+            let id = if cf.router_id == 0 { router_id } else { cf.router_id };
             let is_ours = c.rr_client && c.local_as == self.local_as && id == self.local_id;
             is_ours.then_some(if c.rr_cluster_id != 0 { c.rr_cluster_id } else { id })
         };
-        let mut list: Vec<u32> = config.protos.iter().filter_map(own_cluster).collect();
+        let mut list: Vec<u32> = protos.iter().filter_map(own_cluster).collect();
         list.sort_unstable();
         list.dedup();
         list.into()
@@ -683,6 +787,9 @@ impl Proto for BgpProto {
         self.show_info(core, cli)
     }
 
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.conf.iface.iter().for_each(visit);
+    }
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
         self.iface_changed(core, change, i)
     }
@@ -712,10 +819,26 @@ impl Proto for BgpProto {
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         match self.channel_by_id(ch) {
-            Some(i) => self.preexport_route(core, i, n, r),
+            Some(i) => self.preexport_route(i, r, false),
             None if self.nbr_channel == Some(ch) && self.accepts_neighbor(core, n) => PreExport::Process,
             None => PreExport::Reject,
         }
+    }
+
+    fn preexport_update(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        match self.channel_by_id(ch) {
+            Some(i) => self.preexport_route(i, r, true),
+            None => self.preexport(core, ch, n, r),
+        }
+    }
+
+    fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
+        let Some(i) = self.channel_by_id(ch) else { return self.nbr_channel == Some(ch) };
+        self.prepare_export(core, i, n, r, silent)
+    }
+
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        self.sent_next_hop(self.channel_by_id(ch)?, r)
     }
 
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
@@ -732,8 +855,14 @@ impl Proto for BgpProto {
             None => {}
         }
     }
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.request_refill(core, i);
+        }
+    }
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {
         if let Some(i) = self.channel_by_id(ch) {
+            self.channels[i].otc_sources.get_mut().clear();
             self.begin_feed(core, i, initial);
         }
     }

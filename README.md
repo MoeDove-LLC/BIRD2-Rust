@@ -19,7 +19,7 @@ branch say `5.0.0` already: the [packages](https://github.com/MoeDove-LLC/BIRD2-
 | Behaviour as the RFCs say, more than 120 changes from 2.20 | ready, see [docs/RFC.md](docs/RFC.md); about a third have an option for the old behaviour, and [upstream/bird5.toml](upstream/bird5.toml) names the tests of each |
 | LDP for IPv4, with VPNs over it | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md). Paths through a router are lost while its daemon restarts |
 | RSVP-TE for IPv4: tunnels over a chosen way or that of the IGP, with other paths for failures, and VPNs over them | ready, tried with freeRtr and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way). No bandwidth, computed paths, fast reroute or authentication yet |
-| Labels in the kernel: weights, MTU, settings, and restarts without lost packets for labels of BGP and L3VPN | ready, see [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| Weights, MTU and settings for label routes in the kernel | The new daemon leaves old label routes in place. BGP and L3VPN traffic can still be interrupted. See [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | Next hops looked for in several tables (`igp table lsp4, master4`) | ready |
 | `gateway indirect`: a moved path to another router is one change in the kernel, not one for each of its routes | ready, off by default: each packet goes through the kernel twice, and large TCP transfers become clearly slower. Not measured on a real network card, see [docs/MPLS.md](docs/MPLS.md) |
 | OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
@@ -41,8 +41,8 @@ round. Other documents call the versions by their branches.
   see [docs/DAMPING.md](docs/DAMPING.md).
 - Defects of the original are corrected, and features which it documents as missing,
   experimental or preliminary are finished. Every difference is in
-  [docs/DIFFERENCES.md](docs/DIFFERENCES.md), those of `bird5` only in [docs/RFC.md](docs/RFC.md). All
-  configuration files of BIRD 2.20 are accepted; on this branch, some defaults mean something else.
+  [docs/DIFFERENCES.md](docs/DIFFERENCES.md), those of `bird5` only in [docs/RFC.md](docs/RFC.md). Some
+  defaults have changed and some BIRD 2.20 configurations need changes before they can be loaded.
 - Less CPU time and memory for the same work, see [Performance](#performance).
 
 Protocols: BGP (with all address families of the original, dynamic neighbors,
@@ -58,20 +58,21 @@ in `target/dist` then, and is installed in the same way.
 Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
 its SHA-256 and install it:
 
-    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
-It replaces only the programs `bird`, `birdc` and `birdcl`; the service, its user and `/etc/bird`
-are those of the installed package `bird2`. The new program has to accept the configuration
-first. Then the service is restarted, so sessions go down once, and the version before comes
-back by itself when the new one does not work.
+It replaces only `bird`, `birdc` and `birdcl`. The service, its user and `/etc/bird` stay
+with `bird2`. The package built from this branch checks both versions before restarting
+an active service. A restart interrupts sessions. If startup fails, the switcher tries
+to restore the previous version. Check the result even if `apt` succeeded.
 
-    bird2-rust status           # which version is in use
+    sudo bird2-rust status      # which version is chosen and which is running
     sudo bird2-rust off         # the original again; `on` is the way back
     sudo apt remove bird2-rust  # remove it, the original is back
 
-This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.md](docs/INSTALL.md).
+The amd64 releases target Debian 12, Ubuntu 22.04 or newer. For a local build,
+[check the package dependencies](docs/INSTALL.md#get-the-package) on the target host.
 
 ## Build and install
 
@@ -152,8 +153,9 @@ The interoperability tests connect both implementations in network namespaces an
 compare routes, messages and output. They need `unshare` for users and no root.
 
 The scenarios `ao_real` (TCP-AO) and `mpls_real` (MPLS) need support in the kernel,
-iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is shown in
-the result line, but counted as passed in the summary.
+iproute2, `ss`, `ping` and `tcpdump`. The runner reports why it skipped an optional scenario.
+At least one run must pass for each name or pattern on the command line. Use `--strict`
+to fail on any skip.
 
 ## Performance
 
@@ -232,8 +234,9 @@ route server was measured, so take this figure as approximate.
 - BIRD 3 is better in one figure: its peak of memory is 56 MB when 10 thousand routes are sent to 300 sessions at once,
   ours is 188 MB. Afterwards ours is 35 MB and that of BIRD 3 is 55 MB.
 - With 8 threads BIRD 3 finishes the route server in 3.1 s instead of 5.0 s, `bird5` in 2.4 s with one thread.
-- Not in the chart: with `roa_check` or `aspa_check` in an import filter, `bird5` keeps all received routes, about 15 MB for
-  200 thousand of them. `import table off;` avoids that.
+- With `roa_check` or `aspa_check` in a BGP import filter, `bird5` keeps all received routes for revalidation.
+  The chart excludes this copy, about 15 MB for 200 thousand routes. Remove `import table off;` from such
+  channels and their templates before upgrading.
 - Other loads were not compared with BIRD 3.
 
 ## Limits

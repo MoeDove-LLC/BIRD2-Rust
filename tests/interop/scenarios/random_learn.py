@@ -64,7 +64,7 @@ def other_change(rnd):
     ])
 
 
-def test_notifications(lab, a, b):
+def test_notifications(lab, a):
     n = lab.node("n1")
     for i in range(3):
         n.ip("link", "add", f"eth{i}", "type", "dummy")

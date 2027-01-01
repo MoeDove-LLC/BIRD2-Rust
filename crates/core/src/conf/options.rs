@@ -525,7 +525,7 @@ impl Parser<'_> {
             self.expect_kw(name)?;
             action = *a;
         }
-        Ok(Limit { limit, action, ..Limit::default() })
+        Ok(Limit { limit, action })
     }
     /// Checks at the end of a channel block; stores the channel.
     pub fn channel_end(&mut self, cf: &mut ProtoConfig, ch: ChannelConfig) -> CfResult {
@@ -625,7 +625,7 @@ impl Parser<'_> {
                 None
             } else {
                 let name = self.text()?;
-                Some(self.core.if_get_by_name(&name))
+                Some(self.iface_ref(name))
             };
             cf.vrf_set = true;
         } else {

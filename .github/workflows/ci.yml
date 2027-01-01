@@ -43,6 +43,10 @@ jobs:
           key: ${{ matrix.step }}-${{ hashFiles('Cargo.lock', 'upstream/ledger.txt') }}
           restore-keys: ${{ matrix.step }}-
       - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy
+      # The package job already runs this on release tags and manual builds.
+      - name: Check the package switch without installing it
+        if: matrix.step == 'build tests' && github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
+        run: bash tests/package-preflight.sh
       - name: Allow namespaces for tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Tools for building the original

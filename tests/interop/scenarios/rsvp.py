@@ -74,7 +74,7 @@ class Line:
         check("<BUG>" not in log and "<ERR> r: " not in log, log[-2000:])
 
 
-def test_transit(lab, a, b):
+def test_transit(lab, a):
     """An LSP through the daemon: labels, the entry before the label, records, refreshes and tears."""
     line = Line(lab, a, {"refresh": 1}, iface="refresh 1 s;")
     r = line.router
@@ -94,7 +94,7 @@ def test_transit(lab, a, b):
     line.end()
 
 
-def test_mistakes(lab, a, b):
+def test_mistakes(lab, a):
     """Every mistake in the list gets its answer from the daemon as the last router and as one on the way."""
     line = Line(lab, a, {"refresh": 5})
     count = 0
@@ -135,7 +135,7 @@ def test_mistakes(lab, a, b):
     return f"{count} mistakes"
 
 
-def test_unknown_objects(lab, a, b):
+def test_unknown_objects(lab, a):
     """RFC 2205 3.10: unknown classes are refused, left out, or passed on by the first bits of their numbers, in both
     directions."""
     line = Line(lab, a)
@@ -155,7 +155,7 @@ def test_unknown_objects(lab, a, b):
     line.end()
 
 
-def test_tunnels(lab, a, b):
+def test_tunnels(lab, a):
     """Our own tunnels, and LSPs of others which end here."""
     tunnels = """tunnel "nine" { to 192.0.2.9; path { 10.0.2.2; }; priority 6 4; switch delay 1; };
         tunnel "one" { to 192.0.2.1; };"""
@@ -187,7 +187,7 @@ def test_tunnels(lab, a, b):
     line.end()
 
 
-def test_silent_neighbors(lab, a, b):
+def test_silent_neighbors(lab, a):
     """States which nobody refreshes end after some time, and others hear it. Lost messages are repeated."""
     line = Line(lab, a, {"refresh": 1}, iface="refresh 1 s; hello off;")
     x = line.path()
@@ -219,7 +219,7 @@ def test_silent_neighbors(lab, a, b):
     return f"{took:.1f} s"
 
 
-def test_pause(lab, a, b):
+def test_pause(lab, a):
     """The daemon stands still for longer than a state lives and than neighbors may be silent. That was its own delay: the
     messages of its neighbors have waited, and it has asked nobody meanwhile."""
     line = Line(lab, a, {"refresh": 1, "expires": False}, iface="refresh 1 s; hello 1 s;")
@@ -238,7 +238,7 @@ def test_pause(lab, a, b):
     line.end()
 
 
-def test_settings_of_linux(lab, a, b):
+def test_settings_of_linux(lab, a):
     """Linux drops messages for others silently, so commands and the log say what has to be changed."""
     line = Line(lab, a)
     r = line.router
@@ -269,7 +269,7 @@ def test_settings_of_linux(lab, a, b):
     line.end()
 
 
-def test_interfaces(lab, a, b):
+def test_interfaces(lab, a):
     """Interfaces fail, get other addresses, disappear, and are in a VRF."""
     line = Line(lab, a, {"refresh": 1}, iface="refresh 1 s; hello 1 s;")
     r, up = line.router, lambda x: x.label is not None
@@ -306,7 +306,7 @@ def test_interfaces(lab, a, b):
     line.ingress.stop()
 
 
-def test_other_interfaces(lab, a, b):
+def test_other_interfaces(lab, a):
     """Messages of customers for RSVP routers behind us go through, when their interface is none of RSVP."""
     line = Line(lab, a)
     r = line.router
@@ -318,7 +318,7 @@ def test_other_interfaces(lab, a, b):
     check(not line.sessions(), line.sessions())
 
 
-def test_restarts(lab, a, b):
+def test_restarts(lab, a):
     """The daemon loses its power and starts again before a state expires. Hellos tell the neighbors, and LSPs get other
     labels."""
     text = config(iface="refresh 60 s; hello 1 s;")
@@ -348,7 +348,7 @@ def test_restarts(lab, a, b):
     line.end()
 
 
-def test_bfd(lab, a, b):
+def test_bfd(lab, a):
     """BFD finds a failure long before Hellos and refreshes do. It watches routers with common LSPs only."""
     r, s = lab.node("r"), lab.node("s")
     lab.link(r, s, ("10.0.2.1/24", "10.0.2.2/24"))
@@ -401,7 +401,7 @@ def memory(node):
         return next(int(line.split()[1]) for line in f if line.startswith("VmRSS"))
 
 
-def test_hostile_neighbor(lab, a, b):
+def test_hostile_neighbor(lab, a):
     """Floods from one link: new LSPs, other hops, damaged messages, and Hellos of routers which do not exist. Memory has
     a limit, the log too, and an LSP of others does not suffer."""
     ours = {"iface": "refresh 5 s; hello 1 s; bfd;", "options": "limit 2000;", "more": 'protocol bfd { interface "to-*"; }'}
@@ -472,7 +472,7 @@ def in_parts(packet, mtu):
         yield head[:4] + struct.pack("!HH", 77, place) + head[8:] + data[at : at + step]
 
 
-def test_long_messages(lab, a, b):
+def test_long_messages(lab, a):
     """A message which does not fit into a packet comes and goes in parts."""
     line = Line(lab, a)
     big = rsvp.Object((0xE0, 1), bytes(i % 251 for i in range(4000)))

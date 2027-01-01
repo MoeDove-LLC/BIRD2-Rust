@@ -1,6 +1,7 @@
 use super::*;
-use crate::conf::{CommitResult, Reconfig};
+use crate::conf::{CommitResult, Config, Reconfig};
 use crate::log::{log_capture, Level};
+use crate::proto::{ProtoClass, ProtoId};
 use bird_lib::Btime;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -75,17 +76,63 @@ fn encoding_of_replies() {
 }
 
 #[test]
-fn long_lines_are_replaced() {
-    let c = Cli::detached();
-    // The limit includes the prefix.
-    cli_msg!(c, -1002, "{}", "a".repeat(LINE_SIZE - 7));
-    cli_msg!(c, -1002, "{}", "b".repeat(LINE_SIZE - 3));
-    cli_msg!(c, -1002, "{}", "c".repeat(LINE_SIZE - 2));
-    cli_msg!(c, 0, "{}", "d".repeat(LINE_SIZE - 6));
-    let out = c.take_output();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!((lines[0].len(), lines[1].len()), (LINE_SIZE - 2, LINE_SIZE - 2));
-    assert_eq!(lines[2..], ["8000-<line overflow>", "8000 <line overflow>"]);
+fn reply_limits_count_original_octets() {
+    for tail in [b"x".as_slice(), "é".as_bytes(), "\u{10ff80}".as_bytes(), b"\xff"] {
+        let c = Cli::detached();
+        let first = format!("{}{}", "x".repeat(4089 - tail.len()), text::decode(tail));
+        let next = format!("abcd{first}");
+        cli_msg!(c, -1002, "{first}");
+        cli_msg!(c, -1002, "{next}");
+        cli_msg!(c, -1002, "{next}!");
+        cli_msg!(c, 0, "{first}!");
+        let reply = c.take_output();
+        let sizes: Vec<_> = reply.lines().take(2).map(|s| text::encode(s).len()).collect();
+        assert_eq!(sizes, [4094, 4094], "{tail:?}");
+        assert_eq!(reply, format!("1002-{first}\n {next}\n8000-<line overflow>\n8000 <line overflow>\n"));
+
+        cli_msg!(c, -1002, "{first}!");
+        c.end();
+        assert_eq!(c.take_output(), "8000-<line overflow>\n0000 \n");
+
+        cli_msg!(c, 1002, "{first}\n{next}\n{first}!\n");
+        assert_eq!(c.take_output(), format!("1002-{first}\n {next}\n8000 <line overflow>\n"));
+    }
+}
+
+#[test]
+fn eval_keeps_original_octets() {
+    let mut core = Core::new(vec![]);
+    for bytes in [b"x".as_slice(), "é".as_bytes(), b"\xff", "\u{10ff80}".as_bytes()] {
+        let value = text::decode(bytes).repeat(1024 / bytes.len());
+        let command = format!("eval \"{value}\"");
+        assert!(text::encode(&command).len() <= COMMAND_SIZE);
+        let reply = core.cli_run(&command);
+        assert_eq!(reply, format!("0023 {value}\n"), "{bytes:?}");
+    }
+}
+
+#[test]
+fn long_syntax_errors_keep_the_reply_code() {
+    let mut core = Core::new(vec![]);
+    let start = "9001 syntax error, unknown symbol ";
+    assert_eq!(core.cli_run("configure x"), format!("{start}x\n"));
+    let line = format!("configure {}", "x".repeat(4080));
+    assert!(line.len() <= COMMAND_SIZE);
+    let reply = core.cli_run(&line);
+    assert!(reply.starts_with(start) && reply.ends_with(" [truncated]\n"), "{reply}");
+    assert_eq!(reply.len(), LINE_SIZE - 1);
+}
+
+#[test]
+fn long_echo_lines_keep_original_characters() {
+    let prefix = "x".repeat(LINE_SIZE - 6);
+    assert_eq!(short_lines(&format!("{prefix}\u{10ff7f}")).count(), 1);
+    let character = "\u{10ffff}".as_bytes();
+    let msg = format!("{prefix}{}", text::decode(character));
+    let mut parts = short_lines(&msg);
+    assert_eq!(parts.next().unwrap().len(), prefix.len());
+    assert_eq!(&*text::encode(parts.next().unwrap()), character);
+    assert_eq!(parts.next(), None);
 }
 
 #[test]
@@ -160,18 +207,346 @@ fn closed_session_runs_cleanup() {
     assert_eq!(cli.take_output(), "");
 }
 
+struct Idle {
+    id: ProtoId,
+}
+impl crate::proto::Proto for Idle {
+    crate::proto_common!();
+}
+static IDLE: ProtoClass =
+    ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
+
+/// Each command word is also a valid file name constant. Loading that file
+/// instead of the default gives a different router ID.
+fn configured(case: &str) -> (Core, String, String) {
+    let mut core = Core::new(vec![&IDLE]);
+    let dir = dir(case);
+    let (default, other) = (format!("{dir}/bird.conf"), format!("{dir}/other.conf"));
+    core.params.config_name = default.clone().into();
+    let mut text = String::from("protocol dummy out { disabled; }");
+    for word in ["status", "check", "confirm", "undo", "soft", "timeout", "sta"] {
+        text.push_str(&format!("define {word} = \"{other}\";"));
+    }
+    text.push_str(
+        r#"function filename() -> string { print "evaluated name"; return status; }
+                     function seconds() -> int { print "evaluated timeout"; return 90; }"#,
+    );
+    let cf = core.config_parse_str("initial", &format!("router id 10; {text}")).unwrap();
+    assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+    std::fs::write(&default, format!("router id 20; {text}")).unwrap();
+    std::fs::write(&other, "router id 30; protocol dummy out { disabled; }").unwrap();
+    (core, default, other)
+}
+
+fn checked(reply: &str, file: &str) {
+    assert!(reply.starts_with(&format!("0002-Reading configuration from {file}\n")), "{reply}");
+    assert!(reply.ends_with("0020 Configuration OK\n"), "{reply}");
+}
+
+#[test]
+fn configure_actions_with_matching_constants() {
+    let (mut core, default, other) = configured("actions");
+    let original = core.config.clone().unwrap();
+    assert_eq!(core.cli_run("configure status"), "0003-Daemon is up and running\n0000 \n");
+    checked(&core.cli_run("configure check"), &default);
+    assert_eq!(core.cli_run("configure confirm"), "0019 Nothing to do\n");
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+    for verb in ["status", "confirm", "undo", "check"] {
+        let reply = core.cli_run(&format!("configure {verb} timeout 90"));
+        assert!(reply.starts_with("9001 ") && reply.lines().count() == 1, "{reply}");
+    }
+    assert_eq!(core.config_generation(), 1);
+    assert_eq!(
+        core.cli_run("configure soft timeout 90"),
+        format!(
+            "0002-Reading configuration from {default}\n0022-Undo scheduled in 90 s\n0003 Reconfigured\n"
+        )
+    );
+    assert_eq!(core.config.as_ref().unwrap().router_id.get(), 20);
+    assert_eq!(core.cli_run("configure confirm"), "0018 Reconfiguration confirmed\n");
+    assert_eq!(core.config_generation(), 2);
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0003 Reconfigured\n");
+    assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+
+    // The ordinary name rule still applies to unrelated commands and to
+    // partial words. Quoted names and parenthesized terms remain available.
+    assert_eq!(core.cli_run("reload out"), "0008-out: already disabled\n0000 \n");
+    for arg in ["sta", "(status)", "'status'", "(timeout)", &format!("\"{other}\"")] {
+        assert_eq!(
+            core.cli_run(&format!("configure {arg}")),
+            format!("0002-Reading configuration from {other}\n0003 Reconfigured\n")
+        );
+        assert_eq!(core.config.as_ref().unwrap().router_id.get(), 30);
+        assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0003 Reconfigured\n");
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+    }
+}
+
+#[test]
+fn configure_restrict_before_arguments() {
+    let (mut core, _, other) = configured("restricted");
+    let cli = Cli::detached();
+    core.cli_command(&cli, "restrict");
+    assert_eq!(cli.take_output(), "0016 Access restricted\n");
+    core.cli_command(&cli, "configure status");
+    assert_eq!(cli.take_output(), "0003-Daemon is up and running\n0000 \n");
+    for line in [
+        "configure (filename())",
+        "configure soft timeout (seconds())",
+        "configure check (filename())",
+        "configure check (1 / 0)",
+        "configure confirm",
+        "configure undo",
+    ] {
+        let (_, log) = log_capture(|| core.cli_command(&cli, line));
+        assert_eq!(cli.take_output(), "8007 Access denied\n", "{line}");
+        assert!(log.is_empty(), "{line}: {log:?}");
+    }
+    assert_eq!(core.config_generation(), 1);
+    let (reply, log) = log_capture(|| core.cli_run("configure (filename()) timeout (seconds())"));
+    assert!(log.iter().any(|(_, s)| s == "evaluated name"));
+    assert!(log.iter().any(|(_, s)| s == "evaluated timeout"));
+    assert_eq!(
+        reply,
+        format!("0002-Reading configuration from {other}\n0022-Undo scheduled in 90 s\n0003 Reconfigured\n")
+    );
+}
+
+#[test]
+fn configure_protects_confirmation_and_queued_undo() {
+    let (mut core, default, other) = configured("pending");
+    let original = core.config.clone().unwrap();
+    core.config_add_obstacle(&original);
+    let owner = Cli::detached();
+    let restricted = Cli::detached();
+    core.cli_command(&restricted, "restrict");
+    assert_eq!(restricted.take_output(), "0016 Access restricted\n");
+    let earlier = core.cli_parse(&owner, "configure").unwrap();
+    core.cli_command(&owner, "configure timeout 90");
+    assert_eq!(
+        owner.take_output(),
+        format!(
+            "0002-Reading configuration from {default}\n0022-Undo scheduled in 90 s\n\
+                 0004 Reconfiguration in progress\n"
+        )
+    );
+    earlier(&mut core, &owner);
+    assert_eq!(owner.take_output(), "8010 Configuration pending confirmation\n");
+    core.cli_command(&restricted, "configure status");
+    let status = restricted.take_output();
+    assert!(status.starts_with("0004-Reconfiguration in progress\n0022-Configuration unconfirmed"));
+    assert!(status.ends_with(" s\n0000 \n"));
+
+    let blocked = |core: &mut Core, reason: &str| {
+        for line in [
+            "configure",
+            "configure soft",
+            "configure timeout",
+            "configure soft (filename()) timeout (seconds())",
+            "configure (1 / 0)",
+        ] {
+            core.cli_command(&restricted, line);
+            assert_eq!(restricted.take_output(), "8007 Access denied\n", "{line}");
+            let (reply, log) = log_capture(|| core.cli_run(line));
+            assert_eq!(reply, format!("8010 Configuration {reason}\n"), "{line}");
+            assert!(log.is_empty(), "{line}: {log:?}");
+        }
+        checked(&core.cli_run("configure check (status)"), &other);
+        assert_eq!(core.config_generation(), 2);
+        assert!(Rc::ptr_eq(core.conf.old.as_ref().unwrap(), &original));
+    };
+    blocked(&mut core, "pending confirmation");
+    core.async_config();
+    assert!(Rc::ptr_eq(&core.conf.undo_session.upgrade().unwrap(), &owner));
+    assert!(core.config_status().1.is_some());
+    assert_eq!(
+        core.cli_run("configure undo"),
+        "0021-Undo requested\n0005 Reconfiguration already in progress, queueing new config\n"
+    );
+    blocked(&mut core, "undo pending");
+    assert_eq!(core.config_status(), (CommitResult::Queued, None));
+    assert_eq!(core.cli_run("configure confirm"), "0019 Nothing to do\n");
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+    core.config_del_obstacle(&original);
+    core.run_once(Btime::ZERO);
+    assert_eq!(core.config_generation(), 3);
+    assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+}
+
+#[test]
+fn pending_reload_does_not_follow_undo() {
+    use bird_sys::signal::{self, Request};
+
+    let schedule_reload = |core: &mut Core| {
+        let event = core.event_new(Owner::Core, Rc::new(|_| signal::inject(Request::Configure)));
+        core.event_schedule(event);
+    };
+    for (queued, during_event) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut core, _, _) = configured("sighup");
+        core.params.signals = true;
+        let original = core.config.clone().unwrap();
+        if queued {
+            core.config_add_obstacle(&original);
+        }
+        assert!(core.cli_run("configure timeout 90").contains("0022-Undo scheduled"));
+        if queued {
+            assert_eq!(core.config_undo(), CommitResult::Queued);
+        }
+        if during_event {
+            schedule_reload(&mut core);
+        } else {
+            signal::inject(Request::Configure);
+        }
+        if queued {
+            core.config_del_obstacle(&original);
+            if !during_event {
+                // A second signal after the undo belongs to the restored configuration.
+                schedule_reload(&mut core);
+            }
+        } else {
+            if !during_event {
+                // Repeated HUPs before the timeout coalesce into one rejection.
+                schedule_reload(&mut core);
+            }
+            bird_lib::time::test_clock::advance(Btime::secs(90));
+        }
+
+        let (_, log) = log_capture(|| core.run_once(Btime::ZERO));
+        assert_eq!(core.config_generation(), 3, "queued={queued} during_event={during_event}");
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+        assert_eq!(core.config_status(), (CommitResult::Done, None));
+        let reason = if queued { "undo pending" } else { "pending confirmation" };
+        let reloads: Vec<_> = log.into_iter().filter(|(_, s)| s.contains("SIGHUP")).collect();
+        assert_eq!(
+            reloads,
+            [(Level::Warn, format!("SIGHUP ignored for configuration generation 2: Configuration {reason}"))]
+        );
+        if !queued || during_event {
+            assert!(!signal::take(Request::Configure));
+            signal::inject(Request::Configure);
+        }
+        core.defer(|core| assert_eq!(core.config_generation(), 3));
+        core.run_once(Btime::ZERO);
+        assert_eq!(core.config_generation(), 4);
+        assert_eq!(core.config.as_ref().unwrap().router_id.get(), 20);
+    }
+
+    // An embedded core leaves process signals to its host.
+    let (mut core, _, _) = configured("sighup-embedded");
+    assert!(core.cli_run("configure timeout 90").contains("0022-Undo scheduled"));
+    signal::inject(Request::Configure);
+    assert_eq!(core.config_confirm(), CommitResult::Confirm);
+    assert!(signal::take(Request::Configure));
+}
+
+#[test]
+fn candidate_messages_follow_the_request() {
+    let (mut core, _, other) = configured("diagnostics");
+    std::fs::write(
+        &other,
+        r#"function marker() -> int { print "reading file"; return 9; }
+        define status = marker(); wrong;"#,
+    )
+    .unwrap();
+    for command in ["configure", "configure soft", "configure check"] {
+        let cli = Cli::detached();
+        let line = format!("{command} (filename())");
+        let bad = format!("{line} garbage");
+        let (e, log) = log_capture(|| core.cli_parse(&cli, &bad).err().unwrap());
+        let info = "1000-<INFO> evaluated name\n";
+        assert_eq!(cli.take_output(), info);
+        assert!(log.is_empty());
+        assert_eq!(core.cli_run(&bad), format!("{info}9001 {}\n", e.msg));
+        let (reply, log) = log_capture(|| core.cli_run(&line));
+        assert!(log.is_empty(), "{log:?}");
+        assert!(reply.contains("evaluated name") && reply.contains("reading file"), "{reply}");
+        assert!(reply.contains("Symbol 'status' overrides existing keyword"), "{reply}");
+        assert!(reply.lines().last().unwrap().starts_with("8002 "), "{reply}");
+    }
+}
+
+#[test]
+fn candidate_early_exit_reports_to_the_caller() {
+    let mut core = Core::new(vec![&IDLE]);
+    let functions = r#"function stopped() -> int { error "stop"; return 1; }
+                       function quiet() -> int { reject; return 1; }"#;
+    let active = format!("{functions} protocol dummy {{}}");
+    core.config = Some(Rc::new(core.config_parse_str("active", &active).unwrap()));
+    let invalid = format!("{functions} define bad_result = stopped();");
+    core.params.config_name = crate::testutil::temp_dir("early-exit").join("bird.conf");
+    std::fs::write(&core.params.config_name, &invalid).unwrap();
+
+    let reason = "Runtime error while evaluating expression";
+    let (parsed, log) = log_capture(|| core.config_parse_str("direct", &invalid));
+    assert_eq!(parsed.unwrap_err().msg, format!("{reason}; see log for details"));
+    assert_eq!(log, [(Level::Info, "stop".to_owned())]);
+    for (command, code, message) in [
+        ("configure check", "8002 ", true),
+        ("configure (stopped())", "9001 ", true),
+        ("configure timeout (quiet())", "9001 ", false),
+    ] {
+        let (reply, log) = log_capture(|| core.cli_run(command));
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(reply.contains("1000-<INFO> stop\n"), message, "{reply}");
+        assert_eq!(reply.lines().filter(|s| s.as_bytes().get(4) == Some(&b' ')).count(), 1);
+        assert!(reply.lines().last().unwrap().starts_with(code), "{reply}");
+        assert!(reply.ends_with(&format!("{reason}\n")), "{reply}");
+    }
+}
+
+#[test]
+fn candidate_final_line_keeps_original_characters() {
+    let character = text::decode("\u{10ff80}".as_bytes());
+    let prefix = "x".repeat(LINE_SIZE - 7 - character.len());
+    let exact = config_line(format_args!("{prefix}{character}"));
+    assert_eq!(text::encode(&exact)[prefix.len()..], *"\u{10ff80}".as_bytes());
+    let invalid = text::decode(b"\xf4\x8f\xbe\xff!");
+    let raw = config_line(format_args!("{prefix}{invalid}"));
+    assert_eq!(text::encode(&raw)[prefix.len()..], *b"\xf4 [truncated]");
+    let cut = config_line(format_args!("{prefix}{character}!"));
+    assert_eq!(text::encode(&cut)[prefix.len()..], *b" [truncated]");
+}
+
+#[test]
+fn candidate_messages_keep_original_characters() {
+    let character = text::decode("\u{10ffff}".as_bytes());
+    let prefix = "x".repeat(LINE_SIZE - 16 - 8);
+    let mut report = ConfigMessages::default();
+    report.push(Level::Info, format_args!("{prefix}{character}"));
+    let cli = Cli::detached();
+    report.finish(Some(&cli));
+    let output = cli.take_output();
+    let rest = output.strip_prefix("1000-<INFO> ").unwrap().strip_prefix(&prefix).unwrap();
+    assert_eq!(&*text::encode(rest), b"\n <WARN> Configuration diagnostics truncated\n");
+}
+
+#[test]
+fn candidate_messages_fit_the_reply() {
+    let (mut core, default, _) = configured("diagnostic-limits");
+    let text = "𐐷界".repeat(700);
+    let prints = format!(r#"print "{text}";"#).repeat(24);
+    let start = format!("function marker() -> int {{ {prints} return 9; }} define status = marker();");
+    std::fs::write(&default, format!("{start} protocol dummy {{ disabled; }}")).unwrap();
+    let reply = core.cli_run("configure check");
+    checked(&reply, &default);
+    assert!(reply.len() <= OUTPUT_KEPT && reply.contains("𐐷界"));
+    assert_eq!(reply.matches("Configuration diagnostics truncated").count(), 1);
+    assert!(reply.lines().all(|line| line.len() < LINE_SIZE - 1 && !line.starts_with("8000")));
+    assert_eq!(reply.lines().filter(|s| s.as_bytes().get(4) == Some(&b' ')).count(), 1);
+    std::fs::write(&default, format!("{start} define a = net;")).unwrap();
+    let error = core.cli_run("configure");
+    assert!(error.contains("No route to access") && error.contains("8002 "));
+    assert!(!error.contains("see log for details") && error.len() <= OUTPUT_KEPT);
+    core.params.config_name = format!("{default}/{text}").into();
+    let error = core.cli_run("configure check");
+    assert!(error.starts_with("0002-") && error.lines().last().unwrap().starts_with("8002 "));
+    assert_eq!(error.matches("[truncated]").count(), 2);
+}
+
 /// A client which does not read must not stop a reconfiguration, but only when it reads
 /// from a removed table.
 #[test]
 fn removed_table_shown_to_a_slow_client() {
-    use crate::proto::{ProtoClass, ProtoId};
-    struct Idle {
-        id: ProtoId,
-    }
-    impl crate::proto::Proto for Idle {
-        crate::proto_common!();
-    }
-    static IDLE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
     let mut core = Core::new(vec![&IDLE]);
     let path = dir("removed") + "/ctl";
     core.cli_init(socket(path.clone())).unwrap();
@@ -248,6 +623,28 @@ fn silent_command_of_a_closed_session() {
         core.run_once(Btime::millis(1));
     }
     assert!(core.cli.sessions.is_empty() && count.get() < 20);
+}
+
+#[test]
+fn silent_command_is_cancelled_while_input_is_paused() {
+    use crate::sock::{Af, SkType, SockParams};
+
+    // A pipe provides a hangup independently of the paused receive hook.
+    let mut core = Core::new(vec![]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let sock = core.sk_insert(Owner::Core, SockParams::new(SkType::Unix), Af::Ip6, reader.into());
+    let cli = core.cli_new(sock, false);
+    let cleaned = Rc::new(Cell::new(false));
+    let done = cleaned.clone();
+    cli.set_cont_cleanup(Box::new(|_, _| false), Box::new(move |_| done.set(true)));
+    core.cli_receive(&cli, &[b'\n'; INPUT_MAX + 1]);
+    core.cli_step(&cli);
+    assert!(!cleaned.get());
+
+    drop(writer);
+    core.cli_step(&cli);
+    assert!(cleaned.get());
+    assert!(core.cli.sessions.is_empty());
 }
 
 #[test]
@@ -331,9 +728,16 @@ fn many_sessions_and_sockets() {
     let mut second = socket(path("second"));
     (second.restricted, second.mode) = (true, 0o600);
     cf.cli = vec![second.clone(), socket("/nonexistent/ctl".into())];
-    let ((), msgs) = log_capture(|| core.cli_commit(&cf));
+    let err = core.cli_prepare(&cf).err().unwrap();
     let e = "Cannot create control socket /nonexistent/ctl: No such file or directory";
-    assert_eq!(msgs, [(Level::Err, e.to_owned())]);
+    assert_eq!(err, (Some(1), e.to_owned()));
+    assert_eq!(core.cli.listeners.len(), 1);
+    assert!(!std::path::Path::new(&path("second")).exists());
+    cf.cli.pop();
+    let plan = core.cli_prepare(&cf).unwrap();
+    assert_eq!(core.cli.listeners.len(), 1);
+    let mut problems = Vec::new();
+    core.cli_publish(plan, &mut problems);
     assert_eq!(mode("second"), 0o600);
     let mut a = Client::connect(&path("main"));
     let mut b = Client::connect(&path("second"));
@@ -350,25 +754,43 @@ fn many_sessions_and_sockets() {
     second.restricted = false;
     let mut main = socket(path("main"));
     (main.restricted, main.mode) = (true, 0o666);
-    cf.cli = vec![second.clone(), second, main];
-    core.cli_commit(&cf);
+    // A late collision must leave the old set, modes and sessions intact.
+    std::fs::write(path("busy"), b"keep").unwrap();
+    cf.cli = vec![main.clone(), socket(path("third")), socket(path("busy")), socket(path("./busy"))];
+    assert_eq!(core.cli_prepare(&cf).err().unwrap().0, Some(3));
+    assert_eq!(std::fs::read(path("busy")).unwrap(), b"keep");
+    assert!(!std::path::Path::new(&path("third")).exists());
     assert_eq!((ino("main"), ino("second")), before);
-    assert_eq!(mode("main"), 0o666);
+    assert_eq!((mode("main"), mode("second")), (0o660, 0o600));
+    assert_eq!((core.cli.listeners.len(), core.cli.sessions.len()), (2, 2));
+    assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("second")));
+
+    cf.cli = vec![socket(path("second")), second, main];
+    let plan = core.cli_prepare(&cf).unwrap();
+    assert_eq!((mode("main"), mode("second")), (0o660, 0o600));
+    core.cli_publish(plan, &mut problems);
+    assert_eq!((ino("main"), ino("second")), before);
+    assert_eq!((mode("main"), mode("second")), (0o666, 0o600));
     assert_eq!(core.cli.listeners.len(), 2);
+    assert!(!core.cli.sessions[0].restricted.get());
+    assert!(core.cli.sessions[1].restricted.get());
     assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("main")));
 
     // Other names of the same places, as `/var/run` and `/run`
     std::os::unix::fs::symlink(&d, path("link")).unwrap();
     cf.cli = vec![socket(path("link/main")), socket(path("./second"))];
-    core.cli_commit(&cf);
+    let plan = core.cli_prepare(&cf).unwrap();
+    core.cli_publish(plan, &mut problems);
     assert_eq!((ino("main"), ino("second"), core.cli.listeners.len()), (before.0, before.1, 2));
 
     // Only the main one stays without configuration, sessions are not closed.
     cf.cli = vec![];
-    core.cli_commit(&cf);
+    let plan = core.cli_prepare(&cf).unwrap();
+    core.cli_publish(plan, &mut problems);
     assert_eq!((mode("main"), ino("main")), (0o660, before.0));
     assert!(!std::path::Path::new(&path("second")).exists());
     assert_eq!(core.cli.sessions.len(), 2);
+    assert!(problems.is_empty(), "{problems:?}");
     core.cli_shutdown();
     assert!(!std::path::Path::new(&path("main")).exists());
 }

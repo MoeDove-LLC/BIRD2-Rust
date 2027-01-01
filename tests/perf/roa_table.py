@@ -12,8 +12,9 @@ import random
 import struct
 import threading
 
+from benchmark import count
 from bgp_table import networks
-from phases import check, listen_in, parse_arguments, run_loads, start_measured
+from phases import check, listen_in, parse_arguments, plan, run_loads, start_measured
 
 SESSION = 77
 
@@ -89,21 +90,20 @@ def rpki(args, node, impl):
         "protocol static routes { disabled; ipv4 { import filter { if roa_check(r4, net, 65000) = ROA_INVALID then"
         " bgp_community.add((65000, 1)); accept; }; };\n" + "\n".join(f"route {n} blackhole;" for n in nets) + "}\n"
     )
-    count = lambda what: int(node.show(f"show route count {what}").split()[0])
     meter = start_measured(node, impl, config)
     meter.wait_idle()
     meter.restart()
     node.cli("enable cache")
     meter.wait_idle(1)
-    check(count("table r4") == len(records), "not all records")
+    check(count(node, table="r4") == len(records), "not all records")
     meter.report("records are loaded")
     node.cli("restart cache")
     meter.wait_idle(3)
-    check(count("table r4") == len(records), "not all records")
+    check(count(node, table="r4") == len(records), "not all records")
     meter.report("restart of the session")
     node.cli("enable routes")
     meter.wait_idle(1)
-    invalid = count("where bgp_community ~ [(65000, 1)]")
+    invalid = count(node, "where bgp_community ~ [(65000, 1)]")
     meter.report("routes are checked")
     node.cli("reload in routes")
     meter.wait_idle(1)
@@ -114,21 +114,24 @@ def rpki(args, node, impl):
     cache.change(rest, removed, [])
     # Routes are checked again a moment after the change.
     meter.wait_idle(3)
-    check(count("table r4") == len(rest), "changes were not received")
+    check(count(node, table="r4") == len(rest), "changes were not received")
     meter.report("some records removed")
     cache.change(records, [], removed)
     meter.wait_idle(3)
-    check(count("table r4") == len(records), "changes were not received")
-    check(count("where bgp_community ~ [(65000, 1)]") == invalid, "routes were not checked again")
+    check(count(node, table="r4") == len(records), "changes were not received")
+    check(count(node, "where bgp_community ~ [(65000, 1)]") == invalid, "routes were not checked again")
     meter.report("they are added again")
     node.cli("disable cache")
     meter.wait_idle(3)
-    check(count("table r4") == 0, "records were not removed")
+    check(count(node, table="r4") == 0, "records were not removed")
     meter.report("the session is closed")
     return [meter]
 
 
-LOADS = (rpki,)
+LOADS = {rpki: plan(
+    "records are loaded", "restart of the session", "routes are checked", "reload of all routes",
+    "some records removed", "they are added again", "the session is closed",
+)}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, records=500_000, routes=1_000_000, changes=1000), LOADS)

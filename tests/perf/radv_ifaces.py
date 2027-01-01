@@ -12,6 +12,7 @@ export filter, is changing. See `bgp_table.py` for other options.
 import time
 
 from meter import Meter, common_arguments, main
+from phases import plan
 
 
 def config(args):
@@ -50,4 +51,5 @@ if __name__ == "__main__":
     p.add_argument("--ifaces", type=int, default=200)
     p.add_argument("--routes", type=int, default=5000)
     p.add_argument("--advertised", type=int, default=50, help="how many of them are in advertisements")
-    main(p, run)
+    main(p, run, lambda _: plan("30 s of advertisements", "routes exported", "30 s with specific routes",
+                               "routes withdrawn", "protocol restarted"))

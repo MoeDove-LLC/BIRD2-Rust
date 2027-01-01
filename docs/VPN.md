@@ -94,15 +94,20 @@ protocol aggregator {
   used as summary routes. Groups with 1000 routes or more are merged at most once per
   second.
 
+- Within one aggregator, all groups for an output prefix must agree on the received MED and,
+  for unicast, OTC. Otherwise the aggregator withdraws every group for that prefix. A missing
+  MED differs from zero, even if an import filter assigns the same MED to every route.
+  BGP also withholds the aggregate from each neighbor that contributed a route to it.
 - A route merged from longer prefixes gets the attribute ATOMIC_AGGREGATE when AS numbers or
   communities of its components are missing in it, or when one of them has the attribute. BGP
   adds AGGREGATOR with the own AS number and router ID to it. `unset(bgp_atomic_aggr);` in
   `merge by` prevents both, `unset(bgp_aggregator);` in the export filter of BGP the second one,
-  and `bgp_aggregator_asn` and `bgp_aggregator_id` may be set in `merge by`. Its origin is the
-  least certain one of the components (`INCOMPLETE`, then `EGP`, then `IGP`), unless `merge by` sets it.
-- NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE are obeyed in a merged route when
-  a component received by BGP has the community, too. When only the filter adds it, it is for the
-  neighbors.
+  and `bgp_aggregator_asn` and `bgp_aggregator_id` may be set in `merge by`. The default ORIGIN
+  is the least certain one of the components (`INCOMPLETE`, then `EGP`, then `IGP`). Neither
+  `merge by` nor a BGP export filter can make it more certain than any contributing BGP route.
+- NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE on a component restrict all
+  groups for the same output prefix. A community added in `merge by` also applies to the merged
+  route. To give the neighbor a new NO_EXPORT instruction, add it in the final BGP export filter.
 - `aggregate on` accepts expressions without parentheses. An attribute in parentheses is
   an expression too: it is not copied to the merged route.
 - `preference <number>` sets the preference of merged routes, which is 0 by default.
@@ -213,8 +218,16 @@ flooded frames, and the best route to any other address.
   `KBR_SRC_STATIC` (added by the administrator) and `KBR_SRC_DYNAMIC` (learned from
   traffic). For example, `import where kbr_source = KBR_SRC_DYNAMIC;` hides addresses of the
   router itself. `show route` shows it as one of the letters `B`, `L`, `S` and `D`.
-- With `vlan filtering`, only networks with a VLAN are exchanged with the kernel, without it
-  only those without any.
+- With `vlan filtering`, only entries with a VLAN ID (VID) pass between Bridge and the kernel.
+  With filtering off, only entries without a VID pass. Adding, replacing or deleting
+  a `master` entry without a VID can affect the same MAC on every VLAN of the target port,
+  even if the Linux bridge filters VLANs. If other programs manage FDB entries for individual
+  VLANs, enable filtering on both the Linux bridge and BIRD's `bridge` protocol and specify
+  the VID for each entry. Bridge can defer changes on ports with many VLANs until a full scan.
+  The export count alone does not confirm installation. Check the FDB on the affected ports.
+  If you change port membership outside BIRD, pause updates and complete a scan with
+  `reload in b` (for a bridge protocol named `b`) before sending further updates.
+  An untagged write using stale membership can overwrite another writer's entry.
 
 Protocol EVPN asks for VLANs on the port with its VXLAN device, and Bridge configures them.
 VLANs of this port are managed completely then: those nobody has asked for are removed. All

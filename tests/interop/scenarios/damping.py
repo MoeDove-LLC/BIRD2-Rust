@@ -6,63 +6,40 @@ import signal
 
 from netlab import check
 from scenarios import bgp, monitoring
-
-# Two withdrawals suppress a route. The penalty then falls below the reuse
-# threshold within seconds, which keeps the tests short.
-DAMP = "import damping { half life 4; reuse 750; suppress 1500; max suppress time 12; withdraw penalty 1000; change penalty 500; };"
-
-
-def damped_pair(lab, a, b, damp=DAMP):
-    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
-    c1 = c1.replace("ipv4 { import all;", "ipv4 { import all; " + damp)
-    c2 += "protocol static flappy { ipv4; route 10.77.0.0/16 blackhole; }\n"
-    n1.start(a, c1)
-    n2.start(b, c2)
-    for n in (n1, n2):
-        lab.wait_up(n, "b1", "Established")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 10, "the flapping route")
-    return n1, n2, c1, c2
-
-
-def flap(lab, n1, n2, times):
-    for _ in range(times):
-        n2.cli("disable flappy")
-        lab.wait(lambda: "10.77.0.0/16" not in n1.routes("all") and "10.77.0.0/16" not in n1.routes("damped"), 5, "withdraw")
-        n2.cli("enable flappy")
-        lab.wait(lambda: "10.77.0.0/16" in n1.routes() or "10.77.0.0/16" in n1.routes("damped"), 5, "return")
+from scenarios._damping import DAMP, NET, SLOW, check_suppressed, clear_suppressed, damped_pair, flap, histories, reconfigure
 
 
 def test_suppress_and_reuse(lab, a, b):
     n1, n2, *_ = damped_pair(lab, a, b)
     flap(lab, n1, n2, 1)
-    check("10.77.0.0/16" in n1.routes(), "suppressed after a single flap")
+    check(NET in n1.routes(), "suppressed after a single flap")
     flap(lab, n1, n2, 1)
-    check("10.77.0.0/16" not in n1.routes(), "not suppressed after two flaps")
-    check("10.77.0.0/16" in n1.routes("damped"), "not listed by `show route damped`")
+    check_suppressed(n1.routes(), n1.routes("damped"))
     check("10.2.0.0/16" in n1.routes(), "a stable route of the same peer was suppressed")
-    check(re.search(r"10\.77\.0\.0/16", n1.show("show damping b1")), "not listed by `show damping`")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 14, "reuse of the route")
+    h = histories(n1, "b1", channel="b1.ipv4")
+    check(list(h) == [(NET, 0)] and h[NET, 0][1:] == (2, "suppressed"), f"unexpected histories {h}")
+    lab.wait(lambda: NET in n1.routes(), 14, "reuse of the route")
 
 
 def test_clear(lab, a, b):
     n1, n2, *_ = damped_pair(lab, a, b)
     flap(lab, n1, n2, 2)
-    check("10.77.0.0/16" not in n1.routes(), "not suppressed")
-    n1.cli("clear damping b1")
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 2, "effect of `clear damping`")
+    check(NET not in n1.routes(), "not suppressed")
+    clear_suppressed(n1, "b1")
+    lab.wait(lambda: NET in n1.routes(), 2, "effect of `clear damping`")
 
 
 def test_not_flaps(lab, a, b):
     """Session restarts, reloads and changes of filters are not flaps."""
     n1, n2, c1, _ = damped_pair(lab, a, b)
     for _ in range(3):
-        n1.cli("restart b1")
+        n1.protocol_command("restart b1")
         lab.wait_up(n1, "b1", "Established")
-        lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 10, "route after a restart")
-        n1.cli("reload in b1")
+        lab.wait(lambda: NET in n1.routes(), 10, "route after a restart")
+        n1.protocol_command("reload in b1")
     for med in (1, 2, 3):
-        n1.reconfigure(c1.replace("ipv4 { import all;", f"ipv4 {{ import filter {{ bgp_med = {med}; accept; }};"))
-        lab.wait(lambda: f"BGP.med: {med}" in "\n".join(n1.routes("all").get("10.77.0.0/16", [])), 10, "effect of the filter")
+        reconfigure(n1, c1.replace("ipv4 { import all;", f"ipv4 {{ import filter {{ bgp_med = {med}; accept; }};"))
+        lab.wait(lambda: f"BGP.med: {med}" in "\n".join(n1.routes("all").get(NET, [])), 10, "effect of the filter")
     check(not n1.routes("damped"), "routes were suppressed without flaps")
 
 
@@ -70,23 +47,12 @@ def test_disable_and_exempt(lab, a, b):
     """Suppressed routes return when damping is switched off."""
     n1, n2, c1, _ = damped_pair(lab, a, b)
     flap(lab, n1, n2, 2)
-    check("10.77.0.0/16" not in n1.routes(), "not suppressed")
-    n1.reconfigure(c1.replace(DAMP, ""))
-    lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 3, "return after damping was switched off")
-    n1.reconfigure(c1.replace("ipv4 { import all;", "ipv4 { import filter { if net = 10.77.0.0/16 then damping = false; accept; };"))
+    check(NET not in n1.routes(), "not suppressed")
+    reconfigure(n1, c1.replace(DAMP, ""))
+    lab.wait(lambda: NET in n1.routes(), 3, "return after damping was switched off")
+    reconfigure(n1, c1.replace("ipv4 { import all;", "ipv4 { import filter { if net = 10.77.0.0/16 then damping = false; accept; };"))
     flap(lab, n1, n2, 4)
-    check("10.77.0.0/16" in n1.routes(), "an exempted route was suppressed")
-
-
-# Penalties hardly decay during a test.
-SLOW = "import damping { half life 1000; reuse 750; suppress 1500; max suppress time 4000; };"
-NET = "10.77.0.0/16"
-
-
-def histories(n):
-    """Penalty and flaps by network and source, from `show damping`."""
-    rows = [t.split() for c, t in n.cli("show damping") if c == 1029]
-    return {(r[0], int(r[1])): (int(r[3]), int(r[4]), " ".join(r[6:])) for r in rows}
+    check(NET in n1.routes(), "an exempted route was suppressed")
 
 
 def test_graceful_restart(lab, a, b):
@@ -126,16 +92,17 @@ def test_add_paths(lab, a, b):
     paths = lambda args="": len([t for t in n1.routes(f"{args}").get(NET, []) if "[b1" in t])
     lab.wait(lambda: paths() == 2, 30, "two paths")
     for _ in range(2):
-        n2.cli("disable flappy")
+        n2.protocol_command("disable flappy")
         lab.wait(lambda: paths() + paths("damped") == 1, 5, "withdraw of a path")
-        n2.cli("enable flappy")
+        n2.protocol_command("enable flappy")
         lab.wait(lambda: paths() + paths("damped") == 2, 5, "return of the path")
     check(paths() == 1 and paths("damped") == 1, f"{n1.show('show route all')}")
     check(paths("table merged") == 1, "a pipe got a suppressed path")
-    h = histories(n1)
-    check(len(h) == 1 and list(h.values())[0][1:] == (2, "suppressed"), f"unexpected histories {h}")
+    h = histories(n1, channel="b1.ipv4")
+    check([(net, flaps, state) for (net, _), (_, flaps, state) in h.items()] == [(NET, 2, "suppressed")],
+          f"unexpected histories {h}")
     lab.wait(lambda: NET in n1.kernel_routes(), 5, "a route in the kernel")
-    n1.cli(f"clear damping b1.ipv4 {NET}")
+    clear_suppressed(n1, f"b1.ipv4 {NET}")
     lab.wait(lambda: paths() == 2 and paths("table merged") == 2, 5, "both paths")
 
 
@@ -145,17 +112,17 @@ def test_refresh(lab, a, b):
     n1, n2, c1, c2 = damped_pair(lab, a, b, SLOW + " import table;")
     med = lambda: re.findall(r"BGP.med: (\d+)", "\n".join(sum(n1.routes("protocol b1 all").values(), [])))
     for i in range(1, 5):
-        r = n2.reconfigure(c2.replace("bgp_med = 50", f"bgp_med = {i}"))
-        check(r[-1][0] in (3, 4), f"{r}")
+        reconfigure(n2, c2.replace("bgp_med = 50", f"bgp_med = {i}"))
         lab.wait(lambda: set(med()) == {str(i)}, 10, f"the new policy {i}")
-        n1.cli("reload in b1")
-    check(histories(n1) == {}, f"refresh is a flap: {histories(n1)}")
+        n1.protocol_command("reload in b1")
+    h = histories(n1)
+    check(not h, f"refresh is a flap: {h}")
     # Withdraws are flaps also with an import table, and suppressed routes survive a reload.
     flap(lab, n1, n2, 2)
-    n1.cli("reload in b1")
-    n1.reconfigure(c1.replace("ipv4 { import all;", "ipv4 { import filter { bgp_local_pref = 7; accept; };"))
+    n1.protocol_command("reload in b1")
+    reconfigure(n1, c1.replace("ipv4 { import all;", "ipv4 { import filter { bgp_local_pref = 7; accept; };"))
     lab.wait(lambda: "BGP.local_pref: 7" in "\n".join(n1.routes("damped all").get(NET, [])), 10, "the new filter")
-    h = histories(n1)
+    h = histories(n1, channel="b1.ipv4")
     check(list(h) == [(NET, 0)] and h[NET, 0][1] == 2, f"unexpected histories {h}")
     check(NET in n1.routes("import table b1.ipv4"), "suppressed route is not in the import table")
 
@@ -165,10 +132,11 @@ def test_only_return_is_flap(lab, a, b):
     damp = SLOW.replace("{", "{ withdraw penalty 0; change penalty 0; readvertise penalty 1000;")
     n1, n2, *_ = damped_pair(lab, a, b, damp)
     flap(lab, n1, n2, 1)
-    check(NET in n1.routes() and histories(n1)[NET, 0][1] == 1, f"{histories(n1)}")
-    n2.cli("disable flappy")
-    lab.wait(lambda: histories(n1)[NET, 0][1:] == (1, "history, withdrawn"), 5, "withdraw")
-    n2.cli("enable flappy")
+    h = histories(n1, channel="b1.ipv4")
+    check(NET in n1.routes() and h[NET, 0][1] == 1, f"{h}")
+    n2.protocol_command("disable flappy")
+    lab.wait(lambda: histories(n1, channel="b1.ipv4")[NET, 0][1:] == (1, "history, withdrawn"), 5, "withdraw")
+    n2.protocol_command("enable flappy")
     lab.wait(lambda: NET in n1.routes("damped"), 5, "suppression")
 
 
@@ -184,17 +152,19 @@ def test_flowspec(lab, a, b):
     c2 = "flow4 table f4;\n" + c2 + f"protocol static rules {{ flow4; route flow4 {FLOW}; }}\n"
     c2 = c2.replace("route 10.2.0.0/16 blackhole;", "").replace("protocol bgp", "protocol static covering { ipv4; route 10.2.0.0/16 blackhole; }\nprotocol bgp")
     n2.start(b, c2)
-    rule = lambda: n1.show("show route table f4 all")
+    rule = lambda: "\n".join(line for _, line in n1.route_reply("table f4 all"))
     lab.wait(lambda: "10.2.1.0/24" in rule() and "unreachable" not in rule(), 30, "a valid rule")
     for _ in range(4):
-        n2.cli("disable covering")
+        n2.protocol_command("disable covering")
         lab.wait(lambda: "unreachable" in rule(), 10, "an invalid rule")
-        n1.cli("reload in b1")
-        n2.cli("enable covering")
+        n1.protocol_command("reload in b1")
+        n2.protocol_command("enable covering")
         lab.wait(lambda: "10.2.1.0/24" in rule() and "unreachable" not in rule(), 10, "a valid rule")
-        n1.cli("reload in b1")
-        n1.cli("show status")
-    check(histories(n1) == {}, f"validation is a flap: {histories(n1)}")
+        n1.protocol_command("reload in b1")
+        status = n1.cli("show status")
+        check(status[-1][0] == 13 and all(0 < c < 8000 for c, _ in status), f"show status: {status}")
+    h = histories(n1)
+    check(not h, f"validation is a flap: {h}")
 
 
 def test_limits(lab, a, b):
@@ -202,13 +172,13 @@ def test_limits(lab, a, b):
     damp = SLOW + " import limit 2 action block;"
     n1, n2, c1, _ = damped_pair(lab, a, b, SLOW)
     flap(lab, n1, n2, 2)
-    n1.reconfigure(c1.replace(SLOW, damp))
+    reconfigure(n1, c1.replace(SLOW, damp))
     lab.wait(lambda: "Import limit:   2" in n1.show("show protocols all b1"), 5, "the limit")
     check(NET in n1.routes("damped") and len(n1.routes("protocol b1")) == 3, n1.show("show route"))
-    n1.cli("clear damping")
+    clear_suppressed(n1)
     lab.wait(lambda: NET not in n1.routes("damped"), 5, "release")
     check(NET not in n1.routes(), "the limit was exceeded")
-    n1.reconfigure(c1.replace(SLOW, SLOW + " import limit 3 action block;"))
+    reconfigure(n1, c1.replace(SLOW, SLOW + " import limit 3 action block;"))
     lab.wait(lambda: NET in n1.routes(), 10, "the route after the limit was raised")
 
 
@@ -217,7 +187,7 @@ def test_monitoring(lab, a, b):
     (BMP after the filter)."""
     n1, n2, c1, _ = damped_pair(lab, a, b, SLOW + " import table;")
     station = monitoring.Collector(lab, n1)
-    n1.reconfigure(c1 + monitoring.BMP % "" + "protocol mrt { filename \"/dev/null\"; period 9999; }\n")
+    reconfigure(n1, c1 + monitoring.BMP % "" + "protocol mrt { filename \"/dev/null\"; period 9999; }\n")
 
     def last(view):
         """The last message about the route in a view."""
@@ -230,8 +200,9 @@ def test_monitoring(lab, a, b):
     lab.wait(lambda: (last("pre"), last("post")) == ("announce", "withdraw"), 10, "suppression at the station")
     dump = n1.path("dump")
     r = n1.cli(f'mrt dump table master4 to "{dump}"')
+    check(r == [(0, "")], f"mrt dump: {r}")
     lab.wait(lambda: any("net 2 100a4d" in t for t in monitoring.table_dump(dump)), 5, f"the route in the dump, {r}")
-    n1.cli("clear damping")
+    clear_suppressed(n1)
     lab.wait(lambda: last("post") == "announce", 10, "release at the station")
 
 
@@ -273,7 +244,7 @@ protocol aggregator sum { table blue; peer table sums; export all; aggregate on 
 """
 
 
-def test_special_protocols(lab, a, b):
+def test_special_protocols(lab, a):
     """Damping in a VRF; an aggregator does not get suppressed routes."""
     n = lab.node("n1")
     n.start(a, SPECIAL.replace("DAMP", SLOW))
@@ -307,12 +278,12 @@ def test_deterministic_med(lab, a, b):
     best = lambda: re.findall(r"BGP.med: (\d+)", "\n".join(n1.routes("primary all").get(NET, [])))
     lab.wait(lambda: best() == ["10"], 30, "the path with the lower metric")
     for _ in range(2):
-        n2.cli("disable flappy")
+        n2.protocol_command("disable flappy")
         lab.wait(lambda: best() == ["20"], 5, "the other path")
-        n2.cli("enable flappy")
+        n2.protocol_command("enable flappy")
         lab.wait(lambda: best() == ["10"] or NET in n1.routes("damped"), 5, "return of the path")
     check(best() == ["20"], n1.show("show route all"))
-    n1.cli("clear damping")
+    clear_suppressed(n1)
     lab.wait(lambda: best() == ["10"], 5, "the released path")
 
 

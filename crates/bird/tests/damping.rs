@@ -96,6 +96,62 @@ fn changes_of_attributes() {
 }
 
 #[test]
+fn moving_a_policy_gateway_is_not_a_flap() {
+    let mut l = Lab::new(&[&STATIC, &PIPE]);
+    let damping = "import damping { change penalty 900; suppress 1500; };";
+    let policy = "gw = 192.0.2.9; derived = ifindex;";
+    let config = |tag| {
+        format!(
+            "ipv4 table raw; attribute int tag; attribute int derived;
+            protocol static s {{
+                ipv4 {{ {damping} import filter {{ if net = 10.2.0.0/16 then {{ {policy} }} accept; }}; }};
+                route 10.1.0.0/16 blackhole {{ {policy} tag = {tag}; }};
+                route 10.2.0.0/16 blackhole {{ tag = {tag}; }};
+                route 10.4.0.0/16 blackhole {{ tag = {tag}; }};
+            }}
+            protocol static r {{ ipv4 {{ table raw; }}; route 10.3.0.0/16 blackhole {{ tag = {tag}; }}; }}
+            protocol pipe p {{ table master4; peer table raw; {damping} import filter {{ {policy} accept; }}; export none; }}"
+        )
+    };
+    let routes = |iface, state| {
+        [
+            format!("10.1.0.0/16 unicast 192.0.2.9%{iface} [s]{state}"),
+            format!("10.2.0.0/16 unicast 192.0.2.9%{iface} [s]{state}"),
+            format!("10.3.0.0/16 unicast 192.0.2.9%{iface} [r]{state}"),
+            format!("10.4.0.0/16 blackhole [s]{state}"),
+        ]
+    };
+    l.iface("wide", 1, &["192.0.2.1/24"]);
+    l.configure(&config(1));
+    // Two real changes suppress the path. The local change in between
+    // must neither count as another flap nor erase the first penalty.
+    l.configure(&config(2));
+    assert_eq!(l.routes("master4"), routes("wide", ""));
+    l.iface("narrow", 2, &["192.0.2.2/28"]);
+    assert_eq!(l.routes("master4"), routes("narrow", ""));
+    l.configure(&config(3));
+    assert_eq!(l.routes("master4"), routes("narrow", " damped"));
+    l.iface_delete("narrow");
+    assert_eq!(l.routes("master4"), routes("wide", " damped"));
+}
+
+#[test]
+fn resolving_a_missing_gateway_is_not_a_readvertisement() {
+    let mut l = Lab::new(&[&STATIC]);
+    let config = "protocol static s {
+        ipv4 { import damping { readvertise penalty 1800; suppress 1500; }; };
+        route 10.1.0.0/16 blackhole { gw = 192.0.2.9; };
+    }";
+    l.iface("first", 1, &["192.0.2.1/24"]);
+    l.configure(config);
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 unicast 192.0.2.9%first [s]"]);
+    l.configure(&config.replace("192.0.2.9", "192.0.3.9"));
+    assert!(l.routes("master4").is_empty());
+    l.iface("second", 2, &["192.0.3.1/24"]);
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 unicast 192.0.3.9%second [s]"]);
+}
+
+#[test]
 fn what_is_not_a_flap() {
     let mut l = lab(SLOW);
     for i in 0..5 {

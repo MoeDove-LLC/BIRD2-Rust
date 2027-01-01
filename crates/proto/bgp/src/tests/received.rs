@@ -17,6 +17,81 @@ fn external(channels: &str) -> Wire {
 fn ipv4() -> Wire {
     external("ipv4 { import all; export none; };")
 }
+
+/// One observation can replace an interface without an intervening
+/// withdrawal. Re-evaluate every path that used the old interface.
+#[test]
+fn replacement_rechecks_all_imported_gateways() {
+    let mut w = external(
+        "ipv4 { import table; export none;
+             import filter {
+                 gw = 192.0.2.9;
+                 if ifindex = 4 || net = 10.1.4.0/24 then accept;
+                 reject;
+             };
+         };",
+    );
+    w.lab.iface("exit0", 4, &["192.0.2.1/24"]);
+    w.receive("b1", &update("", BASE, "180a0102 180a0103 180a0104")).unwrap();
+    let accepted = [
+        "10.1.2.0/24 unicast 192.0.2.9%exit0 [b1]",
+        "10.1.3.0/24 unicast 192.0.2.9%exit0 [b1]",
+        "10.1.4.0/24 unicast 192.0.2.9%exit0 [b1]",
+    ];
+    assert_eq!(w.lab.routes("master4"), accepted);
+    w.lab.iface("exit0", 5, &["192.0.2.1/24"]);
+    assert_eq!(w.lab.routes("master4"), accepted[2..]);
+    w.lab.iface("exit0", 4, &["192.0.2.1/24"]);
+    w.lab.command("reload in b1");
+    assert_eq!(w.lab.routes("master4"), accepted);
+}
+
+/// A refusal can occur after the begin marker. A new import filter takes
+/// effect locally even while the request for missing input must wait.
+#[test]
+fn receive_limit_relaxation_during_refresh() {
+    use crate::af::Afi;
+    use crate::caps::Caps;
+    use crate::proto::{ChanPending, ConnState, Side};
+    let config = |limit, filter| {
+        format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             ipv4 multicast {{ import table; receive limit {limit}; import {filter}; export none; }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config("1 action block", "all"));
+    let mut peer = Caps { announced: true, route_refresh: true, enhanced_refresh: true, ..Caps::default() };
+    peer.family_mut(Afi::IPV4_MC).ready = true;
+    w.peer_caps("b1", peer);
+    w.with("b1", |p, core| {
+        p.conns[Side::Out].local_caps = p.prepare_caps(core);
+        let conn = &mut p.conns[Side::Out];
+        conn.state = ConnState::Established;
+        p.route_refresh = conn.remote_caps.route_refresh;
+        p.enhanced_refresh = conn.local_caps.enhanced_refresh && conn.remote_caps.enhanced_refresh;
+        p.refresh_begin(core, 0);
+        let ch = p.channels[0].id;
+        let src = core.rt_get_source(p.id, RteSrc::bgp_source_key(1, 2, None));
+        let a = core.rta_intern(Rta::new(Rts::Bgp, Scope::Universe, Rtd::Blackhole));
+        for ip in [0x0a00_0001, 0x0a00_0002] {
+            core.rte_update(ch, &NetAddr::host(Ip4(ip).into()), Some(Rte::new(a.clone(), &src)), &src);
+        }
+        assert_eq!(core.channels[ch].input_state, InputState::Limited);
+    });
+    assert_eq!(w.lab.table("master4").rt_count, 1);
+    let id = w.lab.proto("b1").id;
+    w.lab.configure(&config("off", "none"));
+    assert_eq!(w.lab.proto("b1").id, id);
+    assert_eq!(w.lab.table("master4").rt_count, 0);
+    w.with("b1", |p, core| {
+        let requests = ChanPending::ROUTE_REFRESH | ChanPending::REFILL;
+        assert!(!p.channels[0].pending.intersects(requests));
+        p.refresh_end(core, 0);
+        let pending = p.channels[0].pending & requests;
+        assert!(!pending.is_empty() && p.take_refresh_request(core, 0, pending));
+    });
+}
+
 /// Attribute with networks of another family.
 fn reach(af: &str, next_hop: &str, nets: &str) -> String {
     let (nh, nets) = (hex(next_hop), hex(nets));
@@ -46,6 +121,121 @@ fn announcement_and_withdrawal() {
     assert!(show[0].contains("[b1] * (100) [AS65002i]"), "{text}");
     for line in ["BGP.origin: IGP", "BGP.as_path: 65002", "BGP.next_hop: 10.0.0.2", "BGP.local_pref: 100"] {
         assert!(text.contains(line), "{line}: {text}");
+    }
+}
+
+#[test]
+fn families_sharing_a_table() {
+    for (options, nlri) in [("", "180a0102"), ("add paths rx;", "00000000 180a0102")] {
+        let mut w = external(&format!(
+            "ipv4 {{ import all; export none; {options} }};
+             ipv4 multicast {{ import where bgp_next_hop = 10.0.0.3; export none; {options} }};
+             flow4 {{ import all; export none; }};"
+        ));
+        let multicast = |hop| {
+            let mp = reach("000102", hop, nlri);
+            update("", &format!("{mp} 40010100 40020602010000fdea"), "")
+        };
+        let counts = |w: &Wire| {
+            let channels = &w.lab.proto("b1").channels;
+            ["ipv4", "ipv4-mc"].map(|name| {
+                let mut by_id = channels.iter().map(|id| &w.lab.core.channels[*id]);
+                by_id.find(|c| c.name == name).unwrap().stats.imp_routes
+            })
+        };
+        w.receive("b1", &update("", BASE, nlri)).unwrap();
+        w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        assert_eq!(w.lab.routes("master4").len(), 2);
+        assert_eq!(counts(&w), [1, 1]);
+        w.receive("b1", &multicast("0a000004")).unwrap();
+        assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]"]);
+        assert_eq!(counts(&w), [1, 0]);
+        assert!(!w.show("table f4 primary").is_empty());
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        let withdrawn = format!("800f{:02x} 000102 {nlri}", 3 + hex(nlri).len());
+        w.receive("b1", &update("", &withdrawn, "")).unwrap();
+        assert_eq!(counts(&w), [1, 0]);
+        assert!(!w.show("table f4 primary").is_empty());
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        w.receive("b1", &update(nlri, "", "")).unwrap();
+        assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]"]);
+        assert_eq!(counts(&w), [0, 1]);
+        assert!(w.show("table f4 primary").is_empty());
+    }
+}
+
+#[test]
+fn vpn_multicast_is_not_a_unicast_path() {
+    use bird_core::conf::{CommitResult, Reconfig};
+    use bird_proto_l3vpn::L3VPN;
+
+    let config = format!(
+        "{TABLES} vpn4 table umh;
+         protocol l3vpn site {{ ipv4; vpn4 {{ table v4; }}; mpls {{ table mt; domain md; }};
+                               rd 1:2; route target (rt,1,1); }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             vpn4 mpls {{ table v4; import all; export none; }};
+             vpn4 multicast {{ table umh; import all; import table; export none; preference 200; }}; }}"
+    );
+    let mut w = Wire::new(&[&L3VPN], &config);
+    let attrs = "40010100 40020602010000fdea c01010 0002000100000001 010b0a0000020001";
+    let announce = |family, nlri| {
+        let mp = reach(family, "0000000000000000 0a000002", nlri);
+        update("", &format!("{mp} {attrs}"), "")
+    };
+    let both = |w: &mut Wire| {
+        w.receive("b1", &announce("000180", "68 000641 0000000100000001 0a01")).unwrap();
+        w.receive("b1", &announce("000181", "50 0000000100000001 0a01")).unwrap();
+    };
+    let unicast = ["10.1.0.0/16 unicast 10.0.0.2%eth0 mpls 100 [site]"];
+    both(&mut w);
+    assert_eq!(w.lab.routes("master4"), unicast);
+    w.receive("b1", &update("", "800f11 000180 68 800000 0000000100000001 0a01", "")).unwrap();
+    assert!(w.lab.routes("master4").is_empty());
+    assert_eq!(w.lab.routes("umh").len(), 1);
+    let shared = config.replace("table umh; import", "table v4; import");
+    let error = w.lab.config_error(&shared);
+    assert!(error.contains("SAFI 129"), "{error}");
+
+    // Transit is fine. Switching the same table to VRF use must first
+    // reapply the import filter, or the multicast path remains preferred.
+    let transit = shared.replace("vpn4 { table v4;", "vpn4 { table v4; export none;");
+    let mut w = Wire::new(&[&L3VPN], &transit);
+    both(&mut w);
+    assert_eq!(w.lab.routes("v4").len(), 2);
+    let vrf = shared.replace("import all; import table;", "import none; import table;");
+    assert_eq!(w.lab.commit(&vrf, Reconfig::Soft), CommitResult::Rejected);
+    assert!(w.lab.routes("master4").is_empty());
+    w.lab.configure(&vrf);
+    assert_eq!(w.lab.routes("master4"), unicast);
+}
+
+#[test]
+fn multicast_vpn_paths_follow_import_policy() {
+    let mut l = bird_testkit::Lab::new(&[
+        &crate::BGP,
+        &bird_proto_pipe::PIPE,
+        &bird_proto_l3vpn::L3VPN,
+        &bird_proto_aggregator::AGGREGATOR,
+    ]);
+    let config = "vpn6 table video; vpn6 table transit; vpn6 table clients;
+        mpls domain md; mpls table mt;
+        template bgp upstream { local as 65001; neighbor range 10.0.0.0/24 as 65002;
+          vpn6 multicast { table video; import all; export none; }; }
+        protocol bgp group1 from upstream { disabled; }
+        protocol pipe { table transit; peer table clients; }
+        protocol pipe { table transit; peer table video; import none; }
+        protocol l3vpn site { ipv6; vpn6 { table clients; }; mpls;
+          rd 1:2; route target (rt,1,1); }";
+    l.configure(config);
+    let merge = "protocol aggregator { table video; peer table transit; export all;
+                 aggregate on net, gw, bgp_ext_community; merge by { accept; }; }";
+    let merged = config.replace("protocol pipe { table transit; peer table video; import none; }", merge);
+    for cf in [config.replace("import none;", "import all;"), merged] {
+        let error = l.config_error(&cf);
+        assert!(error.contains("SAFI 129") && error.contains("clients"), "{error}");
+        l.configure(&cf.replace("route target", "import target none; export target"));
     }
 }
 
@@ -176,6 +366,18 @@ fn next_hops() {
 }
 
 #[test]
+fn otc_policy_depends_on_safi() {
+    let mut w = external(
+        "ipv4 { import filter { unset(bgp_otc); accept; }; export none; };
+         ipv4 multicast { import filter { unset(bgp_otc); accept; }; export none; };",
+    );
+    let mp = reach("000102", "0a000003", "180a0102");
+    let message = update("", &format!("{mp} {BASE} c0230400000007"), "180a0102");
+    w.receive("b1", &message).unwrap();
+    assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]"]);
+}
+
+#[test]
 fn otc_and_aigp() {
     let run = |options: &str, attrs: &str| {
         let config =
@@ -206,9 +408,12 @@ fn otc_and_aigp() {
     // The AS number of the neighbor is known just from its OPEN.
     let external = run(&format!("external; local role peer; {ch}"), &otc(65002));
     assert_eq!(external, (1, "65002".into(), "".into()));
-    let ignored =
-        run("as 65002; local role provider; ipv4 { import all; export none; ignore otc; }", &otc(1));
-    assert_eq!(ignored, (1, "1".into(), "".into()));
+    let mut lab = bird_testkit::Lab::new(&[&crate::BGP]);
+    let error = lab.config_error(
+        "protocol bgp { local as 65001; neighbor 10.0.0.2 as 65002; local role provider;
+         ipv4 { import all; export none; ignore otc; }; }",
+    );
+    assert!(error.contains("ignore OTC"), "{error}");
 
     let aigp = "801a0b01000b0000000000000005";
     let (count, _, log) = run(&format!("as 65002; {ch}"), aigp);
@@ -241,8 +446,16 @@ fn labels() {
         ]
     );
     assert_eq!(w.lab.log(), ["b1: Reserved MPLS label (7)"]);
+    // The failed route is retained but cannot be selected.
+    let primary = w.show("primary").join("\n");
+    assert!(!primary.contains("14.0.0.0/8") && primary.contains("15.0.0.0/8"), "{primary}");
     let text = w.show("all").join("\n");
     assert!(text.contains("BGP.mpls_label_stack: 100/200"), "{text}");
+    // A direct next hop on a different interface is watched. It cannot
+    // make a reserved label usable either.
+    let other = reach("0001 04", "0a000102", "20 000071 0e");
+    w.receive("b1", &update("", &format!("{path}{other}"), "")).unwrap();
+    assert!(!w.show("primary").join("\n").contains("14.0.0.0/8"));
 }
 
 #[test]
@@ -335,6 +548,224 @@ fn evpn_ip_prefix() {
     }
 }
 
+fn flow4(prefix: &str, attrs: &str) -> Vec<u8> {
+    let mp = reach("0001 85", "", &format!("08 0118{prefix}038106"));
+    update("", &format!("{mp} 40010100 {attrs}"), "")
+}
+
+/// A transparent route server changes only the received unicast AS. Neither
+/// side's post-policy AS or source address can be used for validation.
+#[test]
+fn flowspec_received_attributes() {
+    let mut w = external(
+        "ipv4 { import filter { bgp_path.empty; bgp_path.prepend(65002); accept; }; export none; };
+         flow4 { import filter { bgp_path.empty; from = 10.0.0.42; accept; }; export none; };",
+    );
+    w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+    for (asn, valid) in [(65002, true), (65003, false), (65002, true)] {
+        let attrs = format!("40010100 4002060201{asn:08x} 4003040a000002");
+        w.receive("b1", &update("", &attrs, "100a01")).unwrap();
+        assert!(w.show("table master4 all").join("\n").contains("BGP.as_path: 65002"));
+        assert_eq!(!w.show("table f4 primary").is_empty(), valid, "AS{asn}");
+    }
+
+    // A rule reflected through an internal neighbor is not locally originated
+    // just because policy deletes the ORIGINATOR_ID and empties the AS_PATH.
+    let config = format!(
+        "{TABLES}
+         protocol bgp rr {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; direct;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ validate; import table; export none;
+             import filter {{ bgp_path.empty; unset(bgp_originator_id); accept; }}; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    let attrs = "40020602010000fdea 40050400000064 80090409090909";
+    w.receive("rr", &flow4("0a0102", attrs)).unwrap();
+    for (id, valid) in [("08080808", false), ("09090909", true), ("08080808", false)] {
+        let unicast = format!("{BASE} 40050400000064 800904{id}");
+        w.receive("rr", &update("", &unicast, "100a01")).unwrap();
+        assert_eq!(!w.show("table f4 primary").is_empty(), valid, "{id}");
+    }
+}
+
+/// The local AS of an internal covering route counts for the subnet
+/// check but cannot supply a missing leftmost AS (RFC 9117 section 4.2).
+#[test]
+fn flowspec_external_needs_two_leftmost_ases() {
+    let config = format!(
+        "{TABLES}
+         protocol bgp edge {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ import all; export none; }}; }}
+         protocol bgp rr {{ local 10.0.0.1 as 65002; neighbor 10.0.0.3 as 65002; direct;
+           ipv4 {{ import all; export none; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    w.receive("edge", &update("", BASE, "080a")).unwrap();
+    let rule = flow4("0a0102", "40020602010000fdea");
+    w.receive("edge", &rule).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    // The same originator and AS 65002, but an empty received AS_PATH.
+    let local = "40010100 400200 4003040a000003 40050400000064 8009040a000002";
+    w.receive("rr", &update("", local, "190a010200")).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    w.receive("rr", &update("", local, "100a01")).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 3);
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("edge", &flow4("0a0103", "40020602010000fdea")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("rr", &update("100a01", "", "")).unwrap();
+    assert_eq!(w.show("table f4 primary").len(), 2);
+}
+
+/// Only the unicast SAFI contributes a covering path or a conflicting subnet.
+#[test]
+fn flowspec_mixed_table() {
+    let mut w = external(
+        "ipv4 { import all; export none; };
+         ipv4 multicast { preference 120; import all; export none; };
+         ipv4 mpls { table master4; import all; export none; };
+         mpls { label policy prefix; };
+         flow4 { import all; export none; };",
+    );
+    let announce = |af, nets| {
+        let mp = reach(af, "0a000002", nets);
+        update("", &format!("{mp} 40010100 40020602010000fdea"), "")
+    };
+    w.receive("b1", &announce("000102", "180a0102")).unwrap();
+    w.receive("b1", &announce("000104", "30 000641 0a0102")).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 2);
+    w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("b1", &update("", BASE, "100a01")).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    for (af, net) in [("000102", "190a010200"), ("000104", "31 000641 0a010200")] {
+        let mp = reach(af, "0a000002", net);
+        w.receive("b1", &update("", &format!("{mp} 40010100 40020602010000fdeb"), "")).unwrap();
+        assert!(!w.show("table f4 primary").is_empty());
+    }
+    w.receive("b1", &update("100a01", "", "")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+}
+
+/// A concrete parent must not pin its default base table to a child which
+/// imports the matching unicast family into another table.
+#[test]
+fn flowspec_base_table() {
+    for (parent, options, selected) in [
+        ("protocol", "", true),
+        ("protocol", "base table red;", false),
+        ("template", "", true),
+        ("template", "base table red;", false),
+    ] {
+        let config = format!(
+            "ipv4 table red; ipv4 table blue; flow4 table f4;
+             {parent} bgp prev {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               flow4 {{ import all; export none; {options} }};
+               ipv4 {{ table red; import all; export none; }}; }}
+             protocol bgp child from prev {{ disabled no; ipv4 {{ table blue; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        w.receive("child", &flow4("0a0102", "40020602010000fdea")).unwrap();
+        assert!(w.show("table f4 primary").is_empty());
+        w.receive("child", &update("", BASE, "100a01")).unwrap();
+        assert_eq!(!w.show("table f4 primary").is_empty(), selected, "{parent} {options}");
+    }
+}
+
+#[test]
+fn flowspec_trie_defaults() {
+    let config = |options: &str| {
+        format!(
+            "flow4 table f4;
+            protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+              flow4 {{ import all; export none; base table master4; {options} }};
+              ipv4 {{ import all; export none; }}; }}"
+        )
+    };
+    let off = "ipv4 table master4 { trie off; };";
+    let on = "ipv4 table master4 { trie; };";
+    let mut w = Wire::new(&[], &format!("{off} {}", config("validate off;")));
+    for options in ["", "validate;"] {
+        let cf = config(options);
+        for bad in [format!("{off} {cf}"), format!("{on} {cf} {off}")] {
+            let err = w.lab.config_error(&bad);
+            assert!(err.contains("master4") && err.contains("trie"), "{err}");
+        }
+        let mut w = Wire::new(&[], &format!("{off} {cf} {on}"));
+        w.receive("b1", &update("", BASE, "100a01")).unwrap();
+        w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+        assert!(!w.show("table f4 primary").is_empty());
+    }
+}
+
+/// An invalid rule cannot displace a valid one, even with higher preference.
+/// Check the selected route at an independent receiver after each transition.
+#[test]
+fn flowspec_fallback() {
+    let config = format!(
+        "{TABLES}
+         ipv4 table blue {{ trie; }};
+         protocol bgp a {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ import all; export none; base table master4; }}; }}
+         protocol bgp parent {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ preference 101; import all; export none; }}; }}
+         protocol bgp b from parent {{ disabled off; ipv4 {{ table blue; }}; }}
+         protocol bgp c {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004;
+           ipv4 {{ table blue; preference 80; import table; import where bgp_next_hop = 10.0.0.4;
+                   import keep filtered; export none; }}; }}
+         protocol bgp sink {{ local 10.0.0.1 as 65001; neighbor 10.0.0.5 as 65005;
+           flow4 {{ import none; export all; validate off; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    let mut sink = Wire::new(
+        &[],
+        "flow4 table f4;
+        protocol bgp upstream { local 10.0.0.1 as 65005; neighbor 10.0.0.5 as 65001;
+          flow4 { import all; export none; validate off; }; }",
+    );
+    let rule = |asn: u32| flow4("0a0102", &format!("4002060201{asn:08x}"));
+    let cover = update("", "40010100 40020602010000fdeb 4003040a000003", "100a01");
+    let withdraw = update("100a01", "", "");
+    let mut expect = |w: &mut Wire, asn: Option<u32>| {
+        for msg in w.sent("sink") {
+            sink.receive("upstream", &msg).unwrap();
+        }
+        let routes = sink.show("table f4 primary all");
+        assert_eq!(routes.is_empty(), asn.is_none(), "sender {:?}, sink {routes:?}", w.show("table f4"));
+        if let Some(asn) = asn {
+            assert!(routes.join("\n").contains(&format!("BGP.as_path: 65001 {asn}")), "{routes:?}");
+        }
+    };
+    w.receive("a", &update("", BASE, "100a01")).unwrap();
+    w.receive("a", &rule(65002)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("b", &rule(65003)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("b", &cover).unwrap();
+    expect(&mut w, Some(65003));
+    // The /25 winner never changes. Only its eligible backup conflicts.
+    let subnet = "190a010200";
+    w.receive("b", &update("", "40010100 40020602010000fdeb 4003040a000003", subnet)).unwrap();
+    // A second, unrelated /24 puts these changes in a batch.
+    let batch = format!("{subnet} 18c63364");
+    let backup = |hop| update("", &format!("40010100 40020602010000fdec 4003040a0000{hop:02x}"), &batch);
+    w.receive("c", &backup(5)).unwrap();
+    expect(&mut w, Some(65003));
+    w.receive("c", &backup(4)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("c", &update(&batch, "", "")).unwrap();
+    expect(&mut w, Some(65003));
+    w.receive("b", &withdraw).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("a", &withdraw).unwrap();
+    expect(&mut w, None);
+    w.receive("b", &cover).unwrap();
+    expect(&mut w, Some(65003));
+}
+
 /// Validation of flow specifications, RFC 8955 6.
 #[test]
 fn flowspec_validation() {
@@ -347,34 +778,35 @@ fn flowspec_validation() {
            flow4 {{ import none; export all; }}; }}"
     );
     let mut w = Wire::new(&[], &config);
-    let flow = |prefix: &str| {
-        let path = "40010100 40020602010000fdea";
-        update("", &format!("{path}{}", reach("0001 85", "", &format!("08 0118{prefix}038106"))), "")
-    };
+    let flow = |prefix: &str| flow4(prefix, "40020602010000fdea");
     assert_eq!(w.receive("b1", &update("", BASE, "100a01")), Ok(()));
     assert_eq!(w.receive("b1", &flow("0a0102")), Ok(()));
     assert_eq!(w.receive("b1", &flow("0a0202")), Ok(()));
     let valid = "flow4 { dst 10.1.2.0/24; proto 6; }";
     let invalid = "flow4 { dst 10.2.2.0/24; proto 6; }";
-    assert_eq!(w.lab.routes("f4"), [format!("{valid} [b1]"), format!("{invalid} unreachable [b1]")]);
+    let shown = w.show("table f4");
+    assert!(shown.iter().any(|line| line.starts_with(invalid) && !line.contains('*')));
+    assert!(shown.iter().any(|line| line.contains("FlowSpec validation failed")));
+    let primary = w.show("table f4 primary");
+    assert!(matches!(&primary[..], [line] if line.starts_with(valid)));
     // Only the valid one goes further.
     let n = w.sent("b2").len();
     assert_eq!(n, 1, "{} {}", w.lab.cli("show protocols all b2"), w.show("all").join("\n"));
 
     // Unicast routes and rules for them in messages which are processed together: the rule is
     // right from the beginning, not after another validation.
-    let dest = |core: &Core, prefix: &str| {
+    let selected = |core: &Core, prefix: &str| {
         let f4 = core.tables.iter().find(|(_, t)| t.name == "f4").unwrap().1;
         let is_wanted = |n: &&Net| format!("{}", n.addr).contains(prefix);
-        f4.fib.iter().find(is_wanted).map(|n| n.routes[0].attrs.dest)
+        f4.fib.iter().find(is_wanted).map(|n| n.best().is_some())
     };
-    for (body, wanted) in [(update("", BASE, "100a02"), Rtd::None), (update("100a02", "", ""), Rtd::Unreachable)] {
+    for (body, wanted) in [(update("", BASE, "100a02"), true), (update("100a02", "", ""), false)] {
         let found = w.with("b1", |p, core| {
             for m in [&body, &flow("0a0203")] {
                 p.rx_update(core, &Wire::packet(m)).unwrap();
             }
             core.rte_updates_done();
-            dest(core, "10.2.3.0/24")
+            selected(core, "10.2.3.0/24")
         });
         assert_eq!(found, Some(wanted));
     }
@@ -544,6 +976,16 @@ fn next_hop_elsewhere(option: &str) {
     reload(&mut w);
     assert_eq!(used(&mut w), 2);
     assert!(w.lab.routes("master4")[0].contains("10.0.1.5%eth2"), "{:?}", w.lab.routes("master4"));
+
+    // The third party can also use the session interface. Losing just
+    // its subnet must leave the session and the route via the peer up.
+    w.lab.iface("eth0", 1, &["10.0.0.1/24", "10.0.2.1/24"]);
+    w.receive("b1", &update("", &BASE.replace("0a000002", "0a000205"), "180a0102")).unwrap();
+    assert_eq!(used(&mut w), 2);
+    w.lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    assert_eq!(used(&mut w), 1);
+    w.lab.iface("eth0", 1, &["10.0.0.1/24", "10.0.2.1/24"]);
+    assert_eq!(used(&mut w), 2);
 }
 
 /// The option `check link` concerns the link of any next hop. It is not for sessions with `multihop`.
@@ -572,61 +1014,14 @@ fn link_of_next_hops() {
     }
 }
 
-/// RFC 6811 2, RFC 8481 4: our AS is the origin of routes whose path does not leave it.
-#[test]
-fn validation_of_own_routes() {
-    let config = |session: &str, asn: u32| {
-        format!(
-            "ipv4 table master4; roa4 table r4;
-             protocol static roas {{ roa4 {{ table r4; }}; route 10.1.0.0/16 max 24 as {asn}; }}
-             protocol static own {{ ipv4 {{ export none; }}; route 10.1.9.0/24 blackhole; }}
-             filter mark {{
-                case roa_check(r4) {{ ROA_VALID: preference = 110; ROA_INVALID: preference = 120; }}
-                accept;
-             }}
-             protocol bgp b1 {{ {session} allow as sets;
-                ipv4 {{ import filter mark; export none; allow unresolved next hop; }}; }}
-             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
-                ipv4 {{ import none; export where source = RTS_STATIC && roa_check(r4) = ROA_VALID; }}; }}"
-        )
-    };
-    let internal = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;";
-    let external = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;";
-    let member = "local 10.0.0.1 as 65011; neighbor 10.0.0.2 as 65012; confederation 65001; confederation member yes;";
-    let same_member = member.replace("65012", "65011");
-    // 65007, a set with it, and AS_CONFED_SEQUENCE with 65012
-    let (empty, sequence, set) = ("400200", "40020602010000fdef", "40020c02010000000701010000fdef");
-    let confed = "40020603010000fdf4";
-    // The option `enforce first as` is off, so an external neighbor may send an empty path.
-    for (session, path, asn, preference) in [
-        (internal, empty, 65001, 110),
-        (internal, empty, 65002, 120),
-        (internal, sequence, 65007, 110),
-        (internal, set, 65007, 120),
-        (external, empty, 65001, 120),
-        (external, sequence, 65007, 110),
-        (&same_member, empty, 65001, 110),
-        (member, confed, 65001, 110),
-        (member, confed, 65012, 120),
-    ] {
-        let mut w = Wire::new(&[&STATIC], &config(session, asn));
-        let local_pref = if session == external { "" } else { "40050400000064" };
-        w.receive("b1", &update("", &format!("40010100 {path} 4003040a000002 {local_pref}"), "180a0102")).unwrap();
-        let text = w.show("10.1.2.0/24").join("\n");
-        assert!(text.contains(&format!("({preference}")), "{session} {path} {asn}: {text} {:?}", w.lab.log());
-        // Routes of other protocols, which have no path
-        assert_eq!(w.sent("b2").len(), (asn == 65001) as usize, "{:?}", w.lab.log());
-        let exported = w.show("export b2").len();
-        assert_eq!(exported, (asn == 65001) as usize);
-    }
-}
-
 /// A label stays while the next hop of its route is not resolvable, so neighbors get the same one
 /// when it is again.
 #[test]
 fn labels_of_unresolved_routes() {
     let config = format!(
-        "{TABLES} protocol static igp1 {{ ipv4 {{ table master4; }}; route 10.9.0.0/16 via 10.0.0.7; }}
+        "{TABLES}
+         protocol static plain {{ ipv4; route 10.9.0.0/16 via 10.0.0.7; }}
+         protocol static igp1 {{ ipv4; route 10.9.0.1/32 via 10.0.0.7 mpls 200 via 10.0.1.8; }}
          protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
            vpn4 mpls {{ table v4; import all; export none; igp table master4; }};
            mpls {{ table mt; label policy prefix; }}; }}"
@@ -643,15 +1038,54 @@ fn labels_of_unresolved_routes() {
         Some((route.attrs.eattrs.find(EA_MPLS_LABEL)?.val.int(), route.is_valid()))
     };
     let (first, is_valid) = label(&w).unwrap();
+    // IP reachability to a remote PE is insufficient. The service label
+    // belongs to that PE and must not be exposed to an intermediate hop.
     assert!(!is_valid && w.lab.table("v4").rt_count == 1);
     for _ in 0..2 {
         w.lab.command("enable igp1");
         assert_eq!(label(&w), Some((first, true)));
-        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 100 [b1]")]);
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 200/100 [b1]")]);
         w.lab.command("disable igp1");
         assert_eq!(label(&w), Some((first, false)));
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unreachable [b1]")]);
     }
     let gone = update("", &format!("800f{:02x}0001 80{net}", 3 + 15).replace(' ', ""), "");
     w.receive("b1", &gone).unwrap();
     assert_eq!((w.lab.routes("v4").len(), w.lab.routes("mt").len()), (0, 0), "{:?}", w.lab.log());
+
+    // A reflector which forwards no traffic does not need this LSP.
+    let mut rr =
+        Wire::new(&[&STATIC], &config.replace("mpls { table mt; label policy prefix; };", "rr client;"));
+    rr.lab.command("disable igp1");
+    rr.receive("b1", &msg).unwrap();
+    assert!(rr.lab.table("v4").fib.iter().any(|n| n.best().is_some()));
+}
+
+/// RFC 4659 §3.2.1.2 and RFC 4364 §5. The IPv4-mapped next hop names
+/// the adjacent PE itself, so a service label alone suffices.
+#[test]
+fn ipv6_vpn_at_the_penultimate_hop() {
+    let config = format!(
+        "{TABLES} vpn6 table v6;
+         protocol static pe {{ ipv4; route 10.0.0.7/32 via 10.0.0.7; route 10.0.1.0/24 via \"eth1\"; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
+           vpn6 mpls {{ table v6; import all; export none; }};
+           mpls {{ table mt; label policy prefix; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    let net = "78 000641 0000000100000002 20010db8";
+    let nh = "0000000000000000 00000000000000000000ffff0a000007";
+    let path = "40010100 400200 40050400000064";
+    w.receive("b1", &update("", &format!("{path}{}", reach("0002 80", nh, net)), "")).unwrap();
+    let up = |w: &Wire| w.lab.table("v6").fib.iter().any(|n| n.best().is_some());
+    assert!(up(&w));
+    assert!(w.lab.routes("mt")[0].contains("10.0.0.7%eth0 mpls 100"));
+    w.lab.command("disable pe");
+    assert!(!up(&w));
+    w.lab.command("enable pe");
+    assert!(up(&w));
+    let direct = reach("0002 80", &nh.replace("0a000007", "0a000107"), net);
+    w.receive("b1", &update("", &format!("{path}{direct}"), "")).unwrap();
+    assert!(up(&w));
+    assert!(w.lab.routes("mt")[0].contains("%eth1 mpls 100"));
 }

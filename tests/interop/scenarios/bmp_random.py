@@ -7,6 +7,7 @@ import random
 import re
 
 from netlab import check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios._bmp_model import decode
 from scenarios.bgp_update import CHANNELS, Speaker
@@ -119,8 +120,7 @@ class World:
         elif what == 5 and k in self.peers:
             r.cli(f"reload {rnd.choice(['in', 'out'])} p{k}")
         elif what == 6:
-            self.procs[0].terminate()
-            self.procs[0].wait(5)
+            self.lab.stop_helper(self.procs[0])
             self.start_station(0)
         elif what == 7 and k in self.peers:
             r.cli(f"restart p{k}")
@@ -193,8 +193,8 @@ def networks_of(data, f):
 ALL_VIEWS = "monitoring rib in pre_policy; monitoring rib in post_policy; monitoring rib out pre_policy; monitoring rib out post_policy; monitoring rib local; route mirroring;"
 
 
-def test_station(lab, a, b):
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BMP_ROUNDS", 12), ("BMP_SEED", 1)))
+def test_station(lab, a):
+    rounds, seed = seeded_rounds("BMP", 12)
     w = World(lab, "1", a, seed, ALL_VIEWS)
     history = []
     for _ in range(rounds):
@@ -250,7 +250,7 @@ test_station.weight = 4
 
 def test_same_as_original(lab, a, b):
     """The initial synchronisation after random messages."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BMP_ROUNDS", 6), ("BMP_SEED", 1)))
+    rounds, seed = seeded_rounds("BMP", 6)
     out = []
     for i, impl in enumerate((a, b)):
         w = World(lab, str(i), impl, seed, "monitoring rib in pre_policy; monitoring rib in post_policy;")
@@ -259,4 +259,8 @@ def test_same_as_original(lab, a, b):
         w.r.cli("enable m2")
         out.append(w.state(1, "m2"))
     compare(*out, f"seed {seed}")
+    check(out[0].routes() and not any(s.unknown for s in out), "empty or inconsistent initial synchronization")
     return f"{len(out[0].routes())} routes"
+
+
+test_same_as_original.differential = True

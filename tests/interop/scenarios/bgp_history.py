@@ -1,19 +1,16 @@
 """Random histories of a router with many neighbors: bursts of UPDATE messages, slow and
 lost neighbors, refreshes, reloads and reconfigurations at any moment."""
 
-import json
-import os
 import random
 import re
-import subprocess
-import sys
 import time
 import zlib
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
+from scenarios.bgp_update import Speaker, table_dump
 
-SPEAKER = os.path.join(os.path.dirname(__file__), "../tools/bgp_live.py")
 IP4, IP6, VPN4, FLOW4, EVPN = "1/1", "2/1", "1/128", "1/133", "25/70"
 LABELED4, LABELED6, VPN6 = "1/4", "2/4", "2/128"
 CHANNELS = {IP4: "ipv4", IP6: "ipv6", VPN4: "vpn4 mpls", FLOW4: "flow4", EVPN: "evpn"}
@@ -83,8 +80,8 @@ ROUTER = Setup(
     [IP4, IP6, VPN4],
     "",
     [
-        (65002, "", "import filter from_ebgp;", []),
-        (65003, "", "import all; add paths;", ["add_path"]),
+        (65002, "rs client;", "import filter from_ebgp;", []),
+        (65003, "rs client;", "import all; add paths;", ["add_path"]),
         (65001, "rr client;", "import all; gateway recursive; /*new allow unresolved next hop;*/", []),
         (65001, "", "import filter from_ibgp; gateway recursive; /*new allow unresolved next hop;*/ add paths rx;", ["add_path"]),
         (65002, "enable as4 off;", "import all; import table;", ["no_as4"]),
@@ -99,7 +96,9 @@ ROUTER = Setup(
         (65012, "allow bgp_med;", "export filter selected; next hop self;", ["small"]),
         # The original loses MED set by the filter when there is an export table.
         (65013, "enable as4 off;", "export filter selected; export table;", ["no_as4"]),
-        (65014, "rs client;", "export filter changed; add paths;", ["add_path"]),
+        # Both daemons preserve the path between clients. C also suppresses
+        # the local AS on non-client routes, covered in random_bgp.
+        (65014, "rs client;", 'export where proto = "i0" || proto = "i1"; add paths;', ["add_path"]),
         (65001, "rr client; rr cluster id 10.0.0.78;", "export filter selected; add paths tx; next hop keep;", ["add_path", "small"]),
         (65015, "interpret communities off;", "export filter chosen;", []),
     ],
@@ -117,14 +116,16 @@ MIXTURE = Setup(
         (65002, "", "import filter from_ebgp;", []),
     ],
     [
-        (65010, "", "export all; secondary;", []),
+        # Let secondary peers receive the largest attributes. When they do
+        # not fit, only Rust tries the next candidate (see flow6_size).
+        (65010, "enable extended messages;", "export all; secondary;", ["ext_messages"]),
         (65011, "confederation 100; confederation member yes;", "export filter changed;", []),
         (65012, "confederation 100;", "export filter selected;", []),
         (65013, "local role provider;", "export all;", ["role=3"]),
         (65014, "local role customer;", "export all;", ["role=0"]),
         (65001, "rr client; confederation 100;", "export filter changed; add paths tx; next hop self ebgp;", ["add_path"]),
         (65015, "enable as4 off; enable extended messages;", "export filter selected; add paths tx;", ["add_path", "no_as4", "ext_messages", "small"]),
-        (65001, "rr client;", "export all; next hop keep; secondary;", ["restarts"]),
+        (65001, "rr client; enable extended messages;", "export all; next hop keep; secondary;", ["restarts", "ext_messages"]),
     ],
 )
 # Thousands of networks, so that many messages are needed and queues are long. Some attributes
@@ -231,7 +232,7 @@ FILTERS = Setup(
         (65011, "allow bgp_med;", "export random; add paths tx;", ["add_path"]),
         (65001, "", "export random; next hop self ebgp;", []),
         (65012, "enable as4 off;", "export random; next hop keep;", ["no_as4"]),
-        (65013, "rs client; allow bgp_local_pref;", "export random;", []),
+        (65013, "interpret communities off; allow bgp_local_pref;", "export random;", []),
     ],
 )
 STATEMENTS = """bgp_med = N;|unset(bgp_med);|bgp_local_pref = N;|unset(bgp_local_pref);|bgp_origin = ORIGIN_EGP;|unset(bgp_origin);
@@ -280,7 +281,7 @@ ipv4 table hops;
 define VALUE = {value % 100};
 attribute bgp 120 bytestring mine;
 protocol static h0 {{ ipv4 {{ table hops; }}; route 10.99.0.0/16 via 10.1.0.9; }}
-protocol static h1 {{ ipv4 {{ table hops; }}; route 10.99.1.0/24 via 10.1.0.8; route 10.99.2.0/24 unreachable; }}
+protocol static h1 {{ ipv4 {{ table hops; }}; route 10.99.1.0/24 via 10.1.0.8; route 10.99.2.0/24 blackhole; }}
 protocol static own {{ ipv4 {{ table t_ipv4; }}; route 172.16.1.0/24 blackhole; route 172.16.2.0/24 via 10.1.0.9 {{ bgp_community.add((65000, VALUE)); }}; }}
 filter from_ebgp {{
   if bgp_path ~ [= * 7 * =] then reject;
@@ -343,6 +344,10 @@ class Source:
     def __init__(self, rnd, setup, asn, _, channel, options):
         self.rnd, self.families, self.known = rnd, setup.families, setup.nets
         self.asn, self.channel, self.options = asn, channel, options
+        # Random filters may clear every community. C then loses the
+        # NO_EXPORT or NO_ADVERTISE restriction. Exercise those elsewhere.
+        tail = ["fde90005", "fde90006"] if setup is FILTERS else ["ffffff01", "ffffff02"]
+        self.communities = ["fde80001", "fde80002", "fde80003", "fde90004", *tail]
         self.attrs = [self.new_attrs() for _ in range(6)]
 
     def new_attrs(self):
@@ -372,14 +377,15 @@ class Source:
         maybe(0.6, 0x80, 4, rnd.choice(["00000000", "00000005", "00000006"]))
         maybe(0.2, 0x40, 6, "")
         maybe(0.2, 0xC0, 7, "fdea0a000009" if size == 4 else "0001fdea0a000009")
-        maybe(0.6, 0xC0, 8, "".join(sorted(rnd.sample(["fde80001", "fde80002", "fde80003", "fde90004", "ffffff01", "ffffff02"], rnd.randint(1, 3)), reverse=True)))
+        maybe(0.6, 0xC0, 8, "".join(sorted(rnd.sample(self.communities, rnd.randint(1, 3)), reverse=True)))
         maybe(0.2, 0xC0, 16, "0002fde8000000014004000000000001")
         maybe(0.2, 0xC0, 32, "000000010000000200000003")
         maybe(0.2, 0xC0, 99, "0102" * rnd.choice([1, 1, 100, 200]))
         maybe(0.1, 0x80, 98, "03")
         if "ext_messages" in self.options:
-            # Not everybody can receive this.
-            maybe(0.2, 0xC0, 97, "0405" * rnd.choice([1000, 1400, 1700, 2500]))
+            # Leave room for the other attributes in C's 3 KiB budget or
+            # exceed 4096 outright. Check the gap separately in flow6_size.
+            maybe(0.2, 0xC0, 97, "0405" * rnd.choice([700, 900, 1000, 2500]))
         return out
 
     def some_attrs(self):
@@ -462,7 +468,7 @@ class World:
     """Both daemons and their neighbors, which do the same."""
 
     def __init__(self, lab, a, b, setup):
-        self.setup, self.nodes, self.procs = setup, [], []
+        self.setup, self.nodes, self.speakers = setup, [], []
         # Neighbors which have sent something wrong
         self.broken = set()
         for name, impl in (("n1", a), ("n2", b)):
@@ -476,16 +482,13 @@ class World:
                     n.ip("addr", "del", x, "dev", "eth0")
             n.start(impl, daemon(setup, impl))
             self.nodes.append(n)
-            self.procs.append(p.popen(sys.executable, SPEAKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            self.speakers.append(Speaker(p, "bgp_live.py"))
         self.neighbors([("open", name, addr, "10.1.0.1", asn, setup.families, options) for name, addr, asn, _, _, options in setup.neighbors()])
 
     def neighbors(self, commands):
-        for p in self.procs:
-            p.stdin.write(json.dumps(commands) + "\n")
-            p.stdin.flush()
-        lines = [p.stdout.readline() for p in self.procs]
-        check(all(lines), "a neighbor has ended")
-        return [json.loads(x) for x in lines]
+        for s in self.speakers:
+            s.ask(*commands, responses=len(commands))
+        return [s.answer() for s in self.speakers]
 
     def wait_open(self, name):
         end = time.monotonic() + 60
@@ -507,7 +510,7 @@ def tables(node):
     """Routes in tables without times. The order of those which are not the best depends
     on the order in which messages of different neighbors came. Long values are cut, as
     the original does not show them to the end."""
-    text = re.sub(r" \d\d:\d\d:\d\d\.\d+", "", node.show("show route all table all"))
+    text = re.sub(r" \d\d:\d\d:\d\d\.\d+", "", table_dump(node))
     text = re.sub(r"(BGP.6[13] \[t\]: (?:\w\w ){40}).*(?:\n\t\t.*)*", r"\1", text)
     routes, net = {}, ""
     for r in re.split(r"\n(?!\t)", text):
@@ -601,7 +604,8 @@ def settle(w, patience=90):
     end, last, since = time.monotonic() + patience, None, 0
     while True:
         states = [s[0] for s in w.neighbors([("state",)])]
-        for n, s in zip(w.nodes, states):
+        for n, s in zip(w.nodes, states, strict=True):
+            check(set(s) == {name for name, *_ in w.setup.neighbors()}, f"{n.name}: unexpected peers {list(s)}")
             errors = {k: [x for x in v["notes"] if x[:2] in ("01", "02", "03", "04", "05")] for k, v in s.items()}
             wrong = {k: (v["wrong"], errors[k]) for k, v in s.items() if v["wrong"] or errors[k] and k not in w.broken}
             check(not wrong, f"{n.name} ({n.impl}) has sent wrong messages: {wrong}")
@@ -638,7 +642,7 @@ def difference(pick, shown, states):
 
 def run(lab, a, b, setup, sizes=(1, 2, 5, 15), has_errors=True):
     """Compare both daemons after each round, which has one of the given numbers of events."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 12), ("BGP_SEED", 1)))
+    rounds, seed = seeded_rounds("BGP", 12)
     rnd = random.Random(seed)
     w = World(lab, a, b, setup)
     history, state = [], {"off": False, "paused": None, "closed": set(), "conf": (1, 4)}
@@ -691,6 +695,53 @@ def test_random_families(lab, a, b):
     return run(lab, a, b, SELDOM)
 
 
+def test_flow6_size(lab, a, b):
+    """C reserves 1024 octets for NLRI. Rust can send the full 4096-octet UPDATE."""
+    ext = "enable extended messages;"
+    setup = Setup(
+        [IP4, FLOW6], "sorted",
+        [(65004, ext, "import all;", ["ext_messages"]), (65005, "", "import all; preference 50;", [])],
+        [(65010, "", "export all;", []), (65011, ext, "export all;", ["ext_messages"]), (65012, "", "export all; secondary;", [])],
+    )
+    w = World(lab, a, b, setup)
+    for name, *_ in setup.neighbors():
+        w.wait_open(name)
+    net = "09013000200101050000"
+    reach = attribute(0x80, 14, head(FLOW6) + "0000" + net)
+    backup = "42"
+
+    def send(source, asn, value, fits):
+        attrs = f"400101004002060201{asn:08x}" + reach + attribute(0xC0, 97, value)
+        w.neighbors([("write", source, update(attrs=attrs))])
+
+        def received():
+            for node, (sessions,) in zip(w.nodes, w.neighbors([("state",)]), strict=True):
+                ordinary = value if node.impl in fits else None
+                secondary = ordinary or (backup if node.impl == "new" else None)
+                for name, expected in (("o0", ordinary), ("o1", value), ("o2", secondary)):
+                    peer = sessions[name]
+                    who = f"{node.impl} {name}"
+                    check(peer["up"] and peer["sessions"] == 1 and not peer["wrong"], f"{who} session failed {peer['wrong']}")
+                    paths = peer["routes"].get(f"{FLOW6} {net}", [])
+                    if expected:
+                        check(len(paths) == 1 and f"e0 97 {expected}" in paths[0], f"{who} missing route or wrong attribute")
+                    else:
+                        check(not paths, f"{who} did not withdraw")
+            return True
+
+        lab.wait(received, 10, f"Flow6 attribute of {len(value) // 2} octets on ordinary, extended and secondary sessions")
+
+    both = ("new", "ref")
+    send("i1", 65005, backup, both)
+    # Header and lengths (23), ORIGIN (4), AS_PATH (13), MP_REACH (18 or
+    # 19), extended attribute header (4). Avoid depending on length width.
+    for size, fits in [(2000, both), (3400, ("new",)), (4033, ("new",)), (4035, ()), (2000, both)]:
+        send("i0", 65004, "0405" * (size // 2) + "04" * (size % 2), fits)
+
+
+test_flow6_size.differential = True
+
+
 def test_random_rules(lab, a, b):
     """The same for random filters."""
     return run(lab, a, b, FILTERS)
@@ -709,3 +760,4 @@ def test_random_transfers(lab, a, b):
 
 for t in (test_random_history, test_random_mixture, test_random_options, test_random_families, test_random_rules, test_random_limits, test_random_transfers):
     t.weight = 5
+    t.differential = True

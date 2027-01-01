@@ -4,7 +4,13 @@
 //! too. Messages go to all configured targets and to CLI sessions which
 //! requested an echo ([`EchoRing`]). Kinds of targets are in [`target`].
 
+mod prepare;
 mod target;
+
+#[cfg(test)]
+use prepare::Prepared;
+pub use prepare::{log_switch, test_open};
+pub(crate) use prepare::{prepare, report_switch_errors, FixedFiles};
 
 use bird_lib::text::{self, encode};
 use bird_lib::{
@@ -56,19 +62,55 @@ impl Level {
     }
 }
 
+/// Smallest nonempty fixed-size log that can be reopened.
+const MIN_FIXED_LOG_SIZE: u64 = 4096;
+
+/// Check only what is known before opening a fixed-size log. The writer
+/// checks the position marker when it acquires a nonempty file.
+pub fn check_fixed_log(meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    if (1..MIN_FIXED_LOG_SIZE).contains(&meta.len()) {
+        return Err(io::Error::other("Unrecognized fixed-size log"));
+    }
+    Ok(())
+}
+
 /// Destination of one `log` statement.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum LogTarget {
     Stderr,
     Syslog,
     /// Regular file, renamed to `backup` when it grows over `limit`; zero means
     /// no limit.
-    File { name: String, limit: u64, backup: String },
+    File {
+        name: String,
+        limit: u64,
+        backup: String,
+    },
     /// File of a constant size overwritten in a circle.
-    FixedSize { name: String, limit: u64 },
+    FixedSize {
+        name: String,
+        limit: u64,
+    },
     /// Remote syslog server. A nonempty `host` is resolved in the background,
     /// otherwise `addr` is used.
-    Udp { host: String, addr: bird_lib::IpAddr, port: u16 },
+    Udp {
+        host: String,
+        addr: bird_lib::IpAddr,
+        port: u16,
+    },
+}
+
+impl LogTarget {
+    /// Only a rotating writer replaces its backup on reaching the limit.
+    pub fn rotation_backup(&self) -> Option<&str> {
+        match self {
+            Self::File { limit, backup, .. } if *limit != 0 => Some(backup),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -106,7 +148,10 @@ enum DebugOut {
     #[default]
     Off,
     Stderr,
-    File(File),
+    File {
+        name: String,
+        file: File,
+    },
 }
 
 struct Logger {
@@ -121,14 +166,19 @@ struct Logger {
     syslog_name: Option<String>,
 }
 
-static LOGGER: Mutex<Logger> = Mutex::new(Logger {
+const INITIAL_LOGGER: Logger = Logger {
     name: Cow::Borrowed("bird"),
     hostname: None,
     time_format: Cow::Borrowed("%F %T.%3f"),
     debug: DebugOut::Off,
     targets: None,
     syslog_name: None,
-});
+};
+
+#[cfg(not(test))]
+static LOGGER: Mutex<Logger> = Mutex::new(INITIAL_LOGGER);
+#[cfg(test)]
+use switch_tests::LOGGER;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Logging must work even after a panic of a thread which was logging.
@@ -139,14 +189,23 @@ fn real_time(fmt: &str) -> String {
     format_real_time(fmt, Btime::now_real()).unwrap_or_else(|| "<error>".into())
 }
 
+fn write_stderr(line: &str) {
+    #[cfg(test)]
+    if switch_tests::ISOLATED.get() {
+        return switch_tests::STDERR.with_borrow_mut(|s| s.push_str(line));
+    }
+    let _ = io::stderr().write_all(&encode(line));
+}
+
 impl Logger {
-    fn write(&mut self, level: Level, msg: &str) {
+    fn write(&mut self, level: Level, msg: &str, require_stderr: bool) {
         let Some(targets) = &mut self.targets else {
             // Before initialisation, which happens in tests only.
             eprintln!("bird: {msg}");
             return;
         };
         let mut line = String::new();
+        let mut wrote_stderr = false;
         for t in targets.iter_mut().filter(|t| t.mask & level.mask() != 0) {
             line.clear();
             match t.out {
@@ -165,13 +224,20 @@ impl Logger {
             }
             // There is nowhere to report failures of logging.
             match &mut t.out {
-                Output::Stderr => drop(io::stderr().write_all(&encode(&line))),
+                Output::Stderr if require_stderr && wrote_stderr => {}
+                Output::Stderr => {
+                    write_stderr(&line);
+                    wrote_stderr = true;
+                }
                 Output::Debug => self.debug.write(&line),
                 Output::File(f) => f.write(&line, &self.time_format),
                 Output::Ring(f) => f.write(&line),
                 Output::Udp(u) => u.write(&line),
                 Output::Syslog => {}
             }
+        }
+        if require_stderr && !wrote_stderr {
+            write_stderr(&format!("bird: {msg}\n"));
         }
     }
 
@@ -181,24 +247,13 @@ impl Logger {
         let mut list = Vec::new();
         match self.debug {
             DebugOut::Off => list.push(target(Output::Syslog, false)),
-            DebugOut::File(_) => list.push(target(Output::Debug, false)),
+            DebugOut::File { .. } => list.push(target(Output::Debug, false)),
             DebugOut::Stderr => {}
         }
         if initial || matches!(self.debug, DebugOut::Stderr) {
             list.push(target(Output::Stderr, true));
         }
         list
-    }
-
-    /// Open a configured target, taking over the old one where possible.
-    fn open_target(cf: &LogConfig, old: &mut Vec<Target>) -> Result<Target, String> {
-        let same = old.iter().position(|t| t.cf.as_ref() == Some(&cf.target));
-        let reusable = same.filter(|i| old[*i].out.reusable());
-        let out = match reusable {
-            Some(i) => old.swap_remove(i).out,
-            None => Output::open(&cf.target)?,
-        };
-        Ok(Target { mask: cf.mask, terminal: cf.terminal, cf: Some(cf.target.clone()), out })
     }
 
     fn set_syslog_name(&mut self, name: Option<String>) {
@@ -209,49 +264,12 @@ impl Logger {
     }
 }
 
-impl Output {
-    fn open(cf: &LogTarget) -> Result<Output, String> {
-        Ok(match cf {
-            LogTarget::Stderr => Output::Stderr,
-            LogTarget::Syslog => Output::Syslog,
-            LogTarget::File { name, limit, backup } => {
-                Output::File(FileLog::open(name, *limit, backup).map_err(|e| open_error(name, &e))?)
-            }
-            LogTarget::FixedSize { name, limit } => {
-                Output::Ring(RingLog::open(name, *limit).map_err(|e| open_error(name, &e))?)
-            }
-            LogTarget::Udp { host, addr, port } => Output::Udp(UdpLog::new(host, *addr, *port)),
-        })
-    }
-    /// Files are closed when somebody removed or renamed them, so external
-    /// rotation works by reconfiguration.
-    fn reusable(&self) -> bool {
-        match self {
-            Output::File(f) => f.in_place(),
-            Output::Ring(f) => f.in_place(),
-            Output::Udp(u) => u.problem().is_none(),
-            _ => true,
-        }
-    }
-    /// The target does not work, but it may be opened again later.
-    fn problem(&self) -> Option<&str> {
-        match self {
-            Output::Udp(u) => u.problem(),
-            _ => None,
-        }
-    }
-}
-
-fn open_error(name: &str, e: &io::Error) -> String {
-    format!("Unable to open log file '{name}': {}", bird_sys::strerror(bird_sys::errno_of(e)))
-}
-
 impl DebugOut {
     fn write(&mut self, text: &str) {
         let _ = match self {
             DebugOut::Off => Ok(()),
             DebugOut::Stderr => io::stderr().write_all(&encode(text)),
-            DebugOut::File(f) => f.write_all(&encode(text)),
+            DebugOut::File { file, .. } => file.write_all(&encode(text)),
         };
     }
 }
@@ -264,18 +282,33 @@ thread_local! {
 
 /// Log one message to all targets accepting its class.
 pub fn log_msg(level: Level, args: fmt::Arguments<'_>) {
-    let msg = args.to_string();
+    log_text(level, &args.to_string(), false);
+}
+
+/// The new log targets may filter out the error which prevented startup
+/// or degraded an output during handover. Keep stderr in that case.
+pub(crate) fn log_text(level: Level, msg: &str, require_stderr: bool) {
+    write_targets(level, msg, require_stderr);
+    echo(level, msg);
+}
+
+/// Startup and file readers report diagnostics to their usual destinations,
+/// without broadcasting a candidate's messages to running sessions.
+pub(crate) fn diagnostic(level: Level, args: fmt::Arguments<'_>) {
+    write_targets(level, &args.to_string(), false);
+}
+
+fn write_targets(level: Level, msg: &str, require_stderr: bool) {
     let captured = CAPTURE.with_borrow_mut(|c| match c {
         Some(list) => {
-            list.push((level, msg.clone()));
+            list.push((level, msg.to_owned()));
             true
         }
         None => false,
     });
     if !captured {
-        lock(&LOGGER).write(level, &msg);
+        lock(&LOGGER).write(level, msg, require_stderr);
     }
-    echo(level, &msg);
 }
 
 /// Run a function and return messages it logged in this thread. They do not
@@ -284,56 +317,6 @@ pub fn log_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<(Level, String)>) {
     CAPTURE.set(Some(vec![]));
     let r = f();
     (r, CAPTURE.take().unwrap_or_default())
-}
-
-/// Switch to a new set of targets (`log_switch`), or to the default ones when
-/// there are none. `initial` adds the terminal to them. On failure to open a
-/// file the old targets are kept and the error is returned. Another target which does
-/// not work is reported, too.
-pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<(), String> {
-    let mut l = lock(&LOGGER);
-    let mut old = l.targets.take().unwrap_or_default();
-    let new = if targets.is_empty() {
-        l.default_targets(initial)
-    } else {
-        // Check first, so nothing is taken from the old list on failure.
-        if let Some(e) = targets.iter().find_map(|t| test_open(&t.target).err()) {
-            l.targets = Some(old);
-            return Err(e);
-        }
-        let mut new = Vec::new();
-        for t in targets {
-            match Logger::open_target(t, &mut old) {
-                Ok(t) => new.push(t),
-                Err(e) => {
-                    // Possible only when the file system has just changed.
-                    new.append(&mut old);
-                    l.targets = Some(new);
-                    return Err(e);
-                }
-            }
-        }
-        new
-    };
-    let used = new.iter().any(|t| matches!(t.out, Output::Syslog));
-    let name = syslog_name.map_or_else(|| l.name.to_string(), str::to_owned);
-    l.set_syslog_name(used.then_some(name));
-    let problem = new.iter().find_map(|t| t.out.problem()).map(str::to_owned);
-    l.targets = Some(new);
-    drop(l);
-    problem.map_or(Ok(()), Err)
-}
-
-/// Check that a target can be used, for the configuration parser. Files which
-/// do not exist are created.
-pub fn test_open(target: &LogTarget) -> Result<(), String> {
-    match target {
-        LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
-            let r = File::options().append(true).create(true).open(text::path(name));
-            r.map(drop).map_err(|e| open_error(name, &e))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Set format of timestamps.
@@ -358,7 +341,10 @@ pub fn debug_init(file: &str) -> io::Result<()> {
     let out = if file.is_empty() {
         DebugOut::Stderr
     } else {
-        DebugOut::File(File::options().append(true).create(true).open(file)?)
+        DebugOut::File {
+            name: file.into(),
+            file: File::options().append(true).create(true).open(text::path(file))?,
+        }
     };
     lock(&LOGGER).debug = out;
     Ok(())
@@ -435,7 +421,10 @@ impl EchoRing {
 /// Pass a message to CLI sessions (`cli_echo`).
 fn echo(level: Level, msg: &str) {
     let list = lock(&ECHO);
-    list.iter().filter_map(Weak::upgrade).filter(|r| r.mask & level.mask() != 0).for_each(|r| r.push(level, msg));
+    list.iter()
+        .filter_map(Weak::upgrade)
+        .filter(|r| r.mask & level.mask() != 0)
+        .for_each(|r| r.push(level, msg));
 }
 
 /// Token bucket limiting frequency of messages (`struct tbf`).
@@ -501,8 +490,8 @@ pub fn bug(args: fmt::Arguments<'_>) -> ! {
 /// called when anything has failed, even logging itself.
 fn log_last_words(level: Level, text: &str) {
     match LOGGER.try_lock() {
-        Ok(mut l) => l.write(level, text),
-        Err(TryLockError::Poisoned(l)) => l.into_inner().write(level, text),
+        Ok(mut l) => l.write(level, text, false),
+        Err(TryLockError::Poisoned(l)) => l.into_inner().write(level, text, false),
         Err(TryLockError::WouldBlock) => eprintln!("bird: {text}"),
     }
 }
@@ -589,14 +578,16 @@ macro_rules! trace {
 }
 
 #[cfg(test)]
+mod switch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Targets are global, so there is one test for all of them.
     #[test]
     fn targets_and_masks() {
-        let dir = std::env::temp_dir().join(format!("bird-log-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = switch_tests::isolate();
+        let dir = crate::testutil::temp_dir("log-targets");
         let path = |n: &str| dir.join(n).to_str().unwrap().to_owned();
         let file = |n: &str, mask| LogConfig {
             target: LogTarget::File { name: path(n), limit: 0, backup: String::new() },
@@ -606,24 +597,23 @@ mod tests {
         let read = |n: &str| std::fs::read_to_string(path(n)).unwrap();
         let errors = file("err", Level::Err.mask() | Level::Fatal.mask());
         log_switch(false, &[file("all", !0), errors.clone()], None).unwrap();
-        log_set_time_format(&TimeFormat { fmt1: "%Y".into(), fmt2: None, limit: Btime::ZERO });
+        log_set_time_format(&TimeFormat { fmt1: "test%%".into(), fmt2: None, limit: Btime::ZERO });
         crate::log_info!("hello {}", 1);
         crate::log_err!("problem");
         let long = "a".repeat(5000);
         crate::log_warn!("{long}");
-        let year = real_time("%Y");
         let all = read("all");
-        assert!(all.starts_with(&format!("{year} <INFO> hello 1\n{year} <ERR> problem\n")), "{all}");
+        assert!(all.starts_with("test% <INFO> hello 1\ntest% <ERR> problem\n"), "{all}");
         assert!(all.contains(&long));
-        assert_eq!(read("err"), format!("{year} <ERR> problem\n"));
+        assert_eq!(read("err"), "test% <ERR> problem\n");
 
         // An impossible set leaves the old one in effect.
-        let bad = LogConfig {
-            target: LogTarget::File { name: "/nonexistent/log".into(), limit: 0, backup: String::new() },
-            ..errors.clone()
-        };
+        let bad = file("missing/log", !0);
         let e = log_switch(false, &[errors.clone(), bad], None).unwrap_err();
-        assert_eq!(e, "Unable to open log file '/nonexistent/log': No such file or directory");
+        assert_eq!(
+            e,
+            format!("Unable to open log file '{}': No such file or directory", path("missing/log"))
+        );
         crate::log_info!("still here");
         assert!(read("all").contains("still here"));
 
@@ -631,9 +621,7 @@ mod tests {
         std::fs::rename(path("err"), path("err.1")).unwrap();
         log_switch(false, &[errors], None).unwrap();
         crate::log_err!("new file");
-        assert_eq!(read("err"), format!("{year} <ERR> new file\n"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        lock(&LOGGER).targets = None;
+        assert_eq!(read("err"), "test% <ERR> new file\n");
     }
 
     /// A panic of the logger must not wait for the logger.

@@ -198,19 +198,17 @@ def test_commands(lab, a, b):
     return f"{total} commands"
 
 
-def test_down(lab, a, b):
+def test_down(lab, a):
     """The daemon ends after the command and accepts no more changes."""
     n = lab.node("n1")
     n.start(a, CONFIG)
     check(n.cli("down") == [(7, "Shutdown requested")], "unexpected reply")
-    lab.wait(lambda: n.proc.poll() is not None, 10, "the end of the daemon")
-    check(n.proc.returncode == 0, f"exit code {n.proc.returncode}")
+    n.expect_exit(timeout=10)
     log = n.log()
     check("Shutting down" in log and "Shutdown completed" in log, log)
-    n.proc = None
 
 
-def test_undo_timeout(lab, a, b):
+def test_undo_timeout(lab, a):
     """An unconfirmed configuration is reverted and the session is told."""
     import socket
 

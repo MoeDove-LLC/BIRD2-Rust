@@ -34,12 +34,8 @@ pub static LDP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Ldp::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(route_info),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,
@@ -73,6 +69,10 @@ pub(crate) struct Ldp {
     pub transport: Ip4,
     /// A new one at every start.
     pub speaker: Speaker,
+    /// Paths and labels can occupy opposite slots. Keep just class numbers
+    /// across turns and look up current next hops on each pass. An empty
+    /// list collects changes until the source feed and live updates settle.
+    replay: Vec<(ChannelId, Vec<u32>)>,
     /// Fires at the next time when the speaker or sockets have something to do.
     timer: TimerId,
     next_event: Btime,
@@ -155,6 +155,7 @@ impl Ldp {
             range: None,
             transport: Ip4::default(),
             speaker: idle_speaker(),
+            replay: vec![],
             timer: TimerId::NONE,
             next_event: Btime::ZERO,
             event: EventId::NONE,
@@ -207,6 +208,10 @@ impl Ldp {
             if !self.take_actions(core) {
                 return self.wake(core);
             }
+            // Wait for feed_end before sending labels whose entries are pending.
+            if self.collecting(self.mpls) {
+                break;
+            }
             let Some(conn) = self.writers.pop() else { break };
             self.finish_entries(core);
             self.transmit(core, conn);
@@ -229,7 +234,53 @@ impl Ldp {
                 return false;
             }
         }
+        if !self.replay.is_empty() && self.refeeding(core) {
+            return true;
+        }
+        // Live changes have settled. Replay before writers tell neighbors
+        // about labels, yielding between batches just as for live changes.
+        while let Some((ch, mut ids)) = self.replay.pop() {
+            if ids.is_empty() {
+                let mpls = ch == self.mpls;
+                ids = self.speaker.replay_ids(mpls);
+                if core.recheck_imports_first(ch, []) {
+                    core.order_imports(ch, &mut ids, |id| Some((self.speaker.replay_key(*id, mpls)?, 0)));
+                }
+                ids.reverse();
+            }
+            while let Some(id) = ids.pop() {
+                if let Some(action) = self.speaker.replay_action(id, ch == self.mpls) {
+                    self.act(core, action);
+                }
+                if !ids.is_empty() && ids.len() % ACTIONS_TOGETHER == 0 && core.is_turn_over() {
+                    self.replay.push((ch, ids));
+                    return false;
+                }
+            }
+            core.channel_set_import_pending(ch, false);
+        }
         true
+    }
+    fn refeeding(&self, core: &Core) -> bool {
+        let c = &core.channels[self.channels.igp];
+        c.refeeding && c.export_state == ExportState::Feeding
+    }
+    fn queue_replay(&mut self, core: &mut Core, ch: ChannelId) {
+        self.replay.retain(|(c, _)| *c != ch);
+        self.replay.push((ch, vec![]));
+        core.channel_set_import_pending(ch, true);
+    }
+    fn begin_refeed(&mut self, core: &mut Core) {
+        if self.refeeding(core) {
+            for ch in [self.channels.paths, self.mpls] {
+                if core.channels[ch].has_import_limit() {
+                    self.queue_replay(core, ch);
+                }
+            }
+        }
+    }
+    fn collecting(&self, ch: ChannelId) -> bool {
+        self.replay.iter().any(|(c, ids)| *c == ch && ids.is_empty())
     }
     fn act(&mut self, core: &mut Core, action: Action) {
         match action {
@@ -254,6 +305,10 @@ impl Ldp {
                 }
             }
             Action::Close { conn, last } => self.close(core, conn, &last),
+            // Release lost routes immediately. Publish remaining classes
+            // once, in destination order, after the last source change.
+            Action::Path { ref hops, .. } if !hops.is_empty() && self.collecting(self.channels.paths) => {}
+            Action::Entry { entry: Some(_), .. } if self.collecting(self.mpls) => {}
             Action::Path { net, metric, label, hops } => self.put_path(core, net, metric, label, &hops),
             Action::Entry { label, entry, .. } => self.put_entry(core, label, entry),
             Action::FreeLabel { label, rest } => {
@@ -481,6 +536,7 @@ impl Proto for Ldp {
     }
     fn cleanup(&mut self, _: &mut Core) {
         self.speaker = idle_speaker();
+        self.replay.clear();
         self.transport = Ip4::default();
         self.own = OwnAddresses::default();
         self.links.clear();
@@ -508,6 +564,7 @@ impl Proto for Ldp {
         if !is_same_range || !self.speaker.reconfigure(core.now(), self.options(core, new)) {
             return false;
         }
+        self.begin_refeed(core);
         trace!(core, id, D_EVENTS, "Reconfiguring");
         let old = std::mem::replace(&mut self.cf, new.clone());
         let old = old.spec::<LdpConfig>();
@@ -561,8 +618,25 @@ impl Proto for Ldp {
         self.routes_changed = true;
         self.wake(core);
     }
-    fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {
-        self.speaker.repeat_routes();
+    fn feed_begin(&mut self, core: &mut Core, _: ChannelId, _: bool) {
+        self.begin_refeed(core);
+    }
+    fn feed_end(&mut self, core: &mut Core, _: ChannelId) {
+        if !self.replay.is_empty() {
+            self.wake(core);
+        }
+    }
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        if self.replay.is_empty()
+            && ![self.channels.paths, self.mpls].iter().any(|c| core.channels[*c].has_import_limit())
+        {
+            self.speaker.repeat_routes();
+            return self.wake(core);
+        }
+        if ch == self.channels.igp {
+            return;
+        }
+        self.queue_replay(core, ch);
         self.wake(core);
     }
 

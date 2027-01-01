@@ -1,8 +1,8 @@
 //! Top-level statements (`nest/config.Y`, `nest/mpls.Y`,
 //! `sysdep/unix/config.Y`).
 
-use super::lexer::{errno_text, Tok};
-use super::{CfResult, CliConfig, Parser, ProtoConfig, SymClass, SymRef};
+use super::lexer::Tok;
+use super::{CfResult, CliConfig, OutputDeclaration, OutputTarget, Parser, ProtoConfig, SymClass, SymRef};
 use crate::channel::ChannelConfig;
 use crate::filter::Val;
 use crate::log::{Level, LogConfig, LogTarget};
@@ -68,13 +68,15 @@ pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
     while *p.peek() != Tok::End {
         p.statement()?;
     }
-    p.tables_postconfig();
+    p.check_table_orders()?;
+    p.tables_postconfig()?;
     if p.cf.protos.is_empty() {
         // The original reports the position before the first token.
         p.last = super::lexer::Pos { line: 1, ..Default::default() };
         return p.err("No protocol is specified in the config file");
     }
     p.check_labelled();
+    p.check_vpn_tables()?;
     p.run_end_checks()
 }
 
@@ -101,8 +103,7 @@ impl Parser<'_> {
         if crate::filter::parse::parse_definition(self)? {
             return Ok(());
         }
-        let globals: Vec<_> = self.core.classes.iter().filter_map(|c| c.parse_global).collect();
-        for f in globals {
+        for f in self.core.classes.iter().filter_map(|c| c.parse_global) {
             if f(self)? {
                 return Ok(());
             }
@@ -225,10 +226,20 @@ impl Parser<'_> {
 
     // Logs and sockets
 
+    fn declare_output(&mut self, target: OutputTarget) -> CfResult {
+        let file = self.lex.files[self.last.file as usize].clone();
+        let output = OutputDeclaration { target, file, line: self.last.line, col: self.last.col };
+        output.check_file(&self.cf, self.read_mode)?;
+        self.cf.outputs.push(output);
+        Ok(())
+    }
+
     fn log(&mut self) -> CfResult {
         let target = self.log_target()?;
-        let mask = if self.eat_kw("all")? { !0 } else { self.log_mask_list()? };
-        self.cf.logs.push(LogConfig { target, mask, terminal: false });
+        let index = self.cf.logs.len();
+        self.cf.logs.push(LogConfig { target, mask: 0, terminal: false });
+        self.declare_output(OutputTarget::Log(index))?;
+        self.cf.logs[index].mask = if self.eat_kw("all")? { !0 } else { self.log_mask_list()? };
         Ok(())
     }
     fn log_target(&mut self) -> CfResult<LogTarget> {
@@ -254,7 +265,6 @@ impl Parser<'_> {
             let name = self.text()?.to_string();
             let limit = self.expr()?;
             let limit = self.log_limit(limit)?;
-            self.check_append(&name, "log file")?;
             return Ok(LogTarget::FixedSize { name, limit });
         }
         let name = self.text()?.to_string();
@@ -264,7 +274,6 @@ impl Parser<'_> {
             backup = self.text()?.to_string();
             limit = self.log_limit(size)?;
         }
-        self.check_append(&name, "log file")?;
         Ok(LogTarget::File { name, limit, backup })
     }
     fn log_limit(&self, limit: u32) -> CfResult<u64> {
@@ -280,38 +289,27 @@ impl Parser<'_> {
         }
         self.flag_mask(LOG_CLASSES)
     }
-    /// Create the file if it does not exist and check that it is writable. It is
-    /// opened again when the configuration is used.
-    fn check_append(&self, name: &str, what: &str) -> CfResult {
-        if self.core.params.parse_only {
-            return Ok(());
-        }
-        match std::fs::OpenOptions::new().append(true).create(true).open(bird_lib::text::path(name)) {
-            Ok(_) => Ok(()),
-            Err(e) => self.err(format!("Unable to open {what} '{name}': {}", errno_text(&e))),
-        }
-    }
 
     fn mrtdump(&mut self) -> CfResult {
         if self.eat_kw("protocols")? {
             self.cf.proto_default_mrtdump = self.mrtdump_mask()?;
         } else {
             let name = self.text()?;
-            self.check_append(&name, "MRTDump file")?;
-            self.cf.mrtdump_file = Some(name.to_string());
+            self.declare_output(OutputTarget::Mrt(name.clone()))?;
+            self.cf.mrtdump_file = Some(name);
         }
         Ok(())
     }
 
     fn cli_socket(&mut self) -> CfResult {
-        let mut c =
-            CliConfig { name: self.text()?.to_string(), restricted: false, uid: 0, gid: 0, mode: 0o660 };
+        let name = self.text()?.to_string();
+        let index = self.cf.cli.len();
+        self.cf.cli.push(CliConfig { name, restricted: false, uid: 0, gid: 0, mode: 0o660 });
+        self.declare_output(OutputTarget::Cli(index))?;
         self.opt_block(|p| {
-            c.restricted = true;
+            p.cf.cli[index].restricted = true;
             p.expect_kw("restrict")
-        })?;
-        self.cf.cli.push(c);
-        Ok(())
+        })
     }
 
     // Tables
@@ -353,7 +351,7 @@ impl Parser<'_> {
                 debug: self.cf.table_default_debug,
                 sorted: false,
                 internal: false,
-                trie_used: false,
+                trie: None,
                 trie_needed: false,
                 min_settle_time: Btime::secs(1),
                 max_settle_time: Btime::secs(20),
@@ -379,7 +377,7 @@ impl Parser<'_> {
             if !ty.is_in(TRIE_TYPES) {
                 return self.err(format!("Trie option not supported for {} table", ty.label()));
             }
-            o.trie_used = on;
+            o.trie = Some(on);
         } else if self.eat_kws(&["min", "settle", "time"])? {
             o.min_settle_time = self.expr_us()?;
         } else if self.eat_kws(&["max", "settle", "time"])? {
@@ -396,16 +394,20 @@ impl Parser<'_> {
         }
         Ok(())
     }
-    /// Set default garbage collection period by the number of tables
-    /// (`rt_postconfig`).
-    fn tables_postconfig(&mut self) {
+    /// Check the final table options after all protocol declarations and
+    /// possible redeclarations of master tables (`rt_postconfig`).
+    fn tables_postconfig(&mut self) -> CfResult {
         let period = Btime(400 * MS.0 * self.cf.tables.len() as i64).clamp(Btime::secs(10), Btime::secs(600));
         for t in &self.cf.tables {
             let mut o = t.opts.borrow_mut();
+            if o.trie_needed && o.trie == Some(false) {
+                return self.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
+            }
             if o.gc_period == GC_PERIOD_UNSET {
                 o.gc_period = period;
             }
         }
+        Ok(())
     }
 
     // MPLS domains
@@ -526,6 +528,7 @@ impl Parser<'_> {
             ls_areas: None,
             parent: None,
             proto: Cell::new(ProtoId::NONE),
+            check_soft: None,
             spec: Box::new(()),
         };
         self.replaced_spec = None;
@@ -589,9 +592,15 @@ impl Parser<'_> {
         }
         Ok(sym)
     }
+    /// Retain a declaration for `from` before postconfig fills defaults that
+    /// depend on the instance. Only the resolved copy outlives the parser.
+    pub fn preserve_declaration(&mut self, cf: &ProtoConfig) {
+        self.declarations.insert(cf.name.clone(), Rc::new(cf.duplicate(&cf.name)));
+    }
     fn proto_source(&self, s: &SymRef) -> CfResult<Rc<ProtoConfig>> {
         match &*s.class.borrow() {
-            SymClass::Proto(Some(c)) | SymClass::Template(Some(c)) => Ok(c.clone()),
+            SymClass::Proto(Some(c)) => Ok(self.declarations.get(&c.name).unwrap_or(c).clone()),
+            SymClass::Template(Some(c)) => Ok(c.clone()),
             _ => self.err("Template or protocol name expected"),
         }
     }

@@ -5,12 +5,13 @@ use super::methods::Call;
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Line, Ty, Val};
 use crate::aspath::Origin;
-use crate::attrs::Adata;
+use crate::attrs::{Adata, BgpInput, BgpRole};
+use crate::conf::Report;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
 use crate::sets::SetItem;
-use crate::table::{Rte, TableConfig};
-use crate::{aspath, log_info, Core};
+use crate::table::{Aspa, Rte, Table, TableConfig};
+use crate::{aspath, Core};
 use bird_lib::{NetAddr, NetType};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -21,7 +22,7 @@ use std::rc::Rc;
 /// them, so this only stops endless recursion.
 const MAX_CALLS: usize = 4096;
 
-/// `BA_AS_PATH`, needed by `roa_check` with one argument.
+/// `BA_AS_PATH` for origin and session validation.
 const EA_BGP_PATH: u16 = crate::attrs::ea_code(ProtoClassId::Bgp, 0x02);
 
 /// Receiver of results of `bt_assert`: the result, text and line.
@@ -59,8 +60,40 @@ struct Frame<'a> {
 /// Route which a filter works with.
 pub(super) enum RouteArg<'a, 'r> {
     Own(&'a mut Rte),
+    Import(&'a mut Rte, &'a Received),
     /// It is copied before the first change.
     Shared(&'a mut Cow<'r, Rte>),
+}
+
+/// One snapshot for this invocation and all its callees. Keep just a
+/// shared path handle so a subsequent policy write can replace the path.
+pub(super) struct Received {
+    session: BgpInput,
+    path: Option<Adata>,
+}
+
+impl Received {
+    pub(super) fn new(r: &Rte) -> Option<Self> {
+        Some(Self { session: r.bgp_input()?, path: r.attrs.eattrs.get_data(EA_BGP_PATH).cloned() })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EvalMode<'a> {
+    Runtime,
+    Silent,
+    Config(Report<'a>),
+}
+
+impl EvalMode<'_> {
+    fn report(self, level: Level, msg: std::fmt::Arguments<'_>) {
+        match self {
+            EvalMode::Config(report) => report(level, msg),
+            EvalMode::Silent => {}
+            EvalMode::Runtime if level == Level::Err => log_error(msg),
+            EvalMode::Runtime => crate::log::log_msg(level, msg),
+        }
+    }
 }
 
 /// State of evaluation (`struct filter_state`).
@@ -70,7 +103,9 @@ struct Run<'a, 'r> {
     args: &'a [Val],
     /// Text printed and not logged yet.
     out: String,
-    silent: bool,
+    mode: EvalMode<'a>,
+    /// First effective origin used by an implicit check in this export.
+    checked_origin: Option<u32>,
     /// Attributes which were set to an undefined list by this run
     undefined: SmallVec<[u16; 4]>,
 }
@@ -125,14 +160,16 @@ pub(super) fn run(
     line: &Line,
     rte: Option<(&NetAddr, RouteArg)>,
     args: &[Val],
-    silent: bool,
+    mode: EvalMode<'_>,
 ) -> Result<Val, FilterResult> {
-    let mut r = Run { core, rte, args, out: String::new(), silent, undefined: SmallVec::new() };
+    let mut r =
+        Run { core, rte, args, out: String::new(), mode, checked_origin: None, undefined: SmallVec::new() };
     let mut slots = Slots { list: SLOTS.take(), end: 0 };
     slots.reserve((line.0.slots as usize).max(args.len()));
     slots.list[..args.len()].clone_from_slice(args);
     let mut at = 0;
     let res = r.exec(&line.0, &mut slots, &mut at);
+    let res = r.check_export_origin(res);
     if !r.out.is_empty() {
         r.flush();
     }
@@ -140,11 +177,29 @@ pub(super) fn run(
     slots.keep();
     match res {
         Ok(()) => Ok(val.unwrap_or_default()),
+        Err(Stop::Result(FilterResult::Accept)) if line.changes_route() => {
+            // RFC 9234 section 5. A unicast OTC cannot be erased by a policy
+            // on an intermediate hop, even when neither peer negotiates roles.
+            if let Ok((n, route)) = r.route() {
+                // BGP checks its own target AFI/SAFI after export policy.
+                // An IP table can receive multicast and labelled paths too.
+                if n.net_type().is_ip()
+                    && route.attrs.eattrs.otc_changed()
+                    && route.src.uses_unicast_otc()
+                    && !core
+                        .channels
+                        .get(core.rt.export_to.get())
+                        .is_some_and(|ch| core.protos[ch.proto].class.id == ProtoClassId::Bgp)
+                {
+                    mode.report(Level::Err, format_args!("filters, line {at}: cannot change or remove OTC"));
+                    return Err(FilterResult::Reject);
+                }
+            }
+            Err(FilterResult::Accept)
+        }
         Err(Stop::Result(res)) => Err(res),
         Err(Stop::Error(msg)) => {
-            if !silent {
-                log_error(format_args!("filters, line {at}: {msg}"));
-            }
+            mode.report(Level::Err, format_args!("filters, line {at}: {msg}"));
             Err(FilterResult::Error)
         }
     }
@@ -180,23 +235,21 @@ fn item<T: SetItem>(list: &Adata, i: usize) -> Option<T> {
 
 impl<'a> Run<'a, '_> {
     fn flush(&mut self) {
-        if !self.silent {
-            log_info!("{}", self.out);
-        }
+        self.mode.report(Level::Info, format_args!("{}", self.out));
         self.out.clear();
     }
 
     /// Current route.
     fn route(&self) -> Result<(&NetAddr, &Rte), Stop> {
         match &self.rte {
-            Some((n, RouteArg::Own(r))) => Ok((n, r)),
+            Some((n, RouteArg::Own(r) | RouteArg::Import(r, _))) => Ok((n, r)),
             Some((n, RouteArg::Shared(r))) => Ok((n, r)),
             None => Err("No route to access".into()),
         }
     }
     fn route_mut(&mut self) -> Result<&mut Rte, Stop> {
         match &mut self.rte {
-            Some((_, RouteArg::Own(r))) => Ok(r),
+            Some((_, RouteArg::Own(r) | RouteArg::Import(r, _))) => Ok(r),
             Some((_, RouteArg::Shared(r))) => Ok(r.to_mut()),
             None => Err("No route to access".into()),
         }
@@ -329,7 +382,11 @@ impl<'a> Run<'a, '_> {
                 }
                 Op::Set(s) => {
                     let at = inst.to as usize;
-                    let v = s.build(&own[at..at + s.count as usize])?;
+                    let values = &own[at..at + s.count as usize];
+                    let v = match self.mode {
+                        EvalMode::Config(_) => s.build(values)?,
+                        _ => s.cached(values)?,
+                    };
                     put(&mut slot!(inst.to), v);
                 }
                 Op::Format => {
@@ -411,7 +468,7 @@ impl<'a> Run<'a, '_> {
 
                 Op::Print => {
                     let v = arg!(inst.arg, attr);
-                    if !self.silent {
+                    if !matches!(self.mode, EvalMode::Silent) {
                         self.out += &self.core.format_val(v);
                     }
                 }
@@ -515,17 +572,7 @@ impl<'a> Run<'a, '_> {
                             _ => 0,
                         }
                     } else {
-                        let (n, r) = self.route()?;
-                        let path = r.attrs.eattrs.find(EA_BGP_PATH).map(|p| aspath::origin(p.val.data()));
-                        let asn = match path {
-                            Some(Origin::As(asn)) => asn,
-                            // No AS is valid.
-                            Some(Origin::Unknown) => 0,
-                            Some(Origin::Own) => self.core.own_origin_as(r).unwrap_or(0),
-                            // A route of another protocol going to BGP, RFC 8481 4
-                            None => self.core.own_origin_as(r).ok_or("Missing AS_PATH attribute")?,
-                        };
-                        self.roa_check(table, n, asn)?
+                        self.implicit_roa_check(table)?
                     };
                     put(&mut slot!(inst.to), Val::Enum(Ty::EnumRoa, res));
                 }
@@ -533,15 +580,16 @@ impl<'a> Run<'a, '_> {
                     let (path, upstream) = (&slot!(inst.to), arg!(inst.arg, attr));
                     check_type(1, &inst.op, Ty::Path, path)?;
                     check_type(2, &inst.op, Ty::Bool, upstream)?;
-                    if table.addr_type != NetType::Aspa {
-                        return Err("Table type must be ASPA".into());
-                    }
-                    let t = self.core.tables.get(table.table.get()).ok_or("Missing ASPA table")?;
+                    let t = self.aspa_table(table)?;
                     let res = match (path, upstream) {
                         (Val::Path(p), Val::Bool(up)) => t.aspa_check(p, *up) as u32,
                         _ => 0,
                     };
                     put(&mut slot!(inst.to), Val::Enum(Ty::EnumAspa, res));
+                }
+                Op::AspaSession(table) => {
+                    let res = self.aspa_session(table)?;
+                    put(&mut slot!(inst.to), Val::Enum(Ty::EnumAspa, res as u32));
                 }
 
                 Op::Assert(text) => {
@@ -561,6 +609,90 @@ impl<'a> Run<'a, '_> {
         }
     }
 
+    fn aspa_table(&self, table: &TableConfig) -> Result<&Table, Stop> {
+        if table.addr_type != NetType::Aspa {
+            return Err("Table type must be ASPA".into());
+        }
+        self.core.tables.get(table.table.get()).ok_or_else(|| "Missing ASPA table".into())
+    }
+
+    fn aspa_session(&self, table: &TableConfig) -> Result<Aspa, Stop> {
+        let Some((n, RouteArg::Import(_, received))) = &self.rte else {
+            return Err("Missing receiving BGP session for aspa_check_session".into());
+        };
+        let input = &received.session;
+        if input.is_interior {
+            return Err("aspa_check_session requires eBGP outside the confederation".into());
+        }
+        if input.remote_as == 0 {
+            return Err("Missing neighbor AS for aspa_check_session".into());
+        }
+        if !matches!((input.afi, input.safi, n.net_type()), (1, 1, NetType::Ip4) | (2, 1, NetType::Ip6)) {
+            return Err("aspa_check_session requires IPv4 or IPv6 unicast".into());
+        }
+        // Use the effective local role even if the neighbor advertised no role.
+        let role = input.local_role.ok_or("Missing local BGP role for aspa_check_session")?;
+        let path = received.path.as_deref().ok_or("Missing received AS_PATH for aspa_check_session")?;
+        let t = self.aspa_table(table)?;
+        // A transparent route server does not prepend its own AS.
+        if role != BgpRole::RsClient && aspath::first(path) != Some(input.remote_as) {
+            return Ok(Aspa::Invalid);
+        }
+        let upstream = match role {
+            BgpRole::Customer => false,
+            BgpRole::Provider | BgpRole::Peer | BgpRole::RsServer | BgpRole::RsClient => true,
+        };
+        Ok(t.aspa_check(path, upstream))
+    }
+
+    fn implicit_roa_check(&mut self, table: &TableConfig) -> Result<u32, Stop> {
+        let (n, r) = self.route()?;
+        if let Some(asn) = self.export_origin(r)? {
+            let value = self.roa_check(table, n, asn)?;
+            if self.checked_origin.replace(asn).is_some_and(|old| old != asn) {
+                return Err("BGP origin changed between implicit roa_check calls".into());
+            }
+            Ok(value)
+        } else {
+            let path = r.attrs.eattrs.get_data(EA_BGP_PATH).ok_or("Missing AS_PATH attribute")?;
+            let source = r.src.class.rte.roa_origin;
+            let asn = match aspath::origin(path) {
+                Origin::As(asn) => asn,
+                Origin::Unknown => 0,
+                // The original source survives import replay and a pipe.
+                Origin::Own => source
+                    .and_then(|origin| origin(&r.src, None))
+                    .ok_or("Missing receiving BGP session for roa_check")?,
+            };
+            self.roa_check(table, n, asn)
+        }
+    }
+
+    /// Non-BGP exports (including Pipe) retain the origin of the received route.
+    fn export_origin(&self, r: &Rte) -> Result<Option<u32>, Stop> {
+        let Some(channel) = self.core.channels.get(self.core.rt.export_to.get()) else { return Ok(None) };
+        let target = &self.core.protos[channel.proto];
+        let Some(project) = target.class.rte.roa_origin else { return Ok(None) };
+        target
+            .main_source
+            .as_ref()
+            .and_then(|to| project(to, Some(r)))
+            .map(Some)
+            .ok_or_else(|| "Missing exporting BGP session for roa_check".into())
+    }
+
+    /// Recheck only the projected origin. Running the filter a second time
+    /// could repeat mutations, function calls and policy side effects.
+    fn check_export_origin(&self, res: Result<(), Stop>) -> Result<(), Stop> {
+        if let (Err(Stop::Result(FilterResult::Accept)), Some(expected)) = (&res, self.checked_origin) {
+            let (_, r) = self.route()?;
+            if self.export_origin(r)? != Some(expected) {
+                return Err("BGP origin changed after implicit roa_check".into());
+            }
+        }
+        res
+    }
+
     fn roa_check(&self, table: &TableConfig, n: &NetAddr, asn: u32) -> Result<u32, Stop> {
         if !matches!(table.addr_type, NetType::Roa4 | NetType::Roa6) {
             return Err("Table type must be either ROA4 or ROA6".into());
@@ -569,5 +701,64 @@ impl<'a> Run<'a, '_> {
         let wanted = if n.net_type() == NetType::Ip4 { NetType::Roa4 } else { NetType::Roa6 };
         // Unknown when the table is for another family
         Ok(if table.addr_type == wanted { t.roa_check(n, asn) as u32 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::{log_capture, EchoRing};
+    use crate::testutil::{temp_dir, DUMMY};
+
+    #[test]
+    fn candidate_diagnostics_leave_runtime_errors_alone() {
+        let mut core = Core::new(vec![&DUMMY]);
+        let bad = "function candidate_failure() -> int { return 1 + candidate_failure(); }";
+        let running = format!("{bad} protocol dummy {{}}");
+        core.config = Some(Rc::new(core.config_parse_str("active", &running).unwrap()));
+        let ring = EchoRing::new(Level::Err.mask(), 65536, core.waker());
+        let path = temp_dir("candidate-error").join("bird.conf");
+        let invalid = format!("{bad} define bad_result = candidate_failure(); protocol dummy {{}}");
+        std::fs::write(&path, &invalid).unwrap();
+        core.params.config_name = path;
+        let error = "filters, line 1: Recursion too deep in function candidate_failure";
+
+        reset_error_limit();
+        // A shared borrow catches any attempt to charge the bucket, regardless of
+        // test speed or the time since the preceding error.
+        ERROR_LIMIT.with_borrow(|_| {
+            for (command, code) in [
+                ("configure check", "8002 "),
+                ("configure", "8002 "),
+                ("configure check (candidate_failure())", "9001 "),
+                ("configure soft timeout (candidate_failure())", "9001 "),
+            ] {
+                let (reply, log) = log_capture(|| core.cli_run(command));
+                assert!(reply.contains(&format!("<ERR> {error}")), "{reply}");
+                assert!(reply.contains(code) && reply.contains("Runtime error while evaluating expression"));
+                assert!(!reply.contains("see log for details"));
+                assert!(log.is_empty(), "{log:?}");
+            }
+            let (parsed, log) = log_capture(|| core.config_parse_str("invalid", &invalid));
+            assert_eq!(
+                parsed.unwrap_err().msg,
+                "Runtime error while evaluating expression; see log for details"
+            );
+            assert_eq!(log, [(Level::Err, error.to_owned())]);
+            let (parsed, _) =
+                log_capture(|| core.config_parse_str("t.conf", "define a = net;\nprotocol dummy {}"));
+            assert_eq!(
+                parsed.unwrap_err().to_string(),
+                "t.conf:1:12 Runtime error while evaluating expression; see log for details"
+            );
+            let (_, log) = log_capture(|| core.async_config());
+            assert!(log.iter().any(|(_, s)| s == error));
+            assert!(log.iter().any(|(_, s)| s.contains("Runtime error while evaluating expression")));
+        });
+        assert!(!std::iter::from_fn(|| ring.pop()).any(|s| s == error || s.contains("candidate-error")));
+        let (reply, log) = log_capture(|| core.cli_run("eval candidate_failure()"));
+        assert_eq!(reply, "8008 runtime error\n");
+        assert_eq!(log, [(Level::Err, error.to_string())]);
+        assert!(std::iter::from_fn(|| ring.pop()).any(|s| s == error));
     }
 }

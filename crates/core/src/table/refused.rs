@@ -72,12 +72,21 @@ impl Core {
     pub(crate) fn rt_note_installation(&mut self, r: &InstalledRoute, is_refused: bool) {
         let Some(c) = self.channels.get(r.channel) else { return };
         let (t, by) = (c.table, c.proto);
-        let net = || self.tables.get(t)?.fib.find(&r.net);
-        let is_stored = || net().is_some_and(|n| n.routes.iter().any(|x| x.id == r.id));
-        let is_exported = || c.export_map.test(r.id) && is_stored();
-        if !is_refused || is_exported() {
-            self.rt_set_refused(t, &r.net, by, is_refused);
+        // A route number can already belong to another network. Neither
+        // the install bit nor a refusal is valid outside this export.
+        let winner = self.tables.get(t).and_then(|t| t.fib.find(&r.net)).and_then(|n| n.best());
+        if !c.export_map.test(r.id) || winner.is_none_or(|route| route.id != r.id) {
+            return;
         }
+        if is_refused {
+            r.accepted.borrow_mut().clear(r.id);
+            if let Some(ev) = r.retry.filter(|&ev| !self.event_active(ev)) {
+                self.event_schedule(ev);
+            }
+        } else {
+            r.accepted.borrow_mut().set(r.id);
+        }
+        self.rt_set_refused(t, &r.net, by, is_refused);
     }
     /// Has a kernel protocol failed to install a route to the network?
     pub fn rt_is_refused(&self, t: TableId, n: &NetAddr) -> bool {

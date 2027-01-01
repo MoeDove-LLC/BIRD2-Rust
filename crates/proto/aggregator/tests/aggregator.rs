@@ -42,6 +42,34 @@ fn show_route(r: &Rte) -> String {
     format!("[{}] {}", r.src.proto_name.borrow(), colors.map(|c| c.to_string()).collect::<Vec<_>>().join("+"))
 }
 
+/// A newer member resolves through this very group. Its arrival cannot
+/// displace an independent way to the same gateway, nor can it replace it.
+#[test]
+fn last_independent_next_hop() {
+    for exit in ["via 192.0.2.7", "recursive 10.1.0.7"] {
+        let mut l = lab();
+        let merge = aggregator("aggregate on net, gw; merge by { accept; };");
+        configure(
+            &mut l,
+            &format!(
+                "
+            protocol static gate {{ ipv4 {{ table t; }}; route 10.1.0.7/32 via 192.0.2.7; }}
+            protocol static root {{ ipv4; igp table t; route 10.0.0.0/24 {exit}; }}
+            protocol static leaf {{ disabled; ipv4; igp table t; route 10.0.0.0/24 recursive 10.0.0.7; }}
+            {merge}"
+            ),
+        );
+        l.command("enable leaf");
+        let resolved =
+            |l: &Lab| l.routes("master4").iter().any(|r| r == "10.0.0.0/24 unicast 192.0.2.7%eth0 [leaf]");
+        assert!(resolved(&l));
+        l.command("disable root");
+        assert_eq!(l.routes("master4"), ["10.0.0.0/24 unreachable [leaf]"]);
+        l.command("enable root");
+        assert!(resolved(&l));
+    }
+}
+
 #[test]
 fn groups() {
     let mut l = lab();
@@ -60,21 +88,21 @@ fn groups() {
         m.sort();
         m
     };
-    assert_eq!(sorted(&l), ["10.0.0.0/8 [s2] 2+1", "10.0.0.0/8 [s3] 4", "11.0.0.0/8 [s1] 1"]);
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [a] 2+1", "10.0.0.0/8 [a] 4", "11.0.0.0/8 [a] 1"]);
 
     // The route moves to another group and makes it newer.
     configure(&mut l, &config(&second.replace("\"x\"", "\"y\"")));
-    assert_eq!(sorted(&l), ["10.0.0.0/8 [s1] 1", "10.0.0.0/8 [s2] 2+4", "11.0.0.0/8 [s1] 1"]);
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [a] 1", "10.0.0.0/8 [a] 2+4", "11.0.0.0/8 [a] 1"]);
     // Groups become empty
     l.command("disable s2");
     l.command("disable s3");
-    assert_eq!(sorted(&l), ["10.0.0.0/8 [s1] 1", "11.0.0.0/8 [s1] 1"]);
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [a] 1", "11.0.0.0/8 [a] 1"]);
     l.command("disable s1");
     assert!(merged(&l, "t").is_empty());
     l.command("enable s2");
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 2"]);
     l.command("restart a");
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 2"]);
     assert_eq!(l.log_level(Level::Err), [""; 0]);
 }
 
@@ -102,8 +130,7 @@ fn length_of_path() {
     }
 }
 
-/// The merged route has a source of its own when that of the newest one is used by
-/// another route in the table.
+/// Each task owns each of its groups, even when several tasks share a table.
 #[test]
 fn sources_of_merged_routes() {
     let mut l = lab();
@@ -121,7 +148,7 @@ fn sources_of_merged_routes() {
     l.command("disable s2");
     assert!(merged(&l, "master4").is_empty());
 
-    // Two aggregators with the same table, the second one has to use another source.
+    // Two aggregators with the same table and overlapping groups.
     let mut l = lab();
     let first = aggregator(&format!("aggregate on net; {LIST}"));
     let second =
@@ -129,11 +156,11 @@ fn sources_of_merged_routes() {
     configure(&mut l, &format!("{text} {first} {second}"));
     let mut all = merged(&l, "t");
     all.sort();
-    assert_eq!(all, ["10.0.0.0/8 [b] 2", "10.0.0.0/8 [s1] 1", "10.0.0.0/8 [s2] 2+1"]);
+    assert_eq!(all, ["10.0.0.0/8 [a] 2+1", "10.0.0.0/8 [b] 1", "10.0.0.0/8 [b] 2"]);
     l.command("disable s2");
     let mut all = merged(&l, "t");
     all.sort();
-    assert_eq!(all, ["10.0.0.0/8 [a] 1", "10.0.0.0/8 [s1] 1"]);
+    assert_eq!(all, ["10.0.0.0/8 [a] 1", "10.0.0.0/8 [b] 1"]);
     assert_eq!(l.log_level(Level::Err), [""; 0]);
 }
 
@@ -165,14 +192,14 @@ fn results_of_merge() {
             {}", aggregator(&format!("aggregate on net; merge by {merge};")))
     };
     configure(&mut l, &config("filter named"));
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 2+1"]);
     // The filter has changed: buckets are merged again without a restart.
     configure(&mut l, &config("{ sum = sum.add((0,5)); accept; }"));
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 5"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 5"]);
     configure(&mut l, &config("{ reject; }"));
     assert!(merged(&l, "t").is_empty());
     configure(&mut l, &config("filter named"));
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 2+1"]);
     configure(&mut l, &config("filter named").replace("color = 7", "color != 7"));
     assert!(merged(&l, "t").is_empty());
     assert_eq!(l.log_level(Level::Err), [""; 0]);
@@ -199,9 +226,160 @@ fn bad_expressions() {
         ("bgp_med + 1", "s1.ipv4: Wrong number of items left on stack after evaluation of aggregation list"),
     ] {
         configure(&mut l, &format!("{text} {}", aggregator(&format!("aggregate on net, {e}; {LIST}"))));
-        assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"], "{e}");
+        assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 2+1"], "{e}");
         let log = l.log_level(Level::Warn);
         assert_eq!(log[0], msg);
+    }
+}
+
+/// Keep both paths in the source table while changing either policy.
+#[test]
+fn limited_remerge() {
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 11.0.0.0/8 blackhole;"]);
+    for source in [false, true] {
+        let config = |limit, filter: &str| {
+            let (import, export) = if source { ("all", filter) } else { (filter, "all") };
+            format!(
+                "{text} protocol aggregator a {{ table master4; peer table t; aggregate on net;
+                 merge by {{ accept; }}; import limit {limit} action disable;
+                 import {import}; export {export}; }}"
+            )
+        };
+        let mut l = lab();
+        configure(&mut l, &config(2, "all"));
+        let both = ["10.0.0.0/8 unreachable [a]", "11.0.0.0/8 unreachable [a]"];
+        assert_eq!(l.routes("t"), both);
+        for n in ["10.0.0.0/8", "11.0.0.0/8", "10.0.0.0/8"] {
+            configure(&mut l, &config(1, &format!("where net = {n}")));
+            Lab::skip_time(Btime::secs(1));
+            l.settle();
+            assert_eq!(l.routes("t"), [format!("{n} unreachable [a]")], "source {source}");
+        }
+        // Lower the limit again, but this time both groups remain eligible.
+        configure(&mut l, &config(2, "all"));
+        assert_eq!(l.routes("t"), both);
+        configure(&mut l, &config(1, "where net ~ 10.0.0.0/7"));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state("a"), "down");
+    }
+}
+
+/// A policy reading the destination cannot be reordered. Its lowered
+/// limit still applies to the result of the whole remerge.
+#[test]
+fn remerge_reading_the_destination() {
+    let mut l = lab();
+    let config = |limit, filter: &str| {
+        format!(
+            "roa4 table authority; roa4 table grouped;
+             protocol static s {{ roa4 {{ table authority; }};
+                 route 10.0.0.0/8 max 24 as 65001; route 10.0.0.0/24 max 24 as 65002; }}
+             protocol aggregator a {{ table authority; peer table grouped; aggregate on net;
+                 export where roa_check(grouped, 10.0.0.0/8, 65001) != ROA_INVALID;
+                 merge by {{ accept; }}; rpki reload off;
+                 import limit {limit} action disable; import {filter}; }}"
+        )
+    };
+    configure(&mut l, &config(2, "all"));
+    assert_eq!(l.routes("grouped").len(), 2);
+    let filter = "where net.asn = 65001 && roa_check(grouped, 10.0.0.0/8, 65001) = ROA_VALID";
+    configure(&mut l, &config(1, filter));
+    Lab::skip_time(Btime::secs(1));
+    l.settle();
+    assert_eq!(l.routes("grouped"), ["10.0.0.0/8-24 AS65001 [a]"]);
+    // The export filter isn't evaluated when only the import filter
+    // changes. Its read of the destination must not block a slot swap.
+    for (asn, length) in [(65002, 24), (65001, 8)] {
+        configure(&mut l, &config(1, &format!("where net.asn = {asn}")));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/{length}-24 AS{asn} [a]")]);
+    }
+}
+
+/// The first source route still sees the last route in the destination.
+/// Only an independent policy may release the old export slot first.
+#[test]
+fn export_limit_and_validation_order() {
+    let config = |limit, test: &str| {
+        format!(
+            "roa4 table authority; roa4 table grouped;
+             protocol static vrps {{ roa4 {{ table authority; }};
+                 route 10.0.0.0/8 max 24 as 65001; route 10.0.0.0/8 max 24 as 65002; }}
+             protocol aggregator a {{ table authority; peer table grouped; aggregate on net;
+                 export limit {limit} action block; export where {test}; rpki reload off;
+                 merge by {{ accept; }}; import all; }}"
+        )
+    };
+    let mut l = lab();
+    configure(&mut l, &config(10, "false"));
+    let (first, last) = {
+        let mut order = l.table("authority").fib.iter().map(|net| match net.addr {
+            NetAddr::Roa4 { asn, .. } => asn,
+            _ => unreachable!(),
+        });
+        (order.next().unwrap(), order.next().unwrap())
+    };
+    let check = format!(" && roa_check(grouped, 10.0.0.0/8, {last}) = ROA_VALID");
+    for (limit, extra) in [(1, ""), (10, check.as_str())] {
+        configure(&mut l, &config(limit, &format!("net.asn = {last}")));
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/8-24 AS{last} [a]")]);
+        configure(&mut l, &config(limit, &format!("net.asn = {first}{extra}")));
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/8-24 AS{first} [a]")], "limit {limit}");
+    }
+}
+
+/// Both routes change group in the same feed. When only the first
+/// member has moved, the old group still holds the sole import slot.
+#[test]
+fn change_group_with_one_slot() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 10.0.0.0/8 prohibit;"]);
+    for color in [1, 2, 1] {
+        let config = format!(
+            "{text} protocol aggregator a {{ table master4; peer table t;
+                aggregate on net, color; {LIST} import limit 1 action disable;
+                export filter {{ color = {color}; accept; }}; }}"
+        );
+        configure(&mut l, &config);
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(merged(&l, "t"), [format!("10.0.0.0/8 [a] {color}")]);
+    }
+}
+
+#[test]
+fn retry_a_refused_group_after_source_withdrawal() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 11.0.0.0/8 prohibit;"]);
+    let config = |export: &str| {
+        format!(
+            "{text} protocol aggregator a {{ table master4; peer table t;
+             aggregate on net; merge by {{ accept; }}; import limit 1 action block; export {export}; }}"
+        )
+    };
+    configure(&mut l, &config("all"));
+    let routes = l.routes("t");
+    assert_eq!(routes.len(), 1);
+    let other = if routes[0].starts_with("10.") { "11.0.0.0/8" } else { "10.0.0.0/8" };
+    configure(&mut l, &config(&format!("where net = {other}")));
+    assert_eq!(l.routes("t"), [format!("{other} unreachable [a]")]);
+}
+
+/// Each replacement changes both the group and the shared MED. The
+/// previous group must leave before a recycled slot can take its place.
+#[test]
+fn last_member_changes_group_with_one_slot() {
+    for limit in ["import", "receive"] {
+        let mut l = lab();
+        let options = format!("aggregate on net, color; {LIST} {limit} limit 1 action disable;");
+        for color in [1, 2, 3] {
+            let route = format!("route 10.0.0.0/8 blackhole {{ color = {color}; bgp_med = {color}; }};");
+            configure(&mut l, &format!("{} {}", sources(&[&route]), aggregator(&options)));
+            l.advance(Btime::secs(1));
+            assert_eq!(merged(&l, "t"), [format!("10.0.0.0/8 [a] {color}")], "{limit}");
+        }
     }
 }
 
@@ -233,27 +411,6 @@ fn import_options() {
     assert_eq!(l.table("t").fib.iter().filter(|n| n.best().is_some()).count(), 1);
 }
 
-#[test]
-fn reload() {
-    let mut l = lab();
-    configure(
-        &mut l,
-        &format!(
-            "{} {}",
-            sources(&["route 10.0.0.0/8 blackhole;"]),
-            aggregator("aggregate on net; merge by { accept; };")
-        ),
-    );
-    let id = l.proto("a").channels[1];
-    let received = |l: &Lab| l.core.channels[id].stats.imp_updates_received;
-    assert_eq!(received(&l), 1);
-    l.command("reload in a");
-    assert_eq!(received(&l), 2);
-    // Nothing has changed
-    l.command("reload out a");
-    assert_eq!(received(&l), 2);
-}
-
 /// Attributes given by keys do not depend on their order.
 #[test]
 fn next_hops() {
@@ -276,19 +433,15 @@ fn next_hops() {
         assert_eq!(
             show(keys),
             [
-                "10.0.0.0/8 unicast 192.0.2.7%eth0 mpls 100 [s2]",
-                "11.0.0.0/8 unicast %eth1 [s2]",
-                if keys.contains("dest") {
-                    "12.0.0.0/8 blackhole [s2]"
-                } else {
-                    "12.0.0.0/8 unreachable [s2]"
-                }
+                "10.0.0.0/8 unicast 192.0.2.7%eth0 mpls 100 [a]",
+                "11.0.0.0/8 unicast %eth1 [a]",
+                if keys.contains("dest") { "12.0.0.0/8 blackhole [a]" } else { "12.0.0.0/8 unreachable [a]" }
             ],
             "{keys}"
         );
     }
     // The address of a next hop is not known, so there is none.
-    assert_eq!(show("net, dest")[0], "10.0.0.0/8 unreachable [s2]");
+    assert_eq!(show("net, dest")[0], "10.0.0.0/8 unreachable [a]");
     assert_eq!(show("net, proto").len(), 4);
 }
 
@@ -337,70 +490,161 @@ fn networks() {
     assert!(merged(&l, "t").is_empty());
 }
 
-/// A large group is not merged after every change.
+/// Report the prefix each time the merge filter runs and include the member count
+/// in its result.
+const COUNT: &str = r#"merge by {
+    int n = 0;
+    for route r in routes do n = n + 1;
+    sum = sum.add((0, n));
+    print "merge ", net;
+    accept;
+};"#;
+
+fn merges(l: &mut Lab) -> Vec<String> {
+    l.log().into_iter().filter(|line| line.starts_with("merge ")).collect()
+}
+
+fn finish_merges(l: &mut Lab) {
+    Lab::skip_time(Btime::secs(2));
+    l.settle();
+}
+
+/// Many different prefixes go into one group, then all but one disappear.
 #[test]
 fn large_group() {
     let mut l = lab();
     let routes: String =
         (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole;", i / 256, i % 256)).collect();
     let config = |routes: &str| {
-        let options = "aggregate on net; aggregate to 10.0.0.0/8; merge by { int n = 0; for route r in routes do n = n + 1; color = n; accept; };";
-        format!("{} {}", sources(&[routes]), aggregator(options))
-    };
-    let count = |core: &Core| {
-        let (_, t) = core.tables.iter().find(|t| t.1.name == "t").unwrap();
-        let best = t.fib.iter().find_map(|n| n.best());
-        best.and_then(|r| r.attrs.eattrs.iter().next()).map_or(0, |e| e.val.int())
+        let options = format!("aggregate on net; aggregate to 10.0.0.0/8; {COUNT}");
+        format!("{} {}", sources(&[routes]), aggregator(&options))
     };
     configure(&mut l, &config(&routes));
-    l.run_until("all routes merged", |l| count(l) == 5000);
-    let received = |l: &Lab| l.core.channels[l.proto("a").channels[1]].stats.imp_updates_received;
-    assert!(received(&l) < 20, "{}", received(&l));
+    finish_merges(&mut l);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 5000"]);
     configure(&mut l, &config("route 10.0.1.0/24 blackhole;"));
-    l.run_until("routes removed", |l| count(l) == 1);
+    finish_merges(&mut l);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 1"]);
 }
 
-/// The same for many paths to one network, as from a neighbor with add-path. Another group of
-/// the network is not influenced.
+/// Change paths to one network in a single turn, without running timers or queued merges.
+fn paths(l: &mut Lab, prefix: u8, ids: impl IntoIterator<Item = u64>, add: bool) {
+    let (pid, ch) = (l.proto("s").id, l.proto("s").channels[0]);
+    let net = NetAddr::ip4(Ip4::new(prefix, 0, 0, 0), 24);
+    l.run(|core| {
+        for id in ids {
+            let src = core.rt_get_source(pid, id);
+            let route = add.then(|| Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole), &src));
+            core.rte_update(ch, &net, route, &src);
+        }
+        core.run_deferred();
+    });
+}
+
+/// A burst of paths to a large group is merged once. Another group of the same
+/// network is not influenced.
 #[test]
 fn many_paths_to_a_network() {
     let mut l = lab();
-    let config = "protocol static s { ipv4; route 10.0.0.0/8 blackhole { color = 0; }; route 11.0.0.0/8 blackhole; }
-        protocol static x { ipv4; route 10.0.0.0/8 prohibit { color = 9; }; }";
-    let options = "aggregate on net, color > 8; merge by { int n = 0; for route r in routes do n = n + 1; color = n; accept; };";
-    configure(&mut l, &format!("{config} {}", aggregator(options)));
-    let net = NetAddr::ip4(Ip4::new(10, 0, 0, 0), 8);
-    let result = |core: &Core| {
-        let (_, t) = core.tables.iter().find(|t| t.1.name == "t").unwrap();
-        let mut all: Vec<_> = t.fib.find(&net).into_iter().flat_map(|n| &n.routes)
-            .map(|r| (r.attrs.eattrs.iter().next().map_or(0, |e| e.val.int()), r.src.proto_name.borrow().to_string())).collect();
+    let config = "protocol static s { ipv4; route 10.0.0.0/24 blackhole { color = 0; }; }
+        protocol static x { ipv4; route 10.0.0.0/24 prohibit { color = 9; }; }";
+    let options = format!("aggregate on net, color > 8; {COUNT}");
+    configure(&mut l, &format!("{config} {}", aggregator(&options)));
+    let result = |l: &Lab| {
+        let mut all = merged(l, "t");
         all.sort();
         all
     };
-    let expect = |list: &[(u32, &str)]| list.iter().map(|(n, s)| (*n, s.to_string())).collect::<Vec<_>>();
-    assert_eq!(result(&l.core), expect(&[(1, "s"), (1, "x")]));
+    let initial = ["10.0.0.0/24 [a] 1", "10.0.0.0/24 [a] 1"];
+    assert_eq!(result(&l), initial);
+    paths(&mut l, 10, 1..=1000, true);
+    finish_merges(&mut l);
+    l.log();
+    paths(&mut l, 10, 1001..5000, true);
+    finish_merges(&mut l);
+    assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
+    assert_eq!(result(&l), ["10.0.0.0/24 [a] 1", "10.0.0.0/24 [a] 5000"]);
+    paths(&mut l, 10, 1..5000, false);
+    finish_merges(&mut l);
+    assert_eq!(result(&l), initial);
+}
 
-    let pid = l.proto("s").id;
-    let ch = l.proto("s").channels[0];
-    let received = |l: &Lab| l.core.channels[l.proto("a").channels[1]].stats.imp_updates_received;
-    let update = |l: &mut Lab, id: u64, is_new: bool| {
-        l.run(|core| {
-            let src = core.rt_get_source(pid, id);
-            let new = is_new.then(|| Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole), &src));
-            core.rte_update_later(ch, net.clone(), new, src);
-        });
-    };
-    let before = received(&l);
-    for id in 1..5000 {
-        update(&mut l, id, true);
+fn group(projection: &str, members: u64) -> Lab {
+    let mut l = lab();
+    let options = format!("aggregate on net; {projection} {COUNT}");
+    configure(&mut l, &format!("protocol static s {{ ipv4; }} {}", aggregator(&options)));
+    paths(&mut l, 10, 1..=members, true);
+    finish_merges(&mut l);
+    assert_eq!(merged(&l, "t").len(), 1);
+    l
+}
+
+#[test]
+fn source_survives_member_replacement_and_batching() {
+    let mut l = group("", 999);
+    let source = |l: &Lab| l.table("t").fib.iter().next().unwrap().best().unwrap().src.global_id;
+    let id = source(&l);
+    for (member, add) in [(1000, true), (1001, true), (999, false), (1000, false)] {
+        paths(&mut l, 10, [member], add);
+        finish_merges(&mut l);
+        assert_eq!(source(&l), id);
     }
-    l.run_until("all paths merged", |l| result(l) == expect(&[(1, "x"), (5000, "a")]));
-    // Each of the first thousand paths is merged at once.
-    assert!((990..1100).contains(&(received(&l) - before)), "{}", received(&l) - before);
-    for id in 1..5000 {
-        update(&mut l, id, false);
+}
+
+#[test]
+fn reload() {
+    let mut l = group("", 1);
+    assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
+    l.command("reload in a");
+    assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
+    l.command("reload out a");
+    assert!(merges(&mut l).is_empty());
+}
+
+/// A synchronous merge supersedes a queued reload. Growing again before that
+/// event runs must not let the old event deliver the new merge early.
+#[test]
+fn reload_while_membership_changes() {
+    for limit in ["", "import limit 1 action disable;"] {
+        let mut l = group(limit, 1001);
+        l.cli("reload in a");
+        paths(&mut l, 10, [1001, 1000], false);
+        paths(&mut l, 10, [1000, 1001], true);
+        // Repeating the reload while the group is rate limited must not
+        // cause another merge before the timer.
+        l.cli("reload in a");
+        l.log();
+        l.run(|core| core.run_once(Btime::ZERO));
+        assert!(merges(&mut l).is_empty());
+        finish_merges(&mut l);
+        assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
+        assert_eq!(merged(&l, "t"), ["10.0.0.0/24 [a] 1001"]);
     }
-    l.run_until("paths removed", |l| result(l) == expect(&[(1, "s"), (1, "x")]));
+}
+
+/// The last path withdraws the result even when a merge is pending. Neither
+/// that event nor the timer may run the filter for a new, unrelated group.
+fn last_contributor(projection: &str, replacement: &str) {
+    for size in [999, 1000, 1001] {
+        let mut l = group(projection, size);
+        paths(&mut l, 10, (1..=size).rev(), false);
+        assert!(merged(&l, "t").is_empty(), "{projection} {size}");
+        l.log();
+        paths(&mut l, 11, [1], true);
+        finish_merges(&mut l);
+        assert_eq!(merges(&mut l), [format!("merge {replacement}")], "{projection} {size}");
+        assert_eq!(merged(&l, "t").len(), 1);
+    }
+}
+
+#[test]
+fn withdraw_last_path() {
+    last_contributor("", "11.0.0.0/24");
+}
+
+#[test]
+fn withdraw_last_path_with_aggregate_to() {
+    last_contributor("aggregate to length 8;", "11.0.0.0/8");
 }
 
 #[test]
@@ -423,7 +667,7 @@ fn reconfiguration() {
         let log = l.log();
         assert_eq!(log.iter().any(|m| m.contains("Restarting protocol a")), is_restart, "{new}: {log:?}");
     }
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s1] 1"]);
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [a] 1"]);
 }
 
 /// Small generator of random numbers (xorshift).
@@ -451,10 +695,8 @@ fn random_changes() {
     let mut routes = [[None::<u64>; NETS.len()]; 3];
     let mut options = String::new();
     let mut l = lab();
-    // The source of a merged route depends on the order of arrival.
     let result = |l: &Lab| {
-        let show = |r: &String| in_order(r).replace("[s1]", "[]").replace("[s2]", "[]").replace("[s3]", "[]");
-        let mut all: Vec<_> = merged(l, "t").iter().map(show).collect();
+        let mut all: Vec<_> = merged(l, "t").iter().map(|r| in_order(r)).collect();
         all.sort();
         all
     };

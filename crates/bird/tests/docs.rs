@@ -36,8 +36,11 @@ fn examples(text: &str) -> Vec<(usize, String)> {
 }
 
 fn messages(text: &str) -> Vec<String> {
-    let parse = || Core::new(classes::CLASSES.to_vec()).config_parse_str("example", text);
-    let (r, log) = log_capture(parse);
+    let (r, log) = log_capture(|| {
+        let mut core = Core::new(classes::CLASSES.to_vec());
+        core.params.parse_only = true;
+        core.config_parse_str("example", text)
+    });
     log.into_iter().map(|(_, m)| m).chain(r.err().map(|e| e.to_string())).collect()
 }
 
@@ -48,8 +51,6 @@ fn examples_in_documents() {
     let files = std::fs::read_dir(docs).unwrap().map(|f| f.unwrap().path());
     for file in files.filter(|f| f.extension().is_some_and(|e| e == "md")) {
         for (line, code) in examples(&std::fs::read_to_string(&file).unwrap()) {
-            // Log files are opened already when the configuration is read.
-            let code = code.replace("/var/log/bird.log", concat!(env!("CARGO_TARGET_TMPDIR"), "/bird.log"));
             let r = messages(&code);
             assert!(r.is_empty(), "{}:{line}: {r:?}", file.display());
             count += 1;

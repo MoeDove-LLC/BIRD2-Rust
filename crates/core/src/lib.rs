@@ -28,6 +28,7 @@ pub mod locks;
 pub mod log;
 pub mod mpls;
 pub mod neighbor;
+mod output;
 pub mod password;
 pub mod paths;
 pub mod proto;
@@ -55,7 +56,7 @@ pub mod prelude {
     pub use crate::attrs::*;
     pub use crate::channel::*;
     pub use crate::cli::{Cli, CliAction, CliCommand, CliRef};
-    pub use crate::conf::{CfError, CfResult, Parser, ProtoConfig, Tok};
+    pub use crate::conf::{CfError, CfResult, IfaceRef, Parser, ProtoConfig, Tok};
     pub use crate::dump::Dump;
     pub use crate::evloop::{proto_hook, EventId, Hook, Owner, TimerId};
     pub use crate::filter::{AttrDef, DynAttr, FilterRef, FilterResult, Ty, Val};
@@ -111,7 +112,7 @@ pub struct Core {
     pub neighbors: neighbor::NeighCache,
     pub rtas: attrs::RtaCache,
     pub srcs: attrs::SrcTable,
-    pub custom_attrs: attrs::CustomAttrs,
+    custom_attrs: attrs::CustomAttrs,
     pub tables: Arena<table::Table>,
     /// Tables in order of creation.
     pub table_order: Vec<table::TableId>,
@@ -176,7 +177,8 @@ pub struct Params {
     pub parse_only: bool,
     /// Started with `-R`: recover from a graceful restart.
     pub graceful_recovery: bool,
-    /// Serve requests delivered by signals to this process.
+    /// Serve requests delivered by signals to this process. Enable on one core only.
+    /// Confirming or undoing a timed change can also consume a pending reload.
     pub signals: bool,
 }
 

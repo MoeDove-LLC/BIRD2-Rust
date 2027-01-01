@@ -168,6 +168,37 @@ fn chain() {
     assert!(text.contains("3 of 9000 used") && text.contains("4, all hosts except those of BGP"), "{text}");
 }
 
+/// RFC 4364 §5. The egress PE uses its loopback for BGP and a different
+/// address on the link. Only LDP proves that the service label can go there.
+#[test]
+fn vpn_to_adjacent_loopback() {
+    use bird_core::hostcache::{rta_apply_hostentry, Via};
+
+    let mut c = Chain::new(2, &usual());
+    let peer = c.addr(1);
+    let gw = c.net.addr_on(1, 0);
+    let lab = c.net.lab_mut(0);
+    let table = |name| lab.table(name).config.table.get();
+    let via = Via { tables: [table("lsp4"), table("master4")].into(), indirect: false };
+    let he = lab.core.rt_get_hostentry_via(&via, peer, IpAddr::NONE, table("mtab")).unwrap();
+    let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::None);
+    a.requires_transport = true;
+    for _ in 0..2 {
+        rta_apply_hostentry(&mut a, &he, &[777]);
+        assert_eq!(a.dest, Rtd::Unicast);
+        assert_eq!(a.nh[0].gw, gw);
+        assert_eq!(a.nh[0].labels.as_slice(), [777]);
+
+        // OSPF alone still gives the same gateway and cost.
+        c.net.lab_mut(0).command("disable l");
+        assert_eq!(he.resolved().src.borrow().as_ref().unwrap().nh[0].gw, gw);
+        rta_apply_hostentry(&mut a, &he, &[777]);
+        assert!(a.resolution_failed);
+        c.net.lab_mut(0).command("enable l");
+        c.wait_for_paths();
+    }
+}
+
 /// Failures at random; when all is repaired, everybody has right paths to everybody.
 #[test]
 fn random_networks() {
@@ -425,6 +456,41 @@ fn chosen_networks() {
     assert!(bindings(&mut c, "192.0.2.77").ends_with(refused));
     set(&mut c, "lo", 1, &["192.0.2.1/32", "192.0.2.77/32"]);
     assert_eq!(bindings(&mut c, "192.0.2.77"), "192.0.2.77/32: implicit null");
+}
+
+#[test]
+fn recheck_paths_and_labels_with_limits() {
+    let config = |paths: &str, labels: &str| {
+        format!(
+            "{COMMON} protocol ldp l {{
+            ipv4 {{ table lsp4; {paths}; import limit 1 action disable; }};
+            mpls {{ table mtab; import {labels}; receive limit 1 action disable; }};
+            interface \"l*\" {{ hello 1; hold 3; }}; {KEEPALIVE} }}"
+        )
+    };
+    // The IGP export selects a class for both tables. The two import
+    // policies can instead require releasing slots in opposite orders.
+    for from_igp in [true, false] {
+        let mut c = Chain::new(3, &usual());
+        assert_eq!(c.routes(1, "mtab").len(), 2);
+        for (host, via, other) in [(1, "l0", "l1"), (3, "l1", "l0"), (1, "l0", "l1")] {
+            let net = format!("192.0.2.{host}/32");
+            let (policy, link) = if from_igp {
+                (config(&format!("import all; export where net = {net}"), "all"), via)
+            } else {
+                (config(&format!("import where net = {net}"), &format!("where ifname = \"{other}\"")), other)
+            };
+            c.configure(1, &policy);
+            c.net.run(secs(1));
+            let paths = c.routes(1, "lsp4");
+            let labels = c.routes(1, "mtab");
+            assert!(matches!(&paths[..], [r] if r.starts_with(&net)), "{paths:?}");
+            assert!(matches!(&labels[..], [r] if r.contains(link)), "{labels:?}");
+        }
+        c.configure(1, &config("import all", "all"));
+        c.net.run(secs(1));
+        assert!(c.cli(1, "show protocols l").contains(" down "));
+    }
 }
 
 /// Other options apply to a running session where that is possible.

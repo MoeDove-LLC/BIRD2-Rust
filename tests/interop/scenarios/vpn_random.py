@@ -1,11 +1,11 @@
 """VPN protocols of both programs with the same random routes and configurations.
 VPN_ROUNDS and VPN_SEED make longer or other tests."""
 
-import os
 import random
 import re
 
 from netlab import Failure, check
+from scenarios import seeded_rounds
 from scenarios import _bgp_messages as msgs
 from scenarios.bgp_update import Speaker, shown
 
@@ -117,7 +117,7 @@ def network_routes(rnd):
 
 
 def test_l3vpn(lab, a, b):
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("VPN_ROUNDS", 25), ("VPN_SEED", 1)))
+    rounds, seed = seeded_rounds("VPN", 25)
     rnd = random.Random(seed)
     options = Options(rnd)
     nodes, speakers = [], []
@@ -206,7 +206,7 @@ def aggregating(rnd, chosen):
 
 def test_aggregator(lab, a, b):
     """Groups and merged routes are the same."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("VPN_ROUNDS", 25), ("VPN_SEED", 1)))
+    rounds, seed = seeded_rounds("VPN", 25)
     rnd = random.Random(seed)
     # The original crashes with `dest`, and lists in its keys point to memory which may
     # be used again.

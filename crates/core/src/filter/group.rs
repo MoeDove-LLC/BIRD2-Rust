@@ -60,6 +60,13 @@ pub fn route_key(p: &mut Parser<'_>) -> CfResult<Option<RouteKey>> {
 }
 
 impl RouteKey {
+    /// An expression may consult validation tables while forming a group.
+    pub fn expression(&self) -> Option<&Line> {
+        match &self.0 {
+            Kind::Term(line) => Some(line),
+            _ => None,
+        }
+    }
     /// Is it the attribute `net`?
     pub fn is_net(&self) -> bool {
         matches!(self.0, Kind::Static(StaticAttr::Net))
@@ -77,7 +84,12 @@ impl RouteKey {
     /// Append the value of the key for the route. Nothing is appended after an error.
     pub fn write(&self, core: &Core, n: &NetAddr, r: &Rte, out: &mut KeyBytes) -> Result<(), KeyError> {
         match &self.0 {
-            Kind::Static(a) => write_val(&a.get(n, r), out).map_err(KeyError::Unsupported),
+            Kind::Static(a) => {
+                if matches!(a, StaticAttr::Dest | StaticAttr::Gw | StaticAttr::Ifname) {
+                    out.push(u8::from(r.attrs.resolution_failed));
+                }
+                write_val(&a.get(n, r), out).map_err(KeyError::Unsupported)
+            }
             Kind::Dynamic(a) => {
                 write_attr(a, &r.attrs, out);
                 Ok(())
@@ -148,12 +160,17 @@ fn write_val(v: &Val, out: &mut KeyBytes) -> Result<(), &'static str> {
 }
 
 /// Give the merged route `to` attributes which are the same in all routes of a
-/// group, taken from one of them. Read-only attributes and expressions are left
-/// out.
+/// group, taken from its newest member. The iterator runs from oldest to newest.
+/// Read-only attributes and expressions are left out.
 ///
 /// The next hop is copied at once, so the result does not depend on the order of
 /// keys. The attribute `gw` implies its interface.
-pub fn copy_common(keys: &[RouteKey], from: &Rta, to: &mut Rta) {
+pub fn copy_common<'a>(
+    keys: &[RouteKey],
+    mut members: impl DoubleEndedIterator<Item = &'a Rte>,
+    to: &mut Rta,
+) {
+    let from = &members.next_back().expect("the group is not empty").attrs;
     let statics = || {
         keys.iter().filter_map(|k| match k.0 {
             Kind::Static(a) => Some(a),
@@ -172,9 +189,17 @@ pub fn copy_common(keys: &[RouteKey], from: &Rta, to: &mut Rta) {
         }
     }
 
+    if has(&[StaticAttr::Dest, StaticAttr::Gw, StaticAttr::Ifname]) {
+        to.resolution_failed = from.resolution_failed;
+    }
+    let via = has(&[StaticAttr::Gw, StaticAttr::Ifname]);
+    if via {
+        // Keep failed lookups too. They must yield to an independent way on recovery.
+        to.hostentry = resolution_source(from, members, has(&[StaticAttr::Gw])).hostentry.clone();
+    }
     let Some(old) = from.nexthop().filter(|_| from.dest == Rtd::Unicast) else { return };
     let mut nh = Nexthop::default();
-    if has(&[StaticAttr::Gw, StaticAttr::Ifname]) {
+    if via {
         to.dest = Rtd::Unicast;
         nh.iface = old.iface.clone();
     }
@@ -193,6 +218,33 @@ pub fn copy_common(keys: &[RouteKey], from: &Rta, to: &mut Rta) {
     if nh != Nexthop::default() {
         to.nh = [nh].into();
     }
+}
+
+/// The newest member can itself resolve through this group. Prefer a shorter
+/// way to the same next hop if possible. Never invent an independent exit.
+fn resolution_source<'a>(
+    mut from: &'a Rta,
+    members: impl Iterator<Item = &'a Rte>,
+    gateway: bool,
+) -> &'a Rta {
+    let (Some(he), Some(old)) = (&from.hostentry, from.nexthop()) else { return from };
+    let mut best = he.anchor_depth().unwrap_or(usize::MAX);
+    for r in members {
+        let a = &r.attrs;
+        let Some(n) = a.nexthop().filter(|_| a.is_reachable() && !a.resolution_failed) else { continue };
+        // The gateway key implies its interface and onlink without comparing them.
+        if !crate::iface::same_iface(n.iface.as_ref(), old.iface.as_ref())
+            || gateway && n.onlink != old.onlink
+        {
+            continue;
+        }
+        let Some(he) = &a.hostentry else { return a };
+        if let Some(depth) = he.anchor_depth().filter(|d| *d < best) {
+            best = depth;
+            from = a;
+        }
+    }
+    from
 }
 
 impl DynAttr {

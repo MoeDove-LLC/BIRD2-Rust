@@ -301,10 +301,13 @@ def test_network(lab, a, b):
     random_network(lab, [a, b, a, b, a], fast, 6, 60, (0.3, 0.3, 0.3))
 
 
-def test_demand_network(lab, a, b):
+def test_demand_network(lab, a):
     """Every loss is repaired on demand circuits, although nothing is sent regularly."""
     demand = "demand circuit; retransmit time 200 ms; timeout time 5; garbage time 4;"
     random_network(lab, [a] * 5, demand, 6, 90, (0.3, 0.3, 0.3))
 
 
 test_demand_network.new_only = True
+
+
+test_same_packets.differential = True

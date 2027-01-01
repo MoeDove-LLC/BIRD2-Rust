@@ -94,6 +94,13 @@ impl Lab {
             }
         });
     }
+    /// Advance the shared clock of this thread, then process due timers
+    /// and the work they enqueue in this daemon. A jump visits only its end.
+    /// Use smaller steps for repeated timers, or `wait` for real I/O.
+    pub fn advance(&mut self, t: Btime) {
+        Self::skip_time(t);
+        self.settle();
+    }
     /// Move the clock of all daemons of this thread. Their timers fire when they run next
     /// time.
     pub fn skip_time(t: Btime) {
@@ -290,15 +297,7 @@ pub const DUMMY: ProtoClass = ProtoClass {
     parse_item: |_, _| Ok(false),
     postconfig: |_, _| Ok(()),
     init: |_, id, _| Box::new(Dummy { id }),
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: None,

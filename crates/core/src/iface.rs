@@ -4,7 +4,7 @@ use crate::dump::Dump;
 use crate::attrs::{Rta, EA_IFACE_TYPE, IF_TYPE_BRIDGE};
 use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
-use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
+use crate::{cli_msg, log_trace, log_warn, trace, Core};
 use bird_lib::ip::RouterId;
 use bird_lib::{Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Scope};
 use std::cell::{Cell, RefCell};
@@ -79,6 +79,14 @@ impl Ifa {
     pub fn has(&self, f: IfFlags) -> bool {
         self.flags.get().contains(f)
     }
+    pub(crate) fn is_ipv4_subnet(&self) -> bool {
+        self.ip.is_ip4() && self.prefix.pxlen() < 31 && !self.has(IfFlags::IA_PEER)
+    }
+    /// Removing this subnet can make its network and broadcast addresses usable.
+    pub(crate) fn reserved_addresses(&self) -> impl Iterator<Item = IpAddr> {
+        let subnet = self.is_ipv4_subnet();
+        [self.prefix.prefix(), self.brd].into_iter().filter(move |ip| subnet && !ip.is_zero())
+    }
 }
 
 /// Network interface. Compare by [`Rc::ptr_eq`]; objects stay valid as long as
@@ -90,6 +98,7 @@ pub struct Iface {
     pub mtu: Cell<u32>,
     /// OS index, zero when unknown (referenced by configuration only).
     pub index: Cell<u32>,
+    generation: Cell<u64>,
     pub master_index: Cell<u32>,
     pub master: RefCell<Option<Rc<Iface>>>,
     pub addrs: RefCell<Vec<Rc<Ifa>>>,
@@ -107,6 +116,20 @@ pub struct Iface {
 }
 
 impl Iface {
+    /// The interface change at which this device acquired its current index.
+    /// Names and even indices may be reused after an observed deletion.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// Lifetime of this port on its current master. Both interfaces get a fresh
+    /// list order on replacement, including a move that keeps the same index.
+    /// Compare together with the port and master indices.
+    pub fn attachment_generation(&self) -> u64 {
+        let master = self.master.borrow();
+        self.order.get().max(master.as_ref().map_or(0, |i| i.order.get()))
+    }
+
     pub fn has(&self, f: IfFlags) -> bool {
         self.flags.get().contains(f)
     }
@@ -206,6 +229,12 @@ impl ConnectedNets {
         };
         [host(a.ip), net]
     }
+    fn covering(&self, (ip, len): (Ip6, u8)) -> impl Iterator<Item = &Rc<Iface>> {
+        self.lens
+            .range(..=len)
+            .filter_map(move |(&len, _)| self.ifaces.get(&(ip.and(Ip6::mkmask(len)), len)))
+            .flatten()
+    }
     fn add(&mut self, i: &Rc<Iface>, a: &Ifa) {
         for (ip, len) in Self::keys(a) {
             self.ifaces.entry((ip, len)).or_default().push(i.clone());
@@ -235,12 +264,18 @@ impl IfaceTable {
     /// Interfaces with an address or a network which contains the given one, in the order
     /// of the list.
     pub(crate) fn connected_to(&self, a: IpAddr) -> Vec<Rc<Iface>> {
-        let nets = &self.nets;
-        let at = |len: &u8| nets.ifaces.get(&(a.to_ip6().and(Ip6::mkmask(*len)), *len));
-        let mut list: Vec<_> = nets.lens.keys().filter_map(at).flatten().cloned().collect();
+        let mut list: Vec<_> = self.covering_ip(a).cloned().collect();
         list.sort_unstable_by_key(|i| i.order.get());
         list.dedup_by_key(|i| i.order.get());
         list
+    }
+    pub(crate) fn covering_ip(&self, ip: IpAddr) -> impl Iterator<Item = &Rc<Iface>> {
+        self.nets.covering((ip.to_ip6(), 128))
+    }
+    /// Interfaces on which a newly connected address or network may
+    /// have a less specific match, including point-to-point peers.
+    pub(crate) fn covering(&self, a: &Ifa) -> impl Iterator<Item = &Rc<Iface>> {
+        ConnectedNets::keys(a).into_iter().flat_map(|key| self.nets.covering(key))
     }
     fn next_order(&mut self) -> u64 {
         self.last_order += 1;
@@ -252,6 +287,7 @@ impl IfaceTable {
             flags: Cell::new(IfFlags::SHUTDOWN),
             mtu: Cell::new(0),
             index: Cell::new(0),
+            generation: Cell::new(0),
             master_index: Cell::new(0),
             master: RefCell::new(None),
             addrs: Default::default(),
@@ -270,6 +306,9 @@ impl IfaceTable {
     }
     fn set_index(&mut self, i: &Rc<Iface>, index: u32) {
         let old = i.index.replace(index);
+        if old != index {
+            i.generation.set(self.changes);
+        }
         self.masters_changed |= self.slaves.contains_key(&old) || self.slaves.contains_key(&index);
         if self.by_index.get(&old).is_some_and(|x| Rc::ptr_eq(x, i)) {
             self.by_index.remove(&old);
@@ -499,10 +538,10 @@ impl Core {
     /// `if_notify_change`. For an interface going down, neighbors hear first,
     /// then addresses, then the interface; the reverse when it comes up.
     fn if_notify_change(&mut self, c: IfChange, i: &Rc<Iface>) {
-        if c.intersects(IfChange::UPDOWN | IfChange::LINK) {
-            self.rt_iface_changed(i);
-        }
         let addrs = i.addrs.borrow().clone();
+        if c.intersects(IfChange::UPDOWN | IfChange::LINK) {
+            self.rt_iface_changed(i, if c.contains(IfChange::UP) { &addrs } else { &[] });
+        }
         if c.contains(IfChange::DOWN) {
             self.neigh_if_down(i);
             addrs.iter().for_each(|a| self.ifa_notify_protos(IfChange::DOWN, i, a));
@@ -655,9 +694,11 @@ impl Core {
         i.addrs.borrow_mut().push(a.clone());
         self.ifaces.nets.add(i, &a);
         i.flags.set(i.flags.get() | IfFlags::NEEDS_RECALC);
-        if i.is_up() {
-            self.rt_iface_changed(i);
-            self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
+        if !i.has(IfFlags::TMP_DOWN) {
+            self.rt_iface_changed(i, std::slice::from_ref(&a));
+            if i.is_up() {
+                self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
+            }
             self.neigh_ifa_up(i, &a);
         }
         a
@@ -681,7 +722,7 @@ impl Core {
                 i.flags.set(i.flags.get() | lost | IfFlags::NEEDS_RECALC);
             }
         }
-        self.rt_iface_changed(i);
+        self.rt_ifa_removed(i, &a);
         // Own addresses are neighbors even when the interface is down.
         self.neigh_ifa_down(i, &a);
         if i.is_up() {
@@ -709,6 +750,15 @@ impl Core {
         }
         if i.has(IfFlags::TMP_DOWN) {
             self.if_change_flags(i, i.flags.get() - IfFlags::TMP_DOWN);
+            // No UP notification when the interface stays down. Its own
+            // addresses may still have appeared or changed VRF.
+            if !i.is_up() && !i.addrs.borrow().is_empty() {
+                let addrs = i.addrs.borrow().clone();
+                self.rt_iface_changed(i, &addrs);
+                for a in addrs {
+                    self.neigh_ifa_up(i, &a);
+                }
+            }
         }
     }
     pub fn if_end_update(&mut self) {
@@ -818,6 +868,15 @@ impl Core {
     /// Lowest IPv4 address of an interface which is up administratively, zero
     /// when there is none (`if_choose_router_id`).
     pub fn if_choose_router_id(&self, mask: Option<&IfacePatt>, old_id: u32) -> u32 {
+        self.choose_router_id(mask, old_id, &crate::log::log_msg)
+    }
+
+    pub(crate) fn choose_router_id(
+        &self,
+        mask: Option<&IfacePatt>,
+        old_id: u32,
+        report: crate::conf::Report<'_>,
+    ) -> u32 {
         let mut best: Option<(u32, &str)> = None;
         for i in &self.ifaces.list {
             if !i.has(IfFlags::ADMIN_UP) || i.has(IfFlags::SHUTDOWN) {
@@ -837,7 +896,10 @@ impl Core {
         }
         let Some((id, name)) = best else { return 0 };
         if id != old_id {
-            log_info!("Chosen router ID {} according to interface {name}", RouterId(id));
+            report(
+                crate::log::Level::Info,
+                format_args!("Chosen router ID {} according to interface {name}", RouterId(id)),
+            );
         }
         id
     }

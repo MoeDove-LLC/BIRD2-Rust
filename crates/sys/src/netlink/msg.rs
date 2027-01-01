@@ -199,6 +199,8 @@ pub struct Request {
     buf: Vec<u8>,
     /// Some attribute is longer than its 16-bit length allows.
     overflow: bool,
+    /// A missing routing table is a successful, empty dump.
+    pub(super) missing_is_empty: bool,
 }
 
 impl Request {
@@ -209,7 +211,7 @@ impl Request {
         buf.resize(HEADER, 0);
         buf[4..6].copy_from_slice(&ty.to_ne_bytes());
         buf[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | flags) as u16).to_ne_bytes());
-        let mut r = Request { buf, overflow: false };
+        let mut r = Request { buf, overflow: false, missing_is_empty: false };
         r.raw(fixed);
         r
     }

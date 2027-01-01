@@ -1,5 +1,6 @@
 //! Protocol `l3vpn` in a running daemon, with static routes instead of BGP.
 
+use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
 use bird_proto_l3vpn::L3VPN;
 use bird_proto_static::STATIC;
@@ -87,6 +88,26 @@ fn export_to_vpn() {
 
     l.command("disable site");
     assert!(l.routes("v4").is_empty() && l.routes("mt").is_empty());
+}
+
+/// The imported prefix covers its own PE. Losing the /32 must invalidate
+/// the path, even though the VRF still sees the covering prefix.
+#[test]
+fn imported_route_cannot_resolve_its_own_endpoint() {
+    let mut l = lab();
+    let endpoint = "
+        protocol static root { ipv4 { table t4; }; route 192.0.2.7/32 via 192.0.2.7; }
+        protocol static site { vpn4 { table v4; }; igp table t4;
+            route 7:1 192.0.2.0/24 recursive 192.0.2.7 { bgp_ext_community.add((rt,1,1)); };
+        }";
+    let attach = vpn(&format!("{MPLS} rd 5:6; import target (rt,1,1); export target (rt,1,1);"));
+    configure(&mut l, &format!("{endpoint} {attach}"));
+    let vrf = |l: &Lab| best(l, "t4", "192.0.2.0/24").attrs.dest;
+    assert_eq!(vrf(&l), Rtd::Unicast);
+    l.command("disable root");
+    assert_eq!(vrf(&l), Rtd::Unreachable);
+    l.command("enable root");
+    assert_eq!(vrf(&l), Rtd::Unicast);
 }
 
 #[test]
@@ -213,6 +234,34 @@ fn both_families() {
     assert_eq!(l.routes("t6"), ["2001:db8:1::/48 blackhole [s6]", "2001:db8:2::/48 blackhole [l]"]);
 }
 
+/// A VRF device is no substitute for a failed site lookup. Explicit
+/// discard routes still belong to the VRF, even with a live alternative.
+#[test]
+fn site_export_tracks_the_usable_path() {
+    let mut l = lab();
+    let share = vpn(&format!("{MPLS} rd 5:6; import target none; export target (rt,1,1); vrf \"vrf1\";"));
+    let sites = "
+        protocol static root { ipv4; route 10.8.0.0/24 via 192.0.2.9; }
+        protocol static leaf { ipv4 { table t4; }; igp table master4;
+            route 10.1.0.0/16 recursive 10.8.0.1;
+            route 10.2.0.0/16 unreachable;
+        }
+        protocol static spare { ipv4 { table t4; preference 50; };
+            route 10.1.0.0/16 via 192.0.2.8;
+            route 10.2.0.0/16 via 192.0.2.8;
+        }";
+    configure(&mut l, &format!("{sites} {share}"));
+    let direct = "5:6 10.1.0.0/16 unicast 192.0.2.9%eth0 [l]";
+    let discard = "5:6 10.2.0.0/16 unicast %vrf1 [l]";
+    assert_eq!(l.routes("v4"), [direct, discard]);
+    l.command("disable root");
+    assert_eq!(l.routes("v4"), ["5:6 10.1.0.0/16 unicast 192.0.2.8%eth0 [l]", discard]);
+    l.command("disable spare");
+    assert_eq!(l.routes("v4"), [discard]);
+    l.command("enable root");
+    assert_eq!(l.routes("v4"), [direct, discard]);
+}
+
 /// Two instances exchange routes through the VPN table.
 #[test]
 fn leaking_between_vrfs() {
@@ -239,6 +288,79 @@ fn leaking_between_vrfs() {
     assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
     configure(&mut l, &text("(rt,1,2)"));
     assert!(l.routes("u4").is_empty());
+}
+
+/// The lowest free number must not depend on when the disabled owners start.
+#[test]
+fn fixed_rds_before_auto() {
+    let auto = vpn(&format!("{MPLS} rd auto; route target (rt,1,1);"));
+    let fixed = format!("protocol l3vpn b {{ disabled; {MPLS} rd 10.0.0.1:1; route target (rt,1,1); }}");
+    let shared = fixed.replace("l3vpn b", "l3vpn c");
+    for pair in [format!("{auto} {fixed} {shared}"), format!("{fixed} {shared} {auto}")] {
+        let mut l = lab();
+        configure(&mut l, &format!("{SITE} {pair}"));
+        assert_eq!(networks(&l, "v4")[0], "10.0.0.1:2 10.1.0.0/16");
+    }
+}
+
+#[test]
+fn rd_survives_replacement_and_undo() {
+    let mut l = lab();
+    let base = format!("{TABLES} {SITE} {}", vpn(&format!("{MPLS} rd auto; route target (rt,1,1);")));
+    let first = format!("protocol l3vpn first {{ {MPLS} rd auto; route target (rt,1,1); }}");
+    let initial = base.replace("protocol l3vpn l", &format!("{first} protocol l3vpn l"));
+    let prefix = "10.0.0.1:2 10.1.0.0/16";
+    l.configure(&initial);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.configure(&base);
+    l.command("restart l");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+
+    // Switch both the site and its VPN to an equivalent table. The lower RD is free.
+    let moved = base.replace("t4", "other");
+    l.configure(&moved);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.command("configure undo");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+
+    let disabled = base.replace("rd auto", "disabled; rd auto");
+    l.configure(&format!("router id 10.0.0.9; {disabled}"));
+    l.command("enable l");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.command("disable l");
+    l.configure(&base);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+}
+
+#[test]
+fn fixed_rd_cannot_displace_an_automatic_owner() {
+    let mut l = lab();
+    let auto = vpn(&format!("{MPLS} rd auto; route target (rt,1,1);"));
+    let claim = format!("protocol l3vpn b {{ {MPLS} rd 10.0.0.1:1; route target (rt,1,1); }}");
+    let config = format!("{TABLES} {SITE} {auto}");
+    let collision = format!("{config} {claim}");
+    // Cold parsing can reserve the fixed RD first. The same candidate must
+    // fail if the automatic owner got that number before it was committed.
+    let pending = l.run(|core| core.config_parse_str("pending", &collision)).unwrap();
+    l.configure(&config);
+    let error = l.config_error(&collision);
+    for word in ["10.0.0.1:1", "l", "b"] {
+        assert!(error.split_whitespace().any(|s| s == word), "{error}");
+    }
+    let result = l.run(|core| core.config_commit(pending, Reconfig::Hard, Btime::secs(1)));
+    assert_eq!(result, CommitResult::Rejected);
+    assert_eq!(l.core.config_status(), (CommitResult::Done, None));
+    l.command("restart l");
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
+
+    // Wait for the original routes to be withdrawn before handing over the number.
+    l.commit(&format!("{TABLES} {SITE}"), Reconfig::Hard);
+    let takeover = format!("{TABLES} {claim}");
+    assert!(l.config_error(&takeover).contains("10.0.0.1:1"));
+    l.settle();
+    assert!(l.routes("v4").is_empty());
+    l.configure(&takeover);
+    assert_eq!(l.state("b"), "up");
 }
 
 /// All packets of the VRF have one label and are routed by its table.
@@ -297,33 +419,99 @@ fn next_hops_without_address() {
     );
 }
 
-/// Large tables are walked in the order of insertion, but a limit accepts the first routes in
-/// the order of the original. The order in the other table is another one, as networks have no
-/// route distinguisher there.
+/// A limit accepts the first routes in VPN table order. A nonbinding
+/// downstream limit must not change which prefixes reach the VRF.
 #[test]
 fn order_with_limit() {
-    let mut l = lab();
-    let route = |i: u32| format!("route 7:1 10.{}.{}.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};", i >> 8, i & 255);
-    let routes: String = (0..5000).map(route).collect();
-    configure(
-        &mut l,
-        &format!(
-            "protocol static remote {{ vpn4 {{ table v4; }}; {routes} }}
-            protocol l3vpn l {{ disabled; ipv4 {{ table t4; import limit 3 action block; }}; vpn4 {{ table v4; }};
-                {MPLS} rd 5:6; import target (rt,1,1); export target none; }}"
-        ),
-    );
-    l.command("enable l");
-    let mut first = |table: &str| -> Vec<String> {
-        let text = l.cli(&format!("show route table {table}"));
-        let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
-        let mut nets: Vec<_> = nets.take(3).map(str::to_string).collect();
-        nets.sort();
-        nets
+    let route = |i: u32| {
+        format!("route 7:1 10.{}.{}.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};", i >> 8, i & 255)
     };
-    let accepted = first("t4");
-    assert_eq!(accepted.len(), 3);
-    assert_eq!(accepted, first("v4"));
+    let routes: String = (0..1500).map(route).collect();
+    let export = "export limit 3 action block;";
+    for (source, destination) in
+        [("", "import limit 3 action block;"), (export, ""), (export, "import limit 10000 action block;")]
+    {
+        let mut l = lab();
+        configure(
+            &mut l,
+            &format!(
+                "protocol static remote {{ vpn4 {{ table v4; }}; {routes} }}
+                 protocol l3vpn l {{ disabled; ipv4 {{ table t4; {destination} }}; vpn4 {{ table v4; {source} }};
+                     {MPLS} rd 5:6; import target (rt,1,1); export target none; }}"
+            ),
+        );
+        l.command("enable l");
+        let mut first = |table: &str| -> Vec<String> {
+            let text = l.cli(&format!("show route table {table}"));
+            let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
+            let mut nets: Vec<_> = nets.take(3).map(str::to_string).collect();
+            nets.sort();
+            nets
+        };
+        let expected = first("v4");
+        assert_eq!(first("t4"), expected, "{source} {destination}");
+        assert_eq!(l.routes("t4").len(), 3);
+    }
+}
+
+fn limited_vrf(export: &str, import: &str) -> String {
+    format!(
+        "protocol static remote {{ vpn4 {{ table v4; }};
+             route 7:1 10.0.1.0/24 blackhole {{ preference = 1; bgp_ext_community.add((rt,1,1)); }};
+             route 7:1 10.0.2.0/24 blackhole {{ preference = 2; bgp_ext_community.add((rt,1,1)); }};
+         }}
+         protocol l3vpn l {{
+             ipv4 {{ table t4; {import} }};
+             vpn4 {{ table v4; export {export}; }};
+             {MPLS} rd 5:6; import target (rt,1,1); export target none;
+         }}"
+    )
+}
+
+/// The VPN side keeps exporting both networks. The import policy of the
+/// VRF may release the only place, even in a commit that lowers the limit.
+#[test]
+fn recheck_vrf_imports() {
+    let config = |limit, filter: &str| {
+        let import = format!("import {filter}; import limit {limit} action disable;");
+        limited_vrf("all; export limit 2 action block", &import)
+    };
+    for tighten in [true, false] {
+        let mut l = lab();
+        configure(&mut l, &config(2, "all"));
+        assert_eq!(networks(&l, "t4"), ["10.0.1.0/24", "10.0.2.0/24"]);
+        if tighten {
+            for n in ["10.0.1.0/24", "10.0.2.0/24", "10.0.1.0/24"] {
+                configure(&mut l, &config(1, &format!("where net = {n}")));
+                Lab::skip_time(Btime::secs(1));
+                l.settle();
+                assert_eq!(networks(&l, "t4"), [n]);
+            }
+        }
+        configure(&mut l, &config(1, "all"));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state("l"), "down");
+    }
+}
+
+/// Both VPN networks remain available. The only route in the VRF is
+/// initially filtered and still counts towards the receive limit.
+#[test]
+fn replace_filtered_vrf_input() {
+    let config = |export: &str, import: &str| {
+        limited_vrf(export, &format!("receive limit 1 action disable; {import}"))
+    };
+    for (old, new) in [(1, 2), (2, 1)] {
+        let mut l = lab();
+        let filter = format!("where preference = {old}");
+        configure(&mut l, &config(&filter, "import keep filtered; import none;"));
+        assert_eq!(l.routes("t4"), [format!("10.0.{old}.0/24 blackhole [l] filtered")]);
+        configure(&mut l, &config("all", &format!("import where net = 10.0.{new}.0/24;")));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.routes("t4"), [format!("10.0.{new}.0/24 blackhole [l]")]);
+    }
 }
 
 /// The same attributes give another result when an interface has changed.
@@ -384,15 +572,18 @@ fn best_usable_route() {
     };
     let (via, stale) = ("via 192.0.2.8", "bgp_community.add((65535, 6));");
     let better = "bgp_local_pref = 200;";
-    assert_eq!(choose(route(1, "unreachable", better), route(2, via, "")), (2, Rtd::Unicast));
+    let missing = "recursive 203.0.113.3";
+    assert_eq!(choose(route(1, missing, better), route(2, via, "")), (2, Rtd::Unicast));
+    // An explicit policy discard keeps its preference.
+    assert_eq!(choose(route(1, "unreachable", better), route(2, via, "")), (1, Rtd::Unreachable));
     assert_eq!(choose(route(1, via, &format!("{stale} {better}")), route(2, via, "")), (2, Rtd::Unicast));
     // A path which works is better than a new one which does not.
-    assert_eq!(choose(route(1, via, stale), route(2, "unreachable", better)), (1, Rtd::Unicast));
-    assert_eq!(choose(route(1, "unreachable", ""), route(2, "unreachable", better)), (2, Rtd::Unreachable));
+    assert_eq!(choose(route(1, via, stale), route(2, missing, better)), (1, Rtd::Unicast));
+    assert_eq!(choose(route(1, missing, ""), route(2, missing, better)), (2, Rtd::Unreachable));
 }
 
-/// A VPN route of BGP whose next hop is not resolvable does not get to a VRF, so another PE is
-/// used, RFC 4271 9.1.2.
+/// Prefer another PE while available. If none remain, protect the prefix
+/// locally until the path recovers or is withdrawn.
 #[test]
 fn lost_next_hop_of_a_pe() {
     let mut l = lab();
@@ -400,8 +591,8 @@ fn lost_next_hop_of_a_pe() {
     let route = |i: u32| format!("route 7:{i} 10.11.0.0/16 recursive 10.9.{i}.1 mpls 100 {{ {target} }};");
     let config = format!(
         "ipv4 table ti;
-         protocol static pe1 {{ ipv4 {{ table ti; }}; route 10.9.1.0/24 via 192.0.2.7; }}
-         protocol static pe2 {{ ipv4 {{ table ti; }}; route 10.9.2.0/24 via 192.0.2.8; }}
+         protocol static pe1 {{ ipv4 {{ table ti; }}; route 10.9.1.0/24 via 192.0.2.7 mpls 101; }}
+         protocol static pe2 {{ ipv4 {{ table ti; }}; route 10.9.2.0/24 via 192.0.2.8 mpls 102; }}
          protocol static remote {{ disabled; vpn4 {{ table v4; }}; igp table ti; {} {} }} {}",
         route(1),
         route(2),
@@ -413,8 +604,8 @@ fn lost_next_hop_of_a_pe() {
     l.core.channel_set_needs_next_hop(remote, true);
     l.command("enable remote");
     let gateways = |l: &Lab| {
-        let last = |r: &String| r.split_once("192.0.2.").unwrap().1[..1].to_string();
-        let mut found: Vec<_> = l.routes("t4").iter().map(last).collect();
+        let last = |r: &String| Some(r.split_once("192.0.2.")?.1[..1].to_string());
+        let mut found: Vec<_> = l.routes("t4").iter().filter_map(last).collect();
         found.sort();
         found.concat()
     };
@@ -428,5 +619,11 @@ fn lost_next_hop_of_a_pe() {
     ] {
         l.command(command);
         assert_eq!(gateways(&l), expected, "{command}");
+        assert_eq!(l.routes("t4")[0].contains("unreachable"), expected.is_empty(), "{command}");
     }
+    l.command("disable pe1");
+    l.command("restart l");
+    assert!(l.routes("t4")[0].contains("unreachable"));
+    l.command("disable remote");
+    assert!(l.routes("t4").is_empty());
 }

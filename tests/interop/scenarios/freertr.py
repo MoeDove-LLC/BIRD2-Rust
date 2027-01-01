@@ -12,6 +12,7 @@ import socket
 import subprocess
 import threading
 import time
+from unittest import SkipTest
 
 from netlab import Failure, check
 
@@ -123,8 +124,10 @@ def is_there():
 
 
 def needs_freertr(f):
-    def run(lab, a, b):
-        return f(lab, a) if is_there() else "skipped, freeRtr is not there"
+    def run(lab, a):
+        if not is_there():
+            raise SkipTest("freeRtr is not there")
+        return f(lab, a)
 
     run.new_only = True
     return run

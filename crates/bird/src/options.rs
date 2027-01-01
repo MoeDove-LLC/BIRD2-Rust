@@ -15,11 +15,27 @@ const CONTROL_SOCKET: &str = match option_env!("BIRD_CONTROL_SOCKET") {
     None => "/var/run/bird.ctl",
 };
 
+/// Both package checks list inputs and check the debug file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Inputs,
+    Start,
+}
+
+/// Number of output lists to read from a prior pass over the unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitCheck {
+    Starting(usize),
+    Retained(usize),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     pub config: PathBuf,
     pub socket: PathBuf,
     pub parse_only: bool,
+    pub check: Option<Check>,
+    pub check_unit: Option<UnitCheck>,
     pub foreground: bool,
     /// File for debugging messages, empty for the terminal.
     pub debug: Option<String>,
@@ -57,6 +73,8 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
         config: PathBuf::new(),
         socket: PathBuf::new(),
         parse_only: false,
+        check: None,
+        check_unit: None,
         foreground: false,
         debug: None,
         pid_file: None,
@@ -67,6 +85,27 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
     let mut extra = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if let Some(n) = arg.strip_prefix("--check-unit=") {
+            if o.check_unit.is_some() {
+                return Err(Exit::Usage(None));
+            }
+            o.check_unit = Some(if let Some(n) = n.strip_prefix("retained:") {
+                UnitCheck::Retained(n.parse().map_err(|_| Exit::Usage(None))?)
+            } else {
+                UnitCheck::Starting(n.parse().map_err(|_| Exit::Usage(None))?)
+            });
+            o.parse_only = true;
+            continue;
+        }
+        if matches!(arg.as_str(), "--check-start" | "--check-inputs") {
+            let check = if arg == "--check-start" { Check::Start } else { Check::Inputs };
+            if o.check.is_some_and(|old| old != check) {
+                return Err(Exit::Usage(Some("cannot combine --check-start and --check-inputs".into())));
+            }
+            o.check = Some(check);
+            o.parse_only = true;
+            continue;
+        }
         let Some(mut cluster) = arg.strip_prefix('-').filter(|a| !a.is_empty()) else {
             extra = true;
             continue;
@@ -111,6 +150,14 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
     if extra {
         return Err(Exit::Extra);
     }
+    if o.check_unit.is_some() && o.check.is_none() {
+        return Err(Exit::Usage(Some("--check-unit requires --check-start or --check-inputs".into())));
+    }
+    if let Some(UnitCheck::Retained(n)) = o.check_unit {
+        if n == 0 || o.check != Some(Check::Start) {
+            return Err(Exit::Usage(None));
+        }
+    }
     let default = |path: &str| match Path::new(path).file_name() {
         Some(name) if local => name.into(),
         _ => PathBuf::from(path),
@@ -139,6 +186,10 @@ Options:
   -l                   Look for a configuration file and a control socket
                        in the current working directory
   -p                   Test configuration file and exit without start
+  --check-inputs       List configuration inputs for a parse-only command
+  --check-start        Also check output paths and list inputs for a package switch
+  --check-unit=N       Compare inputs with N output lists from the unit on stdin
+  --check-unit=retained:N  Protect the inputs and primary socket of a retained instance
   -P <pid-file>        Create a PID file with given filename
   -R                   Apply graceful restart recovery after start
   -s <control-socket>  Use given filename for a control socket
@@ -170,6 +221,8 @@ mod tests {
             config: "a.conf".into(),
             socket: "b.ctl".into(),
             parse_only: true,
+            check: None,
+            check_unit: None,
             foreground: true,
             debug: Some("log".into()),
             pid_file: Some("pid".into()),
@@ -208,5 +261,14 @@ mod tests {
         assert_eq!(run("-fc"), usage("option requires an argument -- 'c'"));
         assert_eq!(run("-b"), Err(Exit::Usage(None)));
         assert_eq!(run("file -f"), Err(Exit::Extra));
+        assert!(run("--check-inputs --check-start").is_err());
+        assert!(run("--check-start --check-inputs").is_err());
+        assert!(run("--check-unit=0").is_err());
+        assert!(run("-p --check-unit=1").is_err());
+        assert!(run("--check-start --check-unit=1 --check-unit=0").is_err());
+        assert!(run("--check-start --check-unit=retained:0").is_err());
+        assert!(run("--check-inputs --check-unit=retained:1").is_err());
+        assert!(run("--check-unit=0 --check-start").unwrap().parse_only);
+        assert!(run("--check-inputs --check-unit=2").unwrap().parse_only);
     }
 }

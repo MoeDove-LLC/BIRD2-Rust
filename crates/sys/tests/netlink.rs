@@ -64,7 +64,7 @@ fn check_only(s: &mut NlSocket, want: &Route) {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].same_dest(&want) && got[0].same_attrs(&want), "\n got {:?}\nwant {want:?}", got[0]);
     assert_eq!((&got[0].net, got[0].priority), (&want.net, want.priority));
-    assert_eq!(got[0].protocol, bird_sys::netlink::route::RTPROT_BIRD);
+    assert_eq!(got[0].protocol, RTPROT_BIRD);
 }
 /// Notifications in the order in which they come
 struct Listener {
@@ -287,7 +287,7 @@ fn own_changes_of_routes_are_not_reported() {
     cmd("ip link set lo up");
     let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_LINK]);
     let mut s = socket();
-    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    events.socket.ignore_own_changes(s.port()).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
     r.ty = libc::RTN_BLACKHOLE;
     s.request(r.install_request(RouteOp::Add)).unwrap();
@@ -296,6 +296,10 @@ fn own_changes_of_routes_are_not_reported() {
     cmd("ip route add blackhole 203.0.113.0/24 proto bird");
     cmd("ip route del blackhole 203.0.113.0/24");
     cmd("ip route add blackhole 198.51.100.0/24");
+    for added in [true, false] {
+        let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
+        assert!(matches!(e, Event::Route { new, route } if new == added && route.net == net("203.0.113.0/24")));
+    }
     let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
     assert!(matches!(e, Event::Route { new: true, route } if route.net == net("198.51.100.0/24")));
     // Other messages caused by anybody pass.
@@ -309,7 +313,7 @@ fn own_entries_of_bridges_are_not_reported() {
     }
     let mut events = EventSocket::open().unwrap();
     events.join(libc::RTNLGRP_NEIGH).unwrap();
-    events.ignore_own_changes(socket().port(), RTPROT_BIRD).unwrap();
+    events.ignore_own_changes(socket().port()).unwrap();
     for what in ["add", "del"] {
         cmd(&format!("/sbin/bridge fdb {what} 02:00:00:00:00:01 dev d0 master extern_learn"));
         // The database of the device itself
@@ -427,7 +431,7 @@ fn own_nexthop_objects() {
     }
     let mut s = socket();
     let mut events = Listener::new(&[libc::RTNLGRP_NEXTHOP]);
-    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    events.socket.ignore_own_changes(s.port()).unwrap();
     let lo = RouteNexthop { ifindex: index("lo"), ..RouteNexthop::default() };
     let object = |id, family, object| Nexthop { id, family, protocol: RTPROT_BIRD, object };
     let single = |id, family| object(id, Some(family), NexthopObject::Single(lo.clone()));

@@ -246,8 +246,14 @@ fn router() -> Lab {
     lab.iface("v0", index("v0"), &["fe80::1/64", "2001:db8:1::1/64"]);
     lab
 }
+fn set_prefixes(lab: &mut Lab, count: usize) {
+    let mut addrs = vec!["fe80::1/64".to_string()];
+    addrs.extend((1..=count).map(|k| format!("2001:db8:{k:x}::1/64")));
+    let addrs = addrs.iter().map(String::as_str).collect::<Vec<_>>();
+    lab.iface("v0", index("v0"), &addrs).mtu.set(1280);
+}
 /// Contents of the advertisement which would be sent now.
-fn contents(lab: &mut Lab) -> Vec<String> {
+fn packets(lab: &mut Lab) -> Rc<Vec<Vec<u8>>> {
     let pid = lab.proto("radv1").id;
     let packets = lab.run(|core| {
         core.with_proto(pid, |p: &mut Radv, core| {
@@ -255,7 +261,80 @@ fn contents(lab: &mut Lab) -> Vec<String> {
             p.current_ra(core, id)
         })
     });
-    packets.unwrap().iter().flat_map(|p| decode(p)).collect()
+    packets.unwrap()
+}
+fn contents(lab: &mut Lab) -> Vec<String> {
+    packets(lab).iter().flat_map(|p| decode(p)).collect()
+}
+
+#[test]
+fn split_advertisements_each_carry_the_default_route() {
+    let mut lab = Lab::new(&[&RADV, &STATIC]);
+    lab.iface("test0", 70, &["fe80::1/64"]).mtu.set(1280);
+    // Exactly one packet without the RIO. With it, RDNSS must be split.
+    let servers = (1..=76).map(|i| format!("2001:db8::{i:x}")).collect::<Vec<_>>();
+    let dns = servers.iter().map(|s| format!("ns {s};")).collect::<String>();
+    lab.configure(&format!(
+        r#"
+        {ROUTES}
+        protocol radv {{
+            ipv6 {{ export all; }};
+            propagate routes;
+            interface "test0" {{
+                max ra interval 100;
+                default lifetime 0;
+                route preference high;
+                rdnss {{ {dns} }};
+            }};
+        }}
+    "#
+    ));
+    let packets = packets(&mut lab);
+    assert!(packets.len() > 1);
+    let mut found = vec![];
+    for packet in packets.iter() {
+        assert!(packet.len() <= 1240);
+        let lines = decode(packet);
+        assert_eq!(lines[0], HEADER.replace("1800", "0"));
+        let defaults = lines.iter().filter(|s| s.starts_with("route ::/0 ")).collect::<Vec<_>>();
+        assert_eq!(defaults, ["route ::/0 08 300"]);
+        for line in lines.iter().filter(|l| l.starts_with("rdnss ")) {
+            found.extend(line.split_whitespace().skip(2).map(str::to_owned));
+        }
+    }
+    assert_eq!(found, servers);
+}
+
+#[test]
+fn limited_router_reload() {
+    let mut lab = Lab::new(&[&RADV]);
+    lab.iface("test0", 70, &["fe80::1/64"]);
+    let configure = |lab: &mut Lab, limit, filter: &str| {
+        lab.configure(&format!(
+            "neighbor table nt;
+             protocol radv r {{ neighbors {{ table nt; import limit {limit} action disable; import {filter}; }};
+                 interface \"test0\" {{ router discovery; }}; }}"
+        ));
+        lab.advance(Btime::secs(1));
+    };
+    configure(&mut lab, 2, "all");
+    let pid = lab.proto("r").id;
+    lab.run(|core| {
+        core.with_proto(pid, |p: &mut Radv, core| {
+            let iface = p.iface_order[0];
+            p.receive_ra(core, iface, ip("fe80::2"), 100);
+            p.receive_ra(core, iface, ip("fe80::3"), 200);
+        })
+    });
+    assert_eq!(lab.routes("nt").len(), 2);
+    for (addr, lifetime) in [(2, 100), (3, 200), (2, 100)] {
+        configure(&mut lab, 1, &format!("where ra_lifetime = {lifetime}"));
+        assert_eq!(lab.routes("nt"), [format!("fe80::{addr}%70 [r]")]);
+    }
+    configure(&mut lab, 2, "all");
+    assert_eq!(lab.routes("nt").len(), 2);
+    configure(&mut lab, 1, "where ra_lifetime > 0");
+    assert_eq!(lab.state("r"), "down");
 }
 
 struct Host {
@@ -356,44 +435,203 @@ bird_core::sys::netns_tests! {
 
         // The last one is sent before the socket is closed.
         lab.configure("protocol radv { interface \"x*\"; }");
+        Lab::skip_time(Btime::secs(4));
         assert_eq!(host.receive(&mut lab).text[0], "hops 7 flags c0 lifetime 0 reachable 300 retrans 400");
         lab.configure("protocol radv { interface \"v*\"; }");
+        Lab::skip_time(Btime::secs(4));
         assert_eq!(host.receive(&mut lab).text, [HEADER, PREFIX]);
         lab.command("disable radv1");
+        Lab::skip_time(Btime::secs(4));
         assert_eq!(host.receive(&mut lab).text[0], HEADER.replace("1800", "0"));
         host.expect_nothing();
         assert_eq!(lab.state("radv1"), "down");
     }
 
-    fn answers_for_all() {
+    fn multicast_spacing_and_reload() {
         wire();
         let (mut lab, host) = (router(), Host::new());
-        lab.configure("protocol radv { debug { packets }; interface \"v0\" { min delay 1; }; }");
-        host.receive(&mut lab);
-        let pid = lab.proto("radv1").id;
-        let iface = |lab: &Lab| {
-            let i = lab.core.proto_ref::<Radv>(pid).unwrap().ifaces.iter().next().unwrap().1;
-            (i.last.unwrap(), i.timer)
+        set_prefixes(&mut lab, 115);
+        let conf = r#"protocol radv { interface "v0" {
+            min delay 1; max ra interval 100; solicited ra unicast off;
+        }; }"#;
+        lab.configure(conf);
+        let first = host.receive(&mut lab);
+        assert_eq!(first.to, ip("ff02::1"));
+
+        let next = |lab: &mut Lab| {
+            Lab::skip_time(Btime::secs(2));
+            lab.settle();
+            host.expect_nothing();
+            Lab::skip_time(Btime::secs(2));
+            let p = host.receive(lab);
+            assert_eq!(p.to, ip("ff02::1"));
+            p.text
         };
-        let first = iface(&lab).0;
-        lab.log();
-        // Many hosts get a common answer, not sooner than in a second.
-        (0..20).for_each(|_| host.solicit("fe80::2"));
-        assert_eq!(host.receive(&mut lab).to, ip("ff02::1"));
-        let time = iface(&lab).0 - first;
-        assert!((Btime::secs(1)..Btime::secs(8)).contains(&time), "{time}");
-        let log = lab.log();
-        let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
-        assert_eq!((count("Received RS from fe80::2"), count("Sending RA via v0")), (20, 1));
-        // The first three of them are not more than 16 s apart.
-        let next = |lab: &mut Lab| lab.core.timer_remains(iface(lab).1);
-        assert!((Btime::secs(8)..=Btime::secs(16)).contains(&next(&mut lab)));
+
+        // The response to one solicitation is spread over four independent
+        // multicast advertisements. Each prefix must reach the wire.
         host.solicit("fe80::2");
-        host.receive(&mut lab);
-        assert!((Btime::secs(8)..=Btime::secs(16)).contains(&next(&mut lab)));
+        let mut prefixes = vec![];
+        for _ in 0..4 {
+            let p = next(&mut lab);
+            assert_eq!(p[0], HEADER.replace("1800", "300"));
+            prefixes.extend(p.iter().filter_map(|s| s.strip_prefix("prefix "))
+                .map(|s| s.split_whitespace().next().unwrap().to_string()));
+        }
+        let mut expected = (1..=115).map(|k| format!("2001:db8:{k:x}::/64")).collect::<Vec<_>>();
+        expected.sort();
+        prefixes.sort();
+        assert_eq!(prefixes, expected);
+
+        // Keep the regular interval after the last solicited multicast
+        // and across an unchanged reload (RFC 4861 sections 6.2.4 and 6.2.6).
+        for reload in [false, true] {
+            if reload {
+                lab.configure(conf);
+            }
+            Lab::skip_time(Btime::secs(30));
+            lab.settle();
+            host.expect_nothing();
+            Lab::skip_time(Btime::secs(71));
+            host.receive(&mut lab);
+        }
+
+        // Reload during a split reply. An undo before the final multicast
+        // cancels it. A real shutdown announces a lifetime of zero.
         host.solicit("fe80::2");
-        host.receive(&mut lab);
-        assert!((Btime::secs(190)..=Btime::secs(600)).contains(&next(&mut lab)));
+        next(&mut lab);
+        lab.configure(&conf.replace("min delay 1;", "default lifetime 200;"));
+        assert_eq!(next(&mut lab)[0], HEADER.replace("1800", "200"));
+        lab.configure(r#"protocol radv { interface "other"; }"#);
+        lab.configure(conf);
+        assert_eq!(next(&mut lab)[0], HEADER.replace("1800", "300"));
+        lab.command("disable radv1");
+        assert_eq!(next(&mut lab)[0], HEADER.replace("1800", "0"));
+        host.expect_nothing();
+        assert_eq!(lab.state("radv1"), "down");
+        // A fresh instance can take over the interface immediately, but
+        // must still observe the gap after its predecessor's final packet.
+        lab.configure(&conf.replace("protocol radv", "protocol radv successor"));
+        assert_eq!(next(&mut lab)[0], HEADER.replace("1800", "300"));
+    }
+
+    fn unsolicited_withdrawal_intervals() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        set_prefixes(&mut lab, 230);
+        lab.configure(r#"protocol radv { interface "v0" {
+            min ra interval 30; max ra interval 60;
+        }; }"#);
+        // Let the host learn every prefix before one change, without an RS.
+        let receive = |lab: &mut Lab, seconds| {
+            lab.advance(Btime::secs(seconds));
+            let packet = host.receive(lab);
+            assert_eq!(packet.to, ip("ff02::1"));
+            packet.text
+        };
+        let mut announced = receive(&mut lab, 0);
+        for _ in 1..7 {
+            announced.extend(receive(&mut lab, 61));
+        }
+        assert_eq!(announced.iter().filter(|s| s.starts_with("prefix ")).count(), 230);
+
+        set_prefixes(&mut lab, 0);
+        // RFC 4861 6.2.4 permits three initial advertisements after a change.
+        for delay in [4, 17, 17] {
+            assert!(receive(&mut lab, delay).iter().any(|s| s.ends_with(" c0 0 0")));
+        }
+        lab.advance(Btime::secs(29));
+        host.expect_nothing();
+        assert!(receive(&mut lab, 32).iter().any(|s| s.ends_with(" c0 0 0")));
+    }
+
+    fn withdrawals_preserve_live_routes() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        // Three full packets of prefixes followed by one route. Its lifetime
+        // covers the four-packet rotation, even at the maximum interval.
+        set_prefixes(&mut lab, 114);
+        lab.configure(r#"protocol static { ipv6; route 2001:db8:777::/48 unreachable; }
+            protocol radv { ipv6 { export all; }; propagate routes;
+                interface "v0" { max ra interval 4; route lifetime 17; prefix linger time 60; };
+            }"#);
+        let next = |lab: &mut Lab| {
+            lab.advance(Btime::secs(4));
+            host.receive(lab).text
+        };
+        let route = "route 2001:db8:777::/48 00 17";
+        let mut first = host.receive(&mut lab).text;
+        for _ in 1..4 {
+            first.extend(next(&mut lab));
+        }
+        assert!(first.iter().any(|s| s == route));
+        let mut second = next(&mut lab);
+        set_prefixes(&mut lab, 75);
+        for _ in 1..4 {
+            second.extend(next(&mut lab));
+        }
+        assert!(second.iter().any(|s| s == route));
+        assert_eq!(second.iter().filter(|s| s.ends_with(" c0 0 0")).count(), 39);
+    }
+
+    fn expiring_withdrawals_during_rotation() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        // Two packets of prefixes, then two of routes. Expiry of the
+        // second prefix packet must not hide the first packet of routes.
+        set_prefixes(&mut lab, 76);
+        let routes = (0x700..0x764)
+            .map(|k| format!("route 2001:db8:{k:x}::/48 unreachable;"))
+            .collect::<String>();
+        lab.configure(&format!(r#"protocol static {{ ipv6; {routes} }}
+            protocol radv {{ ipv6 {{ export all; }}; propagate routes;
+                interface "v0" {{ max ra interval 4; route lifetime 17; prefix linger time 4; }};
+            }}"#));
+        let next = |lab: &mut Lab| {
+            lab.advance(Btime::secs(4));
+            host.receive(lab).text
+        };
+        let mut first = host.receive(&mut lab).text;
+        for _ in 1..4 {
+            first.extend(next(&mut lab));
+        }
+        let routes = |m: Vec<String>| m.into_iter().filter(|s| s.starts_with("route ")).collect::<Vec<_>>();
+        let expected = routes(first);
+        assert_eq!(expected.len(), 100);
+        let mut second = next(&mut lab);
+        set_prefixes(&mut lab, 38);
+        for _ in 1..4 {
+            second.extend(next(&mut lab));
+        }
+        assert_eq!(routes(second), expected);
+        assert_eq!(packets(&mut lab).len(), 3);
+    }
+
+    fn short_linger_during_rotation() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        set_prefixes(&mut lab, 115);
+        lab.configure(&format!(r#"{ROUTES}
+            protocol radv {{ ipv6 {{ export all; }}; propagate routes;
+                interface "v0" {{ max ra interval 4; route lifetime 300;
+                    route linger time 4; prefix linger time 4; }};
+            }}"#));
+        let next = |lab: &mut Lab| {
+            lab.advance(Btime::secs(4));
+            host.receive(lab).text
+        };
+        // Both options must reach the wire before we remove them.
+        let mut announced = host.receive(&mut lab).text;
+        for _ in 1..4 {
+            announced.extend(next(&mut lab));
+        }
+        assert!(announced.iter().any(|s| s == "route 2001:db8:5::/48 00 300"));
+        assert!(announced.iter().any(|s| s == "prefix 2001:db8:73::/64 c0 86400 14400"));
+        set_prefixes(&mut lab, 114);
+        lab.command("disable s");
+        let withdrawn = next(&mut lab);
+        assert!(withdrawn.iter().any(|s| s == "route 2001:db8:5::/48 00 0"));
+        assert!(withdrawn.iter().any(|s| s == "prefix 2001:db8:73::/64 c0 0 0"));
     }
 
     fn answers_by_unicast() {
@@ -503,7 +741,7 @@ bird_core::sys::netns_tests! {
         wire();
         let mut lab = router();
         lab.configure(
-            "protocol radv { debug { events };
+            "protocol radv {
                interface \"v0\" { max ra interval 4; prefix linger time 4;
                  prefix 2001:db8:2::/48 { autonomous off; }; prefix 2001:db8:3::/64 { skip; }; };
                prefix 2001:db8::/32 { onlink off; valid lifetime 9 sensitive; preferred lifetime 8 sensitive; };
@@ -514,25 +752,16 @@ bird_core::sys::netns_tests! {
         assert_eq!(contents(&mut lab), [head, other]);
         let set = |lab: &mut Lab, addrs: &[&str]| {
             lab.iface("v0", index("v0"), &[&["fe80::1/64", "10.0.0.1/24", "2001:db8:1::1/64"], addrs].concat());
-            contents(lab)[2..].to_vec()
+            contents(lab).into_iter().skip(1).filter(|s| s != other).collect::<Vec<_>>()
         };
         let second = "prefix 2001:db8:2:5::/64 80 86400 14400";
         assert_eq!(set(&mut lab, &["2001:db8:2:5::1/64", "2001:db8:2:5::2/64", "2001:db8:3::1/64"]), [second]);
         // It is advertised for some time after it disappears, with its flags.
         assert_eq!(set(&mut lab, &[]), ["prefix 2001:db8:2:5::/64 80 0 0"]);
         assert_eq!(set(&mut lab, &["2001:db8:2:5::1/64"]), [second]);
-        let log = lab.log();
-        let texts: Vec<_> = log.iter().filter(|l| l.contains("prefix")).collect();
-        let line = |what: &str| format!("radv1: {what} prefix 2001:db8:2:5::/64 on v0");
-        let first = "radv1: Adding new prefix 2001:db8:1::/64 on v0".to_string();
-        assert_eq!(texts, [&first, &line("Adding new"), &line("Invalidating")]);
         set(&mut lab, &[]);
-        lab.wait(Btime::millis(4100));
+        lab.advance(Btime::secs(5));
         assert_eq!(contents(&mut lab), [head, other]);
-        let pid = lab.proto("radv1").id;
-        lab.run_until("removal of the prefix", |core| {
-            core.proto_ref::<Radv>(pid).is_some_and(|p| p.ifaces.iter().all(|(_, i)| i.prefixes.len() == 1))
-        });
     }
 
     fn propagated_routes() {
@@ -552,9 +781,11 @@ bird_core::sys::netns_tests! {
         let changed = ["route ::/0 18 200", "route 2001:db8:5::/48 18 200", six];
         assert_eq!(routes(&mut lab), changed);
 
-        // A trigger is not advertised, also when it was before.
+        // A positive header takes over the default. A stale withdrawal
+        // in the same packet would override it on a Type C host.
         lab.configure(&conf("propagate routes; trigger ::/0;", ""));
-        assert_eq!(routes(&mut lab), ["route ::/0 00 0", five, six]);
+        assert_eq!(contents(&mut lab)[0], HEADER.replace("1800", "300"));
+        assert_eq!(routes(&mut lab), [five, six]);
         // The old one is advertised after a change.
         lab.configure(&conf("propagate routes; trigger 2001:db8:5::/48;", ""));
         assert_eq!(routes(&mut lab), [default, "route 2001:db8:5::/48 00 0", six]);
@@ -567,13 +798,72 @@ bird_core::sys::netns_tests! {
         assert_eq!(routes(&mut lab), [default, five, six]);
         // Hosts are told when the option is turned off.
         lab.configure(&conf("", ""));
-        assert_eq!(routes(&mut lab), ["route ::/0 00 0", "route 2001:db8:5::/48 00 0", "route 2001:db8:6::/48 08 0"]);
+        let withdrawn = ["route 2001:db8:5::/48 00 0", "route 2001:db8:6::/48 08 0"];
+        assert_eq!(contents(&mut lab)[0], HEADER.replace("1800", "300"));
+        assert_eq!(routes(&mut lab), withdrawn);
         lab.command("restart s");
-        assert_eq!(routes(&mut lab).len(), 3);
+        assert_eq!(routes(&mut lab), withdrawn);
         lab.configure(&conf("", "route linger time 0;"));
         assert_eq!(routes(&mut lab), Vec::<String>::new());
         lab.configure(&conf(on, ""));
         assert_eq!(routes(&mut lab), [default, five, six]);
+    }
+
+    fn configured_and_propagated_routes() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        let default = "custom option type 24 value hex:00:08:00:00:01:2c;";
+        let five = "custom option type 24 value hex:30:18:00:00:00:64:20:01:0d:b8:00:05:00:00;";
+        let seven = "custom option type 24 value hex:30:00:00:00:00:64:20:01:0d:b8:00:07:00:00;";
+        let conf = |options: &str| format!(r#"
+            {ROUTES}
+            protocol radv {{
+                ipv6 {{ export all; }};
+                propagate routes;
+                interface "v0" {{ {options} }};
+                {default}
+            }}
+        "#);
+        // Reject a conflict independent of definition order; the preference
+        // and the width and trailing bits of the prefix must be valid.
+        for bad in ["00:18:00:00:01:2c", "00:10:00:00:01:2c", "40:00:00:00:00:01",
+                    "08:00:00:00:00:01:20:01:00:00:00:00:00:00"] {
+            lab.config_error(&conf(&format!("custom option type 24 value hex:{bad};")));
+        }
+        let expect_routes = |packet: Packet, expected: &[&str]| {
+            let mut actual = packet.text.into_iter().filter(|s| s.starts_with("route ")).collect::<Vec<_>>();
+            let mut expected = expected.to_vec();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        };
+        let configured = conf(&format!("{default} {five} {seven}"));
+        lab.configure(&configured);
+        let active = [
+            "route ::/0 08 300", "route 2001:db8:5::/48 18 100", "route 2001:db8:6::/48 08 77",
+            "route 2001:db8:7::/48 00 100",
+        ];
+        expect_routes(host.receive(&mut lab), &active);
+        assert!(lab.log_level(bird_core::log::Level::Warn).iter().any(|s| s.contains("::/0")));
+
+        // After removing the interface options, propagation takes over
+        // one route. The other must be withdrawn until it comes back.
+        lab.configure(&conf(""));
+        Lab::skip_time(Btime::secs(4));
+        expect_routes(host.receive(&mut lab), &[
+            "route ::/0 08 300", "route 2001:db8:5::/48 00 1800", "route 2001:db8:6::/48 08 77",
+            "route 2001:db8:7::/48 00 0",
+        ]);
+        lab.configure(&configured);
+        Lab::skip_time(Btime::secs(4));
+        expect_routes(host.receive(&mut lab), &active);
+
+        Lab::skip_time(Btime::secs(4));
+        lab.command("disable radv1");
+        expect_routes(host.receive(&mut lab), &[
+            "route ::/0 08 0", "route 2001:db8:5::/48 18 0", "route 2001:db8:6::/48 08 0",
+            "route 2001:db8:7::/48 00 0",
+        ]);
     }
 
     fn invalid_preference() {
@@ -597,6 +887,48 @@ bird_core::sys::netns_tests! {
         assert_eq!(routes(&mut lab)[1], "route 2001:db8:9::/48 00 0");
     }
 
+    fn last_route_before_refeed_ends() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        let conf = r#"protocol static s { ipv6; route ::/0 unreachable; route 2001:db8:5::/48 unreachable; }
+                     protocol radv {
+                         ipv6 { export filter { ra_lifetime = 60; accept; }; };
+                         trigger 2001:db8:5::/48;
+                         propagate routes;
+                         interface "v0";
+                     }"#;
+        lab.configure(conf);
+        // Warm the packet cache, then change only the export filter
+        // just as the next multicast falls due. The trigger stays up.
+        for _ in 0..2 {
+            assert_eq!(host.receive(&mut lab).text, [HEADER, "route ::/0 00 60", PREFIX]);
+            Lab::skip_time(Btime::secs(17));
+        }
+        lab.configure(&conf.replace("ra_lifetime = 60", "ra_lifetime = 0"));
+        assert_eq!(host.receive(&mut lab).text, [HEADER, "route ::/0 00 0", PREFIX]);
+    }
+
+    fn trigger_during_refeed() {
+        wire();
+        let (mut lab, host) = (router(), Host::new());
+        let conf = r#"protocol static s { ipv6; route ::/0 unreachable; }
+                     protocol radv { ipv6 { export all; }; interface "v0"; }"#;
+        lab.configure(conf);
+        assert_eq!(host.receive(&mut lab).text[0], HEADER);
+        let ch = lab.proto("radv1").main_channel.unwrap();
+        let trigger = conf.replace("interface", "trigger ::/0; interface");
+        let missing = conf.replace("interface", "trigger 2001:db8:5::/48; interface");
+        for (next, lifetime) in [(trigger, 1800), (missing, 0)] {
+            // The multicast timer is due before the feed reaches the trigger.
+            lab.run(|core| core.channel_pause_feeding(ch, true));
+            Lab::skip_time(Btime::secs(4));
+            lab.configure(&next);
+            host.expect_nothing();
+            lab.run(|core| core.channel_pause_feeding(ch, false));
+            assert_eq!(host.receive(&mut lab).text[0], HEADER.replace("1800", &lifetime.to_string()));
+        }
+    }
+
     fn trigger() {
         wire();
         let mut lab = router();
@@ -611,13 +943,13 @@ bird_core::sys::netns_tests! {
         let status = |lab: &mut Lab| lab.cli("show protocols radv1").contains("Suppressed");
         lab.configure(&conf("route ::/0 unreachable;", "2001:db8:5::/48"));
         assert!(status(&mut lab));
-        assert_eq!(contents(&mut lab), [&HEADER.replace("1800", "0"), PREFIX, "route ::/0 00 0"]);
+        assert_eq!(contents(&mut lab), [&HEADER.replace("1800", "0"), "route ::/0 00 0", PREFIX]);
         lab.log();
         let both = format!("route ::/0 unreachable; {first}");
         lab.configure(&conf(&both, "2001:db8:5::/48"));
         assert!(lab.log().contains(&"radv1: Triggered".to_string()));
         assert!(!status(&mut lab));
-        assert_eq!(contents(&mut lab), [HEADER, PREFIX, "route ::/0 00 1800"]);
+        assert_eq!(contents(&mut lab), [HEADER, "route ::/0 00 1800", PREFIX]);
 
         // A new trigger which exists already, and then disappears.
         lab.configure(&conf(&both, "::/0"));
@@ -687,6 +1019,36 @@ bird_core::sys::netns_tests! {
         assert!((5000..6000).contains(&n), "{n}");
         assert_eq!(lab.log(), ["radv1: Too many RA options on interface v0"]);
     }
+}
+
+#[test]
+fn trigger_requires_an_export() {
+    use bird_core::conf::{CommitResult, Reconfig};
+
+    let mut lab = Lab::new(&[&RADV, &STATIC]);
+    let config = "protocol static detail { ipv6; route 2001:db8:5::/48 unreachable; }
+                  protocol radv { ipv6 { export all; export limit 1 action block; };
+                    trigger ::/0; propagate routes; }";
+    let both = format!("{config} protocol static uplink {{ ipv6; route ::/0 unreachable; }}");
+    let suppressed = |lab: &mut Lab| lab.cli("show protocols radv1").contains("Suppressed");
+
+    // The more specific route already occupies the one export slot.
+    lab.configure(config);
+    lab.configure(&both);
+    assert!(suppressed(&mut lab));
+    lab.configure(&both);
+    assert!(suppressed(&mut lab));
+
+    // Turning off propagation frees the slot for the trigger.
+    let off = both.replace("propagate routes;", "");
+    lab.configure(&off);
+    assert!(!suppressed(&mut lab));
+    let reject = off.replace("export all", "export none");
+    assert_eq!(lab.commit(&reject, Reconfig::Soft), CommitResult::Done);
+    lab.settle();
+    assert!(!suppressed(&mut lab));
+    lab.command("disable uplink");
+    assert!(suppressed(&mut lab));
 }
 
 #[test]

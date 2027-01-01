@@ -22,7 +22,7 @@ pub struct EvpnConfig {
 /// Encapsulation in VXLAN, the only one which is supported.
 #[derive(Clone)]
 pub struct Encap {
-    pub device: Option<Rc<Iface>>,
+    pub device: Option<Rc<IfaceRef>>,
     /// Zero when it is to be learned from the device.
     pub router: IpAddr,
     /// Use it for routes which do not specify any.
@@ -80,7 +80,7 @@ fn parse_encap(p: &mut Parser<'_>) -> CfResult<Encap> {
     p.opt_block(|p| {
         if p.eat_kws(&["tunnel", "device"])? {
             let name = p.text()?;
-            e.device = Some(p.core.if_get_by_name(&name));
+            e.device = Some(p.iface_ref(name));
         } else if p.eat_kws(&["router", "address"])? {
             e.router = p.ipa()?;
         } else if p.eat_kw("default")? {
@@ -181,9 +181,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         return p.err("EVPN channel not specified");
     }
     let c = cf.spec::<EvpnConfig>();
-    if c.rd == RdOption::Unset {
-        return p.err("Route distinguisher not specified");
-    }
+    c.rd.register(p, cf)?;
     match (&c.import_target, &c.export_target) {
         (None, None) => return p.err("Route target not specified"),
         (None, _) => return p.err("Import target not specified"),

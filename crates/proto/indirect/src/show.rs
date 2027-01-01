@@ -61,16 +61,24 @@ impl Count {
 }
 
 fn show(core: &mut Core, cli: &CliRef) {
-    let mut protos = core.protos_iter().filter(|p| p.class.id == ProtoClassId::Indirect);
-    let Some(p) = protos.next() else {
-        cli_msg!(
+    // A second instance may be up but still waiting for the current owner to finish.
+    let owner = core.egress_proto().and_then(|pid| core.protos.get(pid));
+    let Some(p) = owner.or_else(|| {
+        core.protos_iter()
+            .filter(|p| p.class.id == ProtoClassId::Indirect)
+            .min_by_key(|p| (p.state == PState::Down, p.disabled))
+    }) else {
+        return cli_msg!(
             cli,
             8003,
             "There is no protocol indirect, so 'gateway indirect' is the same as 'gateway recursive'"
         );
-        return cli.end();
     };
-    let status = p.inst.as_ref().map_or(String::new(), |i| i.get_status(core));
+    let status = match &p.inst {
+        Some(i) if matches!(p.state, PState::Start | PState::Up) => i.get_status(core),
+        _ if p.disabled && !p.active => "disabled".into(),
+        _ => p.state_name().into(),
+    };
     cli_msg!(cli, -CODE, "{}: {status}", p.name);
     let routers = core.egress_routers();
     let mut count = Count::new(&routers);

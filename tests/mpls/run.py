@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import traceback
+from unittest import SkipTest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -25,7 +26,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "tests/interop")]
 import netlab  # noqa: E402
 
 # Printed by a case as the last one, since messages of the kernel go to the same output
-PASSED, FAILED = "== passed", "== failed"
+SKIPPED = 77
 
 
 def discover(patterns):
@@ -47,18 +48,24 @@ def run_inside(name, case, args):
     lab = netlab.Lab({"new": args.new})
     lab.kernel = args.kernel
     try:
-        text = case(lab)
-        dead = [n.name for n in lab.nodes.values() if n.proc and n.proc.poll() is not None]
-        result = f"{FAILED} daemons ended: {', '.join(dead)}" if dead else f"{PASSED} {text or ''}"
+        text = case(lab) or ""
+        netlab.check("new" in lab.started, "the test daemon was not started")
+        status = 0
+    except SkipTest as e:
+        status, text = SKIPPED, str(e)
     except netlab.Failure as e:
-        result = f"{FAILED} {e}"
+        status, text = 1, str(e)
     except Exception:
-        result = f"{FAILED} {traceback.format_exc(limit=-3)}"
-    if result.startswith(FAILED):
+        status, text = 1, traceback.format_exc(limit=-3)
+    dead = [n.name for n in lab.nodes.values() if n.proc and n.proc.poll() is not None]
+    if dead:
+        status, text = 1, f"daemons ended: {', '.join(dead)}. {text}"
+    if status == 1:
         for n in lab.nodes.values():
             print(f"-- log of {n.name}\n{n.log()[-3000:]}")
     lab.close()
-    print(result.rstrip(), flush=True)
+    print(f"== {name} [{args.kernel}] {status} {text}", flush=True)
+    return status
 
 
 def start(name, kernel, args):
@@ -71,16 +78,16 @@ def start(name, kernel, args):
 
 
 def report(name, kernel, output, status):
-    """Print the result of a case and return whether it passed."""
-    at = max(output.rfind(PASSED), output.rfind(FAILED))
-    result = output[at:] if at >= 0 else ""
-    ok = result.startswith(PASSED)
-    text = result[len(PASSED) :].splitlines()[0].strip() if ok else ""
-    print(f"{'ok  ' if ok else 'FAIL'} {name} [{kernel}]" + (f": {text}" if text else ""), flush=True)
-    if not ok:
-        reason = "" if result else f"\n(ended with the status {status})"
-        print("    " + (output.rstrip() + reason).replace("\n", "\n    "), flush=True)
-    return ok
+    """Require both the in-kernel result and successful completion of its wrapper."""
+    prefix = f"== {name} [{kernel}] "
+    lines = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+    if status in (0, SKIPPED) and len(lines) == 1 and lines[0].partition(" ")[0] == str(status):
+        note = lines[0].partition(" ")[2]
+        label = "SKIP" if status == SKIPPED else "ok"
+        print(f"{label:4} {name} [{kernel}] {note}".rstrip(), flush=True)
+        return status
+    print(f"FAIL {name} [{kernel}] exit {status}\n{output.rstrip()}", flush=True)
+    return 1
 
 
 def main():
@@ -89,11 +96,20 @@ def main():
     ap.add_argument("--kernel", help="just this kernel")
     ap.add_argument("-j", type=int, default=4, help="kernels running at once")
     ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--strict", action="store_true", help="fail on any skipped case")
     ap.add_argument("names", nargs="*", help="parts of names of cases")
     args = ap.parse_args()
     args.new = os.path.abspath(args.new)
+    if args.j < 1:
+        ap.error("-j must be positive")
+    cases = discover(args.names)
+    missing = [s for s in args.names if not s or not any(s in name for name in cases)]
+    if missing or not cases:
+        ap.error(f"no matching case for {missing or args.names}")
     if args.inside:
-        return run_inside(args.names[0], discover(args.names)[args.names[0]], args)
+        if not args.kernel or len(args.names) != 1 or args.names[0] not in cases:
+            ap.error("--inside requires one kernel and one exact case name")
+        return run_inside(args.names[0], cases[args.names[0]], args)
 
     # Some cases wait until labels of a previous daemon are gone, a minute after its restart.
     os.environ.setdefault("LIMIT", "200")
@@ -103,8 +119,9 @@ def main():
     if not kernels:
         print(f"There is no test kernel {args.kernel or ''}, tools/testkernel/build.sh makes them", file=sys.stderr)
         return 1
-    todo = [(n, k) for n in discover(args.names) for k in kernels]
-    running, failed, total, began = [], 0, len(todo), time.monotonic()
+    todo = [(n, k) for n in cases for k in kernels]
+    running, passed = [], set()
+    failed = False
     while todo or running:
         while todo and len(running) < args.j:
             running.append((*todo[0], *start(*todo.pop(0), args)))
@@ -113,10 +130,16 @@ def main():
             name, kernel, process, output = r
             with output:
                 output.seek(0)
-                failed += not report(name, kernel, output.read(), process.returncode)
+                status = report(name, kernel, output.read(), process.returncode)
+                if status == 0:
+                    passed.add(name)
+                elif status != SKIPPED or args.strict:
+                    failed = True
         time.sleep(0.05)
-    print(f"{total - failed} of {total} passed in {time.monotonic() - began:.0f} s")
-    return 1 if failed or not total else 0
+    missing = [s for s in args.names if not any(s in name for name in passed)]
+    if missing:
+        print(f"no passing execution for {missing}", file=sys.stderr)
+    return int(bool(failed or not passed or missing))
 
 
 if __name__ == "__main__":

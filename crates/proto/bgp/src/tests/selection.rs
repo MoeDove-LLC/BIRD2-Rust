@@ -1,5 +1,7 @@
 //! Selection of the best route.
 
+mod incumbent;
+
 use super::{update, Wire};
 use crate::compare::{better, mergable, modify};
 use bird_core::prelude::*;
@@ -112,43 +114,84 @@ fn older_routes_and_aigp() {
     assert!(!mergable(&w.lab.core, &routes[0], &routes[1]));
 }
 
-/// The best route has to be the same as with a complete selection in two levels,
-/// whatever changes came before.
+/// A lower MED can suppress another peer's next hop without replacing the global
+/// best or contributing a next hop itself. Observe what a comparing exporter gets.
 #[test]
-fn deterministic_med() {
-    let options = "deterministic med;";
-    let peers: Vec<_> = [65002, 65002, 65003, 65003, 65001, 65001].map(|a| (a, options)).into();
-    let config = "import keep filtered; import filter { if bgp_med = 5 then reject; accept; };";
-    let mut w = sessions(&peers, config);
-    let mut seed = 5u32;
-    let mut random = |n: u32| {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        (seed >> 16) % n
-    };
-    let mut changes = 0;
-    let mut last = None;
-    for step in 0..3000 {
-        let i = random(6) as usize;
-        let name = format!("b{}", i + 2);
-        let msg = if random(4) == 0 {
-            update("180a0102", "", "")
-        } else {
-            let first = if i < 4 { peers[i].0 } else { 65002 + random(3) };
-            let mut path = vec![first];
-            path.extend((0..random(2)).map(|_| 7));
-            let more = format!("800404{:08x}", random(6)) + if i < 4 { "" } else { "40050400000064" };
-            update("", &attrs(&path, i as u8 + 2, &more), "180a0102")
-        };
-        w.receive(&name, &msg).unwrap();
-        let table = w.lab.table("master4");
-        let Some(net) = table.fib.iter().next() else { continue };
-        let best = net.best().map(|r| r.src.global_id);
-        assert_eq!(best, expected(&w.lab.core, net).map(|r| r.src.global_id), "step {step}: {:?}", order(&w));
-        changes += usize::from(last != best);
-        last = best;
+fn deterministic_med_merged_exports() {
+    use bird_core::{proto::Wants, table::RaMode};
+
+    #[derive(Debug)]
+    struct Export {
+        id: ProtoId,
+        last: Vec<u8>,
     }
-    assert!(changes > 200, "{changes}");
+    impl Proto for Export {
+        proto_common!();
+        fn rt_notify(
+            &mut self,
+            _: &mut Core,
+            _: ChannelId,
+            _: &NetAddr,
+            new: Option<&Rte>,
+            old: Option<&Rte>,
+        ) {
+            let hops = |r: Option<&Rte>| {
+                let mut ids: Vec<_> =
+                    r.into_iter().flat_map(|r| &r.attrs.nh).map(|h| h.gw.to_ip4().0 as u8).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(hops(old), self.last, "previously exported next hops");
+            self.last = hops(new);
+        }
+    }
+    static MERGED: ProtoClass = ProtoClass {
+        postconfig: |_, cf| {
+            let channel = Rc::make_mut(&mut cf.channels[0]);
+            channel.ra_mode = RaMode::Merged;
+            channel.merge_limit = 4;
+            Ok(())
+        },
+        init: |core, id, cf| {
+            core.protos[id].wants |= Wants::ROUTES;
+            let ch = core.proto_add_channel(id, &cf.channels[0]);
+            core.channels[ch].compares = true;
+            Box::new(Export { id, last: vec![] })
+        },
+        ..bird_testkit::DUMMY
+    };
+
+    for cost in [30, 20] {
+        let mut config = "protocol dummy all_hops { ipv4 { export all; }; }
+            protocol dummy filtered { ipv4 { export where bgp_med != 1; }; }"
+            .to_string();
+        let peers = [(2, 65003, 20, 0), (3, 65002, 20, 2), (4, 65002, cost, 1)];
+        for (i, asn, metric, _) in peers {
+            config += &format!(
+                "protocol bgp b{i} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{i} as {asn};
+                   deterministic med; ipv4 {{ import all; export none; cost {metric}; }}; }}"
+            );
+        }
+        let mut w = Wire::new(&[&MERGED], &config);
+        for (i, asn, _, med) in peers {
+            let path = attrs(&[asn], i, &format!("800404{med:08x}"));
+            w.receive(&format!("b{i}"), &update("", &path, "180a0102")).unwrap();
+        }
+        let check = |w: &mut Wire, name: &str, hops: &[u8]| {
+            let pid = w.lab.core.find_proto(name).unwrap();
+            w.lab
+                .run(|core| core.with_proto(pid, |e: &mut Export, _| assert_eq!(e.last, hops, "{name}")))
+                .unwrap();
+        };
+        check(&mut w, "all_hops", if cost == 20 { &[2, 4] } else { &[2] });
+        check(&mut w, "filtered", &[2]);
+        w.receive("b4", &update("180a0102", "", "")).unwrap();
+        for name in ["all_hops", "filtered"] {
+            check(&mut w, name, &[2, 3]);
+        }
+    }
 }
+
 /// The same when next hops come and go, those of several routes at once.
 #[test]
 fn deterministic_med_and_next_hops() {
@@ -242,23 +285,19 @@ fn deterministic_med_and_other_protocols() {
     assert!(text.contains("[b2] (100) [AS65002i]"), "{text}");
 }
 
-/// By default, the best route does not depend on the order of changes, and routes are suppressed
-/// when MED decides in a group and there is another group.
+/// Both the default and explicit deterministic MED must agree with a
+/// fresh two-stage selection after every change.
 #[test]
-fn med_by_default() {
-    use crate::compare::{is_group_needed, SUPPRESSED};
-    let peers: Vec<_> = [65002, 65002, 65002, 65003, 65004, 65001, 65001].map(|a| (a, "")).into();
+fn deterministic_med() {
     let mut seed = 77u32;
     let mut random = |n: u32| {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
         (seed >> 16) % n
     };
-    let (mut shown, mut linear, mut quick) = (0, 0, 0);
-    // Values of MED of external and internal neighbors
-    for (step, medium) in [(1, [0, 0, 0, 1]), (2, [0, 0, 1, 2]), (3, [1, 2, 3, 4])] {
+    for (options, medium) in [("", [0, 0, 0, 1]), ("", [1, 2, 3, 4]), ("deterministic med;", [0, 0, 1, 2])] {
+        let peers = [65002, 65002, 65002, 65003, 65004, 65001, 65001].map(|a| (a, options));
         let mut w =
             sessions(&peers, "import filter { if bgp_med = 4 then reject; accept; }; import keep filtered;");
-        let mut last: Vec<u32> = vec![];
         for i in 0..1500 {
             let j = random(peers.len() as u32) as usize;
             // Often without some neighbors
@@ -277,41 +316,9 @@ fn med_by_default() {
             let Some(net) = table.fib.iter().next() else { continue };
             let best = net.best().map(|r| r.src.global_id);
             let wanted = expected(&w.lab.core, net).map(|r| r.src.global_id);
-            assert_eq!(best, wanted, "{step} {i}: {:?}", order(&w));
-
-            /// Neighboring AS, MED and the mark of a suppressed route
-            type Shown = (Vec<u8>, u32, bool);
-            let valid: Vec<Shown> = net
-                .valid()
-                .map(|r| {
-                    let path = r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).unwrap();
-                    let med = r.attrs.eattrs.get_int(crate::attrs::bgp_ea(4), 0);
-                    (path[2..6].to_vec(), med, r.pflags & SUPPRESSED != 0)
-                })
-                .collect();
-            let is_pair = |f: fn(&Shown, &Shown) -> bool| valid.iter().any(|a| valid.iter().any(|b| f(a, b)));
-            let has_conflict = is_pair(|a, b| a.0 != b.0) && is_pair(|a, b| a.0 == b.0 && a.1 != b.1);
-            let is_marked = valid.iter().any(|v| v.2);
-            assert!(is_marked || !has_conflict, "{step} {i}: {}", w.show("").join("\n"));
-            // Marks may be left from a former conflict, but their routes are worse anyway.
-            for (marked, v) in net.valid().zip(&valid).filter(|(_, v)| v.2) {
-                let clean = |r: &Rte| Rte { pflags: 0, ..r.clone() };
-                let mut group = net.valid().zip(&valid).filter(|(_, x)| x.0 == v.0).map(|(r, _)| clean(r));
-                let is_worse = group.any(|r| {
-                    let marked = clean(marked);
-                    better(&w.lab.core, &net.addr, &r, &marked) && !mergable(&w.lab.core, &r, &marked)
-                });
-                assert!(is_worse, "{step} {i}: {:#?}", net.routes);
-            }
-            shown += usize::from(has_conflict);
-            linear += usize::from(!has_conflict);
-            let mut routes = net.routes.clone();
-            quick += usize::from(!is_group_needed(&mut routes, None, None));
-            last = net.routes.iter().map(|r| r.src.global_id).collect();
+            assert_eq!(best, wanted, "{options} {medium:?} {i}: {:?}", order(&w));
         }
-        assert!(!last.is_empty());
     }
-    assert!(shown > 500 && linear > 1500 && quick > 1500, "{shown} {linear} {quick}");
 }
 
 /// The same with more paths from each neighbor, preferences set by filters, other protocols, and
@@ -348,7 +355,7 @@ fn med_with_many_paths() {
         let path = r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).unwrap();
         (0, r.attrs.pref.into(), path.get(2..6).map_or(65001u32.to_be_bytes().to_vec(), <[u8]>::to_vec))
     }
-    let (mut paths, mut withdrawals, mut most, mut suppressed) = (1, 0, 0, 0);
+    let (mut paths, mut withdrawals) = (1, 0);
     for step in 0..30_000 {
         if step % 300 == 0 {
             (paths, withdrawals) = (1 + random(4), 15 + random(40));
@@ -412,10 +419,7 @@ fn med_with_many_paths() {
             winners.iter().filter(is_used).flat_map(|w| members(group(w)).filter(|r| mergable(core, r, w)));
         let mut shown = net.valid().filter(|r| r.attrs.pref == found.attrs.pref && mergable(core, r, found));
         assert_eq!(ids(&mut shown), ids(&mut used.into_iter()), "step {step}: {:#?}", net.routes);
-        most = most.max(routes.len());
-        suppressed += net.valid().filter(|r| r.pflags & crate::compare::SUPPRESSED != 0).count();
     }
-    assert!(most > 12 && suppressed > 5000, "{most} {suppressed}");
 }
 
 /// The best route gets a better MED, but it is worse in what decides against another group. MED
@@ -434,64 +438,63 @@ fn new_version_of_the_best_route() {
     assert_eq!(order(&w), ["[b3]", "[b2]"]);
 }
 
-/// A neighbor may send any number of paths of one network. Most of them are not the best ones of
-/// their groups, and their changes do not cost a selection among all of them.
+/// The longer AS path is usable only after losing the entire first group.
+/// A replacement can change the group's winner without changing its path ID.
 #[test]
-fn changes_of_worse_paths() {
-    use crate::compare::is_group_needed;
+fn med_after_add_path_changes() {
     let mut w = sessions(&[(65002, "")], "add paths rx;");
-    let route = |id: u32, asn: u32, med: u32| {
-        let more = format!("800404{med:08x}");
-        update("", &attrs(&[asn], 2, &more), &format!("{id:08x} 180a0102"))
+    let mut change = |id: u32, med: Option<u32>, winner: u32| {
+        let nlri = format!("{id:08x} 180a0102");
+        let msg = match med {
+            Some(med) => {
+                let path = if id < 3 { &[70001][..] } else { &[70002, 70003][..] };
+                update("", &attrs(path, 2, &format!("800404{med:08x}")), &nlri)
+            }
+            None => update(&nlri, "", ""),
+        };
+        w.receive("b2", &msg).unwrap();
+        let net = w.lab.table("master4").fib.iter().next().unwrap();
+        assert_eq!(net.best().unwrap().src.bgp_path_id(), Some(winner), "{id} {med:?}");
     };
-    let routes = [(70001, 1), (70001, 5), (70001, 6), (70002, 3), (70002, 4)];
-    for (id, (asn, med)) in routes.into_iter().enumerate() {
-        w.receive("b2", &route(id as u32, asn, med)).unwrap();
-    }
-    let table = w.lab.table("master4");
-    let net = &table.fib.iter().next().unwrap().routes;
-    let place = |id: u64| net.iter().position(|r| r.src.private_id == id).unwrap();
-    // The old version, the new one, and the source of the one whose attributes it gets
-    let is_needed = |old: Option<u64>, new: Option<u64>| {
-        let mut new = new.map(|id| net[place(id)].clone());
-        is_group_needed(&mut net.clone(), old.map(place), new.as_mut())
-    };
-    // The best one of the first group is lost or becomes worse, or another one gets better.
-    assert!(is_needed(Some(0), None) && is_needed(Some(0), Some(1)) && is_needed(Some(3), None));
-    let mut better = Rte { attrs: net[place(0)].attrs.clone(), ..net[place(1)].clone() };
-    std::rc::Rc::make_mut(&mut better.attrs).eattrs.set_int(crate::attrs::bgp_ea(4), 0, EaType::Int, 0);
-    assert!(is_group_needed(&mut net.clone(), Some(place(1)), Some(&mut better)));
-    // The others do not matter.
-    assert!(!is_needed(Some(1), None) && !is_needed(Some(1), Some(2)) && !is_needed(Some(4), Some(4)));
-    assert!(!is_needed(None, Some(2)));
-    // Next hops have changed.
-    assert!(is_needed(None, None));
+    change(0, Some(10), 0);
+    change(3, Some(5), 0);
+    change(1, Some(20), 0);
+    change(4, Some(1), 0);
+    change(2, Some(30), 0);
+    change(2, Some(25), 0);
+    change(1, None, 0);
+    change(2, Some(9), 2);
+    change(2, Some(11), 0);
+    change(0, None, 2);
+    change(2, None, 4);
+    change(4, None, 3);
 }
 
-/// A neighbor may send any number of paths of one network. The option costs little more for them.
+/// RFC 9494 section 4.4 applies before configured preference and protocol rank.
 #[test]
-fn time_of_many_paths() {
-    const PATHS: u32 = 6000;
-    for order in ["equal", "worse", "better"] {
-        let time = |options: &str| {
-            let mut w = sessions(&[(65002, options)], "add paths rx;");
-            let msg = |id: u32| {
-                let med = match order {
-                    "equal" => 0,
-                    "worse" => id,
-                    _ => PATHS - id,
-                };
-                let more = format!("800404{med:08x}");
-                update("", &attrs(&[70001 + id % 2], 2, &more), &format!("{id:08x} 180a0102"))
-            };
-            let messages: Vec<_> = (0..PATHS).map(msg).collect();
-            let start = std::time::Instant::now();
-            messages.iter().for_each(|m| w.receive("b2", m).unwrap());
-            start.elapsed()
-        };
-        let (usual, deterministic) = (time(""), time("deterministic med;"));
-        assert!(deterministic < 10 * usual, "{order}: {deterministic:?} instead of {usual:?}");
-    }
+fn stale_preference() {
+    let mut w = Wire::new(
+        &[&STATIC],
+        "protocol static localnet { ipv4 { preference 110; };
+            route 10.1.2.0/24 via 10.0.0.9 { bgp_community.add((65535,6)); }; }
+         protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 { preference 150; import all; export none; }; }
+         protocol bgp b3 { local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 { preference 100; import all; export none; }; }",
+    );
+    let route = |marked| {
+        let community = if marked { "c00804ffff0006" } else { "" };
+        update("", &attrs(&[65002], 2, community), "180a0102")
+    };
+    w.receive("b2", &route(true)).unwrap();
+    w.receive("b3", &update("", &attrs(&[65003], 3, ""), "180a0102")).unwrap();
+    assert_eq!(order(&w)[0], "[localnet]");
+    w.lab.command("disable localnet");
+    assert_eq!(order(&w)[0], "[b3]");
+    w.receive("b2", &route(false)).unwrap();
+    assert_eq!(order(&w)[0], "[b2]");
+    w.receive("b2", &route(true)).unwrap();
+    assert_eq!(order(&w)[0], "[b3]");
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494

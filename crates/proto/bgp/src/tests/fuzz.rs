@@ -110,7 +110,7 @@ fn changed_networks() {
                     _ => LabelField::Withdraw,
                 };
                 let mut out = vec![];
-                assert!(write_nlri(&mut out, &n.net, add_path.then_some(n.path_id), field, &ea, 0xffff));
+                assert!(write_nlri(&mut out, &n.net, n.path_id, field, &ea, 0xffff));
                 let mut again = NlriReader::new(af, &out, add_path, reach);
                 assert_eq!(again.next(), Some(Ok(n)), "{} {out:02x?}", af.name);
                 assert_eq!(again.next(), None);

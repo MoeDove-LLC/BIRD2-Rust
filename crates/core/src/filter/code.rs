@@ -15,7 +15,7 @@ use super::methods::{Builtin, Call};
 use super::names;
 use super::route::StaticAttr;
 use super::set::SetTemplate;
-use super::{DynAttr, FilterResult, Intervals, PathMaskItem, Ty, Val};
+use super::{DynAttr, FilterResult, Intervals, PathMaskItem, RpkiChecks, Ty, Val};
 use crate::conf::symbols::hash_of;
 use crate::dump::Dump;
 use crate::table::TableConfig;
@@ -122,6 +122,7 @@ pub(super) enum Op {
         explicit: bool,
     },
     AspaCheck(Rc<TableConfig>),
+    AspaSession(Rc<TableConfig>),
     Assert(Box<Rc<str>>),
 }
 
@@ -228,8 +229,12 @@ pub(super) struct Code {
     pub result: Option<u32>,
     /// The code or a function called by it may change attributes of the route.
     pub changes_route: bool,
+    /// A move to another interface may change the result of the filter.
+    reads_interface: bool,
     /// The same with `roa_check` or `aspa_check`
     pub uses_rpki: bool,
+    /// Needs the original BGP input even if policy rewrites the path first.
+    uses_aspa_session: bool,
 }
 
 /// User defined function.
@@ -309,11 +314,15 @@ impl Code {
         let (mut top, mut slots) = (vars, vars);
         // Most of code is short and without conditions, which need further passes.
         let (mut changes_route, mut uses_rpki, mut has_conditions) = (false, false, false);
+        let mut reads_interface = false;
+        let mut uses_aspa_session = false;
         let complete = |mut i: Inst| {
             i.assign_slots(&mut top);
             slots = slots.max(top);
             changes_route = changes_route || i.op.changes_route();
+            reads_interface = reads_interface || i.reads_interface();
             uses_rpki = uses_rpki || i.op.uses_rpki();
+            uses_aspa_session = uses_aspa_session || i.op.uses_aspa_session();
             has_conditions |= matches!(i.op, Op::And(_) | Op::Or(_) | Op::JumpUnless(_) | Op::JumpIf(_));
             Inst { op: i.op, first: place(i.first), arg: place(i.arg), to: i.to, line: i.line }
         };
@@ -323,7 +332,17 @@ impl Code {
             join_tests(&mut ops);
         }
         let result = (top > vars).then_some(vars);
-        Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route, uses_rpki }
+        Code {
+            ops,
+            values: values.into(),
+            attrs: attrs.into(),
+            slots,
+            result,
+            changes_route,
+            reads_interface,
+            uses_rpki,
+            uses_aspa_session,
+        }
     }
     /// Definition of an attribute used by an instruction
     pub fn attr(&self, p: Place) -> Option<&DynAttr> {
@@ -337,7 +356,8 @@ impl Code {
         let place = |a: Place, b: Place| match (a, b) {
             (Place::Const(a), Place::Const(b)) => {
                 let (a, b) = (&self.values[a as usize], &o.values[b as usize]);
-                a.ty() == b.ty() && a.same(b)
+                // An undefined list equals an empty one, but defined() distinguishes them.
+                a.ty() == b.ty() && a.is_defined() == b.is_defined() && a.same(b)
             }
             (Place::Ea(_), Place::Ea(_)) => self.attr(a) == o.attr(b),
             (a, b) => a == b,
@@ -369,6 +389,18 @@ impl Arg {
 }
 
 impl Inst {
+    fn reads_interface(&self) -> bool {
+        use StaticAttr::{Ifindex, Ifname};
+        let reads = |arg: &Arg| matches!(arg, Arg::Rta(Ifname | Ifindex));
+        reads(&self.first)
+            || reads(&self.arg)
+            || match &self.op {
+                Op::RtaGet(Ifname | Ifindex) => true,
+                Op::Call(f) => f.body.get().is_none_or(Line::reads_interface),
+                _ => false,
+            }
+    }
+
     /// Number of slots for variables which it uses
     fn variables(&self) -> u32 {
         let slots = |a: &Arg| if let Arg::Slot(s) = a { s + 1 } else { 0 };
@@ -422,8 +454,15 @@ impl Op {
     /// Does its result depend on tables of RPKI?
     fn uses_rpki(&self) -> bool {
         match self {
-            Op::RoaCheck { .. } | Op::AspaCheck(_) => true,
+            Op::RoaCheck { .. } | Op::AspaCheck(_) | Op::AspaSession(_) => true,
             Op::Call(f) => f.body.get().is_none_or(|l| l.0.uses_rpki),
+            _ => false,
+        }
+    }
+    fn uses_aspa_session(&self) -> bool {
+        match self {
+            Op::AspaSession(_) => true,
+            Op::Call(f) => f.body.get().is_none_or(Line::uses_aspa_session),
             _ => false,
         }
     }
@@ -444,11 +483,11 @@ impl Op {
                 | Op::CallSelf(_)
                 | Op::RoaCheck { .. }
                 | Op::AspaCheck(_)
+                | Op::AspaSession(_)
         )
     }
 
     fn same(&self, o: &Op) -> bool {
-        let table = |a: &Rc<TableConfig>, b: &Rc<TableConfig>| a.name == b.name && a.addr_type == b.addr_type;
         match (self, o) {
             (Op::Builtin(a), Op::Builtin(b)) | (Op::EaChange(a), Op::EaChange(b)) => a == b,
             (Op::Test { function: a, on: v, skip: m }, Op::Test { function: b, on: w, skip: n }) => {
@@ -478,10 +517,13 @@ impl Op {
             (Op::Call(a), Op::Call(b)) => a.name == b.name && a.known_same(b),
             // The function being compared
             (Op::CallSelf(a), Op::CallSelf(b)) => a == b,
+            // A table may be replaced under the same name, also during undo.
             (Op::RoaCheck { table: a, explicit: c }, Op::RoaCheck { table: b, explicit: d }) => {
-                table(a, b) && c == d
+                a.is_bound_to(b.table.get()) && c == d
             }
-            (Op::AspaCheck(a), Op::AspaCheck(b)) => table(a, b),
+            (Op::AspaCheck(a), Op::AspaCheck(b)) | (Op::AspaSession(a), Op::AspaSession(b)) => {
+                a.is_bound_to(b.table.get())
+            }
             (Op::Assert(a), Op::Assert(b)) => a == b,
             (Op::Load, Op::Load)
             | (Op::EaGet, Op::EaGet)
@@ -538,6 +580,7 @@ impl Op {
             Op::RoaCheck { explicit: false, .. } => "ROA_CHECK_IMPLICIT",
             Op::RoaCheck { explicit: true, .. } => "ROA_CHECK_EXPLICIT",
             Op::AspaCheck(_) => "ASPA_CHECK_EXPLICIT",
+            Op::AspaSession(_) => "ASPA_CHECK_SESSION",
             Op::Assert(_) => "ASSERT",
         }
     }
@@ -559,30 +602,47 @@ impl Line {
         self.0.changes_route
     }
 
+    pub(crate) fn reads_interface(&self) -> bool {
+        self.0.reads_interface
+    }
+
     /// Does the code or a function called by it use `roa_check` or `aspa_check`?
     pub fn uses_rpki(&self) -> bool {
         self.0.uses_rpki
     }
 
+    pub(super) fn uses_aspa_session(&self) -> bool {
+        self.0.uses_aspa_session
+    }
+
     /// Tables used by `roa_check` and `aspa_check`, also in called functions.
     /// Routes have to be evaluated again after a change of these tables.
     pub fn roa_tables(&self) -> Vec<Rc<TableConfig>> {
+        self.rpki_sources().into_iter().map(|(table, _)| table).collect()
+    }
+
+    pub(super) fn rpki_sources(&self) -> Vec<(Rc<TableConfig>, RpkiChecks)> {
         if !self.0.uses_rpki {
             return vec![];
         }
-        let mut found: Vec<Rc<TableConfig>> = Vec::new();
+        let mut found: Vec<(Rc<TableConfig>, RpkiChecks)> = Vec::new();
         let mut seen = HashSet::new();
         let mut todo = vec![self.clone()];
         while let Some(l) = todo.pop() {
             for i in l.0.ops.iter() {
-                match &i.op {
-                    Op::RoaCheck { table, .. } | Op::AspaCheck(table) => {
-                        if !found.iter().any(|t| Rc::ptr_eq(t, table)) {
-                            found.push(table.clone());
-                        }
+                let (table, check) = match &i.op {
+                    Op::RoaCheck { table, .. } | Op::AspaCheck(table) => (table, RpkiChecks::QUERY),
+                    Op::AspaSession(table) => (table, RpkiChecks::SESSION),
+                    Op::Call(f) if seen.insert(Rc::as_ptr(f)) => {
+                        todo.extend(f.body.get().cloned());
+                        continue;
                     }
-                    Op::Call(f) if seen.insert(Rc::as_ptr(f)) => todo.extend(f.body.get().cloned()),
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some((_, checks)) = found.iter_mut().find(|(t, _)| t.same_table(table)) {
+                    checks.insert(check);
+                } else {
+                    found.push((table.clone(), check));
                 }
             }
         }
@@ -622,7 +682,9 @@ impl Line {
                 Op::RtaGet(attr) | Op::RtaSet(attr) => write!(out, " {}", attr.name()),
                 Op::Call(f) => write!(out, " {}", f.name),
                 Op::CallSelf(f) => write!(out, " {}", f.0),
-                Op::RoaCheck { table, .. } | Op::AspaCheck(table) => write!(out, " table {}", table.name),
+                Op::RoaCheck { table, .. } | Op::AspaCheck(table) | Op::AspaSession(table) => {
+                    write!(out, " table {}", table.name)
+                }
                 Op::Assert(s) => write!(out, " {s}"),
                 _ => Ok(()),
             };
@@ -1163,6 +1225,10 @@ impl Expr {
         path.check(1, op.name(), Ty::Path)?;
         upstream.check(2, op.name(), Ty::Bool)?;
         Ok(Expr::with_args([path, upstream], op, line).typed(Ty::EnumAspa))
+    }
+    /// `aspa_check_session(table)`
+    pub(super) fn aspa_session(table: Rc<TableConfig>, line: u32) -> Expr {
+        Expr::empty().push(Op::AspaSession(table), line).typed(Ty::EnumAspa)
     }
     pub(super) fn assert(mut self, text: Rc<str>, line: u32) -> Build {
         self.check(1, "ASSERT", Ty::Bool)?;

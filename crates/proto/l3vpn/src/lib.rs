@@ -10,6 +10,7 @@
 //! Labels are assigned by the MPLS channel when routes get to the VPN table.
 
 mod config;
+mod select;
 
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
@@ -36,13 +37,9 @@ pub static L3VPN: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(L3vpn::new(core, pid, cf)),
     rte: RteHooks {
-        better: Some(|_, _, new, old| bgp_better(new, old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
+        recalculate: Some(Recalculate::Order(select::order)),
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: &[],
     parse_global: None,
@@ -84,6 +81,7 @@ impl L3vpn {
         let mut add = |c: &Rc<ChannelConfig>| {
             let ch = core.proto_add_channel(id, c);
             core.channels[ch].reloadable = true;
+            core.channels[ch].rt.hears_unresolved = core.channels[ch].net_type.is_vpn();
             ch
         };
         let channels = TYPES.map(|ty| cf.channel(ty).map(&mut add));
@@ -103,26 +101,19 @@ impl L3vpn {
     fn config(&self) -> &L3vpnConfig {
         self.cf.spec()
     }
-    fn destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
-        self.channels[opposite(core.channels[ch].net_type)?]
-    }
-
-    fn choose_rd(&self, core: &Core) -> Option<Rd> {
-        let others = core.proto_order.iter().filter(|p| **p != self.id);
-        let used: Vec<_> = others.filter_map(|p| core.proto_ref::<L3vpn>(*p)).map(|p| p.rd).collect();
-        self.config().rd.choose(self.rd, core.proto_router_id(&self.cf), &used)
-    }
-
-    /// Network on the other side and the source of the route there.
-    fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
+    /// The opposite network and the RD identifying its source, if importing.
+    fn peer_network(&self, n: &NetAddr) -> Option<(NetAddr, Option<Rd>)> {
         let rd = self.rd;
-        let (n, from) = match *n {
+        Some(match *n {
             NetAddr::Ip4 { prefix, pxlen } => (NetAddr::Vpn4 { rd, prefix, pxlen }, None),
             NetAddr::Ip6 { prefix, pxlen } => (NetAddr::vpn6(rd, prefix, pxlen), None),
             NetAddr::Vpn4 { rd, prefix, pxlen } => (NetAddr::Ip4 { prefix, pxlen }, Some(rd)),
             NetAddr::Vpn6(ref n) => (NetAddr::ip6(n.prefix, n.pxlen), Some(n.rd)),
             _ => return None,
-        };
+        })
+    }
+    fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
+        let (n, from) = self.peer_network(n)?;
         Some(match from {
             Some(rd) => (n, core.rt_get_source(self.id, rd.0), Direction::Import),
             None => (n, core.protos[self.id].main_source.clone()?, Direction::Export),
@@ -149,6 +140,8 @@ impl L3vpn {
             eattrs: old.eattrs.clone(),
             pref: core.channels[dst].preference,
             nh: old.nh.clone(),
+            hostentry: old.hostentry.clone(),
+            resolution_failed: old.resolution_failed,
             ..Rta::new(Rts::L3vpn, Scope::Universe, old.dest)
         };
         // New labels may be assigned, and next hops of BGP are not valid in another
@@ -158,8 +151,16 @@ impl L3vpn {
         }
         match dir {
             Direction::Export => self.finish_export(core, &mut a),
-            // A base for the metric of the VPN route
-            _ => a.igp_metric = old.igp_metric,
+            _ => {
+                a.igp_metric = old.igp_metric;
+                // The VPN table may also serve as a transparent reflector.
+                if let Some(he) = &old.hostentry {
+                    he.check_mpls_transport(&mut a);
+                }
+                if a.resolution_failed {
+                    a.protect_vpn();
+                }
+            }
         }
         a
     }
@@ -183,6 +184,7 @@ impl L3vpn {
 
         // Packets to destinations impossible in MPLS are routed by the VRF.
         if let Some(vrf) = slot.vrf.clone().filter(|_| !is_mpls_nexthop(a)) {
+            a.clear_resolution();
             a.dest = Rtd::Unicast;
             a.nh.clear();
             a.nh.push(Nexthop { iface: Some(vrf), ..Nexthop::default() });
@@ -224,11 +226,11 @@ impl Proto for L3vpn {
     proto_common!();
 
     fn start(&mut self, core: &mut Core) -> PState {
-        let Some(rd) = self.choose_rd(core) else {
+        self.rd = core.proto_rd(&self.cf);
+        if self.rd.is_zero() {
             log_err!("{}: No free route distinguisher", core.protos[self.id].name);
-            return PState::Start;
-        };
-        self.rd = rd;
+            return PState::Down;
+        }
         self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
         self.want_targets(core);
@@ -246,6 +248,9 @@ impl Proto for L3vpn {
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        if self.config().rd != new.spec::<L3vpnConfig>().rd {
+            return false;
+        }
         let id = self.id;
         self.recent = None;
         for (i, ty) in TYPES.into_iter().enumerate() {
@@ -260,9 +265,6 @@ impl Proto for L3vpn {
         }
         let old = std::mem::replace(&mut self.cf, new.clone());
         let (old, new) = (old.spec::<L3vpnConfig>(), new.spec::<L3vpnConfig>());
-        if old.rd != new.rd {
-            return false;
-        }
         self.setup_mpls(core);
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
@@ -282,6 +284,10 @@ impl Proto for L3vpn {
 
     fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
         let is_imported = || {
+            // Old paths may still be draining after the VPN tables were split.
+            if matches!(r.src.bgp_family(), Some((_, 129))) {
+                return false;
+            }
             let communities = r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY);
             self.import_target.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
                 // Packets can be sent with labels only.
@@ -302,16 +308,39 @@ impl Proto for L3vpn {
             PreExport::Process
         }
     }
+    fn postexport(&mut self, _: &Core, _: ChannelId, n: &NetAddr, r: &Rte, _: bool) -> bool {
+        // A failed site lookup cannot supply a service label. The export
+        // filter may have chosen another next hop. Failed VPN imports still
+        // need local protection in the VRF.
+        !n.net_type().is_ip() || !r.attrs.resolution_failed
+    }
+    fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
+        self.channels[opposite(core.channels[ch].net_type)?]
+    }
+    fn input_at<'a>(&self, core: &'a Core, dst: ChannelId, n: &NetAddr, _: &Rte) -> Option<&'a Rte> {
+        let (n, from) = self.peer_network(n)?;
+        let src = match from {
+            Some(rd) => core.rt_find_source(self.id, rd.0),
+            None => core.protos[self.id].main_source.clone(),
+        }?;
+        core.channel_input(dst, &n, &src)
+    }
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
-        let Some(dst) = self.destination(core, ch) else { return };
+        let Some(dst) = self.feed_destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
-        let new = new.map(|r| Rte::new(self.converted(core, &r.attrs, dst, dir), &src));
+        let new = new.map(|r| {
+            let mut route = Rte::new(self.converted(core, &r.attrs, dst, dir), &src);
+            if dir == Direction::Import && r.is_unresolved() {
+                route.protect_vpn();
+            }
+            route
+        });
         core.rte_update_later(dst, n, new, src);
     }
     /// Routes imported by a channel are exported by the opposite one. They come
     /// again after changes of the configuration, which are not flaps.
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
-        if let Some(dst) = self.destination(core, ch) {
+        if let Some(dst) = self.feed_destination(core, ch) {
             core.damping_refresh(dst);
         }
     }

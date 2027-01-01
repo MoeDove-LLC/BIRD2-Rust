@@ -14,8 +14,8 @@ another way is in [RFC.md](RFC.md).
   pattern as it is, even when that is `*` or `?`. So `**` and `*?` match only strings
   which have this very character there: `**` matches `*`, but not `eth0`. Here every
   `*` stands for any string and `?` for any character.
-- Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
-  never applied, so they are an hour off in summer; here they are local time.
+- C reads times in the configuration (for example `"2026-07-01 12:00:00"`) as standard
+  time even during summer time. Here the local time zone determines the offset.
 - `%t` of negative times prints two minus signs in C; here one.
 - Flowspec: numeric values of 8 octets are treated as zero by C when printing;
   here they are printed.
@@ -78,17 +78,13 @@ Accepted or rejected in another way:
   install to `/usr/share/iproute2` are defined (`ipt_*`, `ipp_*`, `ips_*`, `ipr_*`).
   The configuration may define them again, names from `/etc` may not be, as in C.
 
-Reconfiguration:
-
-- `configure` and SIGHUP with a wrong file cancel a pending automatic undo in C,
-  which leaves an unconfirmed configuration active; here the undo remains
-  scheduled until another configuration is used.
-
 ## Commands
 
 - A name defined in configuration hides a keyword of the same name in commands in
   C, so `define show = 1;` makes most commands unusable; here the command is
-  recognized when nothing else fits.
+  recognized when nothing else fits. A full subcommand such as `configure status`
+  always names the operation. Use `configure (status)` to read a file named by
+  a string constant called `status`.
 - `show mpls ranges <range>` works only after a name of its domain in C; here the
   name of the range is enough.
 - `show memory` shows estimates of sizes of main data structures. `Total` is the
@@ -363,7 +359,7 @@ Reconfiguration and dumps:
 
 ## BGP: sessions
 
-Additional options, all of them with the behaviour of C as the default:
+Additional options and commands
 
 - `graceful restart stale time <n>`: limit for End-of-RIB of a restarted neighbor
   and for the end of a route refresh, after which stale routes are removed.
@@ -371,10 +367,13 @@ Additional options, all of them with the behaviour of C as the default:
   graceful restart, except for Hard Reset and those which disable the protocol.
 - `disable after cease { hard reset, bfd down }`: new subcodes of Cease, which
   have texts too.
-- `rpki reload interval <n>`: at most one automatic reload in this time after
-  changes of RPKI tables. With it, channels of BGP without import and export tables
-  are reloaded too, by a route refresh. That is not the default, because RFC 9324
-  does not recommend it.
+- A positive `rpki reload interval <n>` limits automatic revalidation after ROA
+  or ASPA changes to one pass per direction every `n` seconds. On `bird5`, inbound
+  validation [requires an import table](OPTIONS.md#channels) even with
+  `rpki reload off`. Filling it on a running session may require a route refresh
+  or a restart. With automatic revalidation on, BIRD replays saved imports
+  locally and re-evaluates exports from the routing table. Without an export
+  table, automatic export revalidation requires a positive interval.
 - `send hold time standard`: at least 8 minutes, as recommended by RFC 9687.
 - `advertise domain <text>`: domain name in the hostname capability.
 - `dynamic limit <n>`, `dynamic idle time <n>`, `dynamic release <switch>`: limit of
@@ -1247,12 +1246,13 @@ Graceful restart:
 - With `ignore max length`, a withdrawal of one record removes the route also when
   another record with the same prefix and AS exists; here the last one removes it.
 - A Serial Notify which comes during a synchronisation is lost in C; here the query
-  follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
-  notification of another session causes a full synchronisation.
+  follows the synchronisation. Serial numbers are compared as RFC 1982 says.
+  Notifications during negotiation are ignored. A conflicting session ID after
+  negotiation invalidates the cache and closes the connection.
 - After a message with a wrong length C throws received data away and goes on with
   whatever comes next; here Error Report is sent and the connection is closed. The same
-  happens after a malformed router key and after an ASPA record without providers or with
-  AS 0 beside others. Other mistakes in lists of providers are accepted, as in C.
+  happens after a malformed router key or an invalid ASPA provider list. An announcement
+  needs a nonempty, strictly increasing list excluding the customer. AS 0 must stand alone.
 - C may block all protocols when a cache does not read its queries for a while and then
   starts again (an endless loop); here unsent data wait as in other protocols.
 - A cache which stops answering is noticed after the retry interval; in C the retry timer
@@ -1267,15 +1267,16 @@ Graceful restart:
   after the second time. StayRTR 0.6 behaves so for version 2, its Error Report
   mostly gets lost. If the higher version would add something, that is ASPA records or
   intervals, it is tried again with every refresh.
-- A fatal error takes all routes away in C; here they are kept until the expire
-  interval passes, and another attempt comes after the retry interval. The draft of
-  version 2 wants to flush them, but routers would lose all protection by a
-  single malformed message.
+- A fatal error takes all routes away in C. In version 2 it invalidates the failing
+  cache here. A backup that has not begun publishing cannot invalidate the primary's
+  routes. BIRD keeps just one set of routes but remembers each cache's retry interval
+  across a switch while the corresponding End of Data is valid.
 - The last error is shown by `show protocols all`.
 - Names are resolved without blocking other protocols, and all addresses of the server
   are tried; C blocks and uses only the first one. There is a warning when the address is
   of another family than `local address`.
-- Changed intervals and `ignore max length` are applied without a restart. A change of
+- Changed intervals apply without a restart. A change to `ignore max length` takes
+  effect on a full update so withdrawals still match the original records. A change of
   the server, port, addresses, transport, password or version causes a new connection,
   but routes are kept meanwhile; C restarts the protocol for most of them and ignores a
   changed `local address` and a higher `max version`.
@@ -1370,24 +1371,22 @@ Graceful restart:
   it, in the attribute `MP_REACH_NLRI`.
 - Routes of a session established during a dump belong to an unknown peer in C; here
   another index of peers is written before them.
-- Networks with more than 65535 routes give a wrong record in C; here more of them.
-- A failure of writing is logged for every record in C, and a part of a record may stay in
-  the file. Here the dump ends by a single message with the name of the file, and
-  nothing of it stays there. The same holds for records of messages: C leaves a part of
-  the one which did not fit, and nobody can read the file after it.
-- A new file has a temporary name until the dump is complete
-  (`<file>.<pid>-<number>.tmp`). Dumps into an existing file are appended as in C.
+- Networks with more than 65535 routes give a wrong record in C. Here a prefix can
+  span several RIB records.
+- C logs a write failure for each record. Here the dump stops on a write failure.
+  BIRD publishes a new file only after encoding the table. If the file exists,
+  BIRD appends to it. A failed append can leave a partial dump or message record.
+  See [MRT output on bird5](RFC.md#protocol-mrt) for the limits and recovery steps.
 - `dump on start <switch>` is new, the first dump comes at once. Then `period` is not
   necessary. `always add path` can be used in the command `mrt dump`, too.
 - `messages to "<file>" { ... };` is new. BGP messages and changes of states are written
-  to the file, independently of the global option `mrtdump`, which works as before. The
+  to the file, independently of the global option `mrtdump`. The
   name may contain items of time as `%F`, a new file is made when it changes. Options:
   `protocols "<pattern>"` (all by default), `received <switch>` (on), `sent <switch>`
   (off), `states <switch>` (on) and `extended timestamp <switch>` (on), which means
   times in microseconds. Sent messages have types for locally generated messages.
-- A file of `mrtdump` or `messages to` which was renamed or removed is made again within
-  a second, so a program which rotates logs does not need to do anything else. C does
-  that after `configure` only.
+- When writing `mrtdump` or `messages to` records, BIRD checks for a renamed or removed
+  file at most once per second and reopens the path on a change. C checks on `configure`.
 - Options of a template may be incomplete.
 
 ## Interfaces and kernel routes
@@ -1522,8 +1521,9 @@ Graceful restart:
 - `show route` whose client does not read, such as one with a stopped pager, blocks every
   reconfiguration in C which removes the table, and shutdown. It may even be a client of a
   restricted socket. Here such a client is disconnected after 10 seconds.
-- A path of a control socket over 107 octets aborts C when the configuration is
-  used; here it is an error in the log.
+- A control socket path over 107 octets aborts C when it applies the configuration.
+  Here `configure check`, startup and reload reject such a path. The parse-only
+  mode (`-p`) skips these checks on configured outputs.
 - `cli` with the path of the main socket, or two of them with one path, replace
   each other in C and the socket disappears later; here there is one socket with
   the options of the last definition, also when the names of its directory are different
@@ -1554,8 +1554,10 @@ Graceful restart:
   resolved without blocking and all addresses are tried.
 - Messages longer than 1023 octets are logged as empty lines by C; here they are
   complete.
-- New: `log fixed "<file>" <size> ...` logs to a file of a constant size which is
-  overwritten in a circle.
+- `log fixed "<file>" <size> ...` writes in a circle. The configured size must
+  be at least 16384 bytes. A nonempty file needs a write position marker. On upgrade BIRD
+  also accepts an [old file containing only newlines](MIGRATION.md#step-by-step)
+  if it already has the requested size.
 - `dump events` has no line breaks in C. Events are described here by their kind
   and protocol, as in `Event timer ospf1 took 1200.000 ms`, because addresses of
   functions say nothing. The watchdog prints them again before it aborts; C has

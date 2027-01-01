@@ -17,7 +17,7 @@ const FLAG_OTHER_CFG: u8 = 0x40;
 const OPT_SOURCE_LLADDR: u8 = 1;
 const OPT_PREFIX: u8 = 3;
 const OPT_MTU: u8 = 5;
-const OPT_ROUTE: u8 = 24;
+pub const OPT_ROUTE: u8 = 24;
 const OPT_RDNSS: u8 = 25;
 const OPT_DNSSL: u8 = 31;
 
@@ -35,6 +35,21 @@ const MIN_MTU: usize = 1280;
 /// Longer packets would need the option for jumbograms.
 const MAX_MTU: usize = 65535;
 const IP6_HEADER_LEN: usize = 40;
+
+/// Read the payload of a configured Route Information Option (RFC 4191
+/// section 2.3). Custom options may omit trailing padding. The sender must
+/// clear reserved bits and cannot encode a reserved preference.
+pub fn route_option(data: &[u8]) -> Option<(NetAddr, Preference, u32)> {
+    let (&[len, flags, a, b, c, d], prefix) = data.split_first_chunk::<6>()?;
+    let preference = Preference::from_attr(flags.into())?;
+    if prefix.len() > 16 || prefix.len() < usize::from(len).div_ceil(8) {
+        return None;
+    }
+    let mut octets = [0; 16];
+    octets[..prefix.len()].copy_from_slice(prefix);
+    let net = NetAddr::ip6(Ip6::from_bytes(octets), len);
+    net.validate().then_some((net, preference, u32::from_be_bytes([a, b, c, d])))
+}
 
 /// Fixed part of an advertisement.
 pub struct Header {
@@ -70,9 +85,12 @@ impl Header {
 /// Advertisement which consists of several packets when options do not fit into
 /// one (RFC 4861 6.2.3). All of them have the same header.
 pub struct Advertisement {
-    header: [u8; RA_LEN],
+    /// Header and optional default RIO repeated in each independent packet.
+    common_len: usize,
     max_len: usize,
     max_packets: usize,
+    /// Shortest positive lifetime of information sent only once per rotation.
+    pub shortest: u32,
     packets: Vec<Vec<u8>>,
 }
 
@@ -84,14 +102,31 @@ impl Advertisement {
     pub fn new(header: &Header, mtu: usize, max_packets: usize) -> Advertisement {
         let header = header.build();
         let max_len = mtu.clamp(MIN_MTU, MAX_MTU) - IP6_HEADER_LEN;
-        Advertisement { header, max_len, max_packets, packets: vec![header.to_vec()] }
+        Advertisement {
+            common_len: RA_LEN,
+            max_len,
+            max_packets,
+            shortest: u32::MAX,
+            packets: vec![header.to_vec()],
+        }
+    }
+    /// A Type C host applies the header, then the default RIO, for every
+    /// packet it receives (RFC 4191 section 3.1). Reserve both before splitting.
+    pub fn default_route(&mut self, preference: Preference, lifetime: u32) -> Result<(), TooMuch> {
+        debug_assert_eq!(self.packets[0].len(), RA_LEN);
+        self.route(&NetAddr::ip6(Ip6::default(), 0), preference, lifetime)?;
+        self.common_len = self.packets[0].len();
+        Ok(())
+    }
+    pub fn current_packet(&self) -> usize {
+        self.packets.len() - 1
     }
     pub fn into_packets(self) -> Vec<Vec<u8>> {
         self.packets
     }
     /// Longest option which fits.
     fn max_option(&self) -> usize {
-        ((self.max_len - RA_LEN) & !7).min(MAX_OPTION_LEN)
+        ((self.max_len - self.common_len) & !7).min(MAX_OPTION_LEN)
     }
     /// Append an option, padded to a multiple of 8 octets.
     fn option(&mut self, ty: u8, data: &[&[u8]]) -> Result<(), TooMuch> {
@@ -104,7 +139,7 @@ impl Advertisement {
             if self.packets.len() >= self.max_packets {
                 return Err(TooMuch);
             }
-            self.packets.push(self.header.to_vec());
+            self.packets.push(self.packets[0][..self.common_len].to_vec());
         }
         let Some(p) = self.packets.last_mut() else { return Err(TooMuch) };
         let end = p.len() + len;
@@ -114,6 +149,11 @@ impl Advertisement {
         Ok(())
     }
 
+    fn note_lifetime(&mut self, secs: u32) {
+        if secs > 0 {
+            self.shortest = self.shortest.min(secs);
+        }
+    }
     pub fn mtu(&mut self, mtu: u32) -> Result<(), TooMuch> {
         self.option(OPT_MTU, &[&[0; 2], &mtu.to_be_bytes()])
     }
@@ -124,6 +164,8 @@ impl Advertisement {
         valid: u32,
         preferred: u32,
     ) -> Result<(), TooMuch> {
+        self.note_lifetime(valid);
+        self.note_lifetime(preferred);
         let flag = |on, bit| if on { bit } else { 0 };
         let flags = flag(flags.onlink, PREFIX_ONLINK)
             | flag(flags.autonomous, PREFIX_AUTONOMOUS)
@@ -133,12 +175,16 @@ impl Advertisement {
         self.option(OPT_PREFIX, &[&[n.pxlen(), flags], &lifetimes, &[0; 4], &addr])
     }
     pub fn route(&mut self, n: &NetAddr, preference: Preference, lifetime: u32) -> Result<(), TooMuch> {
+        if n.pxlen() != 0 {
+            self.note_lifetime(lifetime);
+        }
         // Only a necessary part of the address is present.
         let len = (n.pxlen() as usize).div_ceil(64) * 8;
         let addr = n.prefix().to_ip6().octets();
         self.option(OPT_ROUTE, &[&[n.pxlen(), preference as u8], &lifetime.to_be_bytes(), &addr[..len]])
     }
     pub fn rdnss(&mut self, lifetime: u32, servers: &[Ip6]) -> Result<(), TooMuch> {
+        self.note_lifetime(lifetime);
         let addrs: Vec<_> = servers.iter().map(|s| s.octets()).collect();
         for part in addrs.chunks((self.max_option() - 8) / 16) {
             self.option(OPT_RDNSS, &[&[0; 2], &lifetime.to_be_bytes(), &part.concat()])?;
@@ -147,6 +193,7 @@ impl Advertisement {
     }
     /// Domains as made by [`encode_domain`].
     pub fn dnssl(&mut self, lifetime: u32, domains: &[&[u8]]) -> Result<(), TooMuch> {
+        self.note_lifetime(lifetime);
         let max = self.max_option() - 8;
         let mut list = vec![];
         for d in domains {

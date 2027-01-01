@@ -3,6 +3,7 @@
 import os
 import re
 import time
+from unittest import SkipTest
 
 from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
@@ -424,7 +425,7 @@ def test_frr(lab):
     from scenarios import others
 
     if not os.path.exists(others.FRR + "ospfd"):
-        return "skipped, FRR is not there"
+        raise SkipTest("FRR is not there")
     c = others.SrChain(lab, "new", ["bird", "frr", "bird", "frr"])
     more = "protocol kernel { mpls { table mtab; export all; }; } protocol kernel lsps { ipv4 { table lsp4; export all; }; kernel table 10; }"
     c.more, c.flags = [more, "", more, ""], ["", "", "php off;", "explicit null;"]

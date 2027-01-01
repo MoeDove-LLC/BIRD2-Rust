@@ -126,14 +126,7 @@ impl Routes {
             }
         }
     }
-    pub fn newest(&self) -> Option<&Rte> {
-        match self {
-            Routes::One(_, r) => Some(r),
-            Routes::More(More::Few(l)) => l.last().map(|r| &r.1),
-            Routes::More(More::Large(l)) => l.slots.iter().rev().find_map(|s| s.1.as_ref()),
-        }
-    }
-    pub fn iter(&self) -> impl Iterator<Item = &Rte> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Rte> {
         let (one, few, large) = match self {
             Routes::One(_, r) => (Some(r), None, None),
             Routes::More(More::Few(l)) => (None, Some(l.iter()), None),
@@ -205,7 +198,7 @@ mod tests {
                 assert!(metrics.iter().eq(model.iter().rev()), "{metrics:?} {model:?}");
                 assert!(list.iter().zip(metrics).all(|((n, _), m)| *n == net(if own_nets { m } else { 0 })));
                 assert_eq!(routes.len(), model.len());
-                let newest = routes.newest().map(|r| u64::from(r.attrs.igp_metric));
+                let newest = routes.iter().next_back().map(|r| u64::from(r.attrs.igp_metric));
                 assert_eq!(newest, model.last().copied());
                 assert_eq!(routes.get(number).is_some(), model.contains(&number));
             }

@@ -227,7 +227,7 @@ protocol bmp b { local address 2001:db8::1; station address ip 127.0.0.1 port 17
 protocol rpki r { roa4 { table r4; }; local address 2001:db8::1; remote 127.0.0.1; }
 protocol mrt m { table r4; filename "/run/useless-%N"; period 1; }
 protocol evpn e1 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan; }
-protocol evpn e2 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5 { range 0; }; }
+protocol evpn e2 { eth { table et; }; evpn { table ev; }; rd 1:2; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5 { range 0; }; }
 """
 
 
@@ -242,11 +242,10 @@ def test_useless_options(lab, a, b):
         check(states == {"s": "up", "b": "start", "r": "start", "m": "up", "e1": "start", "e2": "start"}, f"states {states}")
         check(list(n.routes("table master4")) == ["10.0.0.0/8"], "routes")
         n.cli("down")
-        lab.wait(lambda: n.proc.poll() == 0, 10, "the end")
-        n.proc = None
+        n.expect_exit(timeout=10)
 
 
-def test_slow_names(lab, a, b):
+def test_slow_names(lab, a):
     """Names of servers may be found later than the next attempt to connect would come."""
     r, srv = lab.node("r1"), lab.node("s1")
     lab.link(r, srv, ("192.0.2.1/24", "192.0.2.2/24"))

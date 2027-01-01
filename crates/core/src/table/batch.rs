@@ -7,8 +7,9 @@
 //! them: the import filter, the search of attributes, the change of the table, and
 //! announcements to one channel after another.
 //!
-//! The result is the same as when all routes are processed one by one and every
-//! channel is told about them later, which is usual for channels of busy protocols.
+//! An update must become visible before the next policy read of its result.
+//! Pipes and aggregators preserve the address family, so only ROA and ASPA
+//! updates can affect the validation tables queried by policy.
 
 use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection, Unchanged};
@@ -103,10 +104,51 @@ impl Core {
     /// `rt_notify`, that is after the last of changes announced together.
     #[inline]
     pub fn rte_update_later(&mut self, ch: ChannelId, net: NetAddr, new: Option<Rte>, src: Rc<RteSrc>) {
+        if net.net_type().is_validation() && !self.may_buffer_validation(ch) {
+            self.rte_update(ch, &net, new, &src);
+            // Nested announcements still belong to this update. At the producer
+            // boundary, pass the change through mirrors before the next read.
+            if self.rt.source.is_none() && !self.deferred.is_empty() {
+                self.run_announcements();
+            }
+            return;
+        }
         self.batch.imports.push(Import { ch, net, new, src });
         if self.batch.imports.len() >= BATCH {
             self.rte_updates_done();
         }
+    }
+
+    /// RPKI decodes records without consulting policy. Static flushes before
+    /// route commands. Keep their batches for independent, terminal imports.
+    fn may_buffer_validation(&mut self, ch: ChannelId) -> bool {
+        if self.rt.source.is_some() {
+            return false;
+        }
+        if let Some(last) = self.batch.imports.last() {
+            return last.ch == ch;
+        }
+        let Some(c) = self.channels.get(ch) else { return false };
+        if !matches!(self.protos[c.proto].class.id, ProtoClassId::Static | ProtoClassId::Rpki)
+            || c.state != ChState::Up
+            || c.has_import_limit()
+            || c.damping.is_some()
+        {
+            return false;
+        }
+        if c.in_filter.uses_rpki() {
+            let reads = c.in_filter.roa_tables();
+            if reads.is_empty()
+                || !self.deferred.is_empty()
+                || reads.iter().any(|cf| {
+                    let read = cf.table.get();
+                    read == c.table || !self.tables.contains(read)
+                })
+            {
+                return false;
+            }
+        }
+        self.rt_listeners(c.table).items.is_empty()
     }
     /// Finish everything started by [`Core::rte_update_later`]. The core does it itself
     /// before other operations with routes of the channel.
@@ -145,7 +187,15 @@ impl Core {
     /// another order, and some channels need the state of the table right after every
     /// change.
     pub(super) fn may_record(&mut self, t: TableId) -> bool {
-        !self.traces_routes && !self.tables[t].announcing && !self.rt_listeners(t).needs_routes
+        let tab = &self.tables[t];
+        if self.traces_routes || tab.announcing {
+            return false;
+        }
+        let validation = tab.addr_type.is_validation();
+        let listeners = self.rt_listeners(t);
+        // Grouping by listener could reverse two writes arriving at a common
+        // destination, e.g. which of them reaches an export limit first.
+        !listeners.needs_routes && !listeners.multiple_writers && (!validation || listeners.items.is_empty())
     }
 
     /// Import several routes from one channel, unless they have to go one by one.
@@ -175,20 +225,18 @@ impl Core {
         let mut reasons = [None; BATCH];
         let mut routes = [const { None }; BATCH];
         for ((i, reason), route) in part.iter_mut().zip(&mut reasons).zip(&mut routes) {
-            let mut new = i.new.take();
             let Some((_, in_table)) = self.importing_channel(ch) else { break };
-            if let Some(in_table) = in_table {
-                new = match self.rte_update_in(ch, in_table, &i.net, new, &i.src) {
-                    Ok(new) => new,
-                    Err(Unchanged) => continue,
-                }
-            }
-            *reason = Some(if new.is_some() { Reason::Update } else { Reason::Withdraw });
+            let new = match self.receive_input(ch, &i.net, i.new.take(), &i.src, in_table) {
+                Ok(new) => new,
+                Err(Unchanged) => continue,
+            };
             if let Some(new) = new {
                 self.channels[ch].stats.imp_updates_received += 1;
-                *route = self.rte_process(ch, &i.net, new);
+                let (result, why) = self.rte_process(ch, &i.net, new);
+                (*route, *reason) = (result, Some(why));
             } else {
                 self.channels[ch].stats.imp_withdraws_received += 1;
+                *reason = Some(Reason::Withdraw);
             }
         }
         self.rta_lookup_all(&mut routes[..part.len()]);
@@ -208,7 +256,7 @@ impl Core {
             let Some(reason) = reason else { continue };
             match (slot, route.take()) {
                 (Err(place), Some(new)) if !is_limited && new.is_valid() => {
-                    self.record_addition(ch, t, net, place, new);
+                    self.record_addition(ch, t, net, place, new, reason);
                 }
                 (slot, route) => {
                     if let Some(change) = self.rte_store(ch, &net, slot, route, &i.src, reason) {
@@ -230,10 +278,7 @@ impl Core {
     pub(super) fn record_change(&mut self, ch: ChannelId, t: TableId, net: NetAddr, change: Selection, reason: Reason) {
         let c = change.change();
         self.count_change(ch, &net, c.new, c.old, reason);
-        let has_unresolved = c.is_about_unresolved();
-        if has_unresolved {
-            self.announce_unresolved(t, &net, &c);
-        }
+        let has_unresolved = self.announce_unresolved(t, RaMode::Undef, &net, &c);
         if let (Some(old), None) = (c.old, c.new) {
             self.tables[t].release_id(old.id);
         }
@@ -257,7 +302,15 @@ impl Core {
     }
     /// Add a valid route to a network which was not in the table. This is what happens
     /// with most routes when a table is filled, so everything is done at once.
-    fn record_addition(&mut self, ch: ChannelId, t: TableId, net: NetAddr, place: Vacancy, mut new: Rte) {
+    fn record_addition(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        net: NetAddr,
+        place: Vacancy,
+        mut new: Rte,
+        reason: Reason,
+    ) {
         let now = self.now();
         let s = &mut self.channels[ch].stats;
         s.imp_updates_accepted += 1;
@@ -265,6 +318,7 @@ impl Core {
         s.pref_routes += 1;
         let tab = &mut self.tables[t];
         (new.id, new.lastmod) = (tab.alloc_id(), now.into());
+        tab.watched.received(new.id, reason, &new);
         tab.net_insert(place, &net, new.clone().into());
         tab.rt_count += 1;
         tab.last_rt_change = now;
@@ -297,12 +351,15 @@ impl Core {
         if !old.is_valid() {
             if old.is_unresolved() {
                 self.count_unresolved(&net, None, Some(&old));
-                self.announce_unresolved(t, &net, &Change { old: Some(&old), ..Change::default() });
+                let change = Change { old: Some(&old), ..Change::default() };
+                self.announce_unresolved(t, RaMode::Undef, &net, &change);
             }
             return;
         }
         s.pref_routes = s.pref_routes.saturating_sub(1);
-        tab.last_rt_change = now;
+        if !old.discarded_authorization(&net) {
+            tab.last_rt_change = now;
+        }
         let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);
         let place = changes.routes.len() as u32;
         changes.routes.push(old);
@@ -418,6 +475,7 @@ impl Core {
             let (new, old) = if mode == RaMode::Any { (r.new, r.old) } else { (r.new_best, r.old_best) };
             let (new, old) = (routes.get(new as usize), routes.get(old as usize));
             if !is_late && new.is_none() && self.channels[l.ch].is_unknown_removal(None, old) {
+                self.forget_pipe_input(l.ch, &r.net, old);
                 continue;
             }
             match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {

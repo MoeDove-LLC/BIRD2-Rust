@@ -84,13 +84,13 @@ protocol bgp {
 >> t.conf:8:73: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
 >> t.conf:13:32: Require extended next hop option ignored for non-IPv4 channels
 >> t.conf:14:1: ADD-PATH required but not enabled
->> t.conf:14:1: Extended next hop required but not enabled
 == flow channels
 ipv4 table t4 { trie; }; ipv6 table t6 { trie; }; flow4 table f4; flow6 table f6;
 protocol bgp {
   local as 65000; neighbor 10.0.0.2 as 65000;
   flow4 { table f4; validate; base table t4; }; flow6 { table f6; validate no; base table t6; };
 }
+>> t.conf:5:1: bgp1.flow4: No matching unicast channel, validating flow specifications against table t4
 == keys
 protocol bgp {
   local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
@@ -921,10 +921,12 @@ protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; direct; ipv4 { table 
 ipv4 table t; flow4 table f;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; validate; base table t; }; }
 << t.conf:2:104 Flowspec validation requires base table (t) with trie
+>> t.conf:2:104: bgp1.flow4: No matching unicast channel, validating flow specifications against table t
 == flow with a default base table
 flow4 table f;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; validate; }; }
 << t.conf:2:90 Flowspec validation requires base table (master4) with trie
+>> t.conf:2:90: bgp1.flow4: No matching unicast channel, validating flow specifications against table master4
 == flow with the table of another channel
 ipv4 table t { trie; }; flow4 table f;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { table t; }; flow4 { table f; validate; }; }

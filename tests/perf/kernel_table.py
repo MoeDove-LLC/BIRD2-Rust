@@ -12,8 +12,9 @@ import random
 import subprocess
 import time
 
+from benchmark import count
 from bgp_table import networks
-from phases import check, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 GATEWAYS = 16
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
@@ -51,10 +52,6 @@ def in_kernel(node, *what):
     return len(node.ip("route", "show", *what).splitlines())
 
 
-def shown(node, what=""):
-    return int(node.show(f"show route count {what}").split()[0])
-
-
 def scan_time(args):
     return args.scan_time or max(12, args.routes // 25_000)
 
@@ -86,11 +83,11 @@ def react(node, meter, action, routes, rest, what):
     meter.wait_idle()
     # This is a part of the phase. What looks like a scan may be cleaning of the table.
     for _ in range(5):
-        if shown(node) == rest:
+        if count(node) == rest:
             break
         meter.wait_activity(restart=False)
         meter.wait_idle()
-    check(shown(node) == rest, "routes of the kernel and of the daemon differ")
+    check(count(node) == rest, "routes of the kernel and of the daemon differ")
     print(f"  ({drops(meter) - before} times no room for a notification)")
     meter.report(what)
 
@@ -103,7 +100,7 @@ def learned(args, node, impl):
     config = HEAD + f"protocol kernel {{ learn; scan time {scan_time(args)}; ipv4 {{ import all; export none; }}; }}\n"
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
-    check(shown(node) == args.routes, "some routes were not learned")
+    check(count(node) == args.routes, "some routes were not learned")
     meter.report("start and learning")
     scan(meter, "scan without changes")
     half = routes[::2]
@@ -160,7 +157,12 @@ def installed(args, node, impl):
     return [meter, again]
 
 
-LOADS = (learned, installed)
+LOADS = {
+    learned: plan("start and learning", "scan without changes", "half of routes deleted by their owner",
+                  "scan of the remaining half", "they are added again", "all routes deleted by their owner"),
+    installed: plan("routes are installed", "scan without changes", "all routes flushed by another program",
+                    "scan which installs them again", "routes are removed", "start with old routes, which are removed"),
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000, scan_time=0), LOADS)

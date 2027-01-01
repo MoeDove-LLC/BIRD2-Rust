@@ -128,6 +128,8 @@ pub struct EvLoop {
     /// So that the end of one protocol does not depend on the number of others.
     owned: HashMap<ProtoId, Belongings>,
     waker: Option<Waker>,
+    /// A shutdown or rejected reload has already used this iteration's signal slot.
+    signal_handled: bool,
     pub(crate) monitor: monitor::Monitor,
     /// End of the last waiting for sockets
     pub(crate) woken: Btime,
@@ -456,14 +458,26 @@ impl Core {
         is_any
     }
 
-    /// Handle requests delivered by signals. One of them is served in an
-    /// iteration.
+    /// Consume a pending reload just before confirmation or undo stops blocking it.
+    /// A later SIGHUP must remain available for normal signal dispatch.
+    pub(crate) fn ignore_blocked_reload(&mut self) {
+        if !self.params.signals || self.conf.shutting_down {
+            return;
+        }
+        let Some(reason) = self.config_commit_pending() else { return };
+        if signal::take(Request::Configure) {
+            self.evloop.signal_handled = true;
+            crate::sysdep::log_ignored_reload(self.config_generation(), reason);
+        }
+    }
+
+    /// Handle one request delivered by signals if none was served earlier in this iteration.
     fn run_signals(&mut self) -> bool {
         type Handler = fn(&mut Core);
         let handlers: [(Request, Handler); 3] = [
+            (Request::Shutdown, Core::async_shutdown),
             (Request::Configure, Core::async_config),
             (Request::Dump, Core::async_dump),
-            (Request::Shutdown, Core::async_shutdown),
         ];
         // Tests run many loops in one process, signals are for the daemon only.
         if !self.params.signals {
@@ -488,7 +502,18 @@ impl Core {
     /// One iteration, waiting for at most `max_wait`; the building block of
     /// [`Core::run`] and of tests.
     pub fn run_once(&mut self, max_wait: Btime) {
+        // A pending shutdown must displace a queued change before the last
+        // obstacle can be removed. Also check for a later signal before HUP.
+        self.evloop.signal_handled = self.params.signals && signal::take(Request::Shutdown);
+        let commit = if self.evloop.signal_handled { self.accept_shutdown(false) } else { None };
         self.run_deferred();
+        if let Some(commit) = commit {
+            self.run_hook("signal", Owner::Core, commit);
+            if self.exit {
+                self.monitor_close_event();
+                return;
+            }
+        }
         // Many iterations serve just one message, so clocks are read only after some work.
         self.update_time();
         let has_events = self.run_events(Class::Normal, usize::MAX) | self.run_events(Class::Work, WORK_EVENTS_MAX);
@@ -497,7 +522,7 @@ impl Core {
         }
         let has_timers = self.fire_timers();
         self.monitor_close_event();
-        if self.exit || self.run_signals() {
+        if self.exit || self.evloop.signal_handled || self.run_signals() {
             return;
         }
 

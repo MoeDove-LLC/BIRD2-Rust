@@ -129,7 +129,7 @@ fn options() {
     assert_eq!(show(&l, "c", 1), "ipv4-igp igp4 REJECT REJECT 160");
     let limits = |i: usize| {
         let c = &l.core.channels[ch(&l, "b", i)];
-        (c.in_limit.limit, c.out_limit.limit, c.debug)
+        (c.in_limit.config.limit, c.out_limit.config.limit, c.debug)
     };
     assert_eq!((limits(0), limits(1)), ((5, 0, 1), (0, 6, 1)));
     let modes = [0, 1].map(|i| l.core.channels[ch(&l, "a", i)].ra_mode);

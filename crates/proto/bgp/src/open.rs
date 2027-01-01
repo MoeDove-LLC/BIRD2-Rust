@@ -1,8 +1,8 @@
 //! OPEN messages: capabilities announced to the neighbor, checks of what it has
 //! sent, and resolution of collisions.
 
-use crate::caps::{AfCaps, CapError, Caps, GRF_FORWARDING, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
-use crate::config::{AddPath, BgpConfig, CapMode};
+use crate::caps::{AfCaps, CapError, Caps, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
+use crate::config::{bgp_channels, AddPath, BgpChannelConfig, BgpConfig, CapMode};
 use crate::error::*;
 use crate::proto::*;
 use bird_core::prelude::*;
@@ -120,20 +120,21 @@ impl BgpProto {
             caps.hostname = Some(self.hostname.clone());
             caps.domain = cf.domain.as_deref().map(String::from);
         }
-        // RFC 8538 4: also when just the session has ended.
-        let is_kept = is_recovery || self.is_known_neighbor(core);
-        let forwarding = if is_kept { GRF_FORWARDING } else { 0 };
+        // R describes our restart. F needs independent evidence for
+        // every path of the family, including its forwarding bindings.
+        // We have no such record across sessions, so leave both GR and
+        // LLGR forwarding flags clear (RFC 4724 §3, RFC 9494 §3).
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
             f.ready = true;
-            f.ext_next_hop = c.afi.is_ipv4() && c.conf.ext_next_hop;
+            f.ext_next_hop = c.afi.supports_ext_next_hop() && c.conf.ext_next_hop;
             f.add_path = c.conf.add_path;
             f.labels = c.conf.multiple_labels.count();
             if c.conf.gr_able {
-                (f.gr_able, f.gr_flags) = (true, forwarding);
+                f.gr_able = true;
             }
             if c.conf.llgr_able {
-                (f.llgr_able, f.llgr_flags, f.llgr_time) = (true, forwarding, c.conf.llgr_time);
+                (f.llgr_able, f.llgr_time) = (true, c.conf.llgr_time);
             }
         }
         caps.multiple_labels = caps.families.iter().any(|f| f.labels > 0);
@@ -184,7 +185,10 @@ impl BgpProto {
         if id == 0 || (self.is_internal && id == self.local_id) {
             return Err(BgpError::local(ERR_OPEN, 3, &pkt[24..28]));
         }
-        let missing = self.missing_capabilities(side).filter(|_| self.conns[side].local_caps.announced);
+        let channels = self.channels.iter().map(|c| c.conf.as_ref());
+        let missing = self
+            .missing_capabilities(side, &self.conf, channels)
+            .filter(|_| self.conns[side].local_caps.announced);
         if let Some(missing) = missing {
             let mut data = vec![];
             missing.encode(&mut data);
@@ -241,13 +245,28 @@ impl BgpProto {
     }
     /// Does the neighbor support everything that is required
     /// (`bgp_check_capabilities`)?
-    pub(crate) fn check_capabilities(&self, side: Side) -> bool {
-        self.missing_capabilities(side).is_none()
+    pub(crate) fn supports_config(&self, new: &ProtoConfig) -> bool {
+        let cf = new.spec::<Rc<BgpConfig>>();
+        Side::BOTH.into_iter().all(|side| {
+            let conn = &self.conns[side];
+            let negotiated = matches!(conn.state, ConnState::OpenConfirm | ConnState::Established);
+            // Once our OPEN is fixed, no reply can enable a missing capability.
+            if !conn.local_caps.announced && (negotiated || conn.state == ConnState::OpenSent) {
+                return cf.capabilities == CapMode::Off || Self::can_work_without_caps(new);
+            }
+            let channels = bgp_channels(new).map(|(_, c)| c.as_ref());
+            !negotiated || self.missing_capabilities(side, cf, channels).is_none()
+        })
     }
     /// Capabilities which are required, but the neighbor does not have them, as we would
     /// announce them (RFC 5492 5).
-    fn missing_capabilities(&self, side: Side) -> Option<Caps> {
-        let (cf, conn) = (&self.conf, &self.conns[side]);
+    fn missing_capabilities<'a>(
+        &self,
+        side: Side,
+        cf: &BgpConfig,
+        channels: impl Iterator<Item = &'a BgpChannelConfig>,
+    ) -> Option<Caps> {
+        let conn = &self.conns[side];
         let (local, remote) = (&conn.local_caps, &conn.remote_caps);
         let mut missing = Caps {
             route_refresh: cf.require_refresh && !remote.route_refresh,
@@ -268,15 +287,15 @@ impl BgpProto {
         let mut is_missing = missing != Caps::default();
         // Roles have an error code of their own.
         let mut active = 0;
-        for c in &self.channels {
+        for c in channels {
             let (loc, rem) = (local.family(c.afi), remote.family(c.afi));
             let is_active = loc.ready && rem.ready;
             let has_paths =
                 (rem.add_path.tx || !loc.add_path.rx) && (rem.add_path.rx || !loc.add_path.tx);
-            let lacks_next_hop = is_active && c.conf.require_ext_next_hop && !rem.ext_next_hop;
-            let lacks_paths = is_active && c.conf.require_add_path && !has_paths;
+            let lacks_next_hop = is_active && c.require_ext_next_hop && !loc.ext_next_hop_with(&rem);
+            let lacks_paths = is_active && c.require_add_path && !has_paths;
             let family = AfCaps {
-                ready: !is_active && c.conf.mandatory,
+                ready: !is_active && c.mandatory,
                 ext_next_hop: lacks_next_hop,
                 add_path: if lacks_paths { loc.add_path } else { AddPath::NONE },
                 gr_able: missing.gr_aware && loc.gr_able,
@@ -362,24 +381,25 @@ impl BgpProto {
     /// The neighbor has refused our OPEN. Should we try it once more without
     /// capabilities, for implementations which do not know RFC 5492?
     pub(crate) fn falls_back(&mut self, core: &Core, side: Side, code: u8, subcode: u8) -> bool {
-        let (cf, c) = (&self.conf, &self.conns[side]);
-        if !c.local_caps.announced {
+        if !self.conns[side].local_caps.announced {
             // It did not help.
             self.no_caps_since = None;
             return false;
         }
         // 2.7 means that the neighbor misses some of them, RFC 5492 3.
         let is_refusal = (code, subcode) == (ERR_OPEN, 4);
-        if !is_refusal || cf.capabilities != CapMode::Auto || !self.can_work_without_caps() {
+        if !is_refusal || !Self::can_work_without_caps(&self.cf) {
             return false;
         }
         log_info!("{}: Neighbor refuses capabilities, trying without them", core.protos[self.id].name);
         self.no_caps_since = Some(core.now());
         true
     }
-    fn can_work_without_caps(&self) -> bool {
-        let cf = &self.conf;
-        let needs_caps = cf.require_refresh
+    /// May this configuration fall back to an OPEN without capabilities?
+    pub(crate) fn can_work_without_caps(config: &ProtoConfig) -> bool {
+        let cf = config.spec::<Rc<BgpConfig>>();
+        if cf.capabilities != CapMode::Auto
+            || cf.require_refresh
             || cf.require_enhanced_refresh
             || cf.require_as4
             || cf.require_extended_messages
@@ -387,12 +407,19 @@ impl BgpProto {
             || cf.require_gr
             || cf.require_llgr
             || cf.require_roles
-            || cf.remote_as > u16::MAX.into();
-        let is_basic = |c: &BgpChannel| c.afi == crate::af::Afi::IPV4 && !c.conf.require_ext_next_hop;
-        !needs_caps
-            && self.channels.iter().any(is_basic)
-            && self.channels.iter().all(|c| !c.conf.mandatory || is_basic(c))
-            && self.channels.iter().all(|c| !c.conf.require_add_path)
+            || cf.remote_as > u16::MAX.into()
+        {
+            return false;
+        }
+        let mut ipv4 = false;
+        for (_, c) in bgp_channels(config) {
+            let basic = c.afi == crate::af::Afi::IPV4 && !c.require_ext_next_hop;
+            if c.require_add_path || c.mandatory && !basic {
+                return false;
+            }
+            ipv4 |= basic;
+        }
+        ipv4
     }
 }
 

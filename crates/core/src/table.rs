@@ -12,7 +12,9 @@ mod flowspec;
 mod lengths;
 mod lookup;
 mod maintenance;
+mod policy;
 mod refused;
+mod replay;
 mod routes;
 mod targets;
 #[cfg(test)]
@@ -20,6 +22,8 @@ mod tests;
 mod update;
 mod watched;
 
+pub(crate) use policy::PolicyDecision;
+pub use policy::{InputRefresh, MissingHop};
 pub use routes::Routes;
 pub use targets::WantedTargets;
 pub(crate) use update::groups_of;
@@ -53,6 +57,8 @@ bitflags::bitflags! {
     /// `REF_*`; copy-on-write is handled by the type system.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
     pub struct RteFlags: u8 {
+        /// Kept for revalidation against unicast routes.
+        const FLOW_INVALID = 1;
         /// Rejected by the import filter and kept.
         const FILTERED = 2;
         /// Not refreshed yet in a refresh cycle.
@@ -69,7 +75,8 @@ bitflags::bitflags! {
         /// by the protocol but by the table.
         const WATCHED = 128;
         /// All reasons why a route is not used.
-        const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits();
+        const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits()
+            | Self::FLOW_INVALID.bits();
     }
 }
 
@@ -125,8 +132,7 @@ impl Rte {
     pub fn is_valid(&self) -> bool {
         !self.flags.intersects(RteFlags::INVALID)
     }
-    /// Accepted from the protocol, so it is counted by the import limit, although its next
-    /// hop may be unresolved.
+    /// Counted by the import limit even while waiting for a next hop or validation.
     pub fn is_imported(&self) -> bool {
         !self.flags.intersects(RteFlags::FILTERED | RteFlags::DAMPED)
     }
@@ -147,6 +153,14 @@ impl Rte {
             && Rc::ptr_eq(&self.attrs, &o.attrs)
             && Rc::ptr_eq(&self.src, &o.src)
             && self.flags == o.flags
+    }
+    /// A filter may reject a local protection route. Changing the gateway
+    /// or scope cannot make a missing VPN path usable or exportable.
+    pub fn protect_vpn(&mut self) {
+        self.flags.remove(RteFlags::WATCHED);
+        if !self.attrs.is_vpn_protection() {
+            self.attrs_mut().protect_vpn();
+        }
     }
     /// Attributes for modification; copies them when shared.
     pub fn attrs_mut(&mut self) -> &mut Rta {
@@ -197,6 +211,21 @@ pub struct TableConfig {
     /// Kernel protocol attached to the table, by name.
     pub krt_attached: RefCell<Vec<String>>,
 }
+
+impl TableConfig {
+    /// Compare references within a configuration. They share a declaration
+    /// before publication and a table ID afterwards. For a pending reload
+    /// use [`Table::can_reconfigure`] against the current live table.
+    pub(crate) fn same_table(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.is_bound_to(other.table.get())
+    }
+
+    /// Whether this declaration has been bound to the given table.
+    pub fn is_bound_to(&self, id: TableId) -> bool {
+        !id.is_none() && self.table.get() == id
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct TableOpts {
     pub gc_threshold: u32,
@@ -204,11 +233,18 @@ pub struct TableOpts {
     pub debug: u32,
     pub sorted: bool,
     pub internal: bool,
-    pub trie_used: bool,
+    /// Only an explicit choice overrides the needs of protocols.
+    pub trie: Option<bool>,
     /// Some protocol needs a trie, although the user has not asked for it.
     pub trie_needed: bool,
     pub min_settle_time: Btime,
     pub max_settle_time: Btime,
+}
+
+impl TableOpts {
+    pub(crate) fn needs_trie(&self) -> bool {
+        self.trie.unwrap_or(self.trie_needed)
+    }
 }
 
 /// Mode of route announcements to a channel.
@@ -245,10 +281,11 @@ impl RaMode {
 
 /// Change of a table waiting for processing by its channels.
 ///
-/// Either one route has changed and `new_best` and `old_best` tell its effect, or
-/// several routes of the network have changed at once (`before`). In the latter
-/// case each of them is announced separately with `ty` of `Any` and without best
-/// routes, and finally the best routes are announced without `new` and `old`.
+/// For one changed route, `new_best` and `old_best` tell its effect. Group selection
+/// may also change which other routes can be merged, so `before` can hold the
+/// previous candidates. For a change of several routes at once, each is announced
+/// separately with `ty` of `Any` and without best routes, and finally the best
+/// routes are announced with `before` but without `new` and `old`.
 ///
 /// Only valid routes are here; others are the same as none. Changes of unresolved routes are
 /// announced separately to channels which want them.
@@ -295,6 +332,8 @@ struct ListenerList {
     needs_routes: bool,
     /// Some of them hear about routes without a next hop.
     needs_unresolved: bool,
+    /// More than one listener may pass updates on to another table.
+    multiple_writers: bool,
     index: TargetIndex,
 }
 type Listeners = SmallVec<[ChannelId; 4]>;
@@ -312,6 +351,15 @@ pub(crate) enum PipeTrail {
 /// State of a channel related to routing tables.
 #[derive(Clone, Default, Debug)]
 pub struct ChannelRt {
+    /// Paths for which a gateway decision needs a fresh input from the peer.
+    gateway_gaps: Option<Box<policy::GatewayGaps>>,
+    pub(crate) input_generation: u64,
+    /// A request sent before this loss does not prove input coverage.
+    last_input_gap: u64,
+    pub(crate) reload_pass: Option<Box<replay::Replay>>,
+    pub(crate) feed_pass: Option<Box<replay::Replay>>,
+    /// Protocol is still revalidating locally generated routes in batches.
+    pub(crate) import_pending: bool,
     /// The last change of the table before the export has started. The channel
     /// does not hear about older changes, its feed contains their result.
     pub(crate) export_start: u64,
@@ -326,8 +374,9 @@ pub struct ChannelRt {
     /// Imported routes are used only when their recursive next hop can be reached, RFC 4271
     /// 9.1.2. See [`Core::channel_set_needs_next_hop`].
     pub(crate) needs_next_hop: bool,
-    /// The channel in the mode `Any` hears about imported routes which wait for their next hop,
-    /// too. For monitoring of what was received.
+    /// In mode `Any`, also report paths waiting for resolution to monitoring.
+    /// In mode `Optimal`, allow VPN importers to protect an otherwise missing
+    /// prefix locally. Unresolved paths stay ineligible for normal selection.
     pub hears_unresolved: bool,
     /// The channel gets only routes which the kernel has not refused, RFC 4271 9.1.3. A change needs
     /// a new feed.
@@ -346,6 +395,7 @@ pub struct FlowValidation {
 
 /// State of the module.
 pub(crate) struct RtState {
+    policy: policy::Policy,
     /// Table whose change is being announced or fed to a protocol now.
     source: Option<TableId>,
     /// Number of nested announcements.
@@ -358,12 +408,14 @@ pub(crate) struct RtState {
     /// Channel whose export filter is running.
     pub(crate) export_to: Cell<ChannelId>,
     invalid_log: RateLimit,
+    policy_log: RateLimit,
     pipe_log: RateLimit,
     pub(crate) hostcache_log: RateLimit,
 }
 impl Default for RtState {
     fn default() -> Self {
         RtState {
+            policy: policy::Policy::default(),
             source: None,
             depth: 0,
             trail: PipeTrail::Empty,
@@ -371,6 +423,7 @@ impl Default for RtState {
             way_changes: 0,
             export_to: Cell::new(ChannelId::NONE),
             invalid_log: RateLimit::log_default(),
+            policy_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
             hostcache_log: RateLimit::log_default(),
         }
@@ -431,6 +484,8 @@ pub struct Table {
     pub rt_count: u32,
     /// Private table of a protocol, such as an import table.
     pub internal: bool,
+    /// Full clears invalidate readers even while they hold a table lock.
+    pub(crate) clear_seq: u64,
     pub id_map: Hmap,
     /// Identifiers of removed routes, free once nothing is waiting.
     released_ids: Vec<u32>,
@@ -491,7 +546,38 @@ pub enum Aspa {
     Invalid = 2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableChange {
+    Reuse,
+    AddTrie,
+    DropTrie,
+    Replace,
+}
+
 impl Table {
+    /// Whether this live table will be reused for a candidate declaration.
+    /// The candidate has no table ID yet, or may have a stale one on undo.
+    pub fn can_reconfigure(&self, new: &TableConfig) -> bool {
+        self.change_for(new) != TableChange::Replace
+    }
+    fn change_for(&self, new: &TableConfig) -> TableChange {
+        let opts = new.opts.borrow();
+        if self.deleted.is_some()
+            || self.name != new.name
+            || self.addr_type != new.addr_type
+            || self.sorted != opts.sorted
+            || self.config.opts.borrow().trie.unwrap_or(false) != opts.trie.unwrap_or(false)
+        {
+            return TableChange::Replace;
+        }
+        // Old channels may still validate rules while they are retiring.
+        let needed = opts.needs_trie() || !self.flowspec_links.is_empty();
+        match (self.trie.is_some(), needed) {
+            (false, true) => TableChange::AddTrie,
+            (true, false) => TableChange::DropTrie,
+            _ => TableChange::Reuse,
+        }
+    }
     pub fn is_ip(&self) -> bool {
         self.addr_type.is_ip()
     }
@@ -558,7 +644,7 @@ impl Table {
     /// The walk through all routes begins, which finds out again what they depend on.
     pub(crate) fn begin_next_hop_update(&mut self, way_changes: u64) {
         self.known_ways = (self.known_ways.1, way_changes);
-        self.watched = WatchedHops::default();
+        self.watched.begin_update();
         if let Some(trie) = &mut self.flowspec_trie {
             // Repeated validation of all routes fills it again.
             *trie = Trie::new();
@@ -587,6 +673,7 @@ impl Table {
         self.trie_refs.clear();
         self.id_map = Hmap::new();
         self.id_map.set(0);
+        self.watched = WatchedHops::default();
         self.released_ids.clear();
         true
     }
@@ -599,6 +686,7 @@ impl Table {
     /// The identifier of a removed route may be used again as soon as all channels
     /// know about the removal.
     fn release_id(&mut self, id: u32) {
+        self.watched.forget(id);
         if self.waiting.is_empty() && !self.announcing {
             self.id_map.clear(id);
         } else {
@@ -631,7 +719,7 @@ impl Core {
             addr_type: cf.addr_type,
             config: cf.clone(),
             fib: Fib::default(),
-            trie: (opts.trie_used || opts.trie_needed).then(Trie::new),
+            trie: opts.needs_trie().then(Trie::new),
             trie_refs: HashMap::new(),
             lengths: LengthIndex::default(),
             channels: vec![],
@@ -640,6 +728,7 @@ impl Core {
             use_count: 0,
             rt_count: 0,
             internal: opts.internal,
+            clear_seq: 0,
             id_map,
             released_ids: vec![],
             change_seq: 0,
@@ -701,7 +790,7 @@ impl Core {
         self.event_free(tab.rt_event);
         self.timer_free(tab.prune_timer);
         self.timer_free(tab.settle_timer);
-        if tab.config.table.get() == t {
+        if tab.config.is_bound_to(t) {
             tab.config.table.set(TableId::NONE);
         }
         if tab.internal {
@@ -759,16 +848,15 @@ impl Core {
     /// Use new options for an existing table; `false` when it cannot be changed.
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
-        let opts = new.opts.borrow();
-        let is_same_trie = tab.config.opts.borrow().trie_used == opts.trie_used;
-        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || !is_same_trie {
-            return false;
+        match tab.change_for(new) {
+            TableChange::Replace => return false,
+            TableChange::AddTrie => tab.use_trie(true),
+            TableChange::DropTrie => tab.use_trie(false),
+            TableChange::Reuse => {}
         }
-        tab.use_trie(opts.trie_used || opts.trie_needed);
         new.table.set(t);
         tab.name = new.name.clone();
-        tab.debug = opts.debug;
-        drop(opts);
+        tab.debug = new.opts.borrow().debug;
         // The old configuration still refers to the table too, because filters of
         // protocols being stopped may need it.
         tab.config = new.clone();

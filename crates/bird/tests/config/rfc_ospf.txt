@@ -42,6 +42,19 @@ protocol ospf from t { area 1 { default nssa no; }; }
 == rfc1583compat and wait as before
 protocol ospf { rfc1583compat no; area 0 { interface "*" { dead 15; wait 40; }; }; }
 
+== ospfv3 rfc1583compat disabled
+protocol ospf v3 { area 0 { }; }
+protocol ospf v3 { rfc1583compat no; area 0 { }; }
+
+== ospfv3 rfc1583compat enabled
+protocol ospf v3 { rfc1583compat yes; area 0 { }; }
+
+>> t.conf:1:34 RFC1583 compatibility requires OSPFv2
+== ospfv3 rfc1583compat implicit yes
+template ospf v3 t { rfc1583compat; area 0 { }; }
+protocol device { }
+
+>> t.conf:1:22 RFC1583 compatibility requires OSPFv2
 == discard routes
 protocol ospf { discard routes; area 0 { }; area 1 { networks { 10.0.0.0/8; }; }; }
 protocol ospf v3 { discard routes no; area 0 { }; area 1 { networks { 2001:db8::/32; }; }; }

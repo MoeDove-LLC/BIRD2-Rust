@@ -219,6 +219,7 @@ dependencies = [
  "bird-proto-aggregator",
  "bird-proto-indirect",
  "bird-proto-l3vpn",
+ "bird-proto-pipe",
  "bird-proto-static",
  "bird-testkit",
  "bitflags",
@@ -310,6 +311,7 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "bird-vpn",
+ "smallvec",
 ]
 
 [[package]]
@@ -335,7 +337,6 @@ dependencies = [
  "bird-core",
  "bird-proto-bgp",
  "bird-proto-static",
- "bird-sys",
  "bird-testkit",
  "hashbrown",
 ]

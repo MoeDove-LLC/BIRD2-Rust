@@ -8,7 +8,7 @@ mod targets;
 
 pub use compare::{bgp_better, bgp_compare, flaws, format_metric, igp_metric, is_stale};
 pub use mobility::Mobility;
-pub use rd::{auto_rd, parse_rd, RdOption};
+pub use rd::{parse_rd, RdOption};
 pub use targets::{parse_targets, replace_targets, Direction, Targets};
 
 use bird_core::attrs::{ea_code, EaCode, EA_BGP_LABEL_STACK};
@@ -27,7 +27,7 @@ pub const EA_BGP_PMSI_TUNNEL: EaCode = ea_code(ProtoClassId::Bgp, 22);
 pub const EA_BGP_MPLS_LABEL_STACK: EaCode = EA_BGP_LABEL_STACK;
 
 /// Community of routes of a neighbor which restarts for a long time, RFC 9494.
-pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
+pub use bird_core::attrs::COMM_LLGR_STALE;
 
 /// Flags of BGP attributes.
 pub const BAF_OPTIONAL: u8 = 0x80;

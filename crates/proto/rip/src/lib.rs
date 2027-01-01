@@ -62,12 +62,10 @@ pub static RIP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Rip::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
         igp_metric: Some(igp_metric),
         route_info: Some(route_info),
         attr_text: Some(attr_text),
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,
@@ -111,7 +109,7 @@ struct Rip {
     sequences: Sequences,
     timer: TimerId,
     /// The main timer shall announce all routes.
-    reload: bool,
+    reload: Option<ChannelId>,
     /// Some neighbor was removed since the last run of the main timer.
     has_lost_neighbor: bool,
     log_pkt: RateLimit,
@@ -155,7 +153,7 @@ impl Rip {
             neighbors: Arena::new(),
             sequences: Sequences::default(),
             timer: TimerId::NONE,
-            reload: false,
+            reload: None,
             has_lost_neighbor: false,
             log_pkt: RateLimit::log_default(),
             log_rte: RateLimit::new(4, 20),
@@ -198,7 +196,13 @@ impl Rip {
         let now = core.now();
         let (min_timeout, max_garbage) = (self.conf().min_timeout, self.conf().max_garbage);
         let mut next = now + min_timeout.min(max_garbage);
-        let reload = std::mem::take(&mut self.reload);
+        let reload = self.reload.take();
+        if reload.is_some() {
+            // A shorter neighbor timeout may invalidate routes before their own
+            // deadlines. Drop those neighbors before rechecking import limits.
+            // The final scan also sees changes in demand-circuit route counts.
+            self.expire_neighbors(core, now);
+        }
 
         // Usually, there is nothing to do with most entries, so they are looked at in the
         // order of memory first.
@@ -207,20 +211,28 @@ impl Rip {
         for slot in self.table.slots() {
             let Some(en) = self.table.slot(slot) else { continue };
             let expires = en.deadline(max_garbage);
-            if expires <= now || reload || en.is_unused() || has_lost_neighbor {
+            if expires <= now || reload.is_some() || en.is_unused() || has_lost_neighbor {
                 due.push(slot);
             } else {
                 next = next.min(expires);
             }
         }
         self.table.sort_slots(&mut due);
+        if let Some(ch) = reload.filter(|ch| core.recheck_imports_first(*ch, [])) {
+            core.order_imports(ch, &mut due, |slot| self.table.slot(*slot).map(|en| (&en.addr, 0)));
+        }
         for slot in due {
             let changed = self.expire_routes(slot, now);
             let has_route = self.table.slot(slot).is_some_and(|en| !en.routes.is_empty());
-            if changed || reload && has_route {
+            if changed || reload.is_some() && has_route {
                 self.announce(core, slot);
             }
             next = next.min(self.expire_entry(slot, now, max_garbage));
+        }
+        if let Some(ch) = reload {
+            // Announcements use rte_update_after_hook. Check retained
+            // occupancy after those changes have reached the core.
+            core.defer_proto(self.id, move |_, core| core.channel_set_import_pending(ch, false));
         }
         if self.table.compact() {
             core.many_released(usize::MAX);
@@ -272,7 +284,7 @@ impl Proto for Rip {
         self.iface_order.clear();
         self.neighbors = Arena::new();
         self.sequences = Sequences::default();
-        self.reload = false;
+        self.reload = None;
     }
 
     /// `rip_reconfigure`
@@ -288,8 +300,9 @@ impl Proto for Rip {
         trace!(core, self.id, D_EVENTS, "Reconfiguring");
         self.cf = new.clone();
         self.reconfigure_ifaces(core);
-        self.reload = true;
-        self.kick_timer(core);
+        if let Some(ch) = core.protos[self.id].main_channel {
+            self.reload_routes(core, ch);
+        }
         true
     }
 
@@ -312,8 +325,9 @@ impl Proto for Rip {
     ) {
         self.route_notify(core, n, new);
     }
-    fn reload_routes(&mut self, core: &mut Core, _ch: ChannelId) {
-        if !std::mem::replace(&mut self.reload, true) {
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        if self.reload.replace(ch).is_none() {
+            core.channel_set_import_pending(ch, true);
             trace!(core, self.id, D_EVENTS, "Scheduling route reload");
             self.kick_timer(core);
         }

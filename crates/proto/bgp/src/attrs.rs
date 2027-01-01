@@ -12,10 +12,11 @@ use crate::nlri::{ERR_MALFORMED, ERR_OPTIONAL_ATTR};
 use crate::prefix_sid;
 use crate::proto::SessionInfo;
 use bird_core::aspath;
+use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
+use bird_core::attrs::{EA_AGG_INPUTS, EA_OTC_MEMBERS};
 use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
-use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sets::{self, Lc};
@@ -54,11 +55,9 @@ pub const ORIGIN_IGP: u32 = 0;
 pub const ORIGIN_INCOMPLETE: u32 = 2;
 
 // Well-known communities.
-pub const COMM_NO_EXPORT: u32 = 0xffff_ff01;
-pub const COMM_NO_ADVERTISE: u32 = 0xffff_ff02;
-pub const COMM_NO_EXPORT_SUBCONFED: u32 = 0xffff_ff03;
-pub const COMM_LLGR_STALE: u32 = 0xffff_0006;
-pub const COMM_NO_LLGR: u32 = 0xffff_0007;
+pub use bird_core::attrs::{
+    COMM_LLGR_STALE, COMM_NO_ADVERTISE, COMM_NO_EXPORT, COMM_NO_EXPORT_SUBCONFED, COMM_NO_LLGR,
+};
 
 /// Code of an attribute of BGP in routes.
 pub const fn bgp_ea(code: u8) -> EaCode {
@@ -405,6 +404,16 @@ fn decode_unknown(a: &RawAttr, to: &mut EaList) -> Result<(), Fault> {
     Ok(())
 }
 
+/// RFC 8097 section 2. Never import a neighbor's origin validation
+/// decision across the AS boundary, even between route-server clients.
+fn without_origin_validation(s: &SessionInfo, data: &[u8]) -> Option<Adata> {
+    let keep = |ec: &u64| ec >> 48 != 0x4300;
+    if s.is_internal || sets::iter::<u64>(data).all(|ec| keep(&ec)) {
+        return None;
+    }
+    Some(sets::from_iter(sets::iter::<u64>(data).filter(keep)))
+}
+
 fn decode_known<'a>(
     s: &SessionInfo,
     d: &AttrDesc,
@@ -470,7 +479,11 @@ fn decode_known<'a>(
         }
         BA_EXT_COMMUNITY => {
             withdraw_unless(is_list_of(8))?;
-            set_data(to, code, flags, data);
+            match without_origin_validation(s, data) {
+                Some(list) if !list.is_empty() => set_data(to, code, flags, list),
+                Some(_) => {}
+                None => set_data(to, code, flags, data),
+            }
         }
         BA_LARGE_COMMUNITY => {
             withdraw_unless(is_list_of(12))?;
@@ -634,7 +647,7 @@ pub fn encode_attrs(out: &mut Vec<u8>, attrs: &EaList, as4: bool, with_next_hop:
         let (code, data) = (ea_id(a.id), a.val.data());
         match (code, a.val.get()) {
             (BA_NEXT_HOP, _) => match NextHop::from_attr(data) {
-                nh if with_next_hop && nh.global.is_ip4() && nh.link.is_zero() => {
+                nh if with_next_hop && nh.is_ipv4() => {
                     write_attr(out, code, a.flags, &nh.global.to_ip4().octets());
                 }
                 _ => {}
@@ -683,29 +696,24 @@ pub fn split_as4_attrs(attrs: &mut EaList) {
 
 // Export
 
-/// Mark attributes which nobody here knows. This is for routes which another protocol such as
-/// `l3vpn` has got from a session, see [`normalize_exported`] for others (RFC 4271 5).
-pub fn mark_unknown(attrs: &mut EaList) {
-    let is_unknown = |a: &&mut Eattr| a.id >> 8 == bgp_ea(0) >> 8 && attr_desc(ea_id(a.id)).is_none();
-    attrs.iter_mut().filter(is_unknown).for_each(|a| a.flags |= BAF_PARTIAL);
-}
-
 /// Restrict the list to attributes which are sent to the neighbor, and make them
 /// valid and normalized (`bgp_export_attrs`). An error means that the route cannot
 /// be announced.
 ///
-/// `aigp` tells whether the channel uses AIGP, `from` is the session from which the
-/// route was received.
+/// `from` identifies a direct session. A route can still have `learned` BGP
+/// attributes after VPN conversion or aggregation without such a session.
 pub fn normalize_exported(
     s: &SessionInfo,
     attrs: &mut EaList,
     aigp: bool,
     from: Option<&SessionInfo>,
+    learned: bool,
 ) -> Result<(), String> {
-    let from_bgp = from.is_some();
+    // We originate a new aggregate, but forward a VPN-converted route.
+    let forwarded = learned && (from.is_some() || attrs.find(EA_AGG_INPUTS).is_none());
     // Between clients of a route server, attributes are not removed when they are not
     // transitive, RFC 7947 2.2.
-    let is_transparent = s.rs_client && from.is_some_and(|f| f.rs_client);
+    let is_transparent = s.transparent_to(from);
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
     let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
@@ -721,7 +729,7 @@ pub fn normalize_exported(
                 a.flags = a.flags & BAF_PARTIAL | d.flags;
                 // An optional transitive attribute was attached to a route which is
                 // not local.
-                if from_bgp && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
+                if forwarded && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
                     a.flags |= BAF_PARTIAL;
                 }
                 match normalize_known(s, d, a, aigp, is_transparent) {
@@ -734,7 +742,7 @@ pub fn normalize_exported(
             None => {
                 let is_transitive = a.flags & BAF_TRANSITIVE != 0;
                 a.undef = !(is_transitive || is_transparent);
-                if from_bgp && is_transitive {
+                if learned && is_transitive {
                     a.flags |= BAF_PARTIAL;
                 }
             }
@@ -798,8 +806,12 @@ fn normalize_known(
         (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior && !is_transparent => {
-            sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_internal => {
+            if s.is_interior || is_transparent {
+                sets::sorted::<u64>(without_origin_validation(s, v).as_ref().unwrap_or(v))
+            } else {
+                sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+            }
         }
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
         (BA_LARGE_COMMUNITY, Bytes(v)) => {
@@ -922,7 +934,7 @@ pub fn aigp_set_metric(data: &[u8], metric: u64) -> Vec<u8> {
 pub fn total_aigp(a: &Rta) -> Option<u64> {
     let aigp = aigp_metric(a.eattrs.get_data(EA_AIGP)?)?;
     let step = match a.igp_metric {
-        _ if a.dest == Rtd::Unreachable => AIGP_MAX,
+        _ if a.resolution_failed => AIGP_MAX,
         IGP_METRIC_UNKNOWN.. => AIGP_MAX,
         // Every step costs something.
         m => m.max(1).into(),
@@ -986,6 +998,39 @@ pub fn set_label_stack(to: &mut EaList, labels: &[u32]) {
     to.set_data(EA_LABEL_STACK, 0, EaType::IntSet, &data)
 }
 
+/// Only the confederation segments identify member AS numbers. An OTC
+/// matching an unrelated AS in the public path is still valid.
+fn record_members(s: &SessionInfo, attrs: &mut EaList) {
+    let confed = s.conf.confederation;
+    if confed == 0 || !s.is_interior {
+        return;
+    }
+    let path = attrs.get_data(EA_AS_PATH).map_or(&[][..], |p| p);
+    let members = || {
+        let segments = aspath::segments(path).filter(|(kind, _)| {
+            matches!(*kind, aspath::AS_PATH_CONFED_SEQUENCE | aspath::AS_PATH_CONFED_SET)
+        });
+        [s.local_as, s.remote_as].into_iter().chain(segments.flat_map(|(_, ns)| ns))
+    };
+    let pair = |n| u64::from(confed) << 32 | u64::from(n);
+    let data = if let Some(otc) = attrs.bgp_otc() {
+        if otc == confed {
+            return;
+        }
+        if members().any(|n| n == otc) {
+            attrs.record_confed_otc(confed);
+            return;
+        }
+        // A different session may identify this number later. Keep the
+        // source confederation across a merge or VPN conversion.
+        sets::from_iter([pair(s.local_as)])
+    } else {
+        // Policy may first remove the path and then add an OTC.
+        sets::from_iter(members().map(pair))
+    };
+    attrs.set(Eattr::new(EA_OTC_MEMBERS, 0, EaType::Opaque, data.into()));
+}
+
 /// Checks done when the family of networks and the next hop are known
 /// (`bgp_finish_attrs`). An error means that routes are withdrawn.
 pub fn finish_attrs(
@@ -1002,12 +1047,12 @@ pub fn finish_attrs(
         return Ok(());
     }
     // Route leaks, RFC 9234 5
-    let otc = attrs.find(bgp_ea(BA_OTC)).map(|a| a.val.int());
+    let otc = attrs.bgp_otc();
     match (s.conf.local_role, otc) {
-        (Some(Role::Provider | Role::RsServer), Some(_)) if !conf.ignore_otc => {
+        (Some(Role::Provider | Role::RsServer), Some(_)) => {
             return Err("Route leak detected - OTC attribute from downstream".into());
         }
-        (Some(Role::Peer), Some(asn)) if !conf.ignore_otc && asn != s.remote_as => {
+        (Some(Role::Peer), Some(asn)) if asn != s.remote_as => {
             return Err(format!("Route leak detected - OTC attribute with mismatched ASN ({asn})"));
         }
         (Some(Role::Customer | Role::Peer | Role::RsClient), None) => {
@@ -1015,5 +1060,6 @@ pub fn finish_attrs(
         }
         _ => {}
     }
+    record_members(s, attrs);
     Ok(())
 }

@@ -20,15 +20,7 @@ pub static DIRECT: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |core, pid, cf| Box::new(Direct::new(core, pid, cf)),
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: None,
@@ -125,8 +117,7 @@ impl Direct {
     }
 
     /// Routes which should exist because of an address.
-    fn wanted(&self, core: &Core, a: &Rc<Ifa>) -> Vec<RouteKey> {
-        let cf = self.cf.spec::<DirectConfig>();
+    fn wanted(&self, core: &Core, a: &Rc<Ifa>, cf: &DirectConfig) -> Vec<RouteKey> {
         let Some(i) = a.iface.upgrade() else { return vec![] };
         let matches = cf.ifaces.is_empty() || iface_patt_find(&cf.ifaces, &i, Some(a)).is_some();
         if !matches || a.scope <= Scope::Link || cf.check_link && !core.if_has_link(&i) {
@@ -169,8 +160,24 @@ impl Direct {
         }
     }
     fn refresh(&mut self, core: &mut Core, a: &Rc<Ifa>) {
-        let routes = self.wanted(core, a);
+        let routes = self.wanted(core, a, self.cf.spec());
         self.set_routes(core, a, routes);
+    }
+
+    /// Withdraw obsolete keys before checking channel limits. The free
+    /// slots can trigger a retry of remaining, previously refused routes.
+    fn retain_routes(&mut self, core: &mut Core, cf: &DirectConfig) -> Vec<Rc<Ifa>> {
+        let mut addrs: Vec<_> = self.addrs.values().map(|a| a.ifa.clone()).collect();
+        addrs.sort_by(|a, b| (&a.prefix, a.ip).cmp(&(&b.prefix, b.ip)));
+        for a in &addrs {
+            let old = &self.addrs[&Rc::as_ptr(a)].routes;
+            let mut kept = self.wanted(core, a, cf);
+            kept.retain(|key| old.contains(key));
+            if kept.len() != old.len() {
+                self.set_routes(core, a, kept);
+            }
+        }
+        addrs
     }
 
     /// Announce a route, or withdraw it when it is not wanted (`dev_update_route`).
@@ -210,8 +217,13 @@ impl Proto for Direct {
     }
 
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
-        for key in self.routes.keys().filter(|k| self.channel(&k.0) == Some(ch)) {
-            self.announce(core, key);
+        let keys = self.routes.keys().filter(|k| self.channel(&k.0) == Some(ch));
+        if core.recheck_imports_first(ch, []) {
+            let mut keys: Vec<_> = keys.collect();
+            core.order_imports(ch, &mut keys, |k| Some((&k.0, k.1.into())));
+            keys.into_iter().for_each(|key| self.announce(core, key));
+        } else {
+            keys.for_each(|key| self.announce(core, key));
         }
     }
 
@@ -228,6 +240,7 @@ impl Proto for Direct {
         }
         let routes_changed = (o.host_routes, o.prefix_routes) != (n.host_routes, n.prefix_routes);
 
+        let refresh = routes_changed.then(|| self.retain_routes(core, n));
         let (id, mut ip4, mut ip6) = (self.id, self.ip4, self.ip6);
         let ok = core.proto_configure_channel(self, id, &mut ip4, channel4(new))
             && core.proto_configure_channel(self, id, &mut ip6, channel6(new));
@@ -236,10 +249,14 @@ impl Proto for Direct {
             return false;
         }
         self.cf = new.clone();
-        if routes_changed {
-            let mut addrs: Vec<_> = self.addrs.values().map(|a| a.ifa.clone()).collect();
-            addrs.sort_by(|a, b| (&a.prefix, a.ip).cmp(&(&b.prefix, b.ip)));
-            addrs.iter().for_each(|a| self.refresh(core, a));
+        if let Some(addrs) = refresh {
+            // Recheck retained routes under the new policy before adding
+            // any new host or prefix, even one from another interface.
+            core.defer_proto(id, move |p, core| {
+                if let Some(dev) = p.as_any_mut().downcast_mut::<Direct>() {
+                    addrs.iter().for_each(|a| dev.refresh(core, a));
+                }
+            });
         }
         true
     }

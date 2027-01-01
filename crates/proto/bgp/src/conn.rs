@@ -134,7 +134,7 @@ impl BgpProto {
             D_EVENTS,
             "Connecting to {}{} from local address {}{}",
             par.daddr,
-            scope_text(par.daddr, cf.iface.as_ref()),
+            scope_text(par.daddr, self.iface.as_ref()),
             par.saddr,
             scope_text(par.saddr, par.iface.as_ref())
         );
@@ -383,21 +383,31 @@ impl BgpProto {
             return Err(BgpError::with(ERR_HEADER, 3, &pkt[18..19]));
         }
         let body = &pkt[HEADER_LENGTH..];
-        let Some((&[a, b, subtype, d], rest)) = body.split_first_chunk() else {
+        let warn = |text: std::fmt::Arguments<'_>| self.info.report(Level::Warn, text);
+        // Before RFC 7313 the third octet was reserved. Only the two
+        // demarcation messages have the special length error and echo.
+        let subtype = match body.get(2) {
+            Some(&s) if self.enhanced_refresh => s,
+            _ => RR_REQUEST,
+        };
+        match subtype {
+            RR_BEGIN | RR_END if body.len() != 4 => return Err(BgpError::with(ERR_ROUTE_REFRESH, 1, pkt)),
+            RR_BEGIN | RR_END | RR_REQUEST => {}
+            _ => {
+                warn(format_args!("Got ROUTE-REFRESH message with unknown subtype {subtype}, ignoring"));
+                return Ok(());
+            }
+        }
+        let &[a, b, _, d] = body else {
             return Err(BgpError::with(ERR_HEADER, 2, &pkt[16..18]));
         };
-        if !rest.is_empty() {
-            return Err(BgpError::with(ERR_ROUTE_REFRESH, 1, &pkt[..pkt.len().min(2048)]));
-        }
-        let warn = |text: std::fmt::Arguments<'_>| self.info.report(Level::Warn, text);
         let afi = Afi::from_bytes4([a, b, 0, d]);
         let Some(i) = self.active_channel(afi) else {
             let (afi, safi) = (afi.afi(), afi.safi());
             warn(format_args!("Got ROUTE-REFRESH subtype {subtype} for AF {afi}.{safi}, ignoring"));
             return Ok(());
         };
-        // The field was reserved before RFC 7313.
-        match if self.enhanced_refresh { subtype } else { RR_REQUEST } {
+        match subtype {
             RR_REQUEST => {
                 trace!(core, self.id, D_PACKETS, "Got ROUTE-REFRESH");
                 core.channel_request_feeding(self.channels[i].id);
@@ -410,7 +420,7 @@ impl BgpProto {
                 trace!(core, self.id, D_PACKETS, "Got END-OF-RR");
                 self.refresh_end(core, i);
             }
-            _ => warn(format_args!("Got ROUTE-REFRESH message with unknown subtype {subtype}, ignoring")),
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -567,9 +577,13 @@ impl BgpProto {
     fn next_channel_message(&mut self, core: &mut Core, side: Side, buf: &mut Vec<u8>) -> Fired {
         while let Some(i) = self.channel_to_send(side) {
             let pending = self.channels[i].pending;
-            if pending.contains(ChanPending::ROUTE_REFRESH) {
-                self.channels[i].pending -= ChanPending::ROUTE_REFRESH;
-                return self.refresh_message(core, i, buf, RR_REQUEST);
+            let requests = ChanPending::ROUTE_REFRESH | ChanPending::REFILL;
+            if pending.intersects(requests) {
+                self.channels[i].pending -= requests;
+                if self.take_refresh_request(core, i, pending) {
+                    return self.refresh_message(core, i, buf, RR_REQUEST);
+                }
+                continue;
             }
             if pending.contains(ChanPending::BEGIN_REFRESH) {
                 self.channels[i].pending -= ChanPending::BEGIN_REFRESH;

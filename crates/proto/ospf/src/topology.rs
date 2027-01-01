@@ -27,6 +27,12 @@ pub struct NewLsa<'a> {
     pub body: &'a [u8],
 }
 
+impl lsdb::LsaEntry {
+    fn same_content(&self, ospf2: bool, opts: u8, body: &[u8]) -> bool {
+        !self.is_max_age() && *self.body == *body && (!ospf2 || self.lsa.options() == opts)
+    }
+}
+
 impl OspfProto {
     /// Domain of an LSA type on an interface.
     pub fn lsa_domain(&self, ty: LsaType, ifa: IfaceId) -> u32 {
@@ -37,11 +43,12 @@ impl OspfProto {
         }
     }
 
-    /// Install a received LSA to an entry (`ospf_install_lsa`). Does not flood it.
+    /// Install a received LSA (`ospf_install_lsa`). Return whether the instance
+    /// to be flooded is a change rather than a refresh.
     ///
     /// Changes which require a new calculation of routes are described in 13.2 of
     /// RFC 2328. Opaque LSAs are not among them.
-    pub fn install_lsa(&mut self, core: &mut Core, id: LsaId, lsa: &LsaHeader, body: LsaBody) {
+    pub fn install_lsa(&mut self, core: &mut Core, id: LsaId, lsa: &LsaHeader, body: LsaBody) -> bool {
         let en = &mut self.lsdb[id];
         let was_max_age = en.is_max_age();
         let is_changed = was_max_age != (lsa.age == LSA_MAXAGE)
@@ -67,14 +74,19 @@ impl OspfProto {
             lsa.age
         );
         if is_changed {
+            self.neigh_lsadb_changed(core, id);
             self.topology_changed(core, id);
-        } else {
-            self.refreshed_lsa = Some((id, lsa.sn));
         }
+        is_changed
+    }
+    // Even LSAs produced by export or route calculation can end helper mode.
+    // Only Basic LSAs need to schedule a new calculation below.
+    fn flood_change(&mut self, core: &mut Core, id: LsaId) {
+        self.neigh_lsadb_changed(core, id);
+        self.flood_lsa(core, id, None, true);
     }
     fn topology_changed(&mut self, core: &mut Core, id: LsaId) {
         let ty = self.lsdb[id].ty;
-        self.neigh_lsadb_changed(core, id);
         if ty.affects_routes() {
             self.schedule_rtcalc(core);
         }
@@ -93,28 +105,27 @@ impl OspfProto {
         body: LsaBody,
     ) {
         let is_local = |id: &LsaId| !self.lsdb[*id].is_max_age() && self.lsdb[*id].lsa.rt == self.router_id;
-        let id = match en.filter(is_local) {
+        match en.filter(is_local) {
             Some(id) if lsa.sn != LSA_MAXSEQNO => {
                 // MinLSInterval is not enforced, because a fast reaction is needed and
                 // we are already limited by MinLSArrival.
                 self.lsdb[id].lsa.sn = lsa.sn;
                 self.renew_lsa(core, id);
                 self.trace_lsa(core, id, "Advancing LSA:");
-                id
+                self.flood_lsa(core, id, None, false);
             }
             Some(id) => {
                 self.wrap_received(core, id, lsa, body);
-                id
+                self.flood_change(core, id);
             }
             None => {
                 // It has to be installed to secure retransmissions.
                 let lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
                 let id = self.lsdb.get_or_insert(key);
-                self.install_lsa(core, id, &lsa, body);
-                id
+                let changed = self.install_lsa(core, id, &lsa, body);
+                self.flood_lsa(core, id, None, changed);
             }
-        };
-        self.flood_lsa(core, id, None);
+        }
     }
     /// The received LSA has the highest sequence number, so we cannot override it.
     /// Flush it and originate our LSA again after that.
@@ -176,6 +187,9 @@ impl OspfProto {
         }
         let ospf2 = self.ospf2;
         let en = &mut self.lsdb[id];
+        // Reasserting a pre-restart LSA with unchanged content advances
+        // its sequence number without invalidating a neighbor's restart.
+        let refresh = en.gr_dirty && en.same_content(ospf2, new.opts, &new.body);
         if ospf2 {
             en.lsa.type_raw = en.ty.to_v2() as u16;
             en.lsa.set_options(new.opts);
@@ -187,7 +201,11 @@ impl OspfProto {
         self.renew_lsa(core, id);
 
         self.trace_lsa(core, id, "Originating LSA:");
-        self.flood_lsa(core, id, None);
+        if refresh {
+            self.flood_lsa(core, id, None, false);
+            return true;
+        }
+        self.flood_change(core, id);
         if is_basic {
             self.topology_changed(core, id);
         }
@@ -202,7 +220,7 @@ impl OspfProto {
         if !self.lsdb[id].is_max_age() {
             self.trace_lsa(core, id, "Resetting LSA: ");
             self.lsdb[id].lsa.age = LSA_MAXAGE;
-            self.flood_lsa(core, id, None);
+            self.flood_change(core, id);
             return false;
         }
         if !self.is_flushed(id) {
@@ -234,7 +252,7 @@ impl OspfProto {
             return None;
         }
         // RFC 3623 2 (1)
-        if self.gr_recovery && lsa.ty.is_topology() {
+        if self.gr_recovery && lsa.ty.affects_routes() {
             return None;
         }
         // In OSPFv2, IDs of opaque LSAs consist of the type and the ID.
@@ -250,10 +268,7 @@ impl OspfProto {
             return Some(id);
         }
         en.next = None;
-        let is_same = !en.is_max_age()
-            && *en.body == *lsa.body
-            && (!self.ospf2 || en.lsa.options() == opts);
-        if is_same && !en.gr_dirty {
+        if !en.gr_dirty && en.same_content(self.ospf2, opts, lsa.body) {
             return Some(id);
         }
 
@@ -276,11 +291,11 @@ impl OspfProto {
             let opts = if ospf2 { en.lsa.options() } else { 0 };
             en.next = Some(Box::new(NextLsa { body: en.body.clone(), opts }));
             en.lsa.age = LSA_MAXAGE;
+            self.flood_change(core, id);
         } else {
             self.renew_lsa(core, id);
-            self.refreshed_lsa = Some((id, self.lsdb[id].lsa.sn));
+            self.flood_lsa(core, id, None, false);
         }
-        self.flood_lsa(core, id, None);
     }
 
     /// Flush an LSA from the domain (`ospf_flush_lsa`). It remains in the database
@@ -295,7 +310,7 @@ impl OspfProto {
         en.lsa.age = LSA_MAXAGE;
         let mode = std::mem::take(&mut en.mode);
         self.trace_lsa(core, id, "Flushing LSA:");
-        self.flood_lsa(core, id, None);
+        self.flood_change(core, id);
         if mode == LsaMode::Basic {
             self.topology_changed(core, id);
         }
@@ -353,7 +368,8 @@ impl OspfProto {
         if en.is_max_age() {
             return self.update_flushed(core, id, is_own && age < LSA_MAXAGE);
         }
-        if is_own && age >= LSREFRESHTIME {
+        // Wait until recovery ends before reoriginating pre-restart topology.
+        if is_own && age >= LSREFRESHTIME && !(self.gr_recovery && en.ty.affects_routes()) {
             return self.refresh_lsa(core, id);
         }
         if age >= LSA_MAXAGE {

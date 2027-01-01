@@ -162,6 +162,7 @@ const FAMILIES: &[(Words, Afi)] = &[
 
 pub fn parse_start(_: &mut Parser<'_>, cf: &mut ProtoConfig, _: &str) -> CfResult {
     cf.spec = Box::new(Rc::new(BgpConfig::default()));
+    cf.check_soft = Some(crate::reconf::check_soft_import);
     Ok(())
 }
 
@@ -228,6 +229,10 @@ fn neighbor_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
             c.remote_range = Some(range);
         } else if at_ipa(p) {
             let ip = p.ipa()?;
+            // Only an omitted address may leave the neighbor open for a later declaration.
+            if ip.is_zero2() {
+                return p.err("Unspecified neighbor address");
+            }
             let iface = p.ipa_scope()?;
             neighbor_options(p, c)?;
             check_one_neighbor(p, c)?;
@@ -244,7 +249,7 @@ fn neighbor_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
         c.ipatt = Some(Rc::new(p.iface_patt(false)?));
     } else if p.eat_kw("interface")? {
         let name = p.text()?;
-        c.iface = Some(p.core.if_get_by_name(&name));
+        c.iface = Some(p.iface_ref(name));
     } else {
         return Ok(false);
     }
@@ -588,9 +593,14 @@ fn next_hop_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool>
     } else if p.eat_kws(&["extended", "next", "hop"])? {
         c.ext_next_hop = p.bool()?;
     } else if p.eat_kws(&["require", "extended", "next", "hop"])? {
-        c.require_ext_next_hop = p.bool()?;
-        if !c.afi.is_ipv4() {
-            p.warn("Require extended next hop option ignored for non-IPv4 channels");
+        let applicable = c.afi.supports_ext_next_hop();
+        c.require_ext_next_hop = p.bool()? && applicable;
+        if !applicable {
+            p.warn(if c.afi.is_ipv4() {
+                "Require extended next hop option ignored for FlowSpec channels"
+            } else {
+                "Require extended next hop option ignored for non-IPv4 channels"
+            });
         }
     } else {
         return Ok(false);
@@ -611,8 +621,7 @@ fn restart_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResul
     if p.eat_kws(&["graceful", "restart"])? {
         g.gr_able = Some(p.bool()?);
     } else if p.eat_kws(&["long", "lived", "graceful", "restart"])? {
-        let mode = restart_mode(p)?;
-        (g.llgr_able, g.llgr_aware) = (Some(mode == GrMode::Able), mode.is_on());
+        g.llgr_mode = Some(restart_mode(p)?);
     } else if p.eat_kws(&["long", "lived", "stale", "time"])? {
         g.llgr_time = Some(p.expr_range(0, LLGR_TIME_MAX, "Long-lived stale time must be less than 2^24")?);
     } else if p.eat_kws(&["min", "long", "lived", "stale", "time"])? {
@@ -648,4 +657,94 @@ fn table_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_next_hop_requirements() {
+        let text = "flow4 table flows;
+                    protocol bgp A { local as 65001; neighbor 192.0.2.2 as 65001;
+                      ipv4 { extended next hop; require extended next hop; };
+                      ipv6 { require extended next hop; };
+                      flow4 { table flows; extended next hop; require extended next hop; };
+                    }";
+        let (cf, warnings) = bird_core::log::log_capture(|| {
+            Core::new(vec![&crate::BGP]).config_parse_str("test.conf", text).unwrap()
+        });
+        let required = bgp_channels(&cf.protos[0]).filter(|(_, c)| c.require_ext_next_hop);
+        assert_eq!(required.map(|(_, c)| c.afi).collect::<Vec<_>>(), [Afi::IPV4]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|(_, w)| w.contains("Require extended next hop option ignored")));
+    }
+
+    #[test]
+    fn inherited_next_hop_keep() {
+        for (option, implicit, plain) in
+            [("", NhMode::RsClient, NhMode::No), ("next hop keep;", NhMode::All, NhMode::All)]
+        {
+            let common = format!(
+                "disabled; local as 65001; neighbor 192.0.2.2 as 65002;
+                 ipv6 {{ import all; export all; {option} }};"
+            );
+            let text = format!(
+                "template bgp T {{ {common} rs client; }}
+                 protocol bgp A from T {{ }}
+                 protocol bgp B from A {{ rs client off; }}
+                 protocol bgp C from T {{ rs client off; }}
+                 protocol bgp D {{ {common} }}"
+            );
+            let cf = Core::new(vec![&crate::BGP]).config_parse_str("test.conf", &text).unwrap();
+            let modes = cf.protos.iter().flat_map(|p| bgp_channels(p)).map(|(_, c)| c.next_hop_keep);
+            assert_eq!(modes.collect::<Vec<_>>(), [implicit, plain, plain, plain]);
+        }
+    }
+
+    #[test]
+    fn reject_unspecified_neighbor_at_the_address() {
+        let core = Core::new(vec![&crate::BGP]);
+        for items in [
+            "neighbor :: as 65002;",
+            "neighbor 0.0.0.0 as 65002;",
+            "neighbor ::ffff:0.0.0.0 as 65002;",
+            "neighbor :: as 65002; neighbor 192.0.2.2;",
+            "neighbor :: external; neighbor range ::/0;",
+            "neighbor 192.0.2.2 as 65002; neighbor ::;",
+            "neighbor range ::/0 as 65002; neighbor ::;",
+            "neighbor ::%eth0 port 0;",
+        ] {
+            let text = format!("protocol bgp {{ local as 65001; {items} }}");
+            let e = core.config_parse_str("test.conf", &text).unwrap_err();
+            assert_eq!(e.msg, "Unspecified neighbor address", "{items}");
+        }
+        let text = "define IP0 = ::;
+                    template bgp T { local as 65001; neighbor IP0 as 65002; }
+                    protocol bgp A from T { neighbor 192.0.2.2; }";
+        let e = core.config_parse_str("test.conf", text).unwrap_err();
+        assert_eq!(e.line, 2);
+        assert_eq!(e.msg, "Unspecified neighbor address");
+    }
+
+    #[test]
+    fn split_neighbor_and_wildcard_addresses() {
+        let text = "define IP1 = ::ffff:192.0.2.2;
+                    template bgp T { local as 65001; neighbor as 65002; }
+                    protocol bgp A from T { neighbor IP1; }
+                    protocol bgp B { local as 65001; neighbor as 65002; neighbor 192.0.2.2; }
+                    protocol bgp C from T { local ::; neighbor range ::/0; }
+                    protocol bgp D from T { local 0.0.0.0; neighbor range 0.0.0.0/0; }";
+        let cf = Core::new(vec![&crate::BGP]).config_parse_str("test.conf", text).unwrap();
+        let peer = |i: usize| cf.protos[i].spec::<Rc<BgpConfig>>();
+        for i in [0, 1] {
+            assert_eq!(peer(i).remote_ip, IpAddr::parse("192.0.2.2").unwrap());
+            assert_eq!(peer(i).remote_as, 65002);
+        }
+        for (i, addr) in [(2, IpAddr::NONE), (3, IpAddr::NONE4)] {
+            assert_eq!(peer(i).local_ip, addr);
+            assert_eq!(peer(i).remote_as, 65002);
+            assert_eq!(peer(i).remote_range, Some(NetAddr::from_ipa(addr, 0)));
+        }
+    }
 }

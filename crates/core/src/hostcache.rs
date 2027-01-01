@@ -8,10 +8,10 @@
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::{IfFlags, Iface};
-use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
+use crate::proto::{rte_preference, D_EVENTS, D_ROUTES};
 use crate::table::{
-    groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
-    NETS_PER_RUN,
+    groups_of, log_limited, table_trace, Change, Net, PolicyDecision, RaMode, Routes, Rte, RteFlags, Table,
+    TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -140,7 +140,9 @@ impl HostEntry {
         he
     }
     fn is_final(&self) -> bool {
-        self.dest.get() != Rtd::Unreachable || self.is_own.get()
+        self.dest.get() != Rtd::Unreachable
+            || self.is_own.get()
+            || self.src.borrow().as_ref().is_some_and(|a| a.is_discard())
     }
     /// The same among tables only. A label of ours leads to the way which is found there.
     fn way(&self) -> &HostEntry {
@@ -150,22 +152,41 @@ impl HostEntry {
         }
     }
 
+    /// RFC 4364 §5. Only the endpoint understands its service labels.
+    /// A direct hop to it also works with penultimate hop popping.
+    pub fn check_mpls_transport(&self, a: &mut Rta) {
+        let usable = |nh: &Nexthop| {
+            nh.labels_orig == 0
+                || nh.labels.len() > usize::from(nh.labels_orig)
+                || nh.gw.is_zero() && nh.iface.is_some()
+                || nh.implicit_null
+                || nh.gw == self.addr
+                || nh.gw == self.link
+        };
+        if a.dest == Rtd::Unicast && !a.nh.iter().all(usable) {
+            a.nh.retain(usable);
+            if a.nh.is_empty() {
+                a.dest = Rtd::Unreachable;
+                a.resolution_failed = true;
+            }
+        }
+    }
+
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
     fn is_reached_without(&self, host: &HostEntry) -> bool {
-        self.is_reached() && !self.may_lead_over(host)
+        self.anchor_depth().is_some() && !self.may_lead_over(host)
     }
-    /// Does the present way end with a route which has its next hop from its protocol?
-    fn is_reached(&self) -> bool {
+    /// Number of lookups before a protocol supplies an independent next hop.
+    pub(crate) fn anchor_depth(&self) -> Option<usize> {
         const MAX_DEPTH: usize = 32;
         let mut way = self.way().src.borrow().clone();
-        for _ in 0..MAX_DEPTH {
-            let Some(a) = way.filter(|a| a.dest != Rtd::Unreachable) else { return false };
-            let Some(he) = &a.hostentry else { return true };
-            let next = he.way().src.borrow().clone();
-            way = next;
+        for depth in 1..=MAX_DEPTH {
+            let a = way.filter(|a| !a.resolution_failed && !a.is_discard())?;
+            let Some(he) = &a.hostentry else { return Some(depth) };
+            way = he.way().src.borrow().clone();
         }
-        false
+        None
     }
     /// Tables which are not used now count, too. Otherwise two hosts could begin to depend on each
     /// other when a way in the table before is lost, and nobody would look at them again.
@@ -173,28 +194,37 @@ impl HostEntry {
         /// More entries make no sense, and a neighbor could make very long ways.
         const MAX_ENTRIES: usize = 128;
         fn search(he: &HostEntry, host: &HostEntry, seen: &mut SmallVec<[*const HostEntry; 8]>) -> bool {
-            he.chain().any(|he| {
-                if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
-                    return true;
-                }
+            for he in he.chain() {
+                // The rest of a shared chain was counted on the first visit.
                 if seen.contains(&(he as *const HostEntry)) {
                     return false;
+                }
+                if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
+                    return true;
                 }
                 seen.push(he);
                 let way = he.src.borrow();
                 let next = way.as_ref().and_then(|a| a.hostentry.as_ref());
-                next.is_some_and(|next| search(next, host, seen))
-            })
+                if next.is_some_and(|next| search(next, host, seen)) {
+                    return true;
+                }
+            }
+            false
         }
         search(self, host, &mut SmallVec::new())
     }
 }
 impl Rta {
+    /// A VPN or aggregate tracks where the copied next hop came from, but its
+    /// protocol rebuilds it. Replaying the raw lookup would lose that transformation.
+    pub(crate) fn recursive_hostentry(&self) -> Option<&Rc<HostEntry>> {
+        self.hostentry.as_ref().filter(|_| !matches!(self.source, Rts::L3vpn | Rts::Aggregated))
+    }
     /// The entry which decides about the next hop of a route in the table. A copy which has
     /// come from another table through a pipe has the entry too, but it changes with the
     /// original.
     pub(crate) fn own_hostentry(&self, t: TableId) -> Option<&Rc<HostEntry>> {
-        self.hostentry.as_ref().filter(|he| he.dep == t)
+        self.recursive_hostentry().filter(|he| he.dep == t)
     }
 }
 
@@ -530,9 +560,11 @@ impl Core {
         let t = he.owner;
         // A copy of a route from another table is not a way when it leads to its own next hop, or
         // when it has none. The copy changes later than the entry, so both have to be reachable.
-        let is_copy = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t);
+        let is_copy = |r: &&Rte| r.attrs.hostentry.is_some() && r.attrs.own_hostentry(t).is_none();
         let is_reached = |a: &Rta| {
-            a.dest != Rtd::Unreachable && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
+            !a.resolution_failed
+                && !a.is_discard()
+                && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
         };
         let is_way = |r: &&Rte| !is_copy(r) || is_reached(&r.attrs);
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
@@ -551,10 +583,7 @@ impl Core {
             } else {
                 has_outdated |= !is_present;
                 looped = looped.or((!is_free).then_some(net));
-                let is_better = |a: &Rte, b: &Rte| {
-                    rte_better(self, &net.addr, &with_present_metric(b), Some(&with_present_metric(a)))
-                };
-                net.valid().filter(is_way).reduce(|a, b| if is_better(a, b) { b } else { a })
+                self.best_in_subset(&net.addr, net.valid().filter(is_way), with_present_metric, net.best())
             };
             Some((net, best.or_else(|| net.routes.iter().find(is_waiting))?))
         });
@@ -562,7 +591,9 @@ impl Core {
         // preference could become the best ones.
         let has_recursive = |net: &Net, best: &Rte| {
             let mut used = net.routes.iter().filter(|r| r.is_valid() || r.is_unresolved());
-            used.any(|r| r.attrs.pref >= best.attrs.pref && is_recursive(&r))
+            // Compare potential preference after resolution. A stale path
+            // cannot displace a fresh anchor, even with a higher preference.
+            used.any(|r| is_recursive(&r) && rte_preference(r) >= rte_preference(best))
         };
         let may_change = looped.is_some() || has_outdated;
         let found = match found {
@@ -604,11 +635,13 @@ impl Core {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
                 let tab = &mut self.tables[t];
                 tab.nhu.cursor = None;
+                tab.finish_watched_update();
                 table_trace(
                     tab,
                     D_EVENTS,
                     format_args!("Next hops updated, {} routes changed", tab.nhu.changed),
                 );
+                self.policy_recheck_done();
                 return;
             };
             let count = self.rt_next_hop_update_net(t, slot);
@@ -643,18 +676,42 @@ impl Core {
         }
         let (n, before) = (net.addr.clone(), net.routes.clone());
         let mut updates = vec![];
+        let mut rewritten = false;
         for (i, old) in before.iter().enumerate() {
             let (attrs, is_lacking) = if old.flags.contains(RteFlags::WATCHED) {
                 let (attrs, is_usable) = self.watch_next_hops(t, old);
-                (attrs, !is_usable)
+                // A lost route stays unresolved for diagnostics and limits.
+                // Its previous policy decision cannot authorize a new exit.
+                let moved = self.tables[t].watched_index_changed(old) || attrs.is_some();
+                let blocked = if moved || is_usable && old.flags.contains(RteFlags::UNRESOLVED) {
+                    match self.policy_recheck(t, &n, old, attrs.as_ref(), moved, is_usable) {
+                        PolicyDecision::Use => false,
+                        PolicyDecision::Replay => continue,
+                        PolicyDecision::Block => true,
+                        PolicyDecision::Rewrite(mut new) => {
+                            // Like a new import, this route has no cached group tag.
+                            new.pflags = 0;
+                            rewritten = true;
+                            updates.push((i, old, new));
+                            continue;
+                        }
+                    }
+                } else {
+                    false
+                };
+                (attrs, !is_usable || blocked)
             } else {
-                let attrs = self.rte_updated_attrs(t, &n, old);
+                let attrs = self.rte_updated_attrs(t, old);
                 let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
                 (attrs, is_lacking)
             };
-            if attrs.is_some() || is_lacking != old.flags.contains(RteFlags::UNRESOLVED) {
-                let mut new = Rte { attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
-                new.flags.set(RteFlags::UNRESOLVED, is_lacking);
+            let mut flags = old.flags;
+            flags.set(RteFlags::UNRESOLVED, is_lacking);
+            if n.net_type().is_flow() {
+                flags.set(RteFlags::FLOW_INVALID, self.rt_flowspec_invalid(t, &n, old));
+            }
+            if attrs.is_some() || flags != old.flags {
+                let new = Rte { flags, attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
                 updates.push((i, old, new));
             }
         }
@@ -681,18 +738,27 @@ impl Core {
         if let Some(groups) = groups {
             if let Some(first) = routes.first_mut() {
                 // The flags are about valid routes only. Without them, all routes are compared.
-                first.set_net_flags(if is_validity_changed { 0 } else { net_flags });
+                first.set_net_flags(if is_validity_changed || rewritten { 0 } else { net_flags });
             }
-            if (groups.is_needed)(&mut routes, None, None) {
+            // A policy rewrite can change both group membership and winners
+            // while every route stays valid. Compare the whole prefix once.
+            let regroup =
+                if rewritten { routes.sole().is_none() } else { (groups.is_needed)(&mut routes, None, None) };
+            if regroup {
                 (groups.select)(&mut routes, None);
             }
             net_flags = routes.first().map_or(0, |r| r.pflags);
         }
         if self.tables[t].sorted {
-            self.sort_routes(&n, &mut routes);
+            self.sort_routes(&n, &mut routes, before.first());
         } else {
-            self.elect_best(&n, &mut routes);
+            self.elect_best(&n, &mut routes, before.first());
         }
+        Self::order_candidates(
+            &mut routes,
+            self.tables[t].sorted,
+            updates.iter().flat_map(|(_, old, new)| [old, new]),
+        );
         if let Some(first) = routes.first_mut() {
             first.set_net_flags(net_flags);
         }
@@ -733,10 +799,16 @@ impl Core {
     }
 
     /// Order valid routes, which are before invalid ones, from the best one.
-    fn sort_routes(&self, n: &NetAddr, routes: &mut Routes) {
+    fn sort_routes(&self, n: &NetAddr, routes: &mut Routes, before: Option<&Rte>) {
         for i in 1..routes.valid().count() {
             let place = self.place_in_sorted(n, routes, 0..i, &routes[i]);
             routes.move_up(i, place);
+        }
+        if before.is_some_and(|r| r.src.class.rte.retain_best.is_some()) {
+            let old = routes.valid().position(|r| r.is_incumbent(before));
+            if let Some(i) = old.filter(|&i| i != 0 && routes[i].retain_over(&routes[0])) {
+                routes.move_up(i, 0);
+            }
         }
     }
 
@@ -749,28 +821,20 @@ impl Core {
             self.rt_schedule_nhu(t);
         }
     }
-    /// A route with a recursive next hop which cannot be reached must not be used. Another
-    /// destination, such as `blackhole`, is a purpose, but `unreachable` is not one: this
-    /// is also the way to unused parts of an aggregated network.
+    /// An explicit discard remains usable. The option to allow unresolved
+    /// next hops covers recursive lookups, never invalid BGP labels.
     #[inline]
     pub(crate) fn lacks_next_hop(&self, ch: ChannelId, a: &Rta) -> bool {
-        a.dest == Rtd::Unreachable
-            && a.hostentry.is_some()
-            && self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop)
+        a.resolution_failed
+            && (a.source == Rts::Bgp && a.hostentry.is_none()
+                || self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop))
     }
 
-    /// Attributes of a route in the table `t` after a change of what it depends
-    /// on: of its next hop or of routes used for its validation. `None` when they
-    /// are the same as before.
-    pub(crate) fn rte_updated_attrs(&mut self, t: TableId, n: &NetAddr, r: &Rte) -> Option<Rc<Rta>> {
-        if n.net_type().is_flow() {
-            return self.rt_flowspec_update_rte(t, n, r);
-        }
+    /// Updated attributes after a change of a recursive next hop, if any.
+    pub(crate) fn rte_updated_attrs(&mut self, t: TableId, r: &Rte) -> Option<Rc<Rta>> {
         // `rt_next_hop_update_rte`
         let he = r.attrs.own_hostentry(t)?;
-        // It does not matter why the host is unreachable. The metric may differ, but
-        // it has no meaning.
-        if he.resolved().src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {
+        if he.resolved().src.borrow().is_none() && r.attrs.resolution_failed && r.attrs.igp_metric == 0 {
             return None;
         }
         let mut a = (*r.attrs).clone();
@@ -782,7 +846,7 @@ impl Core {
 
 /// Has the way to the next hop another metric than the route, which is updated later?
 fn is_outdated(a: &Rta) -> bool {
-    a.hostentry.as_ref().is_some_and(|he| he.resolved().igp_metric.get() != a.igp_metric)
+    a.recursive_hostentry().is_some_and(|he| he.resolved().igp_metric.get() != a.igp_metric)
 }
 /// The route as it will be. If old metrics decided, two hosts which lead over each other could keep
 /// a metric which nothing else has, and change their ways forever.
@@ -824,6 +888,7 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     a.igp_metric = way.igp_metric.get();
 
     let src = way.src.borrow();
+    a.resolution_failed = src.as_ref().is_none_or(|src| src.resolution_failed || src.is_discard());
     a.nh = match &*src {
         Some(src) if a.dest == Rtd::Unicast => {
             src.nh.iter().filter_map(|nh| resolved_nexthop(nh, he, labels)).collect()
@@ -832,7 +897,11 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     };
     if a.dest == Rtd::Unicast && a.nh.is_empty() {
         a.dest = Rtd::Unreachable;
+        a.resolution_failed = true;
         LABELS_LOG.with_borrow_mut(|l| log_rl!(l, Warn, "No valid nexthop remaining, setting route unreachable"));
+    }
+    if a.requires_transport {
+        he.check_mpls_transport(a);
     }
     if a.dest == Rtd::Unicast {
         // Different gateways of direct next hops became the same one.
@@ -858,6 +927,8 @@ fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Next
     let mut new = nh.clone();
     new.labels.extend_from_slice(labels);
     new.labels_orig = labels.len() as u8;
+    // PHP applies to this endpoint only, never to a further recursive lookup.
+    new.implicit_null &= nh.labels.is_empty() && !labels.is_empty();
     if nh.gw == IpAddr::NONE {
         let is_ptp =
             nh.iface.as_ref().is_none_or(|i| !i.has(IfFlags::MULTIACCESS) || i.has(IfFlags::LOOPBACK));

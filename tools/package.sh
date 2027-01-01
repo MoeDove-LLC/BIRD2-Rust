@@ -38,6 +38,7 @@ for p in bird birdc birdcl; do
     chmod 644 "$file"
 done
 install -Dm755 packaging/debian/bird2-rust "$root/usr/sbin/bird2-rust"
+install -Dm644 packaging/debian/preflight "$lib/preflight"
 install -Dm644 packaging/debian/copyright "$root/usr/share/doc/bird2-rust/copyright"
 install -Dm644 packaging/debian/copyright "$debug/usr/share/doc/bird2-rust-dbgsym/copyright"
 install -Dm755 -t "$root/DEBIAN" packaging/debian/preinst packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
@@ -56,7 +57,7 @@ Priority: optional
 EOF
 }
 {
-    control bird2-rust "bird2, libc6 (>= $libc)" net
+    control bird2-rust "bird2, jq, libc6 (>= $libc)" net
     cat <<EOF
 Description: Rust version of the BIRD Internet Routing Daemon
  It takes the place of the programs of the package bird2, whose service, user and

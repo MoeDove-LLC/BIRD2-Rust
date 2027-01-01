@@ -1,5 +1,5 @@
 //! Time and memory of a large area, and of what one evil router can do.
-//! `cargo run --release -p bird-proto-sr --example load -- 5000 4`: routers, and SIDs of each of them.
+//! `cargo run --release -p bird-proto-sr --example sr_load -- 5000 4`: routers, and SIDs of each of them.
 //!
 //! Prints time and memory of each step. The database of the IGP exists before, so its records do not count.
 

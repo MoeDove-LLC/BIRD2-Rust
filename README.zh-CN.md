@@ -14,10 +14,10 @@ English: [README.md](README.md)
 
 | | 状态 |
 |---|---|
-| 按 RFC 修正行为，与 2.20 相差 120 多处 | 可用，见 [docs/RFC.md](docs/RFC.md)。约三分之一可以用选项退回旧行为，每处对应的测试写在 [upstream/bird5.toml](upstream/bird5.toml) |
+| 按 RFC 修正行为，与 2.20 相差超过 120 处 | 可用，见 [docs/RFC.md](docs/RFC.md)。约三分之一可以用选项退回旧行为，每处对应的测试写在 [upstream/bird5.toml](upstream/bird5.toml) |
 | LDP（IPv4），以及承载在上面的 VPN | 可用。已和 FRR 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md)。本机守护进程重启期间，经过本机的标签路径会中断 |
 | RSVP-TE（IPv4）：隧道可以指定路径，也可以跟随 IGP，能配多条备用路径，VPN 可以承载在上面 | 可用。已和 freeRtr 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md#rsvp-te-tunnels-over-a-chosen-way)。还没有带宽预留、自动算路、快速重路由和认证 |
-| 内核里的标签路由：权重、MTU、内核设置，以及 BGP 和 L3VPN 的标签在重启时不丢包 | 可用，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
+| 内核里标签路由的权重、MTU 和相关设置 | 新进程保留内核中已有的标签路由。BGP 和 L3VPN 流量仍可能中断，见 [docs/OPTIONS.md](docs/OPTIONS.md#mpls) |
 | 依次在多张表里解析下一跳（`igp table lsp4, master4`） | 可用 |
 | `gateway indirect`：去往某台路由器的路径变化时，内核里只改一条路由，不用逐条改 | 可用，默认关闭。代价是每个报文要在内核里走两遍，大流量 TCP 会明显变慢；还没有在真实网卡上测过，见 [docs/MPLS.md](docs/MPLS.md) |
 | OSPFv2 的流量工程信息 | 能通告、能查看，还没有功能用它计算路径 |
@@ -37,8 +37,8 @@ English: [README.md](README.md)
 - **路由阻尼（route flap damping）**，依据 RFC 2439 和 RFC 7196，任何导入路由的 channel 都可以
   打开，见 [docs/DAMPING.md](docs/DAMPING.md)。
 - 修正了原版的缺陷，补完了原版文档里写明缺失、试验性或初步的功能。每一处差异都记在
-  [docs/DIFFERENCES.md](docs/DIFFERENCES.md)，只属于 `bird5` 的记在 [docs/RFC.md](docs/RFC.md)。BIRD 2.20
-  的配置文件都能直接读取，但在这个分支上，有些默认值的含义变了。
+  [docs/DIFFERENCES.md](docs/DIFFERENCES.md)，只属于 `bird5` 的记在 [docs/RFC.md](docs/RFC.md)。
+  有些默认值变了，部分 BIRD 2.20 配置需要修改后才能加载。
 - 同样的工作用更少的 CPU 时间和内存，见[性能](#性能)。
 
 支持的协议：BGP（原版的全部地址族、动态邻居、graceful restart、角色、TCP-MD5 和 TCP-AO）、
@@ -51,18 +51,20 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 
 下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
 
-    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
-它只换掉 `bird`、`birdc`、`birdcl` 三个程序，服务、用户和 `/etc/bird` 都沿用已安装的 `bird2`。安装时
-先用新程序检查配置，再重启服务（会话会断一次）；新程序不能正常运行时自动换回原来的版本。
+它只换掉 `bird`、`birdc`、`birdcl` 三个程序，服务、用户和 `/etc/bird` 都沿用已安装的 `bird2`。本分支的安装包
+先用新旧两个程序检查配置，再重启运行中的服务。重启会中断会话。启动失败时，切换工具会尝试恢复原来的版本。
+即使 `apt` 安装成功，也要核对切换结果。
 
-    bird2-rust status           # 现在用的是哪个版本
+    sudo bird2-rust status      # 选用的版本和正在运行的版本
     sudo bird2-rust off         # 换回原版，on 再换过来
     sudo apt remove bird2-rust  # 卸载，恢复原版
 
-需要 amd64 和 Debian 12、Ubuntu 22.04 或更新的系统。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+amd64 发行包面向 Debian 12、Ubuntu 22.04 或更新的系统。自行构建的包可能需要更新的 glibc，
+请先在目标机器上[检查依赖](docs/INSTALL.md#get-the-package)。
 
 ## 编译和安装
 
@@ -139,7 +141,8 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 `unshare`，不需要 root。
 
 `ao_real`（TCP-AO）和 `mpls_real`（MPLS）需要内核支持，以及 iproute2、`ss`、`ping` 和
-`tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
+`tcpdump`。跳过可选场景时会注明原因。命令行指定的每个名称或匹配串都要有至少一次
+执行通过。使用 `--strict` 时，跳过任何场景都会使测试失败。
 
 ## 性能
 
@@ -210,8 +213,8 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 - BIRD 3 有一项更好：把 1 万条路由同时发给 300 个会话时，它的内存峰值是 56 MB，我们是 188 MB。发完以后我们占
   35 MB，BIRD 3 占 55 MB。
 - 开 8 线程时，BIRD 3 完成路由服务器负载的时间从 5.0 秒降到 3.1 秒；`bird5` 用一个线程是 2.4 秒。
-- 图里没有体现的一点：导入过滤器用了 `roa_check` 或 `aspa_check` 时，`bird5` 会保存收到的全部路由，20 万条约占 15 MB。
-  可以用 `import table off;` 关掉。
+- BGP 导入过滤器用了 `roa_check` 或 `aspa_check` 时，`bird5` 会保存收到的全部路由，以便重新验证。
+  图中未计入这份副本，20 万条约占 15 MB。升级前请从这类通道及其模板中移除 `import table off;`。
 - 其他负载没有和 BIRD 3 比过。
 
 ## 限制

@@ -1,6 +1,6 @@
 //! Capabilities announced in OPEN messages, RFC 5492.
 
-use crate::af::{Afi, AFI_IPV4, AFI_IPV6};
+use crate::af::{Afi, AFI_IPV6};
 use crate::config::AddPath;
 use crate::show::family_name;
 use bird_core::lib::text::encode;
@@ -54,6 +54,10 @@ pub struct AfCaps {
     pub labels: u8,
 }
 impl AfCaps {
+    pub(crate) fn ext_next_hop_with(&self, peer: &Self) -> bool {
+        self.afi == peer.afi && self.afi.supports_ext_next_hop() && self.ext_next_hop && peer.ext_next_hop
+    }
+
     /// Nothing is supported.
     pub const fn new(afi: Afi) -> AfCaps {
         AfCaps {
@@ -127,9 +131,11 @@ impl Caps {
         if self.route_refresh {
             put(buf, code::ROUTE_REFRESH, |_| ());
         }
-        if self.families.iter().any(|f| f.ext_next_hop) {
+        let mut extended =
+            self.families.iter().filter(|f| f.ext_next_hop && f.afi.supports_ext_next_hop()).peekable();
+        if extended.peek().is_some() {
             put(buf, code::EXT_NEXT_HOP, |b| {
-                for f in self.families.iter().filter(|f| f.ext_next_hop) {
+                for f in extended {
                     b.extend(f.afi.to_bytes4(0));
                     b.extend(AFI_IPV6.to_be_bytes());
                 }
@@ -212,10 +218,10 @@ impl Caps {
             code::MULTIPROTOCOL => self.family_mut(Afi::from_bytes4(array(b)?)).ready = true,
             code::ROUTE_REFRESH => self.route_refresh = empty(b)?,
             code::EXT_NEXT_HOP => {
-                for &[a, b, c, d, e, f] in items(b)? {
-                    let (afi, next_hop) = (Afi::from_bytes4([a, b, c, d]), u16::from_be_bytes([e, f]));
-                    // Specified only for IPv4 prefixes with IPv6 next hops.
-                    if afi.afi() == AFI_IPV4 && next_hop == AFI_IPV6 {
+                for &[a, b, high, safi, e, f] in items(b)? {
+                    // Unlike the MP capability, the SAFI occupies both octets.
+                    let afi = Afi::new(u16::from_be_bytes([a, b]), safi);
+                    if high == 0 && afi.supports_ext_next_hop() && u16::from_be_bytes([e, f]) == AFI_IPV6 {
                         self.family_mut(afi).ext_next_hop = true;
                     }
                 }
@@ -389,6 +395,26 @@ mod tests {
         caps.decode(b, &mut |_| ())?;
         caps.finish();
         Ok(caps)
+    }
+
+    #[test]
+    fn extended_next_hop_tuples() {
+        let mut local = Caps::default();
+        for afi in [Afi::IPV4, Afi::IPV6, Afi::FLOW4] {
+            local.family_mut(afi).ext_next_hop = true;
+        }
+        let mut encoded = vec![];
+        local.encode(&mut encoded);
+        assert_eq!(encoded, [5, 6, 0, 1, 0, 1, 0, 2]);
+        let v4 = local.family(Afi::IPV4);
+        for tuple in [[0, 1, 1, 1, 0, 2], [0, 1, 0, 133, 0, 2], [0, 2, 0, 1, 0, 2], [0, 1, 0, 1, 0, 1]] {
+            let peer = decode(&[&[5, 6][..], &tuple].concat()).unwrap();
+            assert!(peer.families.is_empty());
+            assert!(!v4.ext_next_hop_with(&peer.family(Afi::IPV4)));
+        }
+        let peer = decode(&encoded).unwrap().family(Afi::IPV4);
+        assert!(v4.ext_next_hop_with(&peer));
+        assert!(!AfCaps::new(Afi::IPV4).ext_next_hop_with(&peer));
     }
 
     #[test]

@@ -76,12 +76,10 @@ pub static BABEL: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Babel::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| metric(new) < metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
         igp_metric: Some(metric),
         route_info: Some(route_info),
         attr_text: Some(attr_text),
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,
