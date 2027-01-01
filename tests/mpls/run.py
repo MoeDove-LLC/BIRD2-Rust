@@ -5,7 +5,7 @@
 
 Every case is a function `test_*(lab)` in `cases/` and runs in each kernel which has been built,
 alone in it, as root of networks made by `tests/interop/netlab.py`. The kernel of this computer
-needs no MPLS.
+needs no MPLS. A case may take 200 s, or as long as its attribute `limit` says; LIMIT is for all.
 """
 
 import argparse
@@ -61,13 +61,15 @@ def run_inside(name, case, args):
     print(result.rstrip(), flush=True)
 
 
-def start(name, kernel, args):
+def start(name, case, kernel, args):
     # The kernel does not get the environment. FRR and freeRtr for some cases are where `scenarios/others.py` and
     # `scenarios/freertr.py` have them.
     others = [f"{name}={os.environ.get(name, '')}" for name in ("OTHERS", "OTHERS_JAVA")]
     command = ["env", *others, sys.executable, __file__, "--inside", "--new", args.new, "--kernel", kernel, name]
     output = tempfile.TemporaryFile("w+", errors="replace")
-    return subprocess.Popen([KERNEL, kernel, *command], stdout=output, stderr=subprocess.STDOUT), output
+    # Some cases wait until labels of a previous daemon are gone, a minute after its restart.
+    limit = os.environ.get("LIMIT") or str(getattr(case, "limit", 200))
+    return subprocess.Popen([KERNEL, kernel, *command], stdout=output, stderr=subprocess.STDOUT, env=dict(os.environ, LIMIT=limit)), output
 
 
 def report(name, kernel, output, status):
@@ -95,19 +97,19 @@ def main():
     if args.inside:
         return run_inside(args.names[0], discover(args.names)[args.names[0]], args)
 
-    # Some cases wait until labels of a previous daemon are gone, a minute after its restart.
-    os.environ.setdefault("LIMIT", "200")
     kernels = subprocess.run([KERNEL], check=True, stdout=subprocess.PIPE, text=True).stdout.split()
     if args.kernel:
         kernels = [k for k in kernels if k == args.kernel]
     if not kernels:
         print(f"There is no test kernel {args.kernel or ''}, tools/testkernel/build.sh makes them", file=sys.stderr)
         return 1
-    todo = [(n, k) for n in discover(args.names) for k in kernels]
+    cases = discover(args.names)
+    todo = [(n, k) for n in cases for k in kernels]
     running, failed, total, began = [], 0, len(todo), time.monotonic()
     while todo or running:
         while todo and len(running) < args.j:
-            running.append((*todo[0], *start(*todo.pop(0), args)))
+            name, kernel = todo.pop(0)
+            running.append((name, kernel, *start(name, cases[name], kernel, args)))
         for r in [r for r in running if r[2].poll() is not None]:
             running.remove(r)
             name, kernel, process, output = r
