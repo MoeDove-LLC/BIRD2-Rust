@@ -461,9 +461,9 @@ impl Core {
     fn run_signals(&mut self) -> bool {
         type Handler = fn(&mut Core);
         let handlers: [(Request, Handler); 3] = [
+            (Request::Shutdown, Core::async_shutdown),
             (Request::Configure, Core::async_config),
             (Request::Dump, Core::async_dump),
-            (Request::Shutdown, Core::async_shutdown),
         ];
         // Tests run many loops in one process, signals are for the daemon only.
         if !self.params.signals {
@@ -488,7 +488,18 @@ impl Core {
     /// One iteration, waiting for at most `max_wait`; the building block of
     /// [`Core::run`] and of tests.
     pub fn run_once(&mut self, max_wait: Btime) {
+        // A pending shutdown must displace a queued change before the last
+        // obstacle can be removed. Also check for a later signal before HUP.
+        let shutdown = self.params.signals && signal::take(Request::Shutdown);
+        let commit = if shutdown { self.accept_shutdown(false) } else { None };
         self.run_deferred();
+        if let Some(commit) = commit {
+            self.run_hook("signal", Owner::Core, commit);
+            if self.exit {
+                self.monitor_close_event();
+                return;
+            }
+        }
         // Many iterations serve just one message, so clocks are read only after some work.
         self.update_time();
         let has_events = self.run_events(Class::Normal, usize::MAX) | self.run_events(Class::Work, WORK_EVENTS_MAX);
@@ -497,7 +508,7 @@ impl Core {
         }
         let has_timers = self.fire_timers();
         self.monitor_close_event();
-        if self.exit || self.run_signals() {
+        if self.exit || shutdown || self.run_signals() {
             return;
         }
 

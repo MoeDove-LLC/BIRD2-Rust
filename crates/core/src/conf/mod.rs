@@ -384,17 +384,13 @@ impl Core {
     }
 
     /// Parse a CLI command. The result is to be called to run it.
-    pub fn cli_parse(&mut self, _cli: &CliRef, line: &str) -> CfResult<CliAction> {
+    pub fn cli_parse(&mut self, cli: &CliRef, line: &str) -> CfResult<CliAction> {
         let scope = match &self.config {
             Some(c) => c.root_scope.child(None, false),
             None => Scope::root(),
         };
         let cf = Config::new("", self.now(), scope);
         let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line)[..].into(), true))?;
-        let action = p.command()?;
-        if *p.peek() != Tok::End {
-            return p.syntax_error();
-        }
-        Ok(action)
+        p.command(cli)
     }
 }

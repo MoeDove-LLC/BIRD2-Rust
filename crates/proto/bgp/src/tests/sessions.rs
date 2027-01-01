@@ -1862,6 +1862,9 @@ fn soft_validation_requires_retained_input() {
     let mut p = net.establish(&standard_open());
     p.announce();
     net.wait_route(true);
+    // Check the policy before a pending confirmation can mask the rejection.
+    assert_eq!(net.lab.commit(&checked, Reconfig::Soft), CommitResult::Rejected);
+    assert!(net.lab.log().iter().any(|s| s.contains("Incomplete import table for validation")));
     net.lab.run(|core| {
         let cf = core.config_parse_str("test.conf", &plain).unwrap();
         core.config_commit(cf, Reconfig::Hard, Btime::secs(120));

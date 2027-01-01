@@ -132,8 +132,8 @@ impl CommandIndex {
 
 /// Primitives for commands.
 impl Parser<'_> {
-    /// Parse a whole command except for the end of the line.
-    pub(crate) fn command(&mut self) -> CfResult<CliAction> {
+    /// Parse a whole command, including the end of the line.
+    pub(crate) fn command(&mut self, cli: &CliRef) -> CfResult<CliAction> {
         let core = &*self.core;
         let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands())).clone();
         // Names defined in the configuration hide keywords, but not when the
@@ -143,10 +143,37 @@ impl Parser<'_> {
             found => found,
         };
         let Some((len, command)) = best else { return self.skip_command() };
+        // File names and timeouts can evaluate filter expressions while parsing.
+        // Reject before parsing either argument. Only the action emits a reply.
+        let submit = matches!(command.path, "configure" | "configure soft");
+        if (submit || command.path == "configure check") && cli.restricted.get() {
+            return Ok(Box::new(|_, cli| {
+                cli.access_restricted();
+            }));
+        }
+        if submit && (self.core.conf.shutting_down || self.core.config_commit_pending().is_some()) {
+            return Ok(Box::new(|core, cli| {
+                if !core.reject_reconfig(cli) {
+                    // No arguments were parsed. A later change cannot admit this request.
+                    cli_msg!(cli, 8010, "Configuration state changed");
+                }
+            }));
+        }
         for _ in 0..len {
             self.advance()?;
         }
-        (command.parse)(self)
+        let action = (command.parse)(self)?;
+        if *self.peek() != Tok::End {
+            return self.syntax_error();
+        }
+        Ok(action)
+    }
+    /// Identifiers are ASCII. The lexer includes apostrophes in the span but
+    /// leaves them out of the name, so `'status'` can still name a file.
+    fn bare_ident(&self, n: usize) -> Option<&str> {
+        let Tok::Ident(name) = self.nth(n) else { return None };
+        let pos = if n == 0 { self.pos } else { self.ahead[n - 1].1 };
+        ((pos.end - pos.start) as usize == name.len()).then_some(name)
     }
     /// The command with the most keywords which are here, and the number of them.
     fn find_command(&mut self, index: &CommandIndex, respect_names: bool) -> CfResult<Option<(usize, &'static CliCommand)>> {
@@ -157,10 +184,17 @@ impl Parser<'_> {
             }
             self.peek_nth(n)?;
             let Tok::Ident(name) = self.nth(n) else { break };
-            match node.after(name) {
-                Some(next) if !respect_names || self.lookup(name).is_none() => node = next,
-                _ => break,
+            let Some(next) = node.after(name) else { break };
+            // A complete configure subcommand must never turn into a file
+            // argument. Other commands still allow names like `reload out`.
+            if node.command.is_some_and(|c| c.path == "configure") {
+                if self.bare_ident(n).is_none() {
+                    break;
+                }
+            } else if respect_names && self.lookup(name).is_some() {
+                break;
             }
+            node = next;
             best = node.command.map(|c| (n + 1, c)).or(best);
         }
         Ok(best)
@@ -505,9 +539,10 @@ fn config_name(p: &mut Parser<'_>) -> CfResult<Option<PathBuf>> {
     Ok(if given { Some(text::path(&p.text()?)) } else { None })
 }
 fn configure(p: &mut Parser<'_>, ty: Reconfig) -> CfResult<CliAction> {
-    let name = config_name(p)?;
+    let name = if p.bare_ident(0) == Some("timeout") { None } else { config_name(p)? };
     let mut timeout = 0;
-    if p.eat_kw("timeout")? {
+    if p.bare_ident(0) == Some("timeout") {
+        p.advance()?;
         timeout = if p.at_expr() { p.expr()? } else { DEFAULT_CONFIGURE_TIMEOUT };
     }
     Ok(Box::new(move |core, cli| core.cmd_reconfig(cli, name, ty, timeout)))
@@ -604,8 +639,23 @@ impl Core {
         }
         None
     }
-    fn cmd_reconfig(&mut self, cli: &CliRef, name: Option<PathBuf>, ty: Reconfig, timeout: u32) {
+    /// Recheck at execution, when a deadline may have elapsed.
+    fn reject_reconfig(&mut self, cli: &CliRef) -> bool {
         if cli.access_restricted() {
+            return true;
+        }
+        if self.conf.shutting_down {
+            reconfig_msg(cli, CommitResult::Shutdown);
+            return true;
+        }
+        if let Some(reason) = self.config_commit_blocked() {
+            cli_msg!(cli, 8010, "{reason}");
+            return true;
+        }
+        false
+    }
+    fn cmd_reconfig(&mut self, cli: &CliRef, name: Option<PathBuf>, ty: Reconfig, timeout: u32) {
+        if self.reject_reconfig(cli) {
             return;
         }
         let Some(cf) = self.cmd_read_config(cli, name) else { return };

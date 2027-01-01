@@ -93,6 +93,21 @@ impl Core {
         self.conf.generation
     }
 
+    /// Whether a new submission must wait, even before evaluating its file name.
+    pub(crate) fn config_commit_pending(&self) -> Option<&'static str> {
+        if matches!(self.conf.queued, Some(Change::Undo(_))) {
+            return Some("Configuration undo pending");
+        }
+        self.config_deadline().map(|_| "Configuration pending confirmation")
+    }
+
+    /// Check after authorization and before reading a candidate. A request
+    /// overtaken by the deadline must not apply to the restored configuration.
+    pub(crate) fn config_commit_blocked(&mut self) -> Option<&'static str> {
+        let expired = self.config_expire_at(Btime::now_mono());
+        self.config_commit_pending().or(expired.then_some("Configuration confirmation timeout expired"))
+    }
+
     /// Check the candidate before changing timers or consuming an undo.
     /// Repeat after queueing because the active sessions may have changed.
     fn prepare_config(&self, cf: &Config, ty: Reconfig) -> Result<(), String> {
@@ -118,12 +133,14 @@ impl Core {
         if self.conf.shutting_down {
             return Ok(CommitResult::Shutdown);
         }
+        if let Some(reason) = self.config_commit_blocked() {
+            return Err(reason.into());
+        }
         // The running configuration may have changed since this one was parsed.
         if let Err(msg) = self.prepare_config(&cf, ty) {
             log_err!("{msg}");
             return Err(msg);
         }
-        self.config_timer_stop();
         self.conf.undo_session = Weak::new();
         if cf.is_large() {
             // What was used by the parser should not be there together with new tables.
@@ -278,6 +295,8 @@ impl Core {
                 if let Change::Undo(ty) = change {
                     self.conf.undo = Some(ty);
                     self.conf.undo_failed = true;
+                } else if self.conf.undo.is_none() {
+                    self.conf.old = None;
                 }
                 self.conf.undo_session = Weak::new();
                 return;
@@ -291,7 +310,7 @@ impl Core {
 
     /// Accept a configuration committed with a timeout for good.
     pub fn config_confirm(&mut self) -> CommitResult {
-        if self.config_timer_status().is_none() {
+        if self.config_expire_at(Btime::now_mono()) || self.config_deadline().is_none() {
             return CommitResult::Nothing;
         }
         self.config_timer_stop();
@@ -304,13 +323,21 @@ impl Core {
     }
 
     pub(crate) fn try_config_undo(&mut self) -> Result<CommitResult, String> {
+        if self.config_expire_at(Btime::now_mono()) {
+            return Ok(CommitResult::Nothing);
+        }
+        self.request_undo()
+    }
+
+    fn request_undo(&mut self) -> Result<CommitResult, String> {
         if self.conf.shutting_down {
             return Ok(CommitResult::Shutdown);
         }
+        // A failed attempt may be retried explicitly, never by the old timer.
+        self.config_timer_stop();
         // A cancelled candidate never replaced the active configuration's undo.
         if matches!(self.conf.queued, Some(Change::New(..))) {
             self.conf.queued = None;
-            self.conf.undo_session = Weak::new();
             log_info!("Removing queued configuration");
             return Ok(CommitResult::Unqueued);
         }
@@ -322,7 +349,6 @@ impl Core {
             return Err(msg);
         }
         self.conf.undo = None;
-        self.config_timer_stop();
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
             self.conf.queued = Some(Change::Undo(ty));
@@ -353,18 +379,33 @@ impl Core {
     /// Begin a shutdown of the daemon (`order_shutdown`) by switching to an
     /// empty configuration.
     pub fn order_shutdown(&mut self, graceful: bool) {
-        if self.conf.shutting_down {
-            return;
+        if let Some(commit) = self.accept_shutdown(graceful) {
+            commit(self);
         }
-        let Some(cf) = &self.config else { return };
+    }
+
+    /// Cancel pending changes at admission. The loop drains outstanding work
+    /// before calling the commit hook, just as for every other signal.
+    pub(crate) fn accept_shutdown(&mut self, graceful: bool) -> Option<impl FnOnce(&mut Core)> {
+        if self.conf.shutting_down {
+            return None;
+        }
+        let cf = self.config.as_ref()?.for_shutdown(graceful);
         if graceful {
             log_info!("Shutting down for graceful restart");
         } else {
             log_info!("Shutting down");
         }
-        let cf = cf.for_shutdown(graceful);
-        self.config_commit(cf, Reconfig::Hard, Btime::ZERO);
         self.conf.shutting_down = true;
+        self.config_timer_stop();
+        let shutdown = Change::New(Rc::new(cf), Reconfig::Hard, Btime::ZERO);
+        if self.conf.configuring {
+            self.conf.queued = Some(shutdown);
+            return None;
+        }
+        Some(move |core: &mut Core| {
+            core.commit_result(shutdown);
+        })
     }
 
     /// Something needs more time to leave the given configuration.
@@ -399,21 +440,55 @@ impl Core {
         if let Some(t) = self.conf.timer {
             self.timer_stop(t);
         }
+        self.conf.undo_session = Weak::new();
+    }
+    fn config_deadline(&self) -> Option<Btime> {
+        self.conf.timer.map(|t| self.timer_expires(t)).filter(|d| !d.is_zero())
     }
     fn config_timer_status(&self) -> Option<Btime> {
-        let t = self.conf.timer.filter(|t| self.timer_active(*t))?;
-        Some(self.timer_remains(t))
+        self.config_deadline().map(|d| (d - Btime::now_mono()).max(Btime::ZERO))
+    }
+    // An ordinary event can run before the loop fires a timer that is already due.
+    fn config_expire_at(&mut self, now: Btime) -> bool {
+        if self.config_deadline().is_some_and(|d| now >= d) {
+            self.config_timeout();
+            return true;
+        }
+        false
     }
     fn config_timeout(&mut self) {
         log_info!("Config timeout expired, starting undo");
         if let Some(cli) = self.conf.undo_session.upgrade() {
             self.cli_async(&cli, format_args!("Config timeout expired, starting undo"));
         }
-        if matches!(
-            self.config_undo(),
-            CommitResult::Nothing | CommitResult::Shutdown | CommitResult::Rejected
-        ) {
+        if matches!(self.request_undo(), Err(_) | Ok(CommitResult::Nothing | CommitResult::Shutdown)) {
             log_err!("Undo request failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::symbols::Scope;
+
+    #[test]
+    fn expiration_includes_the_deadline() {
+        let mut core = Core::new(vec![]);
+        let apply = |core: &mut Core, id, timeout| {
+            let cf = Config::new("test", core.now(), Scope::root());
+            cf.router_id.set(id);
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, timeout), CommitResult::Done);
+        };
+        apply(&mut core, 1, Btime::ZERO);
+        apply(&mut core, 2, Btime::secs(60));
+        let deadline = core.config_deadline().unwrap();
+        assert!(!core.config_expire_at(deadline - Btime::micros(1)));
+        assert_eq!(core.config_deadline(), Some(deadline));
+        assert!(core.config_expire_at(deadline));
+        assert_eq!(core.config_confirm(), CommitResult::Nothing);
+        assert!(!core.config_expire_at(deadline + Btime::micros(1)));
+        assert_eq!(core.config.as_ref().unwrap().router_id.get(), 1);
+        assert_eq!(core.config_generation(), 3);
     }
 }

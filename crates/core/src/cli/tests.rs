@@ -1,6 +1,7 @@
 use super::*;
 use crate::conf::{CommitResult, Reconfig};
 use crate::log::{log_capture, Level};
+use crate::proto::{ProtoClass, ProtoId};
 use bird_lib::Btime;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -160,18 +161,177 @@ fn closed_session_runs_cleanup() {
     assert_eq!(cli.take_output(), "");
 }
 
+struct Idle {
+    id: ProtoId,
+}
+impl crate::proto::Proto for Idle {
+    crate::proto_common!();
+}
+static IDLE: ProtoClass =
+    ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
+
+/// Each command word is also a valid file name constant. Loading that file
+/// instead of the default gives a different router ID.
+fn configured(case: &str) -> (Core, String, String) {
+    let mut core = Core::new(vec![&IDLE]);
+    let dir = dir(case);
+    let (default, other) = (format!("{dir}/bird.conf"), format!("{dir}/other.conf"));
+    core.params.config_name = default.clone().into();
+    let mut text = String::from("protocol dummy out { disabled; }");
+    for word in ["status", "check", "confirm", "undo", "soft", "timeout", "sta"] {
+        text.push_str(&format!("define {word} = \"{other}\";"));
+    }
+    text.push_str(
+        r#"function filename() -> string { print "evaluated name"; return status; }
+                     function seconds() -> int { print "evaluated timeout"; return 90; }"#,
+    );
+    let cf = core.config_parse_str("initial", &format!("router id 10; {text}")).unwrap();
+    assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+    std::fs::write(&default, format!("router id 20; {text}")).unwrap();
+    std::fs::write(&other, "router id 30; protocol dummy out { disabled; }").unwrap();
+    (core, default, other)
+}
+
+#[test]
+fn configure_actions_with_matching_constants() {
+    let (mut core, default, other) = configured("actions");
+    let original = core.config.clone().unwrap();
+    assert_eq!(core.cli_run("configure status"), "0003-Daemon is up and running\n0000 \n");
+    assert_eq!(
+        core.cli_run("configure check"),
+        format!("0002-Reading configuration from {default}\n0020 Configuration OK\n")
+    );
+    assert_eq!(core.cli_run("configure confirm"), "0019 Nothing to do\n");
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+    for verb in ["status", "confirm", "undo", "check"] {
+        let reply = core.cli_run(&format!("configure {verb} timeout 90"));
+        assert!(reply.starts_with("9001 ") && reply.lines().count() == 1, "{reply}");
+    }
+    assert_eq!(core.config_generation(), 1);
+    assert_eq!(
+        core.cli_run("configure soft timeout 90"),
+        format!(
+            "0002-Reading configuration from {default}\n0022-Undo scheduled in 90 s\n0003 Reconfigured\n"
+        )
+    );
+    assert_eq!(core.config.as_ref().unwrap().router_id.get(), 20);
+    assert_eq!(core.cli_run("configure confirm"), "0018 Reconfiguration confirmed\n");
+    assert_eq!(core.config_generation(), 2);
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0003 Reconfigured\n");
+    assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+
+    // The ordinary name rule still applies to unrelated commands and to
+    // partial words. Quoted names and parenthesized terms remain available.
+    assert_eq!(core.cli_run("reload out"), "0008-out: already disabled\n0000 \n");
+    for arg in ["sta", "(status)", "'status'", "(timeout)", &format!("\"{other}\"")] {
+        assert_eq!(
+            core.cli_run(&format!("configure {arg}")),
+            format!("0002-Reading configuration from {other}\n0003 Reconfigured\n")
+        );
+        assert_eq!(core.config.as_ref().unwrap().router_id.get(), 30);
+        assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0003 Reconfigured\n");
+        assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+    }
+}
+
+#[test]
+fn configure_restrict_before_arguments() {
+    let (mut core, _, other) = configured("restricted");
+    let cli = Cli::detached();
+    core.cli_command(&cli, "restrict");
+    assert_eq!(cli.take_output(), "0016 Access restricted\n");
+    core.cli_command(&cli, "configure status");
+    assert_eq!(cli.take_output(), "0003-Daemon is up and running\n0000 \n");
+    for line in [
+        "configure (filename())",
+        "configure soft timeout (seconds())",
+        "configure check (filename())",
+        "configure check (1 / 0)",
+        "configure confirm",
+        "configure undo",
+    ] {
+        let (_, log) = log_capture(|| core.cli_command(&cli, line));
+        assert_eq!(cli.take_output(), "8007 Access denied\n", "{line}");
+        assert!(log.is_empty(), "{line}: {log:?}");
+    }
+    assert_eq!(core.config_generation(), 1);
+    let (reply, log) = log_capture(|| core.cli_run("configure (filename()) timeout (seconds())"));
+    assert!(log.iter().any(|(_, s)| s == "evaluated name"));
+    assert!(log.iter().any(|(_, s)| s == "evaluated timeout"));
+    assert_eq!(
+        reply,
+        format!("0002-Reading configuration from {other}\n0022-Undo scheduled in 90 s\n0003 Reconfigured\n")
+    );
+}
+
+#[test]
+fn configure_protects_confirmation_and_queued_undo() {
+    let (mut core, default, other) = configured("pending");
+    let original = core.config.clone().unwrap();
+    core.config_add_obstacle(&original);
+    let owner = Cli::detached();
+    let restricted = Cli::detached();
+    core.cli_command(&restricted, "restrict");
+    assert_eq!(restricted.take_output(), "0016 Access restricted\n");
+    let earlier = core.cli_parse(&owner, "configure").unwrap();
+    core.cli_command(&owner, "configure timeout 90");
+    assert_eq!(
+        owner.take_output(),
+        format!(
+            "0002-Reading configuration from {default}\n0022-Undo scheduled in 90 s\n\
+                 0004 Reconfiguration in progress\n"
+        )
+    );
+    earlier(&mut core, &owner);
+    assert_eq!(owner.take_output(), "8010 Configuration pending confirmation\n");
+    core.cli_command(&restricted, "configure status");
+    let status = restricted.take_output();
+    assert!(status.starts_with("0004-Reconfiguration in progress\n0022-Configuration unconfirmed"));
+    assert!(status.ends_with(" s\n0000 \n"));
+
+    let blocked = |core: &mut Core, reason: &str| {
+        for line in [
+            "configure",
+            "configure soft",
+            "configure timeout",
+            "configure soft (filename()) timeout (seconds())",
+            "configure (1 / 0)",
+        ] {
+            core.cli_command(&restricted, line);
+            assert_eq!(restricted.take_output(), "8007 Access denied\n", "{line}");
+            let (reply, log) = log_capture(|| core.cli_run(line));
+            assert_eq!(reply, format!("8010 Configuration {reason}\n"), "{line}");
+            assert!(log.is_empty(), "{line}: {log:?}");
+        }
+        assert_eq!(
+            core.cli_run("configure check (status)"),
+            format!("0002-Reading configuration from {other}\n0020 Configuration OK\n")
+        );
+        assert_eq!(core.config_generation(), 2);
+        assert!(Rc::ptr_eq(core.conf.old.as_ref().unwrap(), &original));
+    };
+    blocked(&mut core, "pending confirmation");
+    core.async_config();
+    assert!(Rc::ptr_eq(&core.conf.undo_session.upgrade().unwrap(), &owner));
+    assert!(core.config_status().1.is_some());
+    assert_eq!(
+        core.cli_run("configure undo"),
+        "0021-Undo requested\n0005 Reconfiguration already in progress, queueing new config\n"
+    );
+    blocked(&mut core, "undo pending");
+    assert_eq!(core.config_status(), (CommitResult::Queued, None));
+    assert_eq!(core.cli_run("configure confirm"), "0019 Nothing to do\n");
+    assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+    core.config_del_obstacle(&original);
+    core.run_once(Btime::ZERO);
+    assert_eq!(core.config_generation(), 3);
+    assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+}
+
 /// A client which does not read must not stop a reconfiguration, but only when it reads
 /// from a removed table.
 #[test]
 fn removed_table_shown_to_a_slow_client() {
-    use crate::proto::{ProtoClass, ProtoId};
-    struct Idle {
-        id: ProtoId,
-    }
-    impl crate::proto::Proto for Idle {
-        crate::proto_common!();
-    }
-    static IDLE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
     let mut core = Core::new(vec![&IDLE]);
     let path = dir("removed") + "/ctl";
     core.cli_init(socket(path.clone())).unwrap();

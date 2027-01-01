@@ -22,6 +22,14 @@ pub type DumpFn = fn(&Core, &mut Dump<'_>);
 impl Core {
     /// Reload the configuration after `SIGHUP`.
     pub fn async_config(&mut self) {
+        if self.conf.shutting_down {
+            return;
+        }
+        let generation = self.config_generation();
+        if let Some(reason) = self.config_commit_blocked() {
+            crate::log_warn!("SIGHUP ignored for configuration generation {generation}: {reason}");
+            return;
+        }
         crate::log_info!("Reconfiguration requested by SIGHUP");
         let name = self.params.config_name.clone();
         match self.config_parse_file(&name) {
@@ -64,8 +72,11 @@ impl Core {
 
     /// Use global options of a new configuration.
     pub fn sysdep_commit(&mut self, new: &Rc<Config>, _old: Option<&Rc<Config>>) {
-        if let Err(e) = crate::log::log_switch(false, &new.logs, new.syslog_name.as_deref()) {
-            crate::log_err!("{e}");
+        // The shutdown configuration inherits the current outputs.
+        if !new.shutdown {
+            if let Err(e) = crate::log::log_switch(false, &new.logs, new.syslog_name.as_deref()) {
+                crate::log_err!("{e}");
+            }
         }
         crate::log::log_set_names(None, new.hostname.borrow().as_deref());
         crate::log::log_set_time_format(&new.tf_log);

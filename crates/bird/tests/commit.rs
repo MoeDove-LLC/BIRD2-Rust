@@ -191,11 +191,14 @@ fn confirmation() {
 }
 
 #[test]
-fn another_commit_replaces_the_timeout() {
+fn another_commit_cannot_replace_the_timeout() {
     let mut lab = start("a");
     assert_eq!(commit_with_timeout(&mut lab, "a b"), CommitResult::Done);
-    lab.configure(&config("a b c"));
-    assert_eq!(lab.core.config_status().1, None);
+    assert_eq!(lab.configure(&config("a b c")), CommitResult::Rejected);
+    assert!(lab.core.config_status().1.is_some());
+    assert_eq!(protocols(&lab), ["a", "b"]);
+    assert_eq!(lab.run(Core::config_confirm), CommitResult::Confirm);
+    assert_eq!(lab.configure(&config("a b c")), CommitResult::Done);
 }
 
 thread_local! {
@@ -293,20 +296,20 @@ fn commands() {
     assert_eq!(lab.command("configure"), reply(&error));
     assert_eq!(protocols(&lab), ["a"]);
 
-    // An undo which is scheduled does not get lost by an error.
+    // Do not read another file while waiting for confirmation.
     write(&config("a c"));
     let scheduled = "0022-Undo scheduled in 100 s\n0003 Reconfigured";
     assert_eq!(lab.command("configure timeout 100"), reply(scheduled));
     write("foo");
-    lab.command("configure");
+    assert_eq!(lab.command("configure"), "8010 Configuration pending confirmation\n");
     assert!(lab.core.config_status().1.is_some());
     lab.command("configure undo");
     finish(&mut lab, "c");
     assert_eq!(protocols(&lab), ["a"]);
 
     assert_eq!(lab.command("down"), "0007 Shutdown requested\n");
-    write(&config("a"));
-    assert_eq!(lab.command("configure"), reply("0006 Reconfiguration ignored, shutting down"));
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(lab.command("configure (1 / 0)"), "0006 Reconfiguration ignored, shutting down\n");
     assert!(lab.log_level(Level::Err).is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
