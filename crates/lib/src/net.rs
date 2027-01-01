@@ -554,6 +554,7 @@ mod tests {
         let esi = crate::EvpnEsi([1, 2, 3, 4, 5, 6, 7, 8, 0xf9, 0xfa]);
         let evpn = |n| NetAddr::Evpn(Rc::new(n));
         let tag = 77;
+        let raw = if std::ffi::c_char::MIN == 0 { 0xba41_2ca6 } else { 0x1168_5a47 };
         let nets = [
             (NetAddr::ip4(ip4, 24), 0x5d9b_b600),
             (NetAddr::ip4(host, 32), 0x7c48_565b),
@@ -576,7 +577,7 @@ mod tests {
             (evpn(EvpnNet::Mac { rd, tag, mac, ip: Some(ip4.into()) }), 0x3e11_6bff),
             (evpn(EvpnNet::Imet { rd, tag, rtr: IpAddr(b) }), 0x6e66_7eca),
             (evpn(EvpnNet::Es { rd, esi, rtr: IpAddr(b) }), 0xb8ee_9037),
-            (evpn(EvpnNet::Raw { subtype: 9, rd, data: Box::new([1, 2, 0x83, 0x84, 0x85, 6]) }), 0x1168_5a47),
+            (evpn(EvpnNet::Raw { subtype: 9, rd, data: Box::new([1, 2, 0x83, 0x84, 0x85, 6]) }), raw),
         ];
         for (n, h) in nets {
             assert_eq!(n.order_hash(), h, "{n}: {:#x}", n.order_hash());
