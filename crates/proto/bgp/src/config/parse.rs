@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn reject_unspecified_neighbor_at_the_address() {
-        let mut core = Core::new(vec![&crate::BGP]);
+        let core = Core::new(vec![&crate::BGP]);
         for items in [
             "neighbor :: as 65002;",
             "neighbor 0.0.0.0 as 65002;",

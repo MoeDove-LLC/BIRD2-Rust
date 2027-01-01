@@ -419,16 +419,16 @@ impl ConfigFiles {
 
 impl Core {
     /// Parse a configuration file with all includes.
-    pub fn config_parse_file(&mut self, name: &Path) -> CfResult<Config> {
+    pub fn config_parse_file(&self, name: &Path) -> CfResult<Config> {
         self.parse_sources(name, ReadMode::Load).map(|(cf, _)| cf)
     }
 
     /// Also return the file names needed for startup checks.
-    pub fn config_parse_sources(&mut self, name: &Path) -> CfResult<(Config, ConfigFiles)> {
+    pub fn config_parse_sources(&self, name: &Path) -> CfResult<(Config, ConfigFiles)> {
         self.parse_sources(name, ReadMode::Preflight)
     }
 
-    fn parse_sources(&mut self, name: &Path, mode: ReadMode) -> CfResult<(Config, ConfigFiles)> {
+    fn parse_sources(&self, name: &Path, mode: ReadMode) -> CfResult<(Config, ConfigFiles)> {
         self.read_sources(name, mode, None).map_err(|e| match e {
             ReadError::Parse(e) => e,
             ReadError::Open(e) => Box::new(CfError {
@@ -445,12 +445,12 @@ impl Core {
     }
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
-    pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
+    pub fn config_read_file(&self, name: &Path) -> Result<Config, ReadError> {
         self.read_sources(name, ReadMode::Load, None).map(|(cf, _)| cf)
     }
 
     pub(crate) fn read_sources(
-        &mut self,
+        &self,
         name: &Path,
         mode: ReadMode,
         report: Option<ConfigReport>,
@@ -462,12 +462,12 @@ impl Core {
         self.config_parse_text(&name, lex, mode, report).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
-    pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
+    pub fn config_parse_str(&self, name: &str, text: &str) -> CfResult<Config> {
         let lex = Lexer::new(name, text.as_bytes().into(), false);
         self.config_parse_text(name, lex, ReadMode::Load, None).map(|(cf, _)| cf)
     }
     fn config_parse_text(
-        &mut self,
+        &self,
         name: &str,
         text: Lexer,
         mode: ReadMode,
@@ -496,7 +496,7 @@ impl Core {
     }
 
     /// Parse a CLI command. The result is to be called to run it.
-    pub fn cli_parse(&mut self, cli: &CliRef, line: &str) -> CfResult<CliAction> {
+    pub fn cli_parse(&self, cli: &CliRef, line: &str) -> CfResult<CliAction> {
         let scope = match &self.config {
             Some(c) => c.root_scope.child(None, false),
             None => Scope::root(),

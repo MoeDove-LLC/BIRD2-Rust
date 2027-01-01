@@ -714,11 +714,11 @@ pub(super) fn meaning(name: &Name) -> Option<Word> {
 }
 
 /// Definitions of route attributes by the hash of the name.
-pub(crate) struct AttrNames(HashTable<&'static AttrDef>);
+pub(super) struct AttrNames(HashTable<&'static AttrDef>);
 
 impl AttrNames {
     /// Attributes of the core and of protocol classes.
-    pub(crate) fn new(classes: &[&'static crate::proto::ProtoClass]) -> AttrNames {
+    pub(super) fn new(classes: &[&'static crate::proto::ProtoClass]) -> AttrNames {
         let mut table = HashTable::new();
         for a in CORE_ATTRS.iter().chain(classes.iter().flat_map(|c| c.attrs)) {
             // The first one is used.

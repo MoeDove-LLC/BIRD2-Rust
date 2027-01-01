@@ -584,7 +584,7 @@ fn plain_route(net: [u8; 4], pxlen: u8) -> (NetAddr, Rte) {
 #[test]
 fn route_objects() {
     use bird_lib::time::Btime;
-    let mut core = with("attribute int color; attribute lclist colors;");
+    let core = with("attribute int color; attribute lclist colors;");
     let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
     let cf = Config::new("", core.now(), scope);
     let text = "int n = 0; {
@@ -594,10 +594,11 @@ fn route_objects() {
             r.net = 10.0.0.0/8;
         }
         color = n; accept; }";
-    let mut parse = |text: &str| {
+    let parse = |text: &str| {
         let scope = cf.root_scope.child(None, false);
         let cf = Config::new("", Btime(0), scope);
-        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true)).unwrap();
+        let lexer = crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true);
+        let mut p = Parser::new(&core, cf, lexer).unwrap();
         parse::body_with_args(&mut p, &[("routes", Ty::RoutesBlock)]).map_err(|e| e.msg)
     };
     // Only the current route may be modified
@@ -822,7 +823,7 @@ fn candidate_filename_leaves_active_set_cache_alone() {
     );
     let active = core.config.clone().unwrap();
     let cf = Config::new("", core.now(), active.root_scope.child(None, false));
-    let mut p = Parser::new(&mut core, cf, Lexer::new("", b"numbers(1)"[..].into(), true)).unwrap();
+    let mut p = Parser::new(&core, cf, Lexer::new("", b"numbers(1)"[..].into(), true)).unwrap();
     let line = p.term_line().unwrap().0;
     let cached = |core: &Core| match core.f_eval(&line).unwrap() {
         Val::Set(Some(v)) => v,

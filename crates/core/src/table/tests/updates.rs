@@ -1312,7 +1312,7 @@ fn deserted_table() {
 fn commit() {
     let mut w = World::new();
     w.core = Core::new(vec![&DUMMY]);
-    let mut parse = |tables: &str| {
+    let parse = |tables: &str| {
         let text = format!("router id 1; {tables} protocol dummy {{}}");
         Rc::new(w.core.config_parse_str("test", &text).unwrap())
     };

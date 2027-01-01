@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn named_next_hops_are_shared_by_declaration() {
-        let mut core = Core::new(vec![&crate::STATIC]);
+        let core = Core::new(vec![&crate::STATIC]);
         let text = r#"protocol static s {
             disabled; ipv4;
             route 10.0.0.0/8 via 192.0.2.1%port0;

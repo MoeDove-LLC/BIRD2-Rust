@@ -398,7 +398,7 @@ pub struct CliState {
     /// Used formats of times, the last ones behind
     formatters: RefCell<Vec<Rc<RefCell<TimeFormatter>>>>,
     /// Made for the first command
-    pub(crate) commands: OnceCell<Rc<CommandIndex>>,
+    pub(crate) commands: OnceCell<CommandIndex>,
 }
 
 impl CliState {

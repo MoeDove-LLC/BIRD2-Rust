@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Parser<'a> {
-    pub core: &'a mut Core,
+    pub(crate) core: &'a Core,
     /// Configuration being built. For CLI commands, an empty one whose scope
     /// is a child of the scope of the running configuration.
     pub cf: Config,
@@ -61,7 +61,7 @@ pub struct Parser<'a> {
     pub(crate) last: Pos,
     /// How far sequences of keywords starting by the current token matched.
     partial: Option<Partial>,
-    attr_names: Rc<AttrNames>,
+    attr_names: &'a AttrNames,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
     /// Memory for commands of the next filter
@@ -90,10 +90,9 @@ struct Partial {
 
 impl<'a> Parser<'a> {
     /// Start with the first token of the input.
-    pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
+    pub(crate) fn new(core: &'a Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
         let scope = cf.root_scope.clone();
-        let attr_names = core.conf.attr_names.take().unwrap_or_else(|| Rc::new(AttrNames::new(&core.classes)));
-        core.conf.attr_names = Some(attr_names.clone());
+        let attr_names = core.conf.attr_names.get_or_init(|| AttrNames::new(&core.classes));
         let mut p = Parser {
             core,
             cf,

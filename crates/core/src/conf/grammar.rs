@@ -103,8 +103,7 @@ impl Parser<'_> {
         if crate::filter::parse::parse_definition(self)? {
             return Ok(());
         }
-        let globals: Vec<_> = self.core.classes.iter().filter_map(|c| c.parse_global).collect();
-        for f in globals {
+        for f in self.core.classes.iter().filter_map(|c| c.parse_global) {
             if f(self)? {
                 return Ok(());
             }

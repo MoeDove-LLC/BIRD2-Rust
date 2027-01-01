@@ -108,13 +108,13 @@ pub(crate) struct CommandIndex {
     next: Vec<(u64, &'static str, CommandIndex)>,
 }
 impl CommandIndex {
-    fn new(commands: impl Iterator<Item = &'static CliCommand>) -> Rc<CommandIndex> {
+    fn new(commands: impl Iterator<Item = &'static CliCommand>) -> Self {
         let mut root = CommandIndex::default();
         for command in commands {
             let end = command.path.split(' ').fold(&mut root, CommandIndex::add);
             end.command.get_or_insert(command);
         }
-        Rc::new(root)
+        root
     }
     fn add(&mut self, word: &'static str) -> &mut CommandIndex {
         let i = self.next.iter().position(|n| n.1 == word).unwrap_or_else(|| {
@@ -134,12 +134,12 @@ impl CommandIndex {
 impl Parser<'_> {
     /// Parse a whole command, including the end of the line.
     pub(crate) fn command(&mut self, cli: &CliRef) -> CfResult<CliAction> {
-        let core = &*self.core;
-        let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands())).clone();
+        let core = self.core;
+        let index = core.cli.commands.get_or_init(|| CommandIndex::new(core.all_commands()));
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
-        let best = match self.find_command(&index, true)? {
-            None => self.find_command(&index, false)?,
+        let best = match self.find_command(index, true)? {
+            None => self.find_command(index, false)?,
             found => found,
         };
         let Some((len, command)) = best else { return self.skip_command() };
@@ -778,7 +778,7 @@ mod tests {
     /// The index finds the same commands as a comparison with every one of them.
     #[test]
     fn search_for_commands() {
-        let mut core = Core::new(vec![]);
+        let core = Core::new(vec![]);
         let hidden = ["all", "route", "dump", "protocols"];
         let names = Scope::root();
         hidden.iter().for_each(|n| names.insert(&Symbol::new(*n, SymClass::Constant(Val::Int(1)), 0, true)));
@@ -812,7 +812,7 @@ mod tests {
                 let scope = names.child(None, false);
                 let text = line.join(" ").into_bytes();
                 let new = crate::conf::Config::new("", Btime(0), scope);
-                let mut p = Parser::new(&mut core, new, Lexer::new("", text[..].into(), true)).unwrap();
+                let mut p = Parser::new(&core, new, Lexer::new("", text[..].into(), true)).unwrap();
                 let got = p.find_command(&index, respect_names).unwrap();
                 assert_eq!(got.map(|c| c.1.path), want, "{line:?} {respect_names}");
                 assert!(got.is_none_or(|(len, c)| len == c.path.split(' ').count()));

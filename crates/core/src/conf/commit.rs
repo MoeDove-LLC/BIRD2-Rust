@@ -6,6 +6,7 @@
 //! the last one is removed. Until then, further changes wait in a queue of
 //! length one. The previous configuration is kept for undo.
 
+use super::keywords::AttrNames;
 use super::Config;
 use crate::cli::Cli;
 use crate::evloop::{EventId, Owner, TimerId};
@@ -13,7 +14,7 @@ use crate::log::FixedFiles;
 use crate::sysdep::PreparedOutputs;
 use crate::{log_info, Core};
 use bird_lib::Btime;
-use super::keywords::AttrNames;
+use std::cell::OnceCell;
 use std::rc::{Rc, Weak};
 
 /// Time in which commands have to finish their output from removed tables.
@@ -105,7 +106,7 @@ pub struct ConfState {
     /// Some dropped configuration was large, or the present one is.
     is_large: bool,
     /// Prepared for the parser when it is used for the first time.
-    pub(super) attr_names: Option<Rc<AttrNames>>,
+    pub(super) attr_names: OnceCell<AttrNames>,
 }
 
 impl ConfState {

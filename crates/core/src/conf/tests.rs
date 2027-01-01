@@ -368,10 +368,10 @@ fn literals() {
 
 #[test]
 fn igp_tables_before_publication() {
-    let mut c = core();
+    let c = core();
     let cf = c.config_parse_str("test", "ipv4 table alpha; ipv4 table beta; protocol dummy {}").unwrap();
     let lists = "beta, master6, alpha; alpha, beta, alpha;";
-    let mut p = Parser::new(&mut c, cf, Lexer::new("test", lists.as_bytes().into(), false)).unwrap();
+    let mut p = Parser::new(&c, cf, Lexer::new("test", lists.as_bytes().into(), false)).unwrap();
     let mut igp = IgpTables::default();
     igp.parse(&mut p, "wrong family").unwrap();
     assert_eq!(igp.ip4.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["beta", "alpha"]);
@@ -582,7 +582,7 @@ fn include_positions() {
     write("main.conf", "include \"part-*.conf\";\n  foo;\n");
     write("part-1.conf", "router id 5;\n");
     write("part-2.conf", "hostname \"x\";\n");
-    let mut core = core();
+    let core = core();
     let e = core.config_parse_file(&dir.0.join("main.conf")).err().unwrap();
     assert_eq!((e.file, e.line, e.col), (dir.file("main.conf"), 2, 3));
     write("part-2.conf", "\n\n   bar");
@@ -602,7 +602,7 @@ fn commands() {
         core.config_parse_str("t.conf", "define a = 5; define show = 6; protocol dummy p { ipv4; }").unwrap();
     core.config = Some(Rc::new(cf));
     let cli = crate::cli::Cli::detached();
-    let mut check = |line: &str, error: &str| {
+    let check = |line: &str, error: &str| {
         let e = core.cli_parse(&cli, line).err().map(|e| e.to_string());
         assert_eq!(e.as_deref().unwrap_or(""), error, "{line}");
     };

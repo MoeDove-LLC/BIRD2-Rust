@@ -1700,7 +1700,7 @@ mod tests {
         Core::new(vec![&IDLE])
     }
 
-    fn candidate(core: &mut Core, text: &str) -> Config {
+    fn candidate(core: &Core, text: &str) -> Config {
         let text = format!("router id 1; {text} protocol dummy {{ disabled; }}");
         core.config_parse_str("test", &text).unwrap()
     }
@@ -1735,11 +1735,11 @@ mod tests {
     #[test]
     fn custom_attributes_overlapping_candidates() {
         let mut core = attr_core();
-        let prefix = candidate(&mut core, "attribute int shade;");
-        let full = candidate(&mut core, "attribute int shade; attribute int color;");
+        let prefix = candidate(&core, "attribute int shade;");
+        let full = candidate(&core, "attribute int shade; attribute int color;");
         let stale = [
-            candidate(&mut core, "attribute int shade; attribute string color;"),
-            candidate(&mut core, "attribute int shade; attribute int other;"),
+            candidate(&core, "attribute int shade; attribute string color;"),
+            candidate(&core, "attribute int shade; attribute int other;"),
         ];
         // The first entry already belongs to the receiver when the prefix
         // is published. Undo must accept that same registry.
@@ -1765,10 +1765,10 @@ mod tests {
         let color = "attribute int color;";
         let (portable, plain, reused, appended) = {
             let mut core = attr_core();
-            let portable = candidate(&mut core, color);
-            let first = candidate(&mut core, shade);
+            let portable = candidate(&core, color);
+            let first = candidate(&core, shade);
             assert_eq!(core.config_commit(first, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
-            (portable, candidate(&mut core, ""), candidate(&mut core, shade), candidate(&mut core, color))
+            (portable, candidate(&core, ""), candidate(&core, shade), candidate(&core, color))
         };
 
         let mut core = attr_core();
@@ -1781,7 +1781,7 @@ mod tests {
         assert_eq!(results, [CommitResult::Rejected; 2]);
         assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &active));
         assert_eq!(core.custom_attrs().len(), 1);
-        let local = candidate(&mut core, color);
+        let local = candidate(&core, color);
         assert_eq!(core.config_undo(), CommitResult::Done);
         assert_eq!(core.config_commit(local, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
     }
@@ -1790,7 +1790,7 @@ mod tests {
     fn custom_attributes_recovered_after_publication() {
         let published = {
             let mut core = attr_core();
-            let cf = candidate(&mut core, "attribute int shade;");
+            let cf = candidate(&core, "attribute int shade;");
             assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
             core.config.clone().unwrap()
         };
@@ -1823,7 +1823,7 @@ mod tests {
         copy_common(keys, std::iter::once(&route), &mut merged);
         assert_eq!(merged.eattrs.get_int(color, 0), 7);
 
-        let typed = candidate(&mut core, "attribute string color;");
+        let typed = candidate(&core, "attribute string color;");
         let other = attr_code(&typed, "color");
         assert_ne!(color, other);
         assert_eq!(core.config_commit(typed, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
@@ -1831,7 +1831,7 @@ mod tests {
         assert_eq!(shown, ["shade: 9", "color: 7"]);
         assert_eq!(core.config_undo(), CommitResult::Done);
         assert_eq!(attr_code(core.config.as_ref().unwrap(), "color"), color);
-        let next = candidate(&mut core, "attribute int fresh; attribute string color;");
+        let next = candidate(&core, "attribute int fresh; attribute string color;");
         assert_eq!(attr_code(&next, "color"), other);
     }
 
@@ -1872,15 +1872,15 @@ mod tests {
         for i in 0..EA_CUSTOM_BIT - 1 {
             write!(text, "attribute int field{i};").unwrap();
         }
-        let cf = candidate(&mut core, &text);
+        let cf = candidate(&core, &text);
         assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
         let err = core.config_parse_str("test", "attribute int last; attribute int last;").unwrap_err();
         assert_eq!(err.msg, "Symbol 'last' already defined");
-        let cf = candidate(&mut core, "attribute int last;");
+        let cf = candidate(&core, "attribute int last;");
         assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
         let err = core.config_parse_str("test", "attribute string last;").unwrap_err();
         assert_eq!(err.msg, "Too many custom attributes.");
-        let cf = candidate(&mut core, "attribute int last; attribute bgp 99 bytestring extra;");
+        let cf = candidate(&core, "attribute int last; attribute bgp 99 bytestring extra;");
         assert_eq!(attr_code(&cf, "last"), u16::MAX);
         assert_eq!(attr_code(&cf, "extra"), ea_code(ProtoClassId::Bgp, 99));
         assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
