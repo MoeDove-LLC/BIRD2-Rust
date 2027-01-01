@@ -256,7 +256,8 @@ which begins at another label is another range for the domain, so a new instance
 meaning for the last one. That holds within one daemon: after a restart with `-R`, nobody knows what the labels of the
 last daemon were for, so the block should not move at the same time.
 
-The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
+The range `dynamic` has 9000 labels. `ldp`, `rsvp` and `indirect` warn when 90 % of their range are
+used (`LabelShortage`).
 
 ### Restart
 
@@ -340,8 +341,7 @@ labels. `sr` waits for all labels of its blocks, as others compute them without 
   graceful restart, interfaces have to accept labels as long as the routes stay.
 
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
-in six places now (`hostcache.rs:19`, `conf/nets.rs:13`, `filter/route.rs:50`, `sys/src/netlink/msg.rs:16`,
-`bgp/src/nexthop.rs:242`, `evpn/src/convert.rs:16`) and becomes one constant in `bird-lib`.
+`MAX_LABEL_STACK` in `bird-lib`.
 
 ## 3. LDP
 
@@ -476,9 +476,8 @@ read the registry when it comes.
   Links between the same routers without addresses of their own have the order of the router-LSA, as nothing else
   tells others which one is meant. After a graceful restart, identifiers are given anew.
 - Border routers pass SIDs on together with their summaries (RFC 8665 7.2).
-- LSAs without influence on routes do not start the calculation of routes. Today every changed one does
-  (`topology.rs:74`), which would be a full calculation for each change of bandwidth. This goes to
-  `main`.
+- LSAs without influence on routes do not start the calculation of routes (`affects_routes` in `lsa.rs`). Otherwise each change of
+  bandwidth would cause a full one.
 - Metric, groups and SRLG of links are options in OSPF, bandwidth in RSVP, which has the reservations. Changes of the free
   bandwidth by less than a tenth are announced after 30 s, others at once (RFC 3630 3).
 - `prefix sid` for a network which the router does not announce in an area is ignored there. Area border routers
@@ -796,16 +795,20 @@ impl Parser<'_> {
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
 /// Channel of a path protocol: `table`, `igp table`, `import`, `export`, `preference`. Makes two
-/// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP. Without the
+/// channels of the mode `Any`: `ipv4`, which imports paths, and `ipv4-igp`, which follows the IGP. Without the
 /// option `export`, the filter of the latter is `FilterRef::Undef`, and `preexport` of the protocol decides.
 pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> CfResult<bool>;
 /// First in the hook `postconfig`: both channels are there, and no VRF. `false` for a template.
 pub fn path_postconfig(p: &mut Parser<'_>, cf: &ProtoConfig) -> CfResult<bool>;
 pub fn path_address(p: &mut Parser<'_>, what: &str) -> CfResult<Ip4>;       // of one router
-/// Refuse paths, routes with labels, and routes of BGP.
+/// Refuse paths, routes with labels, with a recursive next hop, and routes of BGP.
 pub fn path_preexport(r: &Rte) -> PreExport;
 pub struct PathChannels { pub paths: ChannelId, pub igp: ChannelId }
+// For the hook `is_unwanted` of a protocol whose partner has labels: PathChannels::is_unwanted
 impl Core {
+    /// Labels of the partner, `sr` for `ldp` and the other way round, for next hops without one of our own
+    pub fn path_follow_labels(&mut self, channels: PathChannels, partner: ProtoClassId) -> bool;
+    pub fn path_label_of(&self, channels: PathChannels, partner: Rts, n: &NetAddr, to: &RouteHop) -> Option<u32>;
     /// In the hook `init`, done by `PathTables::new`, and in `reconfigure`, also for the MPLS channel.
     pub fn path_channels_add(&mut self, pid: ProtoId, cf: &ProtoConfig, ty: NetType) -> Option<PathChannels>;
     pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
@@ -818,6 +821,7 @@ impl Core {
     /// Why there is none, for commands: no route, only those of others, or our own filter.
     pub fn rt_why_not_exported(&self, ch: ChannelId, n: &NetAddr) -> String;
     pub fn rt_why_no_way(&self, ch: ChannelId, to: &NetAddr, igp: Option<&str>) -> String;   // for the longest one
+    // Not written yet: P1
     /// The active path of a policy; dependent routes are updated.
     pub fn policy_path_set(&mut self, pid: ProtoId, color: u32, endpoint: IpAddr, path: Option<Rc<Rta>>);
 }
@@ -899,6 +903,8 @@ impl Core {
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
     /// Why labels below `end` must not be announced now, for the status of a protocol. None when nobody tells the kernel.
     pub fn mpls_obstacle(&self, end: u32) -> Option<String>;
+    /// The protocol cannot begin without all labels below `end`. Protocol `kernel` raises the limit, or has a command for that.
+    pub fn mpls_need_labels(&mut self, pid: ProtoId, end: u32);
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
@@ -907,7 +913,7 @@ impl Core {
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])>;
 }
 
-// crates/core/src/adjacency.rs
+// Not written yet: A1. crates/core/src/adjacency.rs
 pub type AdjHook = Rc<dyn Fn(&mut Core, &Rc<Iface>, IpAddr, bool)>;
 impl Core {
     pub fn adj_watch(&mut self, pid: ProtoId, i: &Rc<Iface>, gw: IpAddr, bfd: Option<&BfdOptions>, hook: AdjHook) -> AdjId;
@@ -1037,7 +1043,7 @@ pub fn describe_prefix(p: &LsPrefix) -> String;
 ```
 
 ```rust
-// crates/core/src/srv6.rs
+// Not written yet: V1. crates/core/src/srv6.rs
 pub enum SidBehavior {
     End { psp: bool }, EndX { iface: Rc<Iface>, gw: Ip6 },
     Dt4 { vrf: Rc<Iface> }, Dt6 { vrf: Rc<Iface> }, Dt46 { vrf: Rc<Iface> },
@@ -1072,7 +1078,7 @@ protocol kernel { mpls { table labels; export all; }; mpls setup on; }
 protocol ldp {
         ipv4 {
                 table lsp4;                     # paths go there; must be given
-                igp table master4;              # routes to follow; default: the first table of the type
+                igp table master4;              # routes to follow; default: the main table
                 import all;                     # paths
                 export where net.len = 32 && source ~ [ RTS_OSPF, RTS_OSPF_IA ];   # networks with labels
         };
@@ -1191,10 +1197,10 @@ VRF (not supported at first).
 | `show mpls kernel` | module, limit of labels, weights, MTU, interfaces which accept labels and who wants it |
 | `show ldp neighbors`, `interfaces`, `bindings [<prefix>]` | sessions with the reason when they are down; own labels and those of neighbors, and which are used |
 | `show rsvp neighbors`, `interfaces`, `sessions`, `tunnels [<name>]` | reservations by priority; way, state, last error in words, next attempt |
-| `reoptimize rsvp <tunnel>` | |
-| `show sr nodes`, `sids`, `conflicts`, `policy [<name>]`, `repairs` | |
+| `reoptimize rsvp <tunnel>` (R2) | |
+| `show sr nodes`, `sids`, `conflicts`, `policy [<name>]` (P1), `repairs` (A2) | |
 | `show te topology [<protocol>]`, `show te path from <a> to <b> [bandwidth ...] [exclude ...]` | the database; the calculation of a path without signalling |
-| `show srv6 locators`, `sids` | |
+| `show srv6 locators`, `sids` (V1) | |
 | `show indirect` | egress routers, labels, users |
 
 `color <n>` of `show mpls path` comes with P1. Without `table` it takes the tables of routes which have this next hop.
@@ -1203,7 +1209,7 @@ VRF (not supported at first).
 bird> show mpls path 192.0.2.9 table lsp4
 192.0.2.9: no path
   lsp4: no route
-  ldp1: 192.0.2.9/32 via 10.0.1.2 on eth1: 192.0.2.5 has not announced a label (session up 0:01:12)
+  ldp1: 192.0.2.9/32: via 10.0.1.2 on eth1: 192.0.2.5 has not announced a label (session up 0:01:12)
 ```
 
 The constraints of `show te path` are written as in configurations: `metric (igp|te|delay)`, `bandwidth 500 mbit`,
@@ -1222,8 +1228,8 @@ bird> show te path from 192.0.2.1 to 192.0.2.4 bandwidth 1 gbit
 ospf1, area 0.0.0.0: not enough bandwidth
 ```
 
-All are in the client's table with `.added()`. Sessions going up and down and changed tunnels are
-logged with their reason. Single classes and LSPs are not, except by `debug`.
+Those which are written are in the client's table with `.added()`. Pieces in brackets are to come. Sessions
+going up and down and changed tunnels are logged with their reason. Single classes and LSPs are not, except by `debug`.
 
 ## 10. Tests
 
@@ -1285,31 +1291,31 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 ### Stage 0
 
-**M1. Requests to the kernel (in `main`).** 150 lines.
+**M1. Requests to the kernel (in `main`).** 150 lines. Written.
 - Files: `proto/kernel/src/kernel.rs`.
 - Content: MPLS routes which are not unicast are not sent, as the kernel refuses them after every scan; a label
   route without a gateway is replaced and not removed and added (`may_replace`, 962); no
   request when a changed route is the same for the kernel, for example only its `igp_metric` is new.
 - Tests: a unit test for each; a scenario which counts requests after a change of the metric.
 
-**M2. LSAs without influence on routes (in `main`).** 80 lines.
+**M2. LSAs without influence on routes (in `main`).** 80 lines. Written.
 - Files: `proto/ospf/src/topology.rs`, `lsa.rs`.
 - Content: opaque and unknown LSAs do not start the calculation of routes.
 - Tests: 1000 changed opaque LSAs and no calculation; the databases of `ospf_database` as before.
 
-**N0. Names.** 250 lines. Alone and first, so that nobody else has to touch common lists.
+**N0. Names.** 250 lines. Alone and first, so that nobody else has to touch common lists. Written.
 - Files: `core/src/{proto,attrs}.rs`, `core/src/filter/mod.rs`, `bird/src/classes.rs`, `Cargo.toml`, `upstream/map.toml`;
   empty crates `ldp`, `rsvp`, `sr`, `srv6`, `indirect`, `te`; the constant `MAX_LABEL_STACK` in six places;
   hooks `label_describe` and `path_describe`.
 - Tests: the present ones; a route with 16 labels from a file of configuration to the request for the kernel.
 
-**N1. Leases of labels.** 700 lines. Needs N0.
+**N1. Leases of labels.** 700 lines. Needs N0. Written.
 - Files: new `core/src/mpls/lease.rs`; `mpls/domain.rs`, `mpls/fec.rs`, `mpls/show.rs`, `mpls.rs`, `proto/recovery.rs`.
 - Content: interface above, `show mpls labels`, marks of labels found in the kernel with `-R`.
 - Fulfils: RFC 3478 3.3 (order of reuse), 3.2; RFC 5036 A.1.14 note 1; RFC 8660 2.2; RFC 4781 5, 6.
 - Tests: rest, round, taking of a resting label; two protocols ask for one label; restart with old labels.
 
-**N2. Resolution through several tables.** 900 lines. Needs N0.
+**N2. Resolution through several tables.** 900 lines. Needs N0. Written.
 - Files: `core/src/hostcache.rs`, new `core/src/{conf/igp,mpls/path}.rs` and `core/src/paths.rs`, `mpls/fec.rs`;
   `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`; `static/src/{config,lib}.rs`; one condition each in
   `preexport` of `ospf`, `rip` and `babel`; `testkit/src/path.rs`, a protocol of paths for tests of those who use them.
@@ -1320,7 +1326,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: random chains against a plain lookup; a second table which changes while the first has a route; every row
   of the table of loops with a route of the source `RTS_LDP` made by a test protocol.
 
-**N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` and `mpls_label_found` of N1.
+**N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` and `mpls_label_found` of N1. Written.
 - Files: `sys/src/netlink/route.rs` (249, 433, 655), new `sys/src/mpls.rs`; `kernel/src/{kernel,convert}.rs`, new
   `kernel/src/{mpls,show}.rs`; new `core/src/mpls/setup.rs`.
 - Content: detection of the module, weights, MTU, `mpls setup`, `show mpls kernel`, behaviour during a recovery.
@@ -1328,7 +1334,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: in both test kernels: weights by counting, no refused request, scans which change nothing, labelled BGP over a
   restart with `-R` without loss.
 
-**N4. Tools for tests.** 1500 lines. Needs N0.
+**N4. Tools for tests.** 1500 lines. Needs N0. Written.
 - Files: `testkit`, `sys/src/{test_net,sock}.rs`, `tests/mpls/`, `tests/interop/scenarios/_ldp_speaker.py`, `_rsvp_speaker.py`,
   `_speaker.py`, `tests/interop/test_speakers.py`, `tools/testkernel/`.
 - Content: `testkit::Net` with the walker, scripted neighbors, scenarios in test kernels, a step `mpls` in `tools/ci.sh`
@@ -1337,9 +1343,8 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 ### LDP
 
-**L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
+**L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding. Written.
 - Files: crate `ldp`; `docs/MPLS.md`.
-- Done.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1355,9 +1360,8 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: the cost of a new link with and without End-of-LIB; the only link of a router stays usable; the three events of
   RFC 5283; restart under traffic.
 - Known from `ldp.restart` in the test kernels, without L2: paths through a router are gone from the end of its daemon until
-  its sessions are back. Packets which begin there go on by old routes of the VRF, but the recovery of the daemon may end
-  before the first session of LDP, and then up to 0.5 s of them are lost. So LDP has to hold the recovery
-  (`channel_graceful_restart_lock`) until its neighbors have told their labels, with a limit of time.
+  its sessions are back. Packets which begin there go on by old routes of the VRF until the recovery of the daemon ends, which waits a
+  second longer than that of the IGP for LDP. That is enough in the tests, but nobody looks whether all neighbors have told their labels.
 
 **L3. LDP for IPv6.** 1200 lines. Needs L1. Fulfils RFC 7552. Tests: preference and missing Dual-Stack element, neighbors with the
 same link-local address, FRR with IPv4 only gets nothing for IPv6.
@@ -1375,7 +1379,7 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
   and no published record without a reader; networks with random failures, where all routers have the same records
   as somebody who begins to read just then.
 
-**T2. Library bird-te.** 1600 lines. Needs only the types of T1.
+**T2. Library bird-te.** 1600 lines. Needs only the types of T1. Written.
 - Files: crate `te`; commands `show te`. Repair paths belong to A2.
 - Fulfils: RFC 3209 4.7.4 (rules for groups); RFC 7308 2.3.2; RFC 8660 2.3 and 2.4.
 - Tests: exhaustive search in random graphs; the reason of a missing path; 500 routers in a given time.
@@ -1391,6 +1395,7 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 **S2. Areas, external networks, LDP.** 1500 lines. Needs S1, L1.
 - Files: `sr`, `ldp`, `ospf/src/ls/sr.rs`.
 - Fulfils: RFC 8665 4, 7.2, 7.3; RFC 8661 3 and 6.1; RFC 8660 2.5.2.
+- Written already: labels of each protocol for next hops without one of the other, where both run (RFC 8661 3.1.1, 3.1.2).
 - Tests: two areas; SR - LDP - SR and LDP - SR - LDP in both kernels; the mapping server loses against the router itself.
 
 **P1. Policies and colors.** 1800 lines. Needs S1, T2.
@@ -1414,7 +1419,7 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R1. Signalling.** 5500 lines. Needs N1, N2; the codec and states need nothing.
 - Files: crate `rsvp`; `sys/src/sock.rs`, `core/src/sock.rs`.
-- Done. Tried with freeRtr of 2026-12-31 as ingress, transit and egress. Packets were sent through it as
+- Written. Tried with freeRtr of 2026-12-31 as ingress, transit and egress. Packets were sent through it as
   transit only (`tests/mpls/cases/rsvp.py`).
 - Content: Path, Resv, tears and errors, refresh and timeout, explicit routes and routes by the IGP, labels, record route, answers to
   Hello, limits.
