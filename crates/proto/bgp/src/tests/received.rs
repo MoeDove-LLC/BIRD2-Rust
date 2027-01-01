@@ -50,6 +50,8 @@ fn replacement_rechecks_all_imported_gateways() {
 /// effect locally even while the request for missing input must wait.
 #[test]
 fn receive_limit_relaxation_during_refresh() {
+    use crate::af::Afi;
+    use crate::caps::Caps;
     use crate::proto::{ChanPending, ConnState, Side};
     let config = |limit, filter| {
         format!(
@@ -58,9 +60,15 @@ fn receive_limit_relaxation_during_refresh() {
         )
     };
     let mut w = Wire::new(&[], &config("1 action block", "all"));
+    let mut peer = Caps { announced: true, route_refresh: true, enhanced_refresh: true, ..Caps::default() };
+    peer.family_mut(Afi::IPV4_MC).ready = true;
+    w.peer_caps("b1", peer);
     w.with("b1", |p, core| {
-        p.route_refresh = true;
-        p.conns[Side::Out].state = ConnState::Established;
+        p.conns[Side::Out].local_caps = p.prepare_caps(core);
+        let conn = &mut p.conns[Side::Out];
+        conn.state = ConnState::Established;
+        p.route_refresh = conn.remote_caps.route_refresh;
+        p.enhanced_refresh = conn.local_caps.enhanced_refresh && conn.remote_caps.enhanced_refresh;
         p.refresh_begin(core, 0);
         let ch = p.channels[0].id;
         let src = core.rt_get_source(p.id, RteSrc::bgp_source_key(1, 2, None));
@@ -71,7 +79,9 @@ fn receive_limit_relaxation_during_refresh() {
         assert_eq!(core.channels[ch].input_state, InputState::Limited);
     });
     assert_eq!(w.lab.table("master4").rt_count, 1);
+    let id = w.lab.proto("b1").id;
     w.lab.configure(&config("off", "none"));
+    assert_eq!(w.lab.proto("b1").id, id);
     assert_eq!(w.lab.table("master4").rt_count, 0);
     w.with("b1", |p, core| {
         let requests = ChanPending::ROUTE_REFRESH | ChanPending::REFILL;

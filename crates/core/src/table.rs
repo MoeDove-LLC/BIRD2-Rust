@@ -220,7 +220,8 @@ impl TableConfig {
         std::ptr::eq(self, other) || self.is_bound_to(other.table.get())
     }
 
-    pub(crate) fn is_bound_to(&self, id: TableId) -> bool {
+    /// Whether this declaration has been bound to the given table.
+    pub fn is_bound_to(&self, id: TableId) -> bool {
         !id.is_none() && self.table.get() == id
     }
 }

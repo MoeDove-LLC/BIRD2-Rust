@@ -532,6 +532,68 @@ fn adding_a_channel_restarts_the_unicast_input() {
     assert_eq!(timed(&mut lab, &text, Soft), Rejected);
 }
 
+fn with_auxiliary_channel(policy: &str, channel: &str) -> String {
+    let protocol =
+        config("work", policy).replace("protocol bgp ib {", &format!("protocol bgp ib {{ {channel}"));
+    format!("mpls domain d; mpls domain e; mpls table aux1; mpls table aux2; {protocol}")
+}
+
+#[test]
+fn timed_soft_checks_auxiliary_channels_before_dropping_validation() {
+    let a = "mpls { table aux1; };";
+    let b = "mpls { table aux2; };";
+    let other_domain = "mpls { table aux1; domain e; };";
+    for (before, next) in [("", a), (a, ""), (a, b), (a, other_domain)] {
+        let mut lab = configured(&with_auxiliary_channel(VALIDATE, before));
+        let input = lab.channel("ib").in_table.unwrap();
+        let changed = with_auxiliary_channel("import all;", next);
+        assert_eq!(timed(&mut lab, &changed, Soft), Rejected, "{before} -> {next}");
+        assert!(lab.log_level(Level::Err).iter().any(|e| e.contains("restart without an import table")));
+        assert_eq!(lab.core.config_generation(), 1);
+        assert_eq!(lab.channel("ib").in_table, Some(input));
+
+        let retained = with_auxiliary_channel("import all; import table;", next);
+        assert_eq!(timed(&mut lab, &retained, Soft), Progress);
+        lab.settle();
+        assert!(lab.channel("ib").in_table.is_some());
+    }
+
+    let mut lab = configured(&with_auxiliary_channel(VALIDATE, a));
+    for limit in ["", "export all; export limit 1 action restart;"] {
+        let same_domain = format!("mpls {{ table aux1; domain d; {limit} }};");
+        assert_eq!(timed(&mut lab, &with_auxiliary_channel("import all;", &same_domain), Soft), Done);
+        assert_eq!(lab.run(Core::config_undo), Done);
+    }
+
+    // An untimed change can still replace the instance and lose the input needed for undo.
+    assert_eq!(lab.commit(&with_auxiliary_channel("import all;", other_domain), Soft), Progress);
+    lab.settle();
+    assert!(lab.channel("ib").in_table.is_none());
+    assert_eq!(lab.run(Core::config_undo), Rejected);
+}
+
+#[test]
+fn timed_soft_checks_retained_auxiliary_routes() {
+    for (limit, imported, filtered, reason) in [
+        ("import limit 1 action restart;", 2, 0, DownCode::InLimitHit),
+        ("receive limit 1 action disable;", 1, 1, DownCode::RxLimitHit),
+    ] {
+        let channel = |limit| format!("mpls {{ table aux1; import keep filtered; {limit} }};");
+        let mut lab = configured(&with_auxiliary_channel(VALIDATE, &channel("")));
+        let ch = lab.proto("ib").mpls_channel.unwrap();
+        let changed = with_auxiliary_channel("import all;", &channel(limit));
+        lab.core.channels[ch].stats.imp_routes = 1;
+        assert_eq!(timed(&mut lab, &changed, Soft), Done);
+        assert_eq!(lab.run(Core::config_undo), Done);
+
+        lab.core.channels[ch].stats.imp_routes = imported;
+        lab.core.channels[ch].stats.filt_routes = filtered;
+        assert_eq!(timed(&mut lab, &changed, Soft), Rejected, "{limit}");
+        assert_eq!(lab.commit(&changed, Soft), Done);
+        assert_eq!(lab.proto("ib").down_code, reason);
+    }
+}
+
 #[test]
 fn candidate_uses_cached_requirements_only() {
     let mut lab = start(VALIDATE);
@@ -555,6 +617,43 @@ fn candidate_uses_cached_requirements_only() {
         })
         .unwrap();
     assert_eq!(timed(&mut lab, &text, Soft), Done);
+}
+
+#[test]
+fn reload_after_capability_fallback() {
+    let mut lab = start(&format!("add paths; {VALIDATE}"));
+    let id = lab.proto("ib").id;
+    let plain = config("work", "add paths; import all;");
+    let as4 = plain.replace("local 192", "require as4; local 192");
+    let paths = plain.replace("add paths;", "add paths; require add paths;");
+    let announces = |lab: &mut Lab| {
+        lab.core.with_proto::<BgpProto, _>(id, |p, core| p.prepare_caps(core).announced).unwrap()
+    };
+    let set = |lab: &mut Lab, state| {
+        lab.core
+            .with_proto::<BgpProto, _>(id, |p, core| {
+                p.conns[Side::In].state = state;
+                p.no_caps_since = Some(core.now());
+            })
+            .unwrap();
+    };
+
+    // Restarting here would also lose the import table needed for undo.
+    for state in [ConnState::OpenSent, ConnState::OpenConfirm, ConnState::Established] {
+        set(&mut lab, state);
+        for text in [&as4, &paths] {
+            assert_eq!(timed(&mut lab, text, Soft), Rejected, "{state:?}");
+            assert!(!announces(&mut lab));
+        }
+    }
+    assert_eq!(timed(&mut lab, &plain, Soft), Done);
+    assert!(!announces(&mut lab));
+    assert_eq!(lab.run(Core::config_undo), Done);
+
+    // Without a pending OPEN we can apply the requirement in place.
+    set(&mut lab, ConnState::Connect);
+    assert_eq!(lab.commit(&as4, Soft), Done);
+    assert!(announces(&mut lab));
 }
 
 #[test]
@@ -708,4 +807,33 @@ fn waiting_rechecks_both_directions_on_the_same_instance() {
                     && e.contains("validation input for undo")));
         }
     }
+}
+
+#[test]
+fn timed_soft_preserves_validation_input_for_new_dynamic_neighbors() {
+    let dynamic =
+        |policy| config("work", policy).replace("neighbor 192.0.2.2", "neighbor range 192.0.2.0/24");
+    let mut lab = Lab::new(&[&LOCAL]);
+    assert_eq!(lab.configure(&dynamic(VALIDATE)), Done);
+
+    let plain = dynamic("import all;");
+    assert_eq!(timed(&mut lab, &plain, Soft), Rejected);
+    assert!(lab.log_level(Level::Err).iter().any(|e| e.contains("dynamic neighbors")));
+
+    let retained = dynamic("import all; import table;");
+    assert_eq!(timed(&mut lab, &retained, Soft), Done);
+    let parent = lab.proto("ib").cf.clone();
+    let mut child = parent.duplicate("dyn1");
+    child.parent = Some(parent);
+    Rc::make_mut(child.spec_mut::<Rc<BgpConfig>>()).remote_ip = IpAddr::parse("192.0.2.2").unwrap();
+    lab.run(|core| core.proto_spawn(Rc::new(child), false));
+    lab.settle();
+    let input = lab.channel("dyn1").in_table.unwrap();
+    lab.advance(TIMEOUT);
+    assert_eq!(lab.core.config_generation(), 3);
+    assert_eq!(lab.channel("dyn1").in_table, Some(input));
+
+    // Untimed soft can still rely on an existing child's retained input.
+    assert_eq!(lab.commit(&plain, Soft), Done);
+    assert_eq!(lab.run(Core::config_undo), Done);
 }

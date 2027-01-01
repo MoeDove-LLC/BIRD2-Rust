@@ -122,10 +122,7 @@ impl Core {
     fn channel_limited_routes(&self, ch: ChannelId) -> [(LimitDir, u32); 3] {
         let c = &self.channels[ch];
         let s = &c.stats;
-        let received = match c.in_table {
-            Some(t) => self.tables[t].rt_count,
-            None => s.imp_routes + s.filt_routes + s.damp_routes,
-        };
+        let received = c.receive_limit_count(self);
         [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
     }
     /// Defer checking retained occupancy across a protocol's asynchronous
@@ -160,12 +157,40 @@ impl Core {
     }
 }
 impl Channel {
+    /// Paths counted against the receive limit, including filtered paths.
+    pub fn receive_limit_count(&self, core: &Core) -> u32 {
+        match self.in_table {
+            Some(t) => core.tables[t].rt_count,
+            None => self.stats.imp_routes + self.stats.filt_routes + self.stats.damp_routes,
+        }
+    }
+
     pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut ChannelLimit {
         match dir {
             LimitDir::Rx => &mut self.rx_limit,
             LimitDir::In => &mut self.in_limit,
             LimitDir::Out => &mut self.out_limit,
         }
+    }
+}
+
+impl ChannelConfig {
+    /// Domain declarations are matched by name when a configuration is committed.
+    fn mpls_domain(&self) -> Option<&str> {
+        self.spec_opt::<MplsChannelSpec>().map(|s| s.domain.name.as_str())
+    }
+
+    /// Can the channel keep its table, announcement mode and domain? Preflight
+    /// predicts table reuse while a published configuration checks the bound ID.
+    pub fn can_reuse_binding(
+        &self,
+        before: &Self,
+        mode: RaMode,
+        matches_table: impl FnOnce(&TableConfig) -> bool,
+    ) -> bool {
+        self.table.as_deref().is_some_and(matches_table)
+            && (self.ra_mode == RaMode::Undef || self.ra_mode == mode)
+            && self.mpls_domain() == before.mpls_domain()
     }
 }
 
@@ -239,8 +264,7 @@ impl Core {
         let counts = self.channel_limited_routes(ch);
         let c = &mut self.channels[ch];
         c.stale = false;
-        let same_table = cf.table.as_ref().is_some_and(|t| t.is_bound_to(c.table));
-        if !same_table || (cf.ra_mode != RaMode::Undef && c.ra_mode != cf.ra_mode) {
+        if !cf.can_reuse_binding(&c.cf, c.ra_mode, |t| t.is_bound_to(c.table)) {
             return false;
         }
 

@@ -246,13 +246,16 @@ impl BgpProto {
     /// Does the neighbor support everything that is required
     /// (`bgp_check_capabilities`)?
     pub(crate) fn supports_config(&self, new: &ProtoConfig) -> bool {
+        let cf = new.spec::<Rc<BgpConfig>>();
         Side::BOTH.into_iter().all(|side| {
             let conn = &self.conns[side];
             let negotiated = matches!(conn.state, ConnState::OpenConfirm | ConnState::Established);
+            // Once our OPEN is fixed, no reply can enable a missing capability.
+            if !conn.local_caps.announced && (negotiated || conn.state == ConnState::OpenSent) {
+                return cf.capabilities == CapMode::Off || Self::can_work_without_caps(new);
+            }
             let channels = bgp_channels(new).map(|(_, c)| c.as_ref());
-            !negotiated
-                || !conn.local_caps.announced
-                || self.missing_capabilities(side, new.spec::<Rc<BgpConfig>>(), channels).is_none()
+            !negotiated || self.missing_capabilities(side, cf, channels).is_none()
         })
     }
     /// Capabilities which are required, but the neighbor does not have them, as we would
@@ -378,24 +381,25 @@ impl BgpProto {
     /// The neighbor has refused our OPEN. Should we try it once more without
     /// capabilities, for implementations which do not know RFC 5492?
     pub(crate) fn falls_back(&mut self, core: &Core, side: Side, code: u8, subcode: u8) -> bool {
-        let (cf, c) = (&self.conf, &self.conns[side]);
-        if !c.local_caps.announced {
+        if !self.conns[side].local_caps.announced {
             // It did not help.
             self.no_caps_since = None;
             return false;
         }
         // 2.7 means that the neighbor misses some of them, RFC 5492 3.
         let is_refusal = (code, subcode) == (ERR_OPEN, 4);
-        if !is_refusal || cf.capabilities != CapMode::Auto || !self.can_work_without_caps() {
+        if !is_refusal || !Self::can_work_without_caps(&self.cf) {
             return false;
         }
         log_info!("{}: Neighbor refuses capabilities, trying without them", core.protos[self.id].name);
         self.no_caps_since = Some(core.now());
         true
     }
-    fn can_work_without_caps(&self) -> bool {
-        let cf = &self.conf;
-        let needs_caps = cf.require_refresh
+    /// May this configuration fall back to an OPEN without capabilities?
+    pub(crate) fn can_work_without_caps(config: &ProtoConfig) -> bool {
+        let cf = config.spec::<Rc<BgpConfig>>();
+        if cf.capabilities != CapMode::Auto
+            || cf.require_refresh
             || cf.require_enhanced_refresh
             || cf.require_as4
             || cf.require_extended_messages
@@ -403,12 +407,19 @@ impl BgpProto {
             || cf.require_gr
             || cf.require_llgr
             || cf.require_roles
-            || cf.remote_as > u16::MAX.into();
-        let is_basic = |c: &BgpChannel| c.afi == crate::af::Afi::IPV4 && !c.conf.require_ext_next_hop;
-        !needs_caps
-            && self.channels.iter().any(is_basic)
-            && self.channels.iter().all(|c| !c.conf.mandatory || is_basic(c))
-            && self.channels.iter().all(|c| !c.conf.require_add_path)
+            || cf.remote_as > u16::MAX.into()
+        {
+            return false;
+        }
+        let mut ipv4 = false;
+        for (_, c) in bgp_channels(config) {
+            let basic = c.afi == crate::af::Afi::IPV4 && !c.require_ext_next_hop;
+            if c.require_add_path || c.mandatory && !basic {
+                return false;
+            }
+            ipv4 |= basic;
+        }
+        ipv4
     }
 }
 

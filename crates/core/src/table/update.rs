@@ -808,7 +808,7 @@ impl Core {
     fn check_rx_limit(&mut self, ch: ChannelId, n: &NetAddr, new: Option<&Rte>) -> bool {
         let c = &self.channels[ch];
         let Some(new) = new.filter(|_| c.in_table.is_none()) else { return true };
-        let count = c.stats.imp_routes + c.stats.filt_routes + c.stats.damp_routes;
+        let count = c.receive_limit_count(self);
         if self.is_within_limit(ch, LimitDir::Rx, count) {
             return true;
         }

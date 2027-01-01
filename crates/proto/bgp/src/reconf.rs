@@ -17,7 +17,6 @@ pub(crate) fn check_soft_import(
 ) -> Result<(), String> {
     let instance = live.and_then(|id| core.proto_ref::<BgpProto>(id));
     let old = instance.map_or_else(|| current.spec::<Rc<BgpConfig>>(), |p| &p.conf);
-    let undo = undo.filter(|_| !old.is_dynamic());
     let running = |afi| {
         let p = instance?;
         Some(&core.channels[p.channels[p.channel_index(afi)?].id])
@@ -41,7 +40,8 @@ pub(crate) fn check_soft_import(
         }
         // All families share the session, including those without an import check.
         let attributes_changed = import_attributes_changed(before, cf, ch, prev, bgp);
-        restart |= channel_may_restart(core, before, cf, ch, prev, bgp)
+        restart |= channel_may_restart(core, before, cf, ch)
+            || needs_restart(prev, bgp, ch, |a, b| can_reuse_table(core, a, b))
             || (attributes_changed && instance.zip(active).is_some_and(|(p, c)| p.refresh_needs_restart(c)));
         if !validates {
             continue;
@@ -61,9 +61,23 @@ pub(crate) fn check_soft_import(
         }
     }
     let (Some(undo), Some(ch)) = (undo, needs_session) else { return Ok(()) };
-    let removed = bgp_channels(current).any(|(_, c)| {
-        running(c.afi).is_none_or(|ch| ch.state != ChState::Down) && family_config(new, c.afi).is_none()
-    });
+    // A child spawned during the timeout starts with the candidate's
+    // settings. Only existing sessions can keep an attached input table.
+    if new.parent.is_none() && new.spec::<Rc<BgpConfig>>().is_dynamic() {
+        return Err(undo_error(new, ch, "new dynamic neighbors would lack an import table"));
+    }
+    let removable = |ch: Option<&Channel>| ch.is_some_and(|c| c.state == ChState::Down);
+    restart |=
+        bgp_channels(current).any(|(_, c)| !removable(running(c.afi)) && family_config(new, c.afi).is_none());
+    // The neighbor channel belongs to the dynamic parent checked above.
+    // A session can also have a generic MPLS channel outside bgp_channels().
+    let mpls = live.and_then(|id| core.protos[id].mpls_channel).map(|id| &core.channels[id]);
+    restart |= match (current.mpls_channel(), new.mpls_channel()) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => !removable(mpls),
+        (Some(before), Some(cf)) => channel_may_restart(core, before, cf, mpls),
+    };
     let id = if new.router_id == 0 { undo.router_id } else { new.router_id };
     let hostname = new.hostname.as_deref().unwrap_or(undo.hostname);
     let can_keep = match instance {
@@ -74,7 +88,7 @@ pub(crate) fn check_soft_import(
                 && same_session_options(old, new.spec::<Rc<BgpConfig>>())
         }
     };
-    if restart || undo.restart || removed || !can_keep {
+    if restart || undo.restart || !can_keep {
         return Err(undo_error(new, ch, "restart without an import table"));
     }
     Ok(())
@@ -145,6 +159,9 @@ impl BgpProto {
         (self.cf, self.conf) = (new.clone(), conf);
         if !self.supports_config(new) {
             return false;
+        }
+        if self.no_caps_since.is_some() && !Self::can_work_without_caps(new) {
+            self.no_caps_since = None;
         }
         core.proto_setup_mpls_map(self.id, Rts::Bgp);
         if !self.start_state.is_preparing() {
@@ -229,7 +246,7 @@ impl BgpProto {
         let (old, ch) = (c.conf.clone(), &core.channels[c.id]);
         let refresh_needs_restart = self.refresh_needs_restart(ch);
         let is_time_ok = c.llgr_time == 0 || (new.min_llgr_time..=new.max_llgr_time).contains(&c.llgr_time);
-        if needs_restart(&old, new, Some(ch), |a, b| a.table.get() == b.table.get()) || !is_time_ok {
+        if needs_restart(&old, new, Some(ch), |a, b| b.is_bound_to(a.table.get())) || !is_time_ok {
             return false;
         }
 
@@ -282,7 +299,7 @@ fn undo_error(new: &ProtoConfig, channel: &str, reason: &str) -> String {
     )
 }
 
-fn same_table(core: &Core, old: &TableConfig, new: &TableConfig) -> bool {
+fn can_reuse_table(core: &Core, old: &TableConfig, new: &TableConfig) -> bool {
     core.tables.get(old.table.get()).is_some_and(|t| t.can_reconfigure(new))
 }
 
@@ -299,10 +316,12 @@ fn check_missing_input(
     let old = ch.in_filter.rpki_sources();
     let next = cf.in_filter.rpki_sources();
     let added = || {
-        next.iter().any(|(n, need)| !old.iter().any(|(o, had)| same_table(core, o, n) && had.contains(*need)))
+        next.iter()
+            .any(|(n, need)| !old.iter().any(|(o, had)| can_reuse_table(core, o, n) && had.contains(*need)))
     };
     let removed = || {
-        old.iter().any(|(o, had)| !next.iter().any(|(n, need)| same_table(core, o, n) && need.contains(*had)))
+        old.iter()
+            .any(|(o, had)| !next.iter().any(|(n, need)| can_reuse_table(core, o, n) && need.contains(*had)))
     };
     if !next.is_empty()
         && (ch.in_table.is_none() || old.is_empty() || ip && ((!ch.rpki_reload && cf.rpki_reload) || added()))
@@ -324,13 +343,27 @@ fn channel_may_restart(
     before: &ChannelConfig,
     cf: &ChannelConfig,
     ch: Option<&Channel>,
-    old: &BgpChannelConfig,
-    new: &BgpChannelConfig,
 ) -> bool {
+    let Some(old) = &before.table else { return true };
+    let mode = ch.map_or(before.ra_mode, |c| c.ra_mode);
+    if !cf.can_reuse_binding(before, mode, |new| can_reuse_table(core, old, new)) {
+        return true;
+    }
     // A new stop action can interrupt input for another family during the
     // timeout. Its actual trigger depends on occupancy after revalidation.
     let stops = |l: Limit| matches!(l.action, LimitAction::Restart | LimitAction::Disable);
     let stricter = |a: Limit, b: Limit| stops(b) && (!stops(a) || b.limit < a.limit);
+    let rx = stricter(before.rx_limit, cf.rx_limit);
+    let import = stricter(before.in_limit, cf.in_limit);
+    if cf.net_type == NetType::Mpls {
+        // The auxiliary channel exports nothing. Check the input already
+        // counted against the new limits when the configuration takes effect.
+        return ch.is_some_and(|c| {
+            c.is_active()
+                && (rx && c.receive_limit_count(core) > cf.rx_limit.limit
+                    || import && c.stats.imp_routes > cf.in_limit.limit)
+        });
+    }
     // BGP filters new exports before counting them. A soft change may
     // retain earlier exports, which are checked against the new limit.
     let export_risk = !matches!(cf.out_filter, FilterRef::Reject)
@@ -338,23 +371,17 @@ fn channel_may_restart(
             || !matches!(before.out_filter, FilterRef::Reject),
             |ch| ch.stats.exp_routes > cf.out_limit.limit,
         );
-    let same = before.table.as_ref().zip(cf.table.as_ref()).is_some_and(|(o, n)| same_table(core, o, n));
-    !same
-        || (cf.ra_mode != RaMode::Undef && cf.ra_mode != ch.map_or(before.ra_mode, |c| c.ra_mode))
-        || needs_restart(old, new, ch, |a, b| same_table(core, a, b))
-        || stricter(before.rx_limit, cf.rx_limit)
-        || stricter(before.in_limit, cf.in_limit)
-        || (export_risk && stricter(before.out_limit, cf.out_limit))
+    rx || import || (export_risk && stricter(before.out_limit, cf.out_limit))
 }
 
 fn needs_restart(
     old: &BgpChannelConfig,
     new: &BgpChannelConfig,
     ch: Option<&Channel>,
-    same_table: impl Fn(&TableConfig, &TableConfig) -> bool,
+    tables_match: impl Fn(&TableConfig, &TableConfig) -> bool,
 ) -> bool {
     let same = |a: &[Rc<TableConfig>], b: &[Rc<TableConfig>]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(o, n)| same_table(o, n))
+        a.len() == b.len() && a.iter().zip(b).all(|(o, n)| tables_match(o, n))
     };
     new.secondary != old.secondary
         || new.validate != old.validate
