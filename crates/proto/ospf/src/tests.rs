@@ -1142,6 +1142,25 @@ fn help_with_pending_lsas() {
     }
 }
 
+/// LSAs which are neither about topology nor routes are no reason not to help, as in C. Among them are
+/// Grace-LSAs of another neighbor which restarts at the same time.
+#[test]
+fn help_with_pending_router_information() {
+    for version in [V2, V3] {
+        let (mut net, _) = restarting_net(version);
+        net.with(2, |p, core| {
+            let (ty, mode) = (LsaType::RI_AREA, LsaMode::Basic);
+            p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id: 0, opts: 0, body: &[0; 4] });
+        });
+        net.lab.wait(Btime::millis(2));
+        SENT.take();
+        assert!(net.neighbor(2, 1).unwrap().unacked > 0);
+        let grace = announce_restart(&mut net);
+        net.until_with("answer", &mut silence, |net| net.proto(1).lsdb[grace].ret_count == 0);
+        assert!(helps(&net), "{version}");
+    }
+}
+
 /// The clock of a neighbor may go back during its restart, and its sequence numbers with it. They
 /// are refused for the dead interval as usual, but not for the whole grace period.
 #[test]
@@ -1578,4 +1597,33 @@ fn neighbor_with_broken_opaque_lsa() {
     assert_eq!((find(&net, 1), find(&net, 2)), (false, true));
     let refused = "Bad LSA (Type: bff7, Id: 7.0.0.1, Rt: 3.3.3.3)";
     assert!(net.lab.log().iter().any(|l| l.contains(refused)), "{:?}", net.lab.log());
+}
+
+/// Contents of router information LSAs are not checked, as in C. If such an LSA was refused, routers behind
+/// us would never get it.
+#[test]
+fn neighbor_with_broken_router_information() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp; retransmit 2;");
+        let key = LsaKey { domain: 0, ty: LsaType::RI_AREA, id: 4 << 24, rt: 0x0303_0303 };
+        // The TLV is longer than the LSA.
+        let body = [0, 1, 0, 80, 0, 0, 0, 0];
+        net.with(2, |p, core| {
+            let mut h = LsaHeader {
+                type_raw: if p.ospf2 { key.ty.to_v2() as u16 } else { key.ty.0 },
+                id: key.id,
+                rt: key.rt,
+                sn: LSA_INITSEQNO,
+                length: (LsaHeader::LEN + body.len()) as u16,
+                ..LsaHeader::default()
+            };
+            h.generate_checksum(&body);
+            let id = p.lsdb.insert(key);
+            p.install_lsa(core, id, &h, body[..].into());
+        });
+        net.until("the adjacency", |net| net.state(1, 2) == NeighState::Full);
+        net.converge();
+        let known = net.proto(1).lsdb.find(key).map(|en| net.proto(1).lsdb[en].body().to_vec());
+        assert_eq!(known.as_deref(), Some(&body[..]), "{version}");
+    }
 }

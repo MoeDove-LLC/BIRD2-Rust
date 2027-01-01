@@ -431,7 +431,8 @@ impl Core {
         cli.sock.set(sock);
         cli.restricted.set(restricted);
         cli.set_cont(Box::new(|_, cli| {
-            cli_msg!(cli, 1, "BIRD Rust {} ready.", crate::VERSION);
+            // Bird's Eye expects just digits and dots between `BIRD` and `ready`, as in the original.
+            cli_msg!(cli, 1, "BIRD {} ready, Rust {}.", crate::BASE_VERSION, crate::VERSION);
             true
         }));
         self.cli.sessions.push(cli.clone());

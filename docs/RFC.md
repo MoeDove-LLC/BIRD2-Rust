@@ -696,7 +696,7 @@ protocol ospf v2 {
   - Now: Routes are calculated again when the interface or the neighbor is back, although the router-LSA is the same.
 - **LSAs of extended prefixes and links with a broken structure** (RFC 7684 5)
   - Before: Opaque LSAs of the types 7 and 8 were stored, acknowledged and flooded whatever was in them.
-  - Now: They are refused and logged when a TLV or sub-TLV goes beyond the end of what contains it. Wrong lengths of known TLVs, which fit, are still flooded, but segment routing does not use such an LSA. A refused LSA which is not used for routes, also router information and Grace-LSAs in both versions, is not requested again, so the adjacency with a neighbor who has it comes up. Before, it stayed in the state Loading.
+  - Now: They are refused and logged when a TLV or sub-TLV goes beyond the end of what contains it. Wrong lengths of known TLVs, which fit, are still flooded, but segment routing does not use such an LSA. A refused LSA which is not used for routes, also a Grace-LSA in both versions, is not requested again, so the adjacency with a neighbor who has it comes up. Before, it stayed in the state Loading. Router information is stored and flooded whatever it contains, as before; what cannot be read is not used.
 - **Opaque LSAs in words** (RFC 3630, RFC 7684, RFC 7770, RFC 8665)
   - Before: `show ospf lsadb` showed only headers of opaque LSAs in OSPFv2, and `show ospf state` did not mention them.
   - Now: Lines of `show ospf lsadb` end with what a known opaque LSA says, and `show ospf state` has the same as lines of the router, also for reachable routers of other areas. Known are traffic engineering, router information, extended prefixes and extended links.

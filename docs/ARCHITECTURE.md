@@ -281,7 +281,7 @@ hook. `Core::resolve_hostname` is built on it. Threads with their own sockets us
   packet must never panic.
 - The daemon, clients, core, testkit and protocol crates forbid `unsafe` code.
   `bird-sys` uses `unsafe` for OS interfaces. `bird-lib` uses it for list storage,
-  packed values, x86-64 prefetching and libc time functions.
+  packed values, prefetching and libc time functions.
 - Differences from the original are recorded in `docs/DIFFERENCES.md`.
 
 ## Known gaps which stay as in C

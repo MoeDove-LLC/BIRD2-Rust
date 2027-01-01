@@ -577,7 +577,9 @@ pub fn lsa_validate(ty: LsaType, is_v2: bool, body: &[u8]) -> bool {
         LsaType::EXT | LsaType::NSSA => validate_ext3(body),
         LsaType::LINK if !is_v2 => validate_prefixes(body.get(LINK_HDRLEN..), word(body, 5)),
         LsaType::PREFIX if !is_v2 => validate_prefixes(body.get(PREFIX_HDRLEN..), word(body, 0) >> 16),
-        LsaType::GR | LsaType::RI_LINK | LsaType::RI_AREA | LsaType::RI_AS => validate_tlvs(body),
+        LsaType::GR => validate_tlvs(body),
+        // Whatever router information contains is accepted and flooded like unknown opaque LSAs, as in C.
+        LsaType::RI_LINK | LsaType::RI_AREA | LsaType::RI_AS => true,
         LsaType::EXT_PREFIX_AREA | LsaType::EXT_PREFIX_AS if is_v2 => validate_nested(body, ls::prefix_subs),
         LsaType::EXT_LINK_AREA if is_v2 => validate_nested(body, ls::link_subs),
         LsaType::OPAQUE_LINK | LsaType::OPAQUE_AREA | LsaType::OPAQUE_AS => true,

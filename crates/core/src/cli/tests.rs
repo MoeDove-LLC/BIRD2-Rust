@@ -53,7 +53,7 @@ fn setup(name: &str) -> (Core, String, Client) {
     core.cli_init(socket(path.clone())).unwrap();
     let mut c = Client::connect(&path);
     let hello = c.read_line(&mut core);
-    assert_eq!(hello, format!("0001 BIRD Rust {} ready.\n", crate::VERSION));
+    assert_eq!(hello, format!("0001 BIRD {} ready, Rust {}.\n", crate::BASE_VERSION, crate::VERSION));
     (core, path, c)
 }
 
