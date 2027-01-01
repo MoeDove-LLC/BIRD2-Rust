@@ -1167,7 +1167,7 @@ rfc = "RFC 3623 2.1"
 before = "After a start with `-R`, OSPF made routes around neighbors on point-to-point links which were not back yet. Other routers still count on the link states from before the restart, so packets on these ways could go in circles. Protocol `kernel` with `graceful restart` waits for the end of the recovery, but protocols `ldp` and `sr` and a kernel without old routes do not."
 now = "Until the recovery is over, a route is in the table only if it is as before the restart, maybe with fewer next hops. Networks behind a neighbor which is not back yet have no route, also when there is another way, until it comes or the grace period (`graceful restart time`) ends. An area border router leaves out routes through an area when it has announced the network there before."
 files = ["crates/proto/ospf/src/rt/spf.rs", "crates/proto/ospf/src/rt/hops.rs", "crates/proto/ospf/src/rt/inter_area.rs", "crates/proto/ospf/src/rt/external.rs", "crates/proto/ospf/src/gr/recovery.rs"]
-tests = ["random_areas", "slow_neighbor_in_a_recovery", "lost_neighbor_in_a_recovery"]
+tests = ["random_areas", "slow_neighbor_in_a_recovery", "lost_neighbor_in_a_recovery", "sr.start_without_a_neighbor"]
 
 [["MPLS"]]
 title = "Labels after a restart"
