@@ -1107,6 +1107,25 @@ fn help_with_pending_lsas() {
     }
 }
 
+/// LSAs which are neither about topology nor routes are no reason not to help, as in C. Among them are
+/// Grace-LSAs of another neighbor which restarts at the same time.
+#[test]
+fn help_with_pending_router_information() {
+    for version in [V2, V3] {
+        let (mut net, _) = restarting_net(version);
+        net.with(2, |p, core| {
+            let (ty, mode) = (LsaType::RI_AREA, LsaMode::Basic);
+            p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id: 0, opts: 0, body: &[0; 4] });
+        });
+        net.lab.wait(Btime::millis(2));
+        SENT.take();
+        assert!(net.neighbor(2, 1).unwrap().unacked > 0);
+        let grace = announce_restart(&mut net);
+        net.until_with("answer", &mut silence, |net| net.proto(1).lsdb[grace].ret_count == 0);
+        assert!(helps(&net), "{version}");
+    }
+}
+
 /// The clock of a neighbor may go back during its restart, and its sequence numbers with it. They
 /// are refused for the dead interval as usual, but not for the whole grace period.
 #[test]
