@@ -101,6 +101,28 @@ def test_migration(lab):
     no_pause(net)
 
 
+@kept
+def test_ldp_removed(lab):
+    """LDP goes away router by router and comes back, while everybody prefers its paths. Labels of segment routing take its place on
+    the way, so nothing is lost."""
+    net = Union(lab)
+    core = [i for i in net.routers if i != 8]
+    net.start_all()
+    net.wait_for_all(60)
+    time.sleep(3)
+    net.begin()
+    do(net, "quiet", lambda: None)
+    for i in core:
+        do(net, f"r{i}: no ldp", lambda: net.set(i, ldp=False))
+        # Hellos are missing for the hold time.
+        time.sleep(4)
+    for i in core:
+        do(net, f"r{i}: ldp again", lambda: net.set(i, ldp=True))
+    net.finish()
+    end(net)
+    no_pause(net, 50)
+
+
 def restarts(lab, numbers, protocols):
     net = everything(lab)
     net.begin()

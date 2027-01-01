@@ -1190,6 +1190,9 @@ is lost with `graceful restart;` in these protocols of the router:
 Entries are not changed before OSPF has recovered. After a crash, neighbors were not told of the restart, so this costs as much as for plain
 IP, usually some tenths of a second to a second.
 
+LDP beside it loses its own labels during an upgrade, but not the packets: when the neighbors have both protocols, they put SIDs on
+packets which come with labels of LDP meanwhile.
+
 ### Beside LDP
 
 Both protocols may run together, with the same table of paths and the same MPLS table. For each router, the path with the higher
@@ -1201,7 +1204,12 @@ a network moves from LDP to segment routing without a moment without paths:
    the routers which are ready, `show route table lsp4 all` shows both paths.
 2. Look at `show sr conflicts` on any router: two routers with one index are found there.
 3. Set `preference 165;` on the routers where packets get their first label, one after the other. It is their choice alone.
-4. When LDP has no use any more, remove it.
+4. When `show route table lsp4` has the path of `sr` as the best one (`*`) to every router, on all of them, LDP has no use any more.
+   Remove it from one router after the other.
+
+When LDP is missing on some router earlier, others may still prefer its paths and do not notice that. Nothing is lost as long as
+both protocols run on the router before the one without LDP: it puts SIDs on their packets, see below. That also holds while the daemon
+of a router is upgraded.
 
 While only some routers do segment routing, a packet with a SID which comes to a router whose next hop does not know SIDs gets
 the label of LDP for the same network, if that router speaks LDP with the next hop and both protocols have the same table of

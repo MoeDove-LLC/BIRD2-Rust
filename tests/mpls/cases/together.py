@@ -133,17 +133,20 @@ def segments_and_ldp(preference):
     return text
 
 
-def test_upgrade_beside_ldp(lab):
-    """Paths of segment routing survive the restart of a daemon in the middle. That is so beside LDP only when they are the
-    better ones, as docs/MPLS.md should say."""
-    lost = upgrade(lab, segments_and_ldp("preference 165;"), 2)
+def upgrade_beside_ldp(lab, preference):
+    lost = upgrade(lab, segments_and_ldp(preference), 2)
     check(lost == {"from r1": 0, "from r4": 0}, f"seconds without packets: {lost}")
-    return "no packet is lost with paths of segment routing"
+
+
+def test_upgrade_beside_ldp(lab):
+    """Paths of segment routing survive the restart of a daemon in the middle."""
+    upgrade_beside_ldp(lab, "preference 165;")
 
 
 def test_upgrade_below_ldp(lab):
-    """The same with the usual preference: the router behind the next one still has its path of LDP, which leads nowhere."""
-    return f"seconds without packets: {upgrade(lab, segments_and_ldp(''), 2)}"
+    """The same with the usual preference. The router behind the next one still has its path of LDP, and the one between puts labels of
+    segment routing on its packets."""
+    upgrade_beside_ldp(lab, "")
 
 
 def test_upgrade_with_ldp_at_the_edge(lab):
