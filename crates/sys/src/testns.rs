@@ -1,17 +1,19 @@
 //! Support for tests which need their own network namespace.
 
+use crate::mpls::{self, LABEL_LIMIT};
 use std::io::Write;
 use std::process::{Command, Output};
+use std::sync::Once;
 
 const INSIDE: &str = "BIRD_TEST_IN_NETNS";
 /// Options of the program `unshare`. In a test kernel, where the user is root and nobody else is
 /// there, it is `-nm`: the root of a new user namespace has no access to files of the user.
 const OPTIONS: &str = "BIRD_TEST_UNSHARE";
 fn options() -> String {
-    std::env::var(OPTIONS).unwrap_or("-Urn".into())
+    std::env::var(OPTIONS).unwrap_or("-Urnm".into())
 }
 
-/// Define tests running inside a new network namespace, where they are root and
+/// Define tests running inside new namespaces for the network and for mounts, where they are root and
 /// may change anything. Each is executed in a separate process. They are
 /// skipped with a message when the system does not allow it.
 #[macro_export]
@@ -77,4 +79,24 @@ pub fn cmd(line: &str) -> String {
     let (ok, out) = try_cmd(line);
     assert!(ok, "{line}: {out}");
     out
+}
+
+/// Does the kernel have MPLS? It loads its module with the first label of any program. That is done here, as
+/// the answer would otherwise change while a test runs, also by others at the same time.
+pub fn has_mpls() -> bool {
+    static LOAD: Once = Once::new();
+    // The route is refused, because its gateway is in the same network.
+    LOAD.call_once(|| _ = try_cmd("ip route add 192.0.2.0/24 encap mpls 16 via 192.0.2.1"));
+    mpls::get(LABEL_LIMIT).is_some()
+}
+
+/// Nobody can change settings of the kernel from now on, as in containers.
+pub fn lock_settings() {
+    // Other users than root may not hide that something is mounted below, nor take back options of `/proc`.
+    cmd("mount --rbind /proc/sys /proc/sys");
+    cmd("mount -o remount,bind,ro,nosuid,nodev,noexec /proc/sys");
+}
+/// Takes back what [`lock_settings`] did.
+pub fn unlock_settings() {
+    cmd("mount -o remount,bind,rw,nosuid,nodev,noexec /proc/sys");
 }

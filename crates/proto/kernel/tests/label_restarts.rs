@@ -2,8 +2,7 @@
 //! `tools/testkernel`.
 
 use bird_core::prelude::*;
-use bird_core::sys::mpls::{self, LABEL_LIMIT};
-use bird_core::sys::testns::cmd;
+use bird_core::sys::testns::{cmd, has_mpls};
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
@@ -129,7 +128,7 @@ impl Restarted {
 bird_core::sys::netns_tests! {
     /// Each daemon has other routes, in a range with more or less labels than needed.
     fn random_restarts() {
-        if mpls::get(LABEL_LIMIT).is_none() {
+        if !has_mpls() {
             return eprintln!("SKIPPED: no MPLS in the kernel");
         }
         cmd("ip link add d0 type dummy");

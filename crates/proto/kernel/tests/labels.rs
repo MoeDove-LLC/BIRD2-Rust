@@ -4,7 +4,7 @@
 use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
-use bird_core::sys::testns::cmd;
+use bird_core::sys::testns::{cmd, has_mpls, lock_settings, unlock_settings};
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
@@ -20,6 +20,8 @@ fn lab(kernel: &str) -> Lab {
     lab_with(&config(kernel))
 }
 fn lab_with(config: &str) -> Lab {
+    // The module is loaded before the daemon looks for it.
+    has_mpls();
     let mut l = Lab::new(&[&KERNEL, &STATIC, &PATHS]);
     for i in [0, 1] {
         add_iface(&mut l, i);
@@ -62,9 +64,6 @@ fn watch(l: &mut Lab, name: &str) -> Rc<RefCell<Vec<Option<u32>>>> {
         core.mpls_watch_kernel(pid, Rc::new(hook));
     });
     answers
-}
-fn has_mpls() -> bool {
-    mpls::get(LABEL_LIMIT).is_some()
 }
 /// Is the route in the kernel, as `show route` says?
 fn is_installed(l: &mut Lab) -> bool {
@@ -308,8 +307,7 @@ bird_core::sys::netns_tests! {
         assert_eq!(mpls::get(LABEL_LIMIT), Some(300));
         // It has to be raised, but nobody may do that, as in containers.
         mpls::set(LABEL_LIMIT, 0).unwrap();
-        cmd("mount --bind /proc/sys /proc/sys");
-        cmd("mount -o remount,ro,bind /proc/sys");
+        lock_settings();
         l.command("enable k");
         assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
     }
@@ -341,8 +339,7 @@ bird_core::sys::netns_tests! {
         if !has_mpls() {
             return eprintln!("SKIPPED: no MPLS in the kernel");
         }
-        cmd("mount --bind /proc/sys /proc/sys");
-        cmd("mount -o remount,ro,bind /proc/sys");
+        lock_settings();
         let idle = config("mpls setup;").replace(ROUTES, "");
         let labelled = "protocol static s2 { ipv4; mpls { label policy prefix; }; route 10.1.0.0/16 via 10.0.0.2; }";
         let mut l = lab_with(&idle);
@@ -358,9 +355,9 @@ bird_core::sys::netns_tests! {
         l.configure(&idle);
         assert_eq!(commands(&mut l), [""; 0]);
         // It is entered outside.
-        cmd("mount -o remount,rw,bind /proc/sys");
+        unlock_settings();
         mpls::set(LABEL_LIMIT, 10000).unwrap();
-        cmd("mount -o remount,ro,bind /proc/sys");
+        lock_settings();
         assert_eq!(commands(&mut l), [""; 0]);
         assert_eq!(l.core.mpls_kernel().unwrap().limit, MAX_LABEL_LIMIT);
     }
@@ -385,8 +382,7 @@ bird_core::sys::netns_tests! {
         }
         for (is_read_only, result, limit) in [(false, MAX_LABEL_LIMIT, 10000), (true, 0, 0)] {
             if is_read_only {
-                cmd("mount --bind /proc/sys /proc/sys");
-                cmd("mount -o remount,ro,bind /proc/sys");
+                lock_settings();
             }
             let mut l = lab_with(&(config("mpls setup;").replace(ROUTES, "") + "protocol static s2 { ipv4; mpls; }"));
             assert_eq!((l.core.mpls_kernel().unwrap().limit, mpls::get(LABEL_LIMIT)), (MAX_LABEL_LIMIT, Some(0)));

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Steps of continuous integration. Usage: tools/ci.sh [STEP...]
-# Nothing is published. Tests with namespaces need `unshare -Urn` for users.
+# Nothing is published. Tests with namespaces need `unshare -Urnm` for users.
 set -eu
 cd "$(dirname "$0")/.."
 
