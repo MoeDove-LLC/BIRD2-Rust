@@ -585,6 +585,11 @@ Go from router to router on the way of the packets, in one direction and then in
 **`No free labels`** or `labels are used` in the log: every network needs one, see [Ranges of labels](#ranges-of-labels). With `Kernel accepts only
 labels below ..., some networks have none`, the range is long enough: enter the command which protocol `kernel` has logged.
 
+**`Labels of range dynamic still belong to the block of sr1`**: the range has got the place of a [block](#blocks-of-labels) of segment routing by
+a change of the configuration. Neighbors may use the old labels for 30 s more, so LDP and VPNs get none of them meanwhile, and a minute
+long when the block takes the former place of the range at the same time. Define the range at a place which was not used before, then
+nobody waits.
+
 ## Many routes over one path: `gateway indirect`
 
 A router with half a million routes of BGP has just a few next hops for them: the other routers at the edge of the

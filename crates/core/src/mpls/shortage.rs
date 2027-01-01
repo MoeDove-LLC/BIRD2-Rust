@@ -1,6 +1,6 @@
 //! What the administrator hears about ranges without enough labels.
 
-use super::{RangeId, MPLS_MAX_LABEL};
+use super::{DomainId, RangeId, MPLS_MAX_LABEL};
 use crate::channel::ChannelId;
 use crate::{log_warn, Core};
 
@@ -34,10 +34,19 @@ impl Core {
     /// Why [`Core::mpls_label_new`] has given no label from a range, for the log. The consequence follows the reason,
     /// from which a comma separates it.
     pub fn mpls_why_no_label(&self, ch: ChannelId, range: RangeId, consequence: &str) -> String {
-        match self.mpls_exceeded_limit(ch, range) {
-            Some(why) => format!("{why}{consequence}. Protocol kernel has logged the command"),
-            None => format!("No free labels{consequence}"),
+        if let Some(why) = self.mpls_exceeded_limit(ch, range) {
+            return format!("{why}{consequence}. Protocol kernel has logged the command");
         }
+        let domain = self.channels.get(ch).and_then(|c| c.mpls).map(|m| m.domain);
+        let why = domain.and_then(|d| self.mpls_blocker(d, range));
+        format!("{}{consequence}", why.unwrap_or_else(|| "No free labels".into()))
+    }
+    /// Labels of a range belong to a protocol which had its block there before a change of the configuration. It gives them
+    /// back when its neighbors do not use them any more.
+    pub(super) fn mpls_blocker(&self, domain: DomainId, range: RangeId) -> Option<String> {
+        let d = self.mpls_domains.get(domain)?;
+        let holder = self.protos.get(self.channels.get(d.block_inside(range)?)?.proto)?;
+        Some(format!("Labels of range {} still belong to the block of {}", d.range(range)?.name, holder.name))
     }
     /// What the kernel accepts, when that is why there is no label: the range has free ones above the limit.
     pub(crate) fn mpls_exceeded_limit(&self, ch: ChannelId, range: RangeId) -> Option<String> {

@@ -742,6 +742,47 @@ fn adjacencies_in_a_former_block() {
     );
 }
 
+/// The range of services gets the former place of a block. Its labels still belong to `sr`, until neighbors have heard of the new block,
+/// or until its routes are gone. Services get labels then without any other reason, and the log says what they wait for.
+#[test]
+fn services_in_a_former_block() {
+    let text = |block: u32, dynamic: u32, protos: &[&str]| {
+        let ranges = format!(
+            "label range srgb {{ start {block}; length 1000; }}; label range dynamic {{ start {dynamic}; length 1000; }};"
+        );
+        Config { ranges, protos: protos.iter().map(|p| p.to_string()).collect() }.text()
+    };
+    let sr = sr("table lsp4;", "", "prefix sid 192.0.2.1/32 index 1;");
+    let services = "protocol static v { ipv4 { table svc4; }; mpls { table mtab; label policy prefix; };
+        route 198.51.100.0/24 via 10.0.0.2; route 198.51.101.0/24 via 10.0.0.2; }";
+    for (new, limit) in [
+        (text(20000, 16000, &[&sr, services]), secs(32)),
+        (text(20000, 16000, &[services]), Btime::millis(100)),
+    ] {
+        let mut net = Net::new(1);
+        let (a, b) = (net.node(CLASSES), net.node(CLASSES));
+        net.link(&[a, b]);
+        net.configure(a, &text(16000, 100000, &[&sr, services]));
+        net.configure(b, &text(16000, 100000, &[&sr.replace("2.1/32 index 1;", "2.2/32 index 2;")]));
+        net.run(secs(60));
+        let labels = |net: &Net| {
+            let routes = net.lab(a).routes("mtab");
+            let label = |r: &String| r.split(' ').next()?.parse::<u32>().ok().filter(|_| r.ends_with("[v]"));
+            routes.iter().filter_map(label).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&net), [100000, 100001]);
+        net.lab_mut(a).log();
+        net.configure(a, &new);
+        net.run(limit);
+        let log = net.lab_mut(a).log();
+        assert!(labels(&net).iter().all(|l| (16000..17000).contains(l)), "{:?}", labels(&net));
+        assert_eq!((labels(&net).len(), net.lab(a).routes("svc4").len()), (2, 2), "{log:#?}");
+        let refused = "Label allocation in range dynamic failed for 198.51.100.0/24 from v: Labels of range dynamic still belong to \
+                       the block of s";
+        assert!(log.iter().any(|m| m == refused), "{log:#?}");
+    }
+}
+
 /// Time of common events with many routes, for a look at how it grows
 #[test]
 #[ignore]

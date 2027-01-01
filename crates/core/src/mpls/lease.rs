@@ -297,6 +297,9 @@ impl MplsDomain {
         }
         let was_block = r.holder.is_some();
         r.leave(ch);
+        if was_block {
+            self.block_returned(range);
+        }
         self.drop_unused_ranges();
         if was_block {
             self.sort_returned();
@@ -313,10 +316,11 @@ impl MplsDomain {
             self.end_lease(ch, label, now);
         }
         self.leases.reserved.retain(|(_, c)| *c != ch);
-        let had_block = self.ranges.iter().any(|r| r.holder == Some(ch));
+        let blocks: Vec<_> = self.ranges.iter().filter(|r| r.holder == Some(ch)).map(|r| r.id()).collect();
         self.ranges.iter_mut().for_each(|r| r.leave(ch));
+        blocks.iter().for_each(|b| self.block_returned(*b));
         self.drop_unused_ranges();
-        if had_block {
+        if !blocks.is_empty() {
             self.sort_returned();
         }
     }
@@ -398,7 +402,9 @@ impl Core {
     /// then. `false` while there are labels of it in use.
     pub fn mpls_range_return(&mut self, ch: ChannelId, range: RangeId) -> bool {
         let Some(m) = self.mpls_active_channel(ch) else { return true };
-        self.mpls_domains[m.domain].return_range(ch, range)
+        let is_returned = self.mpls_domains[m.domain].return_range(ch, range);
+        self.mpls_ask_again(m.domain);
+        is_returned
     }
     /// Does the channel lease the label?
     pub fn mpls_has_label(&self, ch: ChannelId, label: u32) -> bool {

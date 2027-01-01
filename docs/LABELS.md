@@ -250,7 +250,8 @@ stay beside the new ones for 30 s, and when a label would get another meaning, n
 
 Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with an entry are leased and shown. Nobody gets any other
 label of a block by another range, such as `dynamic` after a change of the configuration, as long as `sr` has not given the block
-back. As long as somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
+back. Whoever was refused one is asked for its routes again then (`mpls_ask_again`), as after a change of the bounds. Unused labels of a
+former block could be given sooner, but a neighbor which has not heard of the new block may compute any of them. As long as somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
 in the state `start`, and tries again each second. The same holds while the kernel does not accept all labels of it. A block
 which begins at another label is another range for the domain, so a new instance of `sr` does not take labels which had another
 meaning for the last one. That holds within one daemon: after a restart with `-R`, nobody knows what the labels of the

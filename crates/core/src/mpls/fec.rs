@@ -351,8 +351,9 @@ impl FecMap {
                 log_rl!(&mut self.refusal_log, Warn, "Static label {label} failed for {n} from {from}");
             } else {
                 let range = core.mpls_domains[self.domain].range(self.range).map_or("?", |r| &r.name);
+                let why = core.mpls_blocker(self.domain, self.range).map_or(String::new(), |why| format!(": {why}"));
                 let limit = &mut self.refusal_log;
-                log_rl!(limit, Warn, "Label allocation in range {range} failed for {n} from {from}");
+                log_rl!(limit, Warn, "Label allocation in range {range} failed for {n} from {from}{why}");
             }
             return Err(());
         };

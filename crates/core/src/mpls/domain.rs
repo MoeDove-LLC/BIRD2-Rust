@@ -3,8 +3,9 @@
 use super::lease::Leases;
 use super::*;
 use crate::arena::Id;
-use crate::channel::{ChState, ChannelId};
+use crate::channel::{ChState, Channel, ChannelId};
 use crate::conf::Config;
+use crate::proto::DownCode;
 use crate::Core;
 use bird_lib::bits::Bmap;
 use bird_lib::Btime;
@@ -151,6 +152,16 @@ impl MplsDomain {
         }
         self.drop_unused_ranges();
     }
+    /// Labels of a block belong to everybody again.
+    pub(super) fn block_returned(&mut self, block: RangeId) {
+        let Some(bounds) = self.range(block).map(|r| (r.lo, r.hi)) else { return };
+        self.ranges.iter_mut().filter(|r| r.overlaps(bounds)).for_each(MplsRange::note_change);
+    }
+    /// The block of a channel where a range has its labels, or some of them, after a change of the configuration
+    pub(super) fn block_inside(&self, range: RangeId) -> Option<ChannelId> {
+        let bounds = self.range(range).map(|r| (r.lo, r.hi))?;
+        self.ranges.iter().filter(|b| b.id != range && b.overlaps(bounds)).find_map(|b| b.holder)
+    }
     /// Forget removed ranges which nobody uses any more.
     pub(super) fn drop_unused_ranges(&mut self) {
         self.ranges.retain(|r| !(r.removed && r.is_unused()));
@@ -245,9 +256,16 @@ impl MplsRange {
         let old = (self.lo, self.hi);
         (self.lo, self.hi) = cf.bounds();
         self.first_free = self.lo;
-        if old != (self.lo, self.hi) && std::mem::take(&mut self.exhausted) {
-            self.changes += 1;
+        if old != (self.lo, self.hi) {
+            self.note_change();
         }
+    }
+    /// The range has got other labels. Who was refused one should ask again.
+    fn note_change(&mut self) {
+        self.changes += u32::from(std::mem::take(&mut self.exhausted));
+    }
+    fn overlaps(&self, (lo, hi): (u32, u32)) -> bool {
+        self.lo < hi && lo < self.hi
     }
     /// Current ranges which have the label
     pub(super) fn all_with(label: u32, ranges: &[MplsRange]) -> impl Iterator<Item = RangeId> + '_ {
@@ -351,8 +369,28 @@ impl Core {
         let Some(m) = self.channels[ch].mpls else { return };
         let now = self.now();
         self.mpls_domains[m.domain].end_leases(ch, now);
+        self.mpls_ask_again(m.domain);
         self.mpls_domains[m.domain].unlock_range(m.range);
         self.mpls_unlock_domain(m.domain);
+    }
+    /// Routes of channels whose range has got labels after it had none are tried again.
+    pub(super) fn mpls_ask_again(&mut self, domain: DomainId) {
+        let d = &self.mpls_domains[domain];
+        let changes = |m: MplsChannel| (m.domain == domain).then(|| d.range(m.range))?.map(|r| r.changes);
+        let is_late = |c: &Channel| c.mpls.and_then(|m| Some(changes(m)? != m.range_changes)).unwrap_or(false);
+        let late: Vec<_> = self.channels.iter().filter(|(_, c)| is_late(c)).map(|(ch, _)| ch).collect();
+        for ch in late {
+            let c = &mut self.channels[ch];
+            if let Some(m) = &mut c.mpls {
+                m.range_changes = self.mpls_domains[domain].range(m.range).map_or(0, |r| r.changes);
+            }
+            let (pid, is_up) = (c.proto, c.state == ChState::Up);
+            if c.reloadable {
+                self.channel_request_reload(ch);
+            } else if is_up {
+                self.proto_schedule_down(pid, true, DownCode::CfRestart);
+            }
+        }
     }
     /// `mpls_channel_reconfigure`. A new range or policy is applied by a reload of
     /// all routes of the protocol.

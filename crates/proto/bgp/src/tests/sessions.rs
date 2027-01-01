@@ -809,6 +809,36 @@ fn refresh_of_routes() {
     assert_eq!(p.expect_error(&mut net.lab, 7, 1), message(ROUTE_REFRESH, &[0, 1, 0, 1, 0]));
 }
 
+/// With a channel for labels, the neighbor is asked for routes of channels with labels again, and the session stays: by a command, and when
+/// the range gets labels which routes have lacked. One which cannot be asked needs a new session then.
+#[test]
+fn reload_of_labels() {
+    let config = |length: u32| {
+        let channel = passive("mpls { table mt; };", "").replace("ipv4 {", "ipv4 mpls {");
+        format!("mpls domain d {{ label range dynamic {{ start 1000; length {length}; }}; }} mpls table mt; {channel}")
+    };
+    for can_refresh in [true, false] {
+        let mut net = Net::new(&config(1));
+        let caps = format!("0104 0001 0004 4104 0000fdea {}", if can_refresh { "0200" } else { "" });
+        let mut p = net.establish(&open_msg(65002, 90, [2, 2, 2, 2], &caps));
+        // The labels 300 and 301
+        let routes = "900e0015 000104 04 c0000209 00 28 0012c1 0a01 28 0012d1 0a02";
+        p.send(UPDATE, &update("", &format!("40010100 40020602010000fdea {routes}"), ""));
+        net.wait_log("Label allocation in range dynamic failed for 10.2.0.0/16 from b1");
+        // End-of-RIB
+        p.expect(&mut net.lab, UPDATE);
+        if can_refresh {
+            net.lab.command("reload in b1");
+            assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 4]);
+        }
+        net.configure(&config(2));
+        match can_refresh {
+            true => assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 4]),
+            false => _ = p.expect(&mut net.lab, NOTIFICATION),
+        }
+    }
+}
+
 /// A reload from the import table would confirm routes which the neighbor has not
 /// announced again.
 #[test]

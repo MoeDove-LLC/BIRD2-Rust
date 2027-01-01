@@ -46,6 +46,10 @@ impl BgpProto {
         for i in 0..self.channels.len() {
             self.negotiate_channel(core, side, i);
         }
+        if let Some(mpls) = core.protos[self.id].mpls_channel {
+            let mut labelled = self.channels.iter().filter(|c| c.active && c.desc.mpls);
+            core.channels[mpls].reloadable = labelled.all(|c| core.channels[c.id].reloadable);
+        }
         if self.conf.disable_rx {
             self.set_receiving(core, side, false);
             core.timer_stop(self.conns[side].timers.hold);
