@@ -9,7 +9,7 @@ mod preflight;
 
 use bird_core::conf::{CliConfig, CommitResult, Reconfig, SysdepHooks};
 use bird_core::lib::{text, Btime};
-use bird_core::sys::{errno_of, proc, signal, strerror, unix};
+use bird_core::sys::{errno_of, proc, signal, strerror};
 use bird_core::{die, log, log_info, log_warn, Core, Params};
 use classes::CLASSES;
 use options::{Exit, Options};
@@ -103,9 +103,6 @@ fn run(opts: Options) {
 
     let outputs = opts.check.map(|_| preflight::before_drop(&opts).unwrap_or_else(|e| die!("{e}")));
     if !opts.parse_only {
-        if unix::is_served(&opts.socket) {
-            die!("I found another BIRD running.");
-        }
         let main = CliConfig {
             name: text::decode(opts.socket.as_os_str().as_bytes()).into_owned(),
             restricted: false,
@@ -113,10 +110,7 @@ fn run(opts: Options) {
             gid,
             mode: 0o660,
         };
-        if let Err(e) = core.cli_init(main) {
-            bird_core::log_err!("{e}");
-            die!("Won't run without control socket");
-        }
+        core.cli_init(main).unwrap_or_else(|e| die!("{e}"));
     }
     let mut pid_file = None;
     let mut startup = None;

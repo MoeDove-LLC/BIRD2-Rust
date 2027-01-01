@@ -1,5 +1,5 @@
 use super::*;
-use crate::conf::{CommitResult, Reconfig};
+use crate::conf::{CommitResult, Config, Reconfig};
 use crate::log::{log_capture, Level};
 use crate::proto::{ProtoClass, ProtoId};
 use bird_lib::Btime;
@@ -555,6 +555,28 @@ fn silent_command_of_a_closed_session() {
 }
 
 #[test]
+fn silent_command_is_cancelled_while_input_is_paused() {
+    use crate::sock::{Af, SkType, SockParams};
+
+    // A pipe provides a hangup independently of the paused receive hook.
+    let mut core = Core::new(vec![]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let sock = core.sk_insert(Owner::Core, SockParams::new(SkType::Unix), Af::Ip6, reader.into());
+    let cli = core.cli_new(sock, false);
+    let cleaned = Rc::new(Cell::new(false));
+    let done = cleaned.clone();
+    cli.set_cont_cleanup(Box::new(|_, _| false), Box::new(move |_| done.set(true)));
+    core.cli_receive(&cli, &[b'\n'; INPUT_MAX + 1]);
+    core.cli_step(&cli);
+    assert!(!cleaned.get());
+
+    drop(writer);
+    core.cli_step(&cli);
+    assert!(cleaned.get());
+    assert!(core.cli.sessions.is_empty());
+}
+
+#[test]
 fn log_echo() {
     let (mut core, _, mut client) = setup("echo");
     // Messages of all threads come here, but no other test uses this level.
@@ -635,9 +657,15 @@ fn many_sessions_and_sockets() {
     let mut second = socket(path("second"));
     (second.restricted, second.mode) = (true, 0o600);
     cf.cli = vec![second.clone(), socket("/nonexistent/ctl".into())];
-    let ((), msgs) = log_capture(|| core.cli_commit(&cf));
+    let err = core.cli_prepare(&cf).err().unwrap();
     let e = "Cannot create control socket /nonexistent/ctl: No such file or directory";
-    assert_eq!(msgs, [(Level::Err, e.to_owned())]);
+    assert_eq!(err, (Some(1), e.to_owned()));
+    assert_eq!(core.cli.listeners.len(), 1);
+    assert!(!std::path::Path::new(&path("second")).exists());
+    cf.cli.pop();
+    let plan = core.cli_prepare(&cf).unwrap();
+    assert_eq!(core.cli.listeners.len(), 1);
+    core.cli_publish(plan);
     assert_eq!(mode("second"), 0o600);
     let mut a = Client::connect(&path("main"));
     let mut b = Client::connect(&path("second"));
@@ -654,22 +682,39 @@ fn many_sessions_and_sockets() {
     second.restricted = false;
     let mut main = socket(path("main"));
     (main.restricted, main.mode) = (true, 0o666);
-    cf.cli = vec![second.clone(), second, main];
-    core.cli_commit(&cf);
+    // A late collision must leave the old set, modes and sessions intact.
+    std::fs::write(path("busy"), b"keep").unwrap();
+    cf.cli = vec![main.clone(), socket(path("third")), socket(path("busy")), socket(path("./busy"))];
+    assert_eq!(core.cli_prepare(&cf).err().unwrap().0, Some(3));
+    assert_eq!(std::fs::read(path("busy")).unwrap(), b"keep");
+    assert!(!std::path::Path::new(&path("third")).exists());
     assert_eq!((ino("main"), ino("second")), before);
-    assert_eq!(mode("main"), 0o666);
+    assert_eq!((mode("main"), mode("second")), (0o660, 0o600));
+    assert_eq!((core.cli.listeners.len(), core.cli.sessions.len()), (2, 2));
+    assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("second")));
+
+    cf.cli = vec![socket(path("second")), second, main];
+    let plan = core.cli_prepare(&cf).unwrap();
+    assert_eq!((mode("main"), mode("second")), (0o660, 0o600));
+    core.cli_publish(plan);
+    assert_eq!((ino("main"), ino("second")), before);
+    assert_eq!((mode("main"), mode("second")), (0o666, 0o600));
     assert_eq!(core.cli.listeners.len(), 2);
+    assert!(!core.cli.sessions[0].restricted.get());
+    assert!(core.cli.sessions[1].restricted.get());
     assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("main")));
 
     // Other names of the same places, as `/var/run` and `/run`
     std::os::unix::fs::symlink(&d, path("link")).unwrap();
     cf.cli = vec![socket(path("link/main")), socket(path("./second"))];
-    core.cli_commit(&cf);
+    let plan = core.cli_prepare(&cf).unwrap();
+    core.cli_publish(plan);
     assert_eq!((ino("main"), ino("second"), core.cli.listeners.len()), (before.0, before.1, 2));
 
     // Only the main one stays without configuration, sessions are not closed.
     cf.cli = vec![];
-    core.cli_commit(&cf);
+    let plan = core.cli_prepare(&cf).unwrap();
+    core.cli_publish(plan);
     assert_eq!((mode("main"), ino("main")), (0o660, before.0));
     assert!(!std::path::Path::new(&path("second")).exists());
     assert_eq!(core.cli.sessions.len(), 2);

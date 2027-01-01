@@ -75,6 +75,12 @@ pub fn disable_huge_pages() -> Result<(), CallError> {
     call("prctl(PR_SET_THP_DISABLE) failed", r)
 }
 
+/// Effective user of this process.
+pub fn effective_uid() -> u32 {
+    // SAFETY: the call accesses no memory.
+    unsafe { libc::geteuid() }
+}
+
 /// Identity of a user.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct User {

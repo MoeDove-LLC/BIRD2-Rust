@@ -482,6 +482,9 @@ impl Core {
         }
         self.conf.shutting_down = true;
         self.config_timer_stop();
+        if self.sysdep.manage_outputs {
+            self.cli_close_extras();
+        }
         let shutdown = Change::New(Rc::new(cf), Reconfig::Hard, Btime::ZERO);
         if self.conf.configuring {
             self.conf.enqueue(shutdown);

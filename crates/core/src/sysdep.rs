@@ -2,7 +2,7 @@
 //! control sockets, dumps to files (`sysdep/unix/main.c`).
 
 use crate::bgpwatch::PreparedMrt;
-use crate::cli::CliRef;
+use crate::cli::{CliRef, PreparedCli};
 use crate::conf::{Config, OutputTarget, Reconfig};
 use crate::dump::Dump;
 use crate::evloop::LoopLimits;
@@ -19,6 +19,7 @@ use std::path::Path;
 /// Owned resources carried straight into publication, never into a queue.
 pub(crate) struct PreparedOutputs {
     mrt: PreparedMrt,
+    cli: Option<PreparedCli>,
     hostname: Option<String>,
 }
 
@@ -96,7 +97,7 @@ impl Core {
             })?,
         };
         if !self.sysdep.manage_outputs {
-            return Ok(PreparedOutputs { mrt, hostname });
+            return Ok(PreparedOutputs { mrt, cli: None, hostname });
         }
         let fail = |(i, msg)| cf.output_error(&OutputTarget::Log(i), msg).to_string();
         let logs = crate::log::prepare(&cf.logs, cf.syslog_name.as_deref(), hostname.as_deref(), &cf.tf_log)
@@ -104,8 +105,12 @@ impl Core {
         if let Some(key) = mrt.identity() {
             logs.check_mrt(key).map_err(fail)?;
         }
+        let cli = self.cli_prepare(cf).map_err(|(index, msg)| match index {
+            Some(i) => cf.output_error(&OutputTarget::Cli(i), msg).to_string(),
+            None => msg,
+        })?;
         logs.apply().map_err(fail)?;
-        Ok(PreparedOutputs { mrt, hostname })
+        Ok(PreparedOutputs { mrt, cli: Some(cli), hostname })
     }
 
     /// Install the rest of the prepared settings without yielding to the event loop.
@@ -115,16 +120,14 @@ impl Core {
             crate::log_warn!("Cannot determine hostname");
         }
         *new.hostname.borrow_mut() = outputs.hostname;
-        if !self.sysdep.manage_outputs {
-            return;
-        }
+        let Some(cli) = outputs.cli else { return };
         self.set_loop_limits(LoopLimits {
             latency_debug: new.latency_debug,
             latency_limit: new.latency_limit,
             watchdog_warning: new.watchdog_warning,
             watchdog_timeout: new.watchdog_timeout,
         });
-        self.cli_commit(new);
+        self.cli_publish(cli);
     }
 
     /// Everything is down after a request for shutdown, so leave the main loop.

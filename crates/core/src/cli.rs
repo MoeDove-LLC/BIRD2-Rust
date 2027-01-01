@@ -6,18 +6,17 @@
 //! sessions and protocols run between the steps.
 
 use crate::cmds::CommandIndex;
-use crate::conf::{CfResult, CliConfig, Config, Parser};
+use crate::conf::{CfResult, CliConfig, Parser};
 use crate::evloop::{EventId, Owner};
 use crate::log::{EchoRing, Level};
-use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
+use crate::sock::{SkSend, SockHooks, SockId};
 use crate::table::TableId;
 use crate::Core;
 use bird_lib::text;
 use bird_lib::time::{TimeFormat, TimeFormatter};
-use bird_sys::{errno_of, strerror, unix};
+use bird_sys::strerror;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -122,6 +121,10 @@ struct Input {
 }
 
 impl Input {
+    fn wants_rx(&self) -> bool {
+        !self.eof && self.buf.len() <= INPUT_MAX
+    }
+
     /// Take the next line (`cli_get_command`), an error is a too long one.
     fn next(&mut self) -> Option<Result<String, ()>> {
         let end = self.buf.iter().position(|c| *c == b'\n');
@@ -374,11 +377,9 @@ pub struct CliCommand {
     pub parse: fn(&mut Parser<'_>) -> CfResult<CliAction>,
 }
 
-/// Listening control socket.
-struct Listener {
-    sock: SockId,
-    cf: CliConfig,
-}
+mod listener;
+use listener::Listener;
+pub(crate) use listener::PreparedCli;
 
 #[derive(Default)]
 pub struct CliState {
@@ -414,97 +415,15 @@ impl CliState {
 }
 
 impl Core {
-    /// Open the main control socket (`cli_init_unix`).
-    pub fn cli_init(&mut self, cf: CliConfig) -> Result<(), String> {
-        self.cli_listen(&cf)?;
-        self.cli.main = Some(cf);
-        Ok(())
-    }
-
-    /// Start listening on a control socket.
-    fn cli_listen(&mut self, cf: &CliConfig) -> Result<(), String> {
-        let path = text::path(&cf.name);
-        let mut par = SockParams::new(SkType::UnixPassive);
-        par.path = Some(path.clone());
-        par.rbsize = 4096;
-        par.fast_rx = true;
-        par.hooks = SockHooks {
-            accept: Some(Rc::new(Core::cli_connect)),
-            err: Some(Rc::new(|core: &mut Core, _, errno| {
-                if CliState::debug_level(core) > 0 {
-                    crate::log_info!("Failed to accept CLI connection: {}", strerror(errno));
-                }
-            })),
-            ..SockHooks::default()
-        };
-        let sock = self
-            .sk_open(Owner::Core, par)
-            .map_err(|e| format!("Cannot create control socket {}: {}", cf.name, strerror(e.errno)))?;
-        if let Err(e) = set_permissions(cf) {
-            self.sk_close(sock);
-            let _ = std::fs::remove_file(path);
-            return Err(e);
-        }
-        self.cli.listeners.push(Listener { sock, cf: cf.clone() });
-        Ok(())
-    }
-
-    /// `cli_deafen`
-    fn cli_deafen(&mut self, l: Listener) {
-        self.sk_close(l.sock);
-        let _ = std::fs::remove_file(text::path(&l.cf.name));
-    }
-
-    /// Open and close control sockets according to a new configuration
-    /// (`cli_commit`). Existing ones and their sessions are kept.
-    pub(crate) fn cli_commit(&mut self, new: &Config) {
-        // The main socket may be configured again to change its options.
-        let mut wanted: Vec<CliConfig> = self.cli.main.clone().into_iter().collect();
-        for c in &new.cli {
-            match wanted.iter_mut().find(|w| same_place(w, c)) {
-                Some(w) => *w = c.clone(),
-                None => wanted.push(c.clone()),
-            }
-        }
-        for mut l in std::mem::take(&mut self.cli.listeners) {
-            match wanted.iter().position(|w| same_place(w, &l.cf)) {
-                Some(i) => {
-                    let cf = wanted.remove(i);
-                    let old = std::mem::replace(&mut l.cf, cf);
-                    if (old.uid, old.gid, old.mode) != (l.cf.uid, l.cf.gid, l.cf.mode) {
-                        if let Err(e) = set_permissions(&l.cf) {
-                            crate::log_err!("{e}");
-                        }
-                    }
-                    self.cli.listeners.push(l);
-                }
-                None => self.cli_deafen(l),
-            }
-        }
-        for c in wanted {
-            if let Err(e) = self.cli_listen(&c) {
-                crate::log_err!("{e}");
-            }
-        }
-    }
-
-    /// Close all control sockets when the daemon ends.
-    pub fn cli_shutdown(&mut self) {
-        for s in self.cli.sessions.clone() {
-            self.cli_flush(&s);
-        }
-        for l in std::mem::take(&mut self.cli.listeners) {
-            self.cli_deafen(l);
-        }
-    }
-
     /// New connection.
     fn cli_connect(&mut self, listener: SockId, sock: SockId) {
         if CliState::debug_level(self) > 0 {
             crate::log_info!("CLI connect");
         }
-        let restricted = self.cli.listeners.iter().any(|l| l.sock == listener && l.cf.restricted);
-        self.cli_new(sock, restricted);
+        let Some(l) = self.cli.listeners.iter().find(|l| l.sock == listener) else {
+            return self.sk_close(sock);
+        };
+        self.cli_new(sock, l.cf.restricted);
     }
 
     /// Start a session on a connected socket (`cli_new`).
@@ -553,7 +472,7 @@ impl Core {
     fn cli_receive(&mut self, cli: &CliRef, data: &[u8]) {
         let mut input = cli.input.borrow_mut();
         input.buf.extend_from_slice(data);
-        if input.buf.len() > INPUT_MAX {
+        if !input.wants_rx() {
             self.sk_pause_rx(cli.sock.get(), true);
         }
         drop(input);
@@ -577,6 +496,10 @@ impl Core {
         if errno == 0 && first && work && self.sk_can_send(cli.sock.get()) {
             return self.cli_kick(cli);
         }
+        self.cli_closed_by_peer(cli, errno);
+    }
+
+    fn cli_closed_by_peer(&mut self, cli: &CliRef, errno: i32) {
         if CliState::debug_level(self) > 0 {
             if errno != 0 {
                 crate::log_info!("CLI connection dropped: {}", strerror(errno));
@@ -612,16 +535,17 @@ impl Core {
 
     /// Do one step of a session (`cli_event`).
     fn cli_step(&mut self, cli: &CliRef) {
-        // Nobody waits for the end of a command, which may be long and without output.
+        // Silent commands have no write readiness to reveal a hangup while
+        // reads are paused or after EOF. A write half-close still allows replies.
         let is_working = cli.cont.borrow().is_some();
-        if is_working && cli.input.borrow().eof && self.sk_is_hung_up(cli.sock.get()) {
-            return self.cli_disconnected(cli, 0);
+        if is_working && !cli.input.borrow().wants_rx() && self.sk_is_hung_up(cli.sock.get()) {
+            return self.cli_closed_by_peer(cli, 0);
         }
         cli.copy_echo();
         let writing = !cli.out.borrow().is_empty() || !self.sk_tx_buffer_empty(cli.sock.get());
         if !writing && !self.cli_continue(cli) {
             let line = cli.input.borrow_mut().next();
-            if cli.input.borrow().buf.len() <= INPUT_MAX {
+            if cli.input.borrow().wants_rx() {
                 self.sk_pause_rx(cli.sock.get(), false);
             }
             match line {
@@ -730,28 +654,6 @@ impl Core {
         }
         cli.take_output()
     }
-}
-
-/// Do both names belong to one socket? A directory may have more names, as `/var/run` and
-/// `/run`.
-fn same_place(a: &CliConfig, b: &CliConfig) -> bool {
-    let place = |cf: &CliConfig| {
-        let path = text::path(&cf.name);
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        Some(dir.canonicalize().ok()?.join(path.file_name()?))
-    };
-    a.name == b.name || place(a).is_some_and(|p| Some(p) == place(b))
-}
-
-fn set_permissions(cf: &CliConfig) -> Result<(), String> {
-    let path = &text::path(&cf.name);
-    let err = |what| {
-        move |e: std::io::Error| format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
-    };
-    if cf.uid != 0 || cf.gid != 0 {
-        unix::chown(path, cf.uid, cf.gid).map_err(err("chown"))?;
-    }
-    unix::chmod(path, cf.mode).map_err(err("chmod"))
 }
 
 /// Commands of the core; those of protocols are in their classes.
