@@ -68,7 +68,10 @@ impl Core {
         if !matches!(cmd, ProtoCmd::Show { .. }) && cli.access_restricted() {
             return;
         }
-        let list = self.proto_select(patt);
+        let mut list = self.proto_select(patt);
+        if matches!(cmd, ProtoCmd::Disable(_) | ProtoCmd::Restart(_)) {
+            self.proto_sort_ends(&mut list, |_| true);
+        }
         if list.is_empty() {
             match patt {
                 ProtoPatt::Name(n) if self.is_other_symbol(n) => cli_msg!(cli, 9002, "{n} is not a protocol"),

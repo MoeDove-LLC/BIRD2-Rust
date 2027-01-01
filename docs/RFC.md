@@ -412,7 +412,7 @@ protocol bgp a4 {
   - Old behaviour: `import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before
 - **Neighbors hear of the end of the daemon** (RFC 4271 8.2.2)
   - Before: When the daemon ended, protocol `kernel` could remove the route to a neighbor before the last message was sent. So a session between loopbacks over routes of OSPF or `static` stayed at the other side until its hold timer expired.
-  - Now: Protocol `kernel` ends after all others, and the Cease is sent before that.
+  - Now: Protocol `kernel` ends after all others, and the Cease is sent before that. The same holds for `disable all` and `restart all`, and when a new configuration removes `kernel` together with others.
 
 ## BFD: sessions
 

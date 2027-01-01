@@ -437,11 +437,7 @@ impl Core {
         self.pstate.soft_reconfig = soft;
         if let Some(old) = old {
             let mut order = self.proto_order.clone();
-            if new.shutdown {
-                // Sessions of BGP and of protocols of paths go over routes of others. Neighbors have to hear of the
-                // end before these are gone from the kernel.
-                order.sort_by_key(|pid| self.protos[*pid].class.id == ProtoClassId::Kernel);
-            }
+            self.proto_sort_ends(&mut order, |pid| self.proto_new_config(pid, new).is_none());
             for pid in order {
                 self.proto_commit(pid, new, old, force_restart);
                 self.run_deferred();
@@ -470,6 +466,12 @@ impl Core {
         if old.is_none() {
             self.graceful_restart_init();
         }
+    }
+
+    /// Protocols which end together: sessions of BGP and of protocols of paths go over routes of others. Neighbors have to
+    /// hear of the end before these are gone from the kernel, so protocol `kernel` is the last one.
+    pub(super) fn proto_sort_ends(&self, list: &mut [ProtoId], ends: impl Fn(ProtoId) -> bool) {
+        list.sort_by_key(|pid| self.protos[*pid].class.id == ProtoClassId::Kernel && ends(*pid));
     }
 
     /// New configuration of an existing instance.

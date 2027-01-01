@@ -124,26 +124,36 @@ def test_disabled_neighbor(lab, a, b):
 
 
 def test_end_of_the_daemon(lab, a, b):
-    """RFC 4271 8.2.2: who ends a session says so. The session is between loopbacks, over routes of the daemon itself, which protocol
-    `kernel` removes at the end."""
-    n1, n2 = nodes = [lab.node("n1"), lab.node("n2")]
-    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    """RFC 4271 8.2.2: who ends a session says so, also when all protocols end together. The session is between loopbacks, over routes of the
+    daemon itself, which protocol `kernel` removes at its end."""
     conf = """
 router id 192.0.2.{i};
 protocol device {{ scan time 1; }}
 protocol kernel {{ ipv4 {{ export all; }}; }}
 protocol static {{ ipv4; route 192.0.2.{j}/32 via 10.0.0.{j}; }}
-protocol bgp b1 {{ local 192.0.2.{i} as 65001; neighbor 192.0.2.{j} as 6500{x}; multihop; hold time 60; connect delay time 1; connect retry time 2;
+protocol bgp b1 {{ local 192.0.2.{i} as 65001; neighbor 192.0.2.{j} as 65001; multihop; hold time 60; connect delay time 1; connect retry time 2;
   ipv4 {{ import all; export none; }}; }}
 """
-    for i, n in enumerate(nodes, 1):
-        n.ip("addr", "add", f"192.0.2.{i}/32", "dev", "lo")
-    for n, impl, i in ((n1, a, 1), (n2, b, 2)):
-        n.start(impl, conf.format(i=i, j=3 - i, x=1))
-    up(lab, n1, n2)
-    n1.stop()
-    wait_log(lab, n2, "b1: Received: Administrative shutdown", 3)
-    check(not n1.ip("route", "show", "proto", "bird"), "routes are left")
+    ends = (
+        ("stop", lambda n: n.stop(), "Administrative shutdown"),
+        ("disable", lambda n: n.cli("disable all"), "Administrative shutdown"),
+        ("restart", lambda n: n.cli("restart all"), "Administrative reset"),
+        ("configure", lambda n: n.reconfigure("router id 192.0.2.1; protocol device { }"), "Peer de-configured"),
+    )
+    networks = []
+    for name, end, _ in ends:
+        n1, n2 = nodes = [lab.node(f"{name[0]}{i}") for i in (1, 2)]
+        lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+        for i, n in enumerate(nodes, 1):
+            n.ip("addr", "add", f"192.0.2.{i}/32", "dev", "lo")
+            n.start(a if i == 1 else b, conf.format(i=i, j=3 - i))
+        networks.append(nodes)
+    for (name, end, message), (n1, n2) in zip(ends, networks):
+        up(lab, n1, n2)
+        end(n1)
+        wait_log(lab, n2, f"b1: Received: {message}", 3)
+        if name != "restart":
+            lab.wait(lambda: not n1.ip("route", "show", "proto", "bird"), 3, f"the end of routes after {name}")
 
 
 NEW = (
