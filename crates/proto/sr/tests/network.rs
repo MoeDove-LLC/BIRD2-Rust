@@ -1689,8 +1689,9 @@ fn lost_neighbor_in_a_recovery() {
     }
 }
 
-/// The computer of router 1 starts again, and its link to router 0 is broken then. The kernel has nothing from before, so OSPF does not wait for
-/// the neighbor: the way around is there as soon as router 2 knows that the link is gone.
+/// The computer of router 1 starts again, and its link to router 0 is broken then. The kernel has nothing from before, so OSPF waits for the
+/// neighbor just for the dead interval, which is 8 s here, and not for the grace period of 120 s. The path to the other neighbor is there
+/// before that.
 #[test]
 fn lost_neighbor_after_a_start_of_the_computer() {
     let mut net = Net::new(5);
@@ -1707,9 +1708,12 @@ fn lost_neighbor_after_a_start_of_the_computer() {
     // What protocol `kernel` says at its start
     net.lab_mut(1).core.params.is_new_start = true;
     net.lab_mut(1).run(|core| core.graceful_restart_note_kept(false));
-    let has_way = |net: &Net| has_path(net, 1, 0) && has_path(net, 0, 1);
-    let time = net.run_until("the way over router 2", secs(200), has_way);
-    assert!(time < secs(30), "{time}");
+    let time = net.run_until("the path to router 2", secs(200), |net| has_path(net, 1, 2));
+    assert!(time < secs(4), "{time}");
+    let time = net.run_until("the way over router 2", secs(200), |net| has_path(net, 1, 0));
+    assert!(time < secs(8), "{time}");
+    // Router 0 has kept its old path until it heard that the link is gone.
+    net.run(secs(3));
     check_all(&mut net, &nodes);
 }
 

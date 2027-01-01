@@ -89,9 +89,9 @@ impl OspfProto {
             log_info!("{}: Graceful restart ended - grace period expired", self.name);
             return self.stop_gr_recovery(core);
         }
-        // RFC 3623 2.1: others count on what the kernel does without us. After a start of the computer, that is nothing.
-        if !core.graceful_restart_has_kept() {
-            log_info!("{}: Graceful restart ended - the kernel has no routes from before", self.name);
+        // RFC 3623 2.1: others count on what the kernel does without us, which is nothing after a start of the computer.
+        if !core.graceful_restart_has_kept() && !self.may_come_back(core.now()) {
+            log_info!("{}: Graceful restart ended - no routes were kept for a missing neighbor", self.name);
             return self.stop_gr_recovery(core);
         }
         // Routes may be there when an area is given up.
@@ -113,6 +113,16 @@ impl OspfProto {
             ptrace!(self, core, D_EVENTS, "Graceful restart finished");
             self.stop_gr_recovery(core);
         }
+    }
+
+    /// Time since our restart
+    pub fn gr_age(&self, now: Btime) -> Btime {
+        now - (self.gr_timeout - Btime::secs(self.gr_time.into()))
+    }
+    /// Who was silent for the dead interval since our restart has gone. Without interfaces, the default one counts.
+    fn may_come_back(&self, now: Btime) -> bool {
+        let dead = self.ifaces.iter().filter(|(_, i)| !i.stub).map(|(_, i)| i.deadint).max();
+        self.gr_age(now) < Btime::secs(dead.unwrap_or(40).into())
     }
 
     fn area_recovered(&self, oa: AreaId) -> Recovered {

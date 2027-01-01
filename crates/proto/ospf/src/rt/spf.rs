@@ -179,8 +179,7 @@ impl OspfProto {
     }
     /// Nobody is back yet in an area where there may be neighbors. Who is not there after the dead interval has gone.
     pub(super) fn is_awaited(&self, now: Btime, oa: AreaId) -> bool {
-        let start = self.gr_timeout - Btime::secs(self.gr_time.into());
-        let may_come = |i: &OspfIface| now - start < Btime::secs(i.deadint.into());
+        let may_come = |i: &OspfIface| self.gr_age(now) < Btime::secs(i.deadint.into());
         let is_open = |i: &OspfIface| i.oa == oa && i.state > IfaceState::Loop && !i.stub;
         let mut ifaces = self.ifaces.iter().filter(|(_, i)| is_open(i) && may_come(i));
         self.gr_recovery && ifaces.next().is_some() && !self.has_database(oa)
