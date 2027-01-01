@@ -32,7 +32,19 @@ pub struct ProtoState {
 /// once.
 const RESTART_DELAY: Btime = Btime::millis(250);
 
+impl ProtoConfig {
+    fn compatible_with(&self, new: &ProtoConfig) -> bool {
+        self.class.id == new.class.id
+            && self.net_type == new.net_type
+            && IfaceRef::same_for_reconfigure(&self.vrf, &new.vrf)
+            && self.vrf_set == new.vrf_set
+    }
+}
+
 impl ProtoSlot {
+    fn can_reconfigure(&self, nc: &ProtoConfig) -> bool {
+        self.state != PState::Down && nc.disabled == self.disabled && self.cf.compatible_with(nc)
+    }
     /// Down with nothing left to flush (`proto_is_done`).
     fn is_done(&self) -> bool {
         self.state == PState::Down && self.active_channels == 0
@@ -517,7 +529,7 @@ impl Core {
         cf.parent = Some(parent);
         Some(Rc::new(cf))
     }
-    pub(crate) fn check_soft_reconfiguration(&self, new: &Config) -> Result<(), String> {
+    pub(crate) fn check_soft_reconfiguration(&self, new: &Config, timed: bool) -> Result<(), String> {
         // A soft change can leave old SAFI 129 paths in place, hiding unicast
         // routes even if the VRF is added by a later commit. Undo is soft too.
         if let Some(old) = self.config.as_ref().filter(|old| old.vpn_multicast != new.vpn_multicast) {
@@ -531,17 +543,45 @@ impl Core {
                 }
             }
         }
+        let router_id =
+            std::cell::LazyCell::new(|| self.config_router_id(new, self.config.as_deref(), &|_, _| {}));
+        let hostname = std::cell::LazyCell::new(|| {
+            new.hostname.borrow().clone().or_else(bird_sys::proc::hostname).unwrap_or_default()
+        });
         for &pid in &self.proto_order {
             let p = &self.protos[pid];
-            if p.disabled || p.state == PState::Down {
+            // The slot may still run A after publishing B. A further change
+            // would undo to B, even if B has no running instance yet.
+            let current = if p.reconfiguring {
+                let Some(cf) = &p.cf_new else { continue };
+                cf
+            } else {
+                &p.cf
+            };
+            let Some(check) = current.check_soft else { continue };
+            let live = !p.reconfiguring && !p.disabled && matches!(p.state, PState::Up | PState::Start);
+            let check_undo = timed && !current.disabled;
+            if !live && !check_undo {
                 continue;
             }
             let Some(cf) = self.proto_new_config(pid, new) else { continue };
-            if cf.class.id == p.class.id && !cf.disabled {
-                if let Some(inst) = &p.inst {
-                    inst.check_soft_reconfigure(self, &cf)?;
-                }
+            if cf.class.id != current.class.id || cf.disabled {
+                continue;
             }
+            let undo = check_undo.then(|| SoftUndo {
+                protos: &new.protos,
+                router_id: *router_id,
+                hostname: hostname.as_str(),
+                restart: if p.reconfiguring {
+                    !current.compatible_with(&cf)
+                } else {
+                    !p.can_reconfigure(&cf)
+                        || p.down_sched.is_some()
+                        || p.is_restarting
+                        || p.state == PState::Stop
+                },
+            });
+            check(self, current, &cf, live.then_some(pid), undo)?;
         }
         Ok(())
     }
@@ -590,14 +630,7 @@ impl Core {
     /// be restarted (`proto_reconfigure`).
     fn proto_reconfigure(&mut self, pid: ProtoId, nc: &Rc<ProtoConfig>) -> bool {
         let p = &mut self.protos[pid];
-        let oc = p.cf.clone();
-        if p.state == PState::Down
-            || nc.class.id != oc.class.id
-            || nc.net_type != oc.net_type
-            || nc.disabled != p.disabled
-            || !IfaceRef::same_for_reconfigure(&oc.vrf, &nc.vrf)
-            || nc.vrf_set != oc.vrf_set
-        {
+        if !p.can_reconfigure(nc) {
             return false;
         }
         p.name = nc.name.clone();

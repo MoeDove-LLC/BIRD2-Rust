@@ -160,10 +160,16 @@ impl Core {
 
     /// Check the candidate before changing timers or consuming an undo.
     /// Repeat after queueing because the active sessions may have changed.
-    fn prepare_config(&self, cf: &Config, ty: Reconfig) -> Result<(), String> {
+    fn prepare_config(&self, change: &Change) -> Result<(), String> {
+        let (cf, ty, timed) = match change {
+            Change::New(cf, ty, timeout) => (cf, ty, *timeout > Btime::ZERO),
+            Change::Undo(ty) => {
+                (self.conf.old.as_ref().expect("undo without previous configuration"), ty, false)
+            }
+        };
         cf.pending_attrs.check(self)?;
-        if ty == Reconfig::Soft {
-            self.check_soft_reconfiguration(cf)?;
+        if *ty == Reconfig::Soft {
+            self.check_soft_reconfiguration(cf, timed)?;
         }
         self.prepare_rds(cf)
     }
@@ -188,16 +194,17 @@ impl Core {
             return Err(reason.into());
         }
         // The running configuration may have changed since this one was parsed.
-        if let Err(msg) = self.prepare_config(&cf, ty) {
+        let large = cf.is_large();
+        let change = Change::New(Rc::new(cf), ty, timeout);
+        if let Err(msg) = self.prepare_config(&change) {
             crate::log::diagnostic(crate::log::Level::Err, format_args!("{msg}"));
             return Err(msg);
         }
         self.conf.undo_session = Weak::new();
-        if cf.is_large() {
+        if large {
             // What was used by the parser should not be there together with new tables.
             crate::sys::proc::release_memory();
         }
-        let change = Change::New(Rc::new(cf), ty, timeout);
         if self.conf.configuring {
             if self.conf.queued.is_some() {
                 log_info!("Queueing new configuration, ignoring the one already queued");
@@ -300,7 +307,8 @@ impl Core {
         new.router_id.set(self.config_router_id(new, old.map(Rc::as_ref), &crate::log::log_msg));
     }
 
-    pub(super) fn config_router_id(
+    /// Resolve the effective global router ID before publishing a configuration.
+    pub(crate) fn config_router_id(
         &self,
         new: &Config,
         old: Option<&Config>,
@@ -347,13 +355,7 @@ impl Core {
             };
             // Retiring instances have now gone away and the router ID may
             // depend on an interface which has changed in the meantime.
-            let (cf, ty) = match &change {
-                Change::New(cf, ty, _) => (cf, *ty),
-                Change::Undo(ty) => {
-                    (self.conf.old.as_ref().expect("undo without previous configuration"), *ty)
-                }
-            };
-            if let Err(msg) = self.prepare_config(cf, ty) {
+            if let Err(msg) = self.prepare_config(&change) {
                 log_err!("Cannot apply queued configuration: {msg}");
                 if let Change::Undo(ty) = change {
                     self.conf.undo = Some(ty);
@@ -405,8 +407,8 @@ impl Core {
             return Ok(CommitResult::Unqueued);
         }
         let Some(ty) = self.conf.undo else { return Ok(CommitResult::Nothing) };
-        let old = self.conf.old.as_ref().expect("undo without previous configuration");
-        if let Err(msg) = self.prepare_config(old, ty) {
+        let change = Change::Undo(ty);
+        if let Err(msg) = self.prepare_config(&change) {
             log_err!("Cannot undo configuration: {msg}");
             self.conf.undo_failed = true;
             return Err(msg);
@@ -414,10 +416,10 @@ impl Core {
         self.conf.undo = None;
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
-            self.conf.enqueue(Change::Undo(ty));
+            self.conf.enqueue(change);
             return Ok(CommitResult::Queued);
         }
-        Ok(self.commit_result(Change::Undo(ty)))
+        Ok(self.commit_result(change))
     }
 
     /// State of reconfiguration and time remaining to the automatic undo.

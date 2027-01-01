@@ -1,26 +1,121 @@
 //! Changes of the configuration of a running instance.
 
+use crate::af::Afi;
 use crate::config::{bgp_channels, channel_conf, BgpChannelConfig, BgpConfig};
 use crate::proto::*;
 use bird_core::prelude::*;
 
-impl BgpProto {
-    pub(crate) fn check_soft_import(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
-        for (cf, bgp) in bgp_channels(new) {
-            let Some(i) = self.channel_index(bgp.afi) else { continue };
-            let ch = &core.channels[self.channels[i].id];
-            if ch.is_active()
-                && !ch.disabled
-                && !cf.in_filter.roa_tables().is_empty()
-                && (ch.in_table.is_none() || ch.input_state.has_gap() && ch.in_filter.roa_tables().is_empty())
-            {
-                return Err(format!(
-                    "{}.{}: Incomplete import table for validation, use configure without soft",
-                    new.name, ch.name
-                ));
-            }
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn check_soft_import(
+    core: &Core,
+    current: &ProtoConfig,
+    new: &ProtoConfig,
+    live: Option<ProtoId>,
+    undo: Option<SoftUndo<'_>>,
+) -> Result<(), String> {
+    let instance = live.and_then(|id| core.proto_ref::<BgpProto>(id));
+    let old = instance.map_or_else(|| current.spec::<Rc<BgpConfig>>(), |p| &p.conf);
+    let undo = undo.filter(|_| !old.is_dynamic());
+    let running = |afi| {
+        let p = instance?;
+        Some(&core.channels[p.channels[p.channel_index(afi)?].id])
+    };
+    let mut needs_session = None;
+    let mut restart = false;
+    for (cf, bgp) in bgp_channels(new) {
+        let Some((before, prev)) = family_config(current, bgp.afi) else {
+            restart = true;
+            continue;
+        };
+        let ip = matches!(bgp.afi, Afi::IPV4 | Afi::IPV6);
+        let ch = running(bgp.afi);
+        let active = ch.filter(|c| c.is_active() && !c.disabled);
+        let validates = match active.filter(|c| c.in_table.is_none() || c.input_state.has_gap()) {
+            Some(c) => check_missing_input(core, c, cf, new, ip, undo.is_some())?,
+            None => undo.is_some() && ip && !before.in_filter.roa_tables().is_empty(),
+        };
+        if undo.is_none() {
+            continue;
         }
-        Ok(())
+        // All families share the session, including those without an import check.
+        let attributes_changed = import_attributes_changed(before, cf, ch, prev, bgp);
+        restart |= channel_may_restart(core, before, cf, ch, prev, bgp)
+            || (attributes_changed && instance.zip(active).is_some_and(|(p, c)| p.refresh_needs_restart(c)));
+        if !validates {
+            continue;
+        }
+        let rx = ch.map_or(before.rx_limit, |c| c.rx_limit.config);
+        if cf.rx_limit.tighter_than(rx) {
+            return Err(undo_error(new, &before.name, "tighter receive limit"));
+        }
+        if attributes_changed {
+            return Err(undo_error(new, &before.name, "changed pre-policy attributes"));
+        }
+        // Dropping the last automatic dependency leaves a live table
+        // attached, but a replacement session will not create it.
+        if !bgp.import_table {
+            needs_session = Some(&before.name);
+            restart |= instance.is_some() && active.is_none();
+        }
+    }
+    let (Some(undo), Some(ch)) = (undo, needs_session) else { return Ok(()) };
+    let removed = bgp_channels(current).any(|(_, c)| {
+        running(c.afi).is_none_or(|ch| ch.state != ChState::Down) && family_config(new, c.afi).is_none()
+    });
+    let id = if new.router_id == 0 { undo.router_id } else { new.router_id };
+    let hostname = new.hostname.as_deref().unwrap_or(undo.hostname);
+    let can_keep = match instance {
+        Some(p) => p.local_id == id && p.hostname == hostname && p.can_keep_session(core, new, undo),
+        None => {
+            core.proto_router_id(current) == id
+                && core.proto_hostname(current) == hostname
+                && same_session_options(old, new.spec::<Rc<BgpConfig>>())
+        }
+    };
+    if restart || undo.restart || removed || !can_keep {
+        return Err(undo_error(new, ch, "restart without an import table"));
+    }
+    Ok(())
+}
+
+fn same_session_options(old: &BgpConfig, new: &BgpConfig) -> bool {
+    !old.needs_restart(new) && BgpProto::iface_wants(old) == BgpProto::iface_wants(new)
+}
+
+fn family_config(cf: &ProtoConfig, afi: Afi) -> Option<(&Rc<ChannelConfig>, &Rc<BgpChannelConfig>)> {
+    bgp_channels(cf).find(|(_, c)| c.afi == afi)
+}
+
+impl BgpProto {
+    fn refresh_needs_restart(&self, ch: &Channel) -> bool {
+        ch.state == ChState::Up && !self.route_refresh
+    }
+
+    fn can_keep_session(&self, core: &Core, new: &ProtoConfig, undo: SoftUndo<'_>) -> bool {
+        let bound = if new.parent.is_some() {
+            let Some(bound) = self.bind_child_config(new) else { return false };
+            Some(bound)
+        } else {
+            None
+        };
+        let new = bound.as_ref().unwrap_or(new);
+        let clusters = self.clusters_for(undo.protos, undo.router_id);
+        self.session_compatible(core, new, &clusters) && self.supports_config(new)
+    }
+
+    fn session_compatible(&self, core: &Core, new: &ProtoConfig, clusters: &[u32]) -> bool {
+        let conf = new.spec::<Rc<BgpConfig>>();
+        let same_llgr = |c: &BgpChannelConfig| {
+            self.channel_index(c.afi).is_none_or(|i| self.channels[i].conf.llgr_aware == c.llgr_aware)
+        };
+        // Cluster loops are discarded before the import table. A local replay
+        // cannot supply paths discarded under a different set of clusters.
+        same_session_options(&self.conf, conf)
+            && (self.info.clusters.as_ref() == clusters || self.conn.is_none() && !self.is_restarting())
+            && bgp_channels(new).all(|(_, c)| same_llgr(c))
+            && self.has_allowed_ifaces(core, conf)
     }
 
     /// Switch to new options; `false` when a restart is needed
@@ -40,32 +135,16 @@ impl BgpProto {
         let new = bound.as_ref().unwrap_or(new);
         let conf = new.spec::<Rc<BgpConfig>>().clone();
         let old = self.conf.clone();
-        // The option of the session or that of a channel
-        let same_llgr = |c: &BgpChannelConfig| {
-            self.channel_index(c.afi).is_none_or(|i| self.channels[i].conf.llgr_aware == c.llgr_aware)
-        };
-        // Cluster loops are discarded before the import table. A different
-        // set can both invalidate retained routes and admit previously ignored
-        // ones. A local replay alone cannot recover the latter.
         let clusters = self.ignored_clusters(core);
-        let is_same = !old.needs_restart(&conf)
-            && (self.info.clusters == clusters || self.conn.is_none() && !self.is_restarting())
-            && bgp_channels(new).all(|(_, c)| same_llgr(c))
-            && BgpProto::iface_wants(&old) == BgpProto::iface_wants(&conf)
-            && self.has_allowed_ifaces(core, &conf)
-            && self.reconfigure_keys(core, &conf);
+        let is_same = self.session_compatible(core, new, &clusters) && self.reconfigure_keys(core, &conf);
         // All channels have to be configured even when a restart follows.
         if !(self.reconfigure_channels(core, new) & is_same) {
             return false;
         }
 
         (self.cf, self.conf) = (new.clone(), conf);
-        for side in Side::BOTH {
-            let is_negotiated =
-                matches!(self.conns[side].state, ConnState::OpenConfirm | ConnState::Established);
-            if is_negotiated && self.conns[side].local_caps.announced && !self.check_capabilities(side) {
-                return false;
-            }
+        if !self.supports_config(new) {
+            return false;
         }
         core.proto_setup_mpls_map(self.id, Rts::Bgp);
         if !self.start_state.is_preparing() {
@@ -125,7 +204,7 @@ impl BgpProto {
         same &= core.proto_configure_channel(self, id, &mut nbr, new.channel(NetType::Neighbor));
         self.nbr_channel = nbr;
 
-        let is_removed = |c: &BgpChannel| !bgp_channels(new).any(|(_, cc)| cc.afi == c.afi);
+        let is_removed = |c: &BgpChannel| family_config(new, c.afi).is_none();
         for c in self.channels.iter().filter(|c| is_removed(c)).map(|c| c.id).collect::<Vec<_>>() {
             let mut ch = Some(c);
             same &= core.proto_configure_channel(self, id, &mut ch, None);
@@ -148,20 +227,19 @@ impl BgpProto {
         let Some(new) = channel_conf(cf) else { return false };
         let c = &self.channels[i];
         let (old, ch) = (c.conf.clone(), &core.channels[c.id]);
-        let is_up = ch.state == ChState::Up;
+        let refresh_needs_restart = self.refresh_needs_restart(ch);
         let is_time_ok = c.llgr_time == 0 || (new.min_llgr_time..=new.max_llgr_time).contains(&c.llgr_time);
-        if needs_restart(&old, new) || !is_time_ok || (new.mandatory && !old.mandatory && !is_up) {
+        if needs_restart(&old, new, Some(ch), |a, b| a.table.get() == b.table.get()) || !is_time_ok {
             return false;
         }
 
         // The protocol itself sets these attributes, so an import table does not
         // help.
-        let has_other_preference = ch.preference != cf.preference || ch.cf.preference != cf.preference;
-        if has_other_attributes(&old, new) || has_other_preference {
-            if is_up && !self.route_refresh {
+        if import_attributes_changed(&ch.cf, cf, Some(ch), &old, new) {
+            if refresh_needs_restart {
                 return false;
             }
-            if is_up && ch.in_table.is_some() {
+            if ch.state == ChState::Up && ch.in_table.is_some() {
                 self.request_refresh(core, i);
             }
             *import_changed = true;
@@ -181,7 +259,7 @@ impl BgpProto {
         let c = &self.channels[i];
         let is_missing = c.is_prepared && new.import_table && core.channels[c.id].in_table.is_none();
         if is_missing && core.channel_begin_in_table(c.id) {
-            if is_up && !self.route_refresh {
+            if refresh_needs_restart {
                 return false;
             }
             self.request_refresh(core, i);
@@ -196,10 +274,87 @@ impl BgpProto {
     }
 }
 
-fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
-    let table = |t: &Option<Rc<TableConfig>>| t.as_ref().map(|t| t.table.get());
+fn undo_error(new: &ProtoConfig, channel: &str, reason: &str) -> String {
+    format!(
+        "{}.{channel}: Cannot preserve validation input for undo ({reason}), \
+         use configure without soft (may refresh routes or restart the session)",
+        new.name
+    )
+}
+
+fn same_table(core: &Core, old: &TableConfig, new: &TableConfig) -> bool {
+    core.tables.get(old.table.get()).is_some_and(|t| t.can_reconfigure(new))
+}
+
+// A gap matters when a dependency is added or automatic validation resumes.
+// Return whether the old unicast policy needs input for undo.
+fn check_missing_input(
+    core: &Core,
+    ch: &Channel,
+    cf: &ChannelConfig,
+    new: &ProtoConfig,
+    ip: bool,
+    timed: bool,
+) -> Result<bool, String> {
+    let old = ch.in_filter.roa_tables();
+    let next = cf.in_filter.roa_tables();
+    let added = || next.iter().any(|n| !old.iter().any(|o| same_table(core, o, n)));
+    let removed = || old.iter().any(|o| !next.iter().any(|n| same_table(core, o, n)));
+    if !next.is_empty()
+        && (ch.in_table.is_none() || old.is_empty() || ip && ((!ch.rpki_reload && cf.rpki_reload) || added()))
+    {
+        return Err(format!(
+            "{}.{}: Incomplete import table for validation, use configure without soft",
+            new.name, ch.name
+        ));
+    }
+    let validates = timed && ip && !old.is_empty();
+    if validates && (ch.in_table.is_none() || (ch.rpki_reload && !cf.rpki_reload) || removed()) {
+        return Err(undo_error(new, &ch.name, "incomplete import table"));
+    }
+    Ok(validates)
+}
+
+fn channel_may_restart(
+    core: &Core,
+    before: &ChannelConfig,
+    cf: &ChannelConfig,
+    ch: Option<&Channel>,
+    old: &BgpChannelConfig,
+    new: &BgpChannelConfig,
+) -> bool {
+    // A new stop action can interrupt input for another family during the
+    // timeout. Its actual trigger depends on occupancy after revalidation.
+    let stops = |l: Limit| matches!(l.action, LimitAction::Restart | LimitAction::Disable);
+    let stricter = |a: Limit, b: Limit| stops(b) && (!stops(a) || b.limit < a.limit);
+    // BGP filters new exports before counting them. A soft change may
+    // retain earlier exports, which are checked against the new limit.
+    let export_risk = !matches!(cf.out_filter, FilterRef::Reject)
+        || ch.map_or_else(
+            || !matches!(before.out_filter, FilterRef::Reject),
+            |ch| ch.stats.exp_routes > cf.out_limit.limit,
+        );
+    let same = before.table.as_ref().zip(cf.table.as_ref()).is_some_and(|(o, n)| same_table(core, o, n));
+    !same
+        || (cf.ra_mode != RaMode::Undef && cf.ra_mode != ch.map_or(before.ra_mode, |c| c.ra_mode))
+        || needs_restart(old, new, ch, |a, b| same_table(core, a, b))
+        || stricter(before.rx_limit, cf.rx_limit)
+        || stricter(before.in_limit, cf.in_limit)
+        || (export_risk && stricter(before.out_limit, cf.out_limit))
+}
+
+fn needs_restart(
+    old: &BgpChannelConfig,
+    new: &BgpChannelConfig,
+    ch: Option<&Channel>,
+    same_table: impl Fn(&TableConfig, &TableConfig) -> bool,
+) -> bool {
+    let same = |a: &[Rc<TableConfig>], b: &[Rc<TableConfig>]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(o, n)| same_table(o, n))
+    };
     new.secondary != old.secondary
         || new.validate != old.validate
+        || (new.mandatory && !old.mandatory && ch.is_some_and(|c| c.state != ChState::Up))
         || new.gr_able != old.gr_able
         || new.llgr_able != old.llgr_able
         || new.llgr_time != old.llgr_time
@@ -211,12 +366,22 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.export_table != old.export_table
         // Too complex to be updated.
         || new.next_hop_addr != old.next_hop_addr
-        || new.igp_tables.vias(false) != old.igp_tables.vias(false)
-        || table(&new.base_table) != table(&old.base_table)
+        || !same(&old.igp_tables.ip4, &new.igp_tables.ip4)
+        || !same(&old.igp_tables.ip6, &new.igp_tables.ip6)
+        || !same(old.base_table.as_slice(), new.base_table.as_slice())
 }
 /// Have options changed which decide about attributes of received routes?
-fn has_other_attributes(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
-    new.gw_mode != old.gw_mode
+fn import_attributes_changed(
+    before: &ChannelConfig,
+    cf: &ChannelConfig,
+    ch: Option<&Channel>,
+    old: &BgpChannelConfig,
+    new: &BgpChannelConfig,
+) -> bool {
+    // Core has already assigned the new preference when it calls the BGP hook.
+    before.preference != cf.preference
+        || ch.is_some_and(|c| c.preference != cf.preference)
+        || new.gw_mode != old.gw_mode
         || new.next_hop_prefer != old.next_hop_prefer
         || new.ignore_otc != old.ignore_otc
         || new.aigp != old.aigp

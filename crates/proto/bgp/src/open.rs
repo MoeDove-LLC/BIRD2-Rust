@@ -2,7 +2,7 @@
 //! sent, and resolution of collisions.
 
 use crate::caps::{AfCaps, CapError, Caps, GRF_NOTIFICATION, GRF_RESTART, ROLE_UNDEFINED};
-use crate::config::{AddPath, BgpConfig, CapMode};
+use crate::config::{bgp_channels, AddPath, BgpChannelConfig, BgpConfig, CapMode};
 use crate::error::*;
 use crate::proto::*;
 use bird_core::prelude::*;
@@ -185,7 +185,10 @@ impl BgpProto {
         if id == 0 || (self.is_internal && id == self.local_id) {
             return Err(BgpError::local(ERR_OPEN, 3, &pkt[24..28]));
         }
-        let missing = self.missing_capabilities(side).filter(|_| self.conns[side].local_caps.announced);
+        let channels = self.channels.iter().map(|c| c.conf.as_ref());
+        let missing = self
+            .missing_capabilities(side, &self.conf, channels)
+            .filter(|_| self.conns[side].local_caps.announced);
         if let Some(missing) = missing {
             let mut data = vec![];
             missing.encode(&mut data);
@@ -242,13 +245,25 @@ impl BgpProto {
     }
     /// Does the neighbor support everything that is required
     /// (`bgp_check_capabilities`)?
-    pub(crate) fn check_capabilities(&self, side: Side) -> bool {
-        self.missing_capabilities(side).is_none()
+    pub(crate) fn supports_config(&self, new: &ProtoConfig) -> bool {
+        Side::BOTH.into_iter().all(|side| {
+            let conn = &self.conns[side];
+            let negotiated = matches!(conn.state, ConnState::OpenConfirm | ConnState::Established);
+            let channels = bgp_channels(new).map(|(_, c)| c.as_ref());
+            !negotiated
+                || !conn.local_caps.announced
+                || self.missing_capabilities(side, new.spec::<Rc<BgpConfig>>(), channels).is_none()
+        })
     }
     /// Capabilities which are required, but the neighbor does not have them, as we would
     /// announce them (RFC 5492 5).
-    fn missing_capabilities(&self, side: Side) -> Option<Caps> {
-        let (cf, conn) = (&self.conf, &self.conns[side]);
+    fn missing_capabilities<'a>(
+        &self,
+        side: Side,
+        cf: &BgpConfig,
+        channels: impl Iterator<Item = &'a BgpChannelConfig>,
+    ) -> Option<Caps> {
+        let conn = &self.conns[side];
         let (local, remote) = (&conn.local_caps, &conn.remote_caps);
         let mut missing = Caps {
             route_refresh: cf.require_refresh && !remote.route_refresh,
@@ -269,15 +284,15 @@ impl BgpProto {
         let mut is_missing = missing != Caps::default();
         // Roles have an error code of their own.
         let mut active = 0;
-        for c in &self.channels {
+        for c in channels {
             let (loc, rem) = (local.family(c.afi), remote.family(c.afi));
             let is_active = loc.ready && rem.ready;
             let has_paths =
                 (rem.add_path.tx || !loc.add_path.rx) && (rem.add_path.rx || !loc.add_path.tx);
-            let lacks_next_hop = is_active && c.conf.require_ext_next_hop && !rem.ext_next_hop;
-            let lacks_paths = is_active && c.conf.require_add_path && !has_paths;
+            let lacks_next_hop = is_active && c.require_ext_next_hop && !rem.ext_next_hop;
+            let lacks_paths = is_active && c.require_add_path && !has_paths;
             let family = AfCaps {
-                ready: !is_active && c.conf.mandatory,
+                ready: !is_active && c.mandatory,
                 ext_next_hop: lacks_next_hop,
                 add_path: if lacks_paths { loc.add_path } else { AddPath::NONE },
                 gr_able: missing.gr_aware && loc.gr_able,

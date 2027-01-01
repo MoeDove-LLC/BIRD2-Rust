@@ -114,6 +114,8 @@ pub struct ProtoConfig {
     pub parent: Option<Rc<ProtoConfig>>,
     /// Instance created from this configuration.
     pub proto: Cell<ProtoId>,
+    /// A published declaration may still be waiting for its predecessor to stop.
+    pub check_soft: Option<crate::proto::SoftCheck>,
     pub spec: Box<dyn ProtoSpec>,
 }
 
@@ -146,6 +148,7 @@ impl ProtoConfig {
             ls_areas: None,
             parent: self.parent.clone(),
             proto: Cell::new(ProtoId::NONE),
+            check_soft: self.check_soft,
             spec: (*self.spec).clone_spec(),
         }
     }

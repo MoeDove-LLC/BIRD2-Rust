@@ -204,6 +204,24 @@ pub enum AttrText {
     Hidden,
 }
 
+/// Compare the published and candidate declarations. The ID belongs to
+/// the published instance, if it is running. A retiring one cannot supply
+/// input for a later change.
+pub type SoftCheck =
+    fn(&Core, &ProtoConfig, &ProtoConfig, Option<ProtoId>, Option<SoftUndo<'_>>) -> Result<(), String>;
+
+/// Additional checks for a new timed soft configuration. The old policy
+/// must still have the inputs it needs when the timer expires.
+#[derive(Clone, Copy)]
+pub struct SoftUndo<'a> {
+    /// Candidate declarations and global defaults, before publication.
+    pub protos: &'a [Rc<ProtoConfig>],
+    pub router_id: u32,
+    pub hostname: &'a str,
+    /// A restart or stop is already known before protocol-specific checks.
+    pub restart: bool,
+}
+
 /// A running instance of a protocol.
 ///
 /// Methods are called with the instance taken out of `core.protos`; the shared
@@ -228,11 +246,6 @@ pub trait Proto: Any {
     /// locks and BFD requests of the protocol were freed already when it went
     /// down.
     fn cleanup(&mut self, core: &mut Core) {}
-    /// Reject a soft change which cannot preserve the inputs required by
-    /// the new policy. This check runs before any protocol is reconfigured.
-    fn check_soft_reconfigure(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
-        Ok(())
-    }
     /// Try to switch to a new configuration; `false` asks for a restart. The
     /// instance is responsible for its channels, see
     /// [`Core::proto_configure_channel`].

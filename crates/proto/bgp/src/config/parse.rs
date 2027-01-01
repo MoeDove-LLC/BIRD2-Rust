@@ -162,6 +162,7 @@ const FAMILIES: &[(Words, Afi)] = &[
 
 pub fn parse_start(_: &mut Parser<'_>, cf: &mut ProtoConfig, _: &str) -> CfResult {
     cf.spec = Box::new(Rc::new(BgpConfig::default()));
+    cf.check_soft = Some(crate::reconf::check_soft_import);
     Ok(())
 }
 

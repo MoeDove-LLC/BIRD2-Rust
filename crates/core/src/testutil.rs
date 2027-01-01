@@ -80,6 +80,7 @@ pub(crate) fn add_proto(
         ls_areas: None,
         parent: None,
         proto: Cell::new(ProtoId::NONE),
+        check_soft: None,
         spec: Box::new(()),
     });
     let pid = core.protos.insert(ProtoSlot {

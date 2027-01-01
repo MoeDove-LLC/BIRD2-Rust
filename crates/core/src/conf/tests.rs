@@ -239,6 +239,21 @@ fn literals() {
 }
 
 #[test]
+fn igp_tables_before_publication() {
+    let mut c = core();
+    let cf = c.config_parse_str("test", "ipv4 table alpha; ipv4 table beta; protocol dummy {}").unwrap();
+    let lists = "beta, master6, alpha; alpha, beta, alpha;";
+    let mut p = Parser::new(&mut c, cf, Lexer::new("test", lists.as_bytes().into(), false)).unwrap();
+    let mut igp = IgpTables::default();
+    igp.parse(&mut p, "wrong family").unwrap();
+    assert_eq!(igp.ip4.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["beta", "alpha"]);
+    assert_eq!(igp.ip6[0].name, "master6");
+    assert!(igp.ip4.iter().all(|t| t.table.get().is_none()));
+    p.expect(";").unwrap();
+    assert_eq!(igp.parse(&mut p, "wrong family").unwrap_err().msg, "IGP table alpha is given twice");
+}
+
+#[test]
 fn channels() {
     let cf = parse(
         "ipv4 table t; filter f { accept; }

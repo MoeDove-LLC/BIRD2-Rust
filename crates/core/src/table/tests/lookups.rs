@@ -469,8 +469,22 @@ fn trie_needed_later() {
         };
         assert_eq!(walk(&w), None);
         let with = |trie, needed| table_config("t", ty, |o| (o.trie, o.trie_needed) = (trie, needed));
-        assert!(w.core.rt_reconfigure(t, &with(None, true)));
+        let off = with(Some(false), false);
+        let needed = with(None, true);
+        let previous = w.core.tables[t].config.clone();
+        assert!(!needed.same_table(&off));
+        assert!(!previous.same_table(&needed));
+        assert_eq!(w.core.tables[t].change_for(&needed), TableChange::AddTrie);
+        assert_eq!(w.core.tables[t].change_for(&off), TableChange::Reuse);
+        assert!(w.core.tables[t].can_reconfigure(&needed));
+        assert_eq!(walk(&w), None);
+        assert!(w.core.rt_reconfigure(t, &needed));
+        assert!(previous.same_table(&needed));
         assert_eq!(walk(&w).unwrap(), nets[..2]);
+        // Explicitly enabling the same index changes the table identity.
+        let on = with(Some(true), false);
+        assert_eq!(w.core.tables[t].change_for(&on), TableChange::Replace);
+        assert_eq!(w.core.tables[t].change_for(&off), TableChange::DropTrie);
         // It is kept up to date.
         for rd in [1, 2] {
             w.withdraw(ch, &net(rd, nets[1]), 0);
@@ -483,6 +497,7 @@ fn trie_needed_later() {
             let flow = w.table("flows", NetType::Flow4, |_| {});
             w.core.rt_flowspec_link(t, flow);
             w.core.rt_flowspec_link(t, flow);
+            assert_eq!(w.core.tables[t].change_for(&off), TableChange::Reuse);
             assert!(w.core.rt_reconfigure(t, &with(None, false)));
             w.core.rt_flowspec_unlink(t, flow);
             assert_eq!(walk(&w).unwrap(), nets[..1]);

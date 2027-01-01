@@ -10,19 +10,13 @@ use bird_proto_evpn::EVPN;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, DUMMY};
 
-struct Guard {
-    id: ProtoId,
-}
-
-impl Proto for Guard {
-    proto_common!();
-
-    fn check_soft_reconfigure(&self, _: &Core, _: &ProtoConfig) -> Result<(), String> {
-        Err("guard: use a hard change".into())
-    }
-}
-
-static GUARD: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Guard { id }), ..DUMMY };
+static GUARD: ProtoClass = ProtoClass {
+    parse_start: |_, cf, _| {
+        cf.check_soft = Some(|_, _, _, _, _| Err("guard: use a hard change".into()));
+        Ok(())
+    },
+    ..DUMMY
+};
 
 const CONFIG: &str = r#"
     router id 192.0.2.1;

@@ -70,7 +70,7 @@ impl Core {
     fn channel_roa_set(&mut self, ch: ChannelId, dir: Direction, tables: &[Rc<TableConfig>]) -> bool {
         let mut subs = std::mem::take(&mut self.channels[ch].rpki[dir as usize]);
         subs.tables.retain(|s| {
-            if tables.iter().any(|cf| cf.table.get() == s.table) {
+            if tables.iter().any(|cf| cf.is_bound_to(s.table)) {
                 return true;
             }
             self.rt_unsubscribe(s.table, s.id);

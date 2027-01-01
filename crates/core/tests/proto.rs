@@ -525,6 +525,90 @@ fn locks_are_shared() {
 }
 
 #[test]
+fn candidate_table_bindings() {
+    let mut l = Lab::new(&[&FAKE]);
+    let config = "roa4 table alpha; roa4 table beta;
+        function checked() -> bool { return roa_check(alpha, net, 1) = ROA_VALID; }
+        filter valid { if checked() then accept; reject; }
+        protocol fake f1 { ipv4 {
+            import where checked() || roa_check(alpha, net, 1) = ROA_VALID
+                                   || roa_check(beta, net, 1) = ROA_VALID;
+            export filter valid;
+        }; }
+        protocol fake vrps { roa4; }";
+    let text = format!("router id 10.0.0.1; {config}");
+    let cf = l.run(|c| c.config_parse_str("test.conf", &text)).unwrap();
+    let alpha = cf.root_scope.find("alpha").unwrap().table().unwrap();
+    let beta = cf.root_scope.find("beta").unwrap().table().unwrap();
+    let vrps = &cf.protos[1].channels[0];
+    assert!(Rc::ptr_eq(&alpha, vrps.table.as_ref().unwrap()));
+    let f = &cf.protos[0].channels[0];
+    let incoming = f.in_filter.roa_tables();
+    assert_eq!(incoming.len(), 2);
+    assert!(incoming.iter().any(|t| Rc::ptr_eq(t, &alpha)));
+    assert!(incoming.iter().any(|t| Rc::ptr_eq(t, &beta)));
+    assert!(Rc::ptr_eq(&f.out_filter.roa_tables()[0], &alpha));
+    assert!(cf.tables.iter().all(|t| t.table.get().is_none()));
+    assert!(l.core.tables.is_empty());
+    l.run(|c| c.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+    l.settle();
+    let first = l.channel("vrps").table;
+    assert_eq!(first, alpha.table.get());
+    assert!(l.core.tables[first].can_reconfigure(&alpha));
+
+    l.configure(&config.replace("table alpha;", "table alpha { trie on; };"));
+    let second = l.channel("vrps").table;
+    assert_ne!(first, second);
+    assert!(!l.core.tables.contains(first));
+    assert!(!l.core.tables[second].can_reconfigure(&alpha));
+    assert!(alpha.table.get().is_none());
+    l.run(Core::config_undo);
+    l.settle();
+    let restored = l.channel("vrps").table;
+    assert_eq!(restored, alpha.table.get());
+    assert_ne!(restored, first);
+    assert!(!l.core.tables.contains(second));
+}
+
+#[test]
+fn candidate_table_order() {
+    for (family, table, selected) in [
+        ("ipv4", "", "master4"),
+        ("roa4", "", "beta"),
+        ("vpn4", "", "beta"),
+        ("roa4", "{ table alpha; }", "alpha"),
+        ("vpn4", "{ table alpha; }", "alpha"),
+    ] {
+        let config = |a, b| {
+            format!(
+                "{family} table {a}; {family} table {b};
+                 template fake src {{ {family} {table}; }}
+                 protocol fake f1 from src {{}}"
+            )
+        };
+        let mut l = lab(&config("alpha", "beta"));
+        let old = l.channel("f1").table;
+        assert_eq!(l.core.tables[old].name, if selected == "beta" { "alpha" } else { selected });
+        let pid = l.proto("f1").id;
+        let expected = l.table(selected).config.table.get();
+        let text = format!("router id 10.0.0.1; {}", config("beta", "alpha"));
+        let cf = l.run(|c| c.config_parse_str("test.conf", &text)).unwrap();
+        let target = cf.protos[0].channels[0].table.as_ref().unwrap();
+        assert!(l.core.tables[expected].can_reconfigure(target));
+        assert_eq!(l.core.tables[old].can_reconfigure(target), old == expected);
+        assert!(target.table.get().is_none());
+        assert_eq!(l.channel("f1").table, old);
+        l.run(|c| c.config_commit(cf, Reconfig::Hard, Btime::ZERO));
+        l.settle();
+        assert_eq!(l.channel("f1").table, expected);
+        assert_eq!(l.proto("f1").id == pid, expected == old);
+        l.run(Core::config_undo);
+        l.settle();
+        assert_eq!(l.channel("f1").table, old);
+    }
+}
+
+#[test]
 fn reload_when_a_validation_table_is_replaced() {
     for (kind, option, check) in [
         ("roa4", "trie", "roa_check(r, net, 1) = ROA_VALID"),

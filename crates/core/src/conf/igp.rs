@@ -30,7 +30,7 @@ impl IgpTables {
                 NetType::Ip6 => &mut new.ip6,
                 _ => return p.err(mismatch),
             };
-            if list.iter().any(|x| Rc::ptr_eq(x, &t)) {
+            if list.iter().any(|x| x.same_table(&t)) {
                 return p.err(format!("IGP table {} is given twice", t.name));
             }
             list.push(t);

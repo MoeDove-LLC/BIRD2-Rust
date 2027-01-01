@@ -449,11 +449,6 @@ impl Op {
     }
 
     fn same(&self, o: &Op) -> bool {
-        // A table may be replaced under the same name, also during undo.
-        let table = |a: &TableConfig, b: &TableConfig| {
-            let id = a.table.get();
-            !id.is_none() && id == b.table.get()
-        };
         match (self, o) {
             (Op::Builtin(a), Op::Builtin(b)) | (Op::EaChange(a), Op::EaChange(b)) => a == b,
             (Op::Test { function: a, on: v, skip: m }, Op::Test { function: b, on: w, skip: n }) => {
@@ -483,10 +478,11 @@ impl Op {
             (Op::Call(a), Op::Call(b)) => a.name == b.name && a.known_same(b),
             // The function being compared
             (Op::CallSelf(a), Op::CallSelf(b)) => a == b,
+            // A table may be replaced under the same name, also during undo.
             (Op::RoaCheck { table: a, explicit: c }, Op::RoaCheck { table: b, explicit: d }) => {
-                table(a, b) && c == d
+                a.is_bound_to(b.table.get()) && c == d
             }
-            (Op::AspaCheck(a), Op::AspaCheck(b)) => table(a, b),
+            (Op::AspaCheck(a), Op::AspaCheck(b)) => a.is_bound_to(b.table.get()),
             (Op::Assert(a), Op::Assert(b)) => a == b,
             (Op::Load, Op::Load)
             | (Op::EaGet, Op::EaGet)
@@ -582,7 +578,7 @@ impl Line {
             for i in l.0.ops.iter() {
                 match &i.op {
                     Op::RoaCheck { table, .. } | Op::AspaCheck(table) => {
-                        if !found.iter().any(|t| Rc::ptr_eq(t, table)) {
+                        if !found.iter().any(|t| t.same_table(table)) {
                             found.push(table.clone());
                         }
                     }

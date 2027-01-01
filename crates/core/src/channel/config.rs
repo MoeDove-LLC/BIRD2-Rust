@@ -26,6 +26,11 @@ impl LimitDir {
 }
 
 impl Limit {
+    /// Can the new limit refuse a path that the previous one would admit?
+    pub fn tighter_than(self, previous: Limit) -> bool {
+        self.restricts() && (!previous.restricts() || self.limit < previous.limit)
+    }
+
     pub(crate) fn restricts(self) -> bool {
         !matches!(self.action, LimitAction::None | LimitAction::Warn)
     }
@@ -234,8 +239,8 @@ impl Core {
         let counts = self.channel_limited_routes(ch);
         let c = &mut self.channels[ch];
         c.stale = false;
-        let table = cf.table.as_ref().map(|t| t.table.get());
-        if table != Some(c.table) || (cf.ra_mode != RaMode::Undef && c.ra_mode != cf.ra_mode) {
+        let same_table = cf.table.as_ref().is_some_and(|t| t.is_bound_to(c.table));
+        if !same_table || (cf.ra_mode != RaMode::Undef && c.ra_mode != cf.ra_mode) {
             return false;
         }
 

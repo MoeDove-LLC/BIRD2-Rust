@@ -210,6 +210,20 @@ pub struct TableConfig {
     /// Kernel protocol attached to the table, by name.
     pub krt_attached: RefCell<Vec<String>>,
 }
+
+impl TableConfig {
+    /// Compare references within a configuration. They share a declaration
+    /// before publication and a table ID afterwards. For a pending reload
+    /// use [`Table::can_reconfigure`] against the current live table.
+    pub(crate) fn same_table(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.is_bound_to(other.table.get())
+    }
+
+    pub(crate) fn is_bound_to(&self, id: TableId) -> bool {
+        !id.is_none() && self.table.get() == id
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct TableOpts {
     pub gc_threshold: u32,
@@ -523,7 +537,38 @@ pub enum Aspa {
     Invalid = 2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableChange {
+    Reuse,
+    AddTrie,
+    DropTrie,
+    Replace,
+}
+
 impl Table {
+    /// Whether this live table will be reused for a candidate declaration.
+    /// The candidate has no table ID yet, or may have a stale one on undo.
+    pub fn can_reconfigure(&self, new: &TableConfig) -> bool {
+        self.change_for(new) != TableChange::Replace
+    }
+    fn change_for(&self, new: &TableConfig) -> TableChange {
+        let opts = new.opts.borrow();
+        if self.deleted.is_some()
+            || self.name != new.name
+            || self.addr_type != new.addr_type
+            || self.sorted != opts.sorted
+            || self.config.opts.borrow().trie.unwrap_or(false) != opts.trie.unwrap_or(false)
+        {
+            return TableChange::Replace;
+        }
+        // Old channels may still validate rules while they are retiring.
+        let needed = opts.needs_trie() || !self.flowspec_links.is_empty();
+        match (self.trie.is_some(), needed) {
+            (false, true) => TableChange::AddTrie,
+            (true, false) => TableChange::DropTrie,
+            _ => TableChange::Reuse,
+        }
+    }
     pub fn is_ip(&self) -> bool {
         self.addr_type.is_ip()
     }
@@ -734,7 +779,7 @@ impl Core {
         self.event_free(tab.rt_event);
         self.timer_free(tab.prune_timer);
         self.timer_free(tab.settle_timer);
-        if tab.config.table.get() == t {
+        if tab.config.is_bound_to(t) {
             tab.config.table.set(TableId::NONE);
         }
         if tab.internal {
@@ -792,17 +837,15 @@ impl Core {
     /// Use new options for an existing table; `false` when it cannot be changed.
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
-        let opts = new.opts.borrow();
-        let is_same_trie = tab.config.opts.borrow().trie.unwrap_or(false) == opts.trie.unwrap_or(false);
-        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || !is_same_trie {
-            return false;
+        match tab.change_for(new) {
+            TableChange::Replace => return false,
+            TableChange::AddTrie => tab.use_trie(true),
+            TableChange::DropTrie => tab.use_trie(false),
+            TableChange::Reuse => {}
         }
-        // Old channels may still validate rules while they are retiring.
-        tab.use_trie(opts.needs_trie() || !tab.flowspec_links.is_empty());
         new.table.set(t);
         tab.name = new.name.clone();
-        tab.debug = opts.debug;
-        drop(opts);
+        tab.debug = new.opts.borrow().debug;
         // The old configuration still refers to the table too, because filters of
         // protocols being stopped may need it.
         tab.config = new.clone();

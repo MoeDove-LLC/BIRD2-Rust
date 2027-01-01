@@ -14,7 +14,19 @@ const EXTRA: &str = "ipv4 table spare; protocol dummy d {}";
 const CHANGED: &str = "8010 Configuration state changed\n";
 
 // An in-place change can become inadmissible while another table retires.
-static PROBE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Probe { id, reject: false }), ..DUMMY };
+static PROBE: ProtoClass = ProtoClass {
+    init: |_, id, _| Box::new(Probe { id, reject: false }),
+    parse_start: |_, cf, _| {
+        cf.check_soft = Some(|core, _, _, id, _| {
+            if id.and_then(|id| core.proto_ref::<Probe>(id)).is_some_and(|p| p.reject) {
+                return Err("probe refused".into());
+            }
+            Ok(())
+        });
+        Ok(())
+    },
+    ..DUMMY
+};
 struct Probe {
     id: ProtoId,
     reject: bool,
@@ -23,12 +35,6 @@ impl Proto for Probe {
     proto_common!();
     fn reconfigure(&mut self, _: &mut Core, _: &Rc<ProtoConfig>) -> bool {
         true
-    }
-    fn check_soft_reconfigure(&self, _: &Core, _: &ProtoConfig) -> Result<(), String> {
-        if self.reject {
-            return Err("probe refused".into());
-        }
-        Ok(())
     }
 }
 

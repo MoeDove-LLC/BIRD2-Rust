@@ -537,6 +537,7 @@ impl Parser<'_> {
             ls_areas: None,
             parent: None,
             proto: Cell::new(ProtoId::NONE),
+            check_soft: None,
             spec: Box::new(()),
         };
         self.replaced_spec = None;

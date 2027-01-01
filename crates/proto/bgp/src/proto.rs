@@ -728,22 +728,24 @@ impl BgpProto {
     /// Clusters from which the neighbor should not return routes, RFC 4456 8: that of a
     /// client, and all our clusters for other internal neighbors.
     pub(crate) fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
+        let (protos, id) = core.config.as_ref().map_or((&[][..], 0), |c| (&c.protos[..], c.router_id.get()));
+        self.clusters_for(protos, id)
+    }
+    pub(crate) fn clusters_for(&self, protos: &[Rc<ProtoConfig>], router_id: u32) -> Rc<[u32]> {
         if self.rr_client {
             return [self.rr_cluster_id].into();
         }
-        let Some(config) =
-            core.config.as_ref().filter(|_| self.is_internal && !self.conf.allow_local_cluster)
-        else {
+        if !self.is_internal || self.conf.allow_local_cluster {
             return [].into();
-        };
+        }
         let own_cluster = |cf: &Rc<ProtoConfig>| {
             let c = (cf.class.id == ProtoClassId::Bgp).then(|| cf.spec::<Rc<BgpConfig>>())?;
             // Sessions with another router ID belong to another reflector.
-            let id = core.proto_router_id(cf);
+            let id = if cf.router_id == 0 { router_id } else { cf.router_id };
             let is_ours = c.rr_client && c.local_as == self.local_as && id == self.local_id;
             is_ours.then_some(if c.rr_cluster_id != 0 { c.rr_cluster_id } else { id })
         };
-        let mut list: Vec<u32> = config.protos.iter().filter_map(own_cluster).collect();
+        let mut list: Vec<u32> = protos.iter().filter_map(own_cluster).collect();
         list.sort_unstable();
         list.dedup();
         list.into()
@@ -762,9 +764,6 @@ impl Proto for BgpProto {
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         self.do_shutdown(core)
-    }
-    fn check_soft_reconfigure(&self, core: &Core, new: &ProtoConfig) -> Result<(), String> {
-        self.check_soft_import(core, new)
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.do_reconfigure(core, new)
