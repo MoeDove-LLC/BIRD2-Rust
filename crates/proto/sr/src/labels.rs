@@ -2,6 +2,7 @@
 //! Those which have an entry are leased one by one as well: others keep away from them when the blocks change.
 
 use crate::config::{block_of, SrConfig};
+use crate::proto::Sr;
 use bird_core::linkstate::LabelBlocks;
 use bird_core::mpls::{RangeId, RangeTaken};
 use bird_core::prelude::*;
@@ -62,7 +63,7 @@ impl Ranges {
                 Err(taken) => {
                     self.retry = Some(core.now() + RETRY);
                     self.give_up(core, new);
-                    return Err(describe(core, name, taken));
+                    return Err(self.describe(core, name, taken));
                 }
             }
         }
@@ -132,13 +133,24 @@ impl Ranges {
     }
 }
 
-fn describe(core: &Core, range: &str, taken: RangeTaken) -> String {
-    let who = taken.by.and_then(|p| core.protos.get(p)).map(|p| p.name.clone());
-    match (taken.label, who) {
-        (Some(label), Some(who)) => format!("Label {label} of range {range} is still used by {who}"),
-        // It was returned by a protocol which has ended, and its neighbors may not know it yet.
-        (Some(label), None) => format!("Label {label} of range {range} was used just now"),
-        (None, Some(who)) => format!("Label range {range} is used by {who}"),
-        (None, None) => format!("There is no label range {range}"),
+impl Ranges {
+    /// Why a range is not ours
+    fn describe(&self, core: &Core, range: &str, taken: RangeTaken) -> String {
+        let who = taken.by.and_then(|p| core.protos.get(p)).map(|p| p.name.clone());
+        match (taken.label, who) {
+            (Some(label), Some(who)) => format!("Label {label} of range {range} is still used by {who}"),
+            // It was returned by a protocol which has ended, and its neighbors may not know it yet.
+            (Some(label), None) => format!("Label {label} of range {range} was used just now"),
+            (None, Some(who)) => {
+                // Another instance keeps its blocks until it gets the new ones, as we do.
+                let other = taken.by.and_then(|p| core.proto_ref::<Sr>(p)).filter(|o| o.waits_for.is_some());
+                let is_ours = |name: &&str| self.block_names().contains(name);
+                let waits_for_us = other.is_some_and(|o| o.conf().block_names().iter().any(is_ours));
+                let advice =
+                    if waits_for_us { ", which waits for one of ours: restart one of them" } else { "" };
+                format!("Label range {range} is used by {who}{advice}")
+            }
+            (None, None) => format!("There is no label range {range}"),
+        }
     }
 }

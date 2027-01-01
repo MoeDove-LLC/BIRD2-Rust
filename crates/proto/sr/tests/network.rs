@@ -940,6 +940,43 @@ fn returned_blocks() {
     assert_eq!(state(&c), ("up", "up"));
 }
 
+/// Two instances exchange their blocks. Each of them keeps its own until it can have the other one, so the log tells the
+/// administrator what to do.
+#[test]
+fn exchanged_blocks() {
+    let mut c = Chain::new(2);
+    let config = |c: &Chain, of_s: &str, of_s5: &str| {
+        let more = format!(
+            "ipv4 table igp5; protocol ospf v2 o5 {{ ipv4 {{ table igp5; }}; area 0 {{ interface \"none\"; }}; }}
+             protocol sr s5 {{ igp o5; ipv4 {{ table lsp4; igp table igp5; }}; mpls {{ table mtab; }};
+               global block {of_s5}; local block l5; }}"
+        );
+        let o = c.usual(1).with_more(&more);
+        let sr = format!("igp o; {} global block {of_s};", o.sr);
+        let ranges =
+            "label range ga { start 30000; length 100; }; label range gb { start 31000; length 100; };
+            label range l5 { start 32000; length 100; };";
+        Options { ranges: format!("{} {ranges}", o.ranges), ..o.with_sr(&sr) }
+    };
+    let o = config(&c, "ga", "gb");
+    c.configure(1, o);
+    c.net.run(secs(80));
+    assert!(c.cli(0, "show sr nodes").contains("30000-30099"));
+    c.log(1);
+    let o = config(&c, "gb", "ga");
+    c.configure(1, o);
+    c.net.run(secs(80));
+    let message = "s: Label range gb is used by s5, which waits for one of ours: restart one of them, so our blocks stay as they were \
+                   until then";
+    let log = c.log(1);
+    assert_eq!(log.iter().filter(|m| *m == message).count(), 1, "{log:?}");
+    c.net.lab_mut(1).command("restart s5");
+    c.net.run(secs(80));
+    assert!(c.cli(0, "show sr nodes").contains("31000-31099"));
+    assert_eq!((c.net.lab(1).state("s"), c.net.lab(1).state("s5")), ("up", "up"));
+    c.check_paths();
+}
+
 /// An instance gets one of its blocks and has to wait for the other one. It does not keep the first one meanwhile, so
 /// another instance can have that.
 #[test]

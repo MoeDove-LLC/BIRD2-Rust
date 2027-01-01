@@ -1286,6 +1286,7 @@ ospf1, area 0.0.0.0: no way without excluded routers and links
 | `Kernel has no MPLS` | The module `mpls_router` is not loaded, or the kernel accepts no labels: use `mpls setup on;` or the command in the log |
 | `Kernel accepts only labels below ...` | The same for the labels of our blocks. Protocol `kernel` has logged the command |
 | `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block, or the block has moved while this one was started again. The start follows by itself, at the latest after 30 s when the other one has returned them |
+| `Label range ... is used by ...` | Another instance of `sr` has the block. It gives it back when it has got another one. When that one `waits for one of ours`, both have exchanged their blocks: restart one of them |
 | `Waiting for ...` | The IGP does not run |
 
 `Kernel accepts only labels below ..., some adjacencies have none` in the log of a protocol which runs: the blocks are all right, and
