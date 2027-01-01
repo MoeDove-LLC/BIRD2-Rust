@@ -3,15 +3,15 @@
 On Debian and Ubuntu, the package `bird2-rust` takes the place of the programs of the
 installed package `bird2` and of nothing else: the service `bird`, its user, `/etc/bird` and
 all scripts which use `birdc` stay as they are. It works with the packages of Debian, of
-Ubuntu and of the developers of BIRD (`pkg.labs.nic.cz`). Needed are amd64 and Debian 12,
-Ubuntu 22.04 or newer (glibc 2.35).
+Ubuntu and of the developers of BIRD (`pkg.labs.nic.cz`). Needed are Debian 12,
+Ubuntu 22.04 or newer (glibc 2.35), on amd64 or arm64 (ARM with 64 bits).
 
 ## Get the package
 
 From the [releases](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), here with the
 [command of GitHub](https://cli.github.com), which can log in to a private repository:
 
-    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
 
 The second command has to say `OK`. It finds damaged files. The sums come from the same place
@@ -60,5 +60,6 @@ debuggers: install it, then for example `coredumpctl gdb bird`.
     git tag v2.20.1-3 && git push origin v2.20.1-3
 
 The first part is the version of the original which `bird --version` says, the number after it
-is ours. CI runs all checks, builds the packages, installs them over `bird2` on a computer of
-GitHub (`tests/package.sh`) and publishes them only if everything has passed.
+is ours. CI runs all checks, builds the packages for amd64 and arm64, each on a computer of GitHub
+with this architecture, installs them over `bird2` there (`tests/package.sh`) and publishes them
+only if everything has passed.

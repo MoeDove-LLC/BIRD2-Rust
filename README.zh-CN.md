@@ -21,7 +21,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
 
-    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
     sudo apt install ./bird2-rust_*.deb
 
@@ -32,7 +32,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
     sudo bird2-rust off         # 换回原版，on 再换过来
     sudo apt remove bird2-rust  # 卸载，恢复原版
 
-需要 amd64 和 Debian 12、Ubuntu 22.04 或更新的系统。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+需要 Debian 12、Ubuntu 22.04 或更新的系统，支持 amd64 和 arm64（64 位 ARM）。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ## 编译和安装
 
