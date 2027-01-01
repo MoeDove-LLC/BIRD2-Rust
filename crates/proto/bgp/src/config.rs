@@ -249,7 +249,7 @@ pub struct BgpConfig {
     pub local_ip: IpAddr,
     /// Zero for a dynamic BGP.
     pub remote_ip: IpAddr,
-    pub iface: Option<Rc<Iface>>,
+    pub iface: Option<Rc<IfaceRef>>,
     pub local_port: u16,
     pub remote_port: u16,
     pub peer_type: Option<PeerType>,
@@ -588,7 +588,7 @@ impl BgpConfig {
             && *remote_as == new.remote_as
             && *local_ip == new.local_ip
             && *remote_ip == new.remote_ip
-            && same_iface(iface.as_ref(), new.iface.as_ref())
+            && IfaceRef::same_for_reconfigure(iface, &new.iface)
             && *local_port == new.local_port
             && *remote_port == new.remote_port
             && *peer_type == new.peer_type

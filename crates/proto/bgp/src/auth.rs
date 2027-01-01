@@ -136,7 +136,7 @@ impl BgpProto {
 
     fn add_key(&self, core: &mut Core, (sk, usage): (SockId, Use), key: &AoKey) -> Result<(), ()> {
         let (prefix, pxlen) = self.key_prefix(usage);
-        core.sk_add_ao_key(sk, prefix, pxlen, self.conf.iface.as_ref(), key, false, false).map_err(|e| {
+        core.sk_add_ao_key(sk, prefix, pxlen, self.iface.as_ref(), key, false, false).map_err(|e| {
             let (name, s, r) = (&core.protos[self.id].name, key.send_id, key.recv_id);
             sk_log_error(name, &e);
             log_err!("{name}: Cannot add TCP-AO key {s}/{r} to BGP {} socket", usage.name());
@@ -151,7 +151,7 @@ impl BgpProto {
         rnext: Option<&AoKey>,
     ) -> Result<(), ()> {
         let (prefix, pxlen) = self.key_prefix(usage);
-        let iface = self.conf.iface.as_ref();
+        let iface = self.iface.as_ref();
         core.sk_delete_ao_key(sk, prefix, pxlen, iface, key, current, rnext).map_err(|e| {
             let (name, s, r) = (&core.protos[self.id].name, key.send_id, key.recv_id);
             sk_log_error(name, &e);
@@ -208,7 +208,7 @@ impl BgpProto {
             Some(r) => (r.prefix(), Some(r.pxlen())),
             None => (self.remote_ip, None),
         };
-        core.sk_set_md5(sk, addr, pxlen, self.conf.iface.as_ref(), password.as_deref())
+        core.sk_set_md5(sk, addr, pxlen, self.iface.as_ref(), password.as_deref())
             .map_err(|e| sk_log_error(&core.protos[self.id].name, &e))
     }
     /// Remove a key which does not work from all other sockets.

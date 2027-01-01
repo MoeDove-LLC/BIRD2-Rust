@@ -131,7 +131,7 @@ impl BgpProto {
         if self.conf.ipatt.is_some() || self.cf.parent.is_some() {
             return Ok(());
         }
-        let iface = self.conf.iface.clone().filter(|_| self.conf.strict_bind);
+        let iface = self.iface.clone().filter(|_| self.conf.strict_bind);
         let params = ListenParams::new(&self.conf, iface, core.protos[self.id].vrf.clone());
         let sk = Some(self.listen_attach(core, &params)?);
         self.listen.push(ListenRequest { params, sk });
@@ -270,7 +270,7 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
     let accepts = |p: &BgpProto| {
         let cf = &p.conf;
         let same_vrf = same_iface(core.protos[p.id].vrf.as_ref(), c.vrf.as_ref());
-        let right_iface = match (&cf.iface, &cf.ipatt) {
+        let right_iface = match (&p.iface, &cf.ipatt) {
             _ if !link && !cf.strict_bind => true,
             (Some(i), _) => same_iface(Some(i), c.iface.as_ref()),
             (None, Some(patt)) => c.iface.as_ref().is_some_and(|i| patt.matches(i, None)),

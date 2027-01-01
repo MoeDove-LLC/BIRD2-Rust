@@ -9,6 +9,7 @@ mod blocks;
 mod commit;
 mod glob;
 pub mod grammar;
+mod ifaces;
 mod igp;
 mod iproute;
 mod keywords;
@@ -23,6 +24,7 @@ pub mod tcpauth;
 mod tests;
 
 pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
+pub use ifaces::IfaceRef;
 pub(crate) use lexer::errno_text;
 pub use igp::{IgpName, IgpTables};
 pub use lexer::Tok;
@@ -32,7 +34,7 @@ pub use tcpauth::{TcpAuth, TcpAuthOptions};
 
 use crate::channel::ChannelConfig;
 use crate::cli::{CliAction, CliRef, ConfigReport};
-use crate::iface::{Iface, IfacePatt};
+use crate::iface::IfacePatt;
 use crate::log::{Level, LogConfig};
 use crate::proto::{ProtoClass, ProtoId};
 use crate::table::TableConfig;
@@ -99,7 +101,7 @@ pub struct ProtoConfig {
     pub is_template: bool,
     pub net_type: Option<NetType>,
     pub disabled: bool,
-    pub vrf: Option<Rc<Iface>>,
+    pub vrf: Option<Rc<IfaceRef>>,
     pub vrf_set: bool,
     pub debug: u32,
     pub mrtdump: u32,
@@ -183,6 +185,7 @@ pub struct TestSame {
 pub struct Config {
     pub file_name: String,
     pub protos: Vec<Rc<ProtoConfig>>,
+    iface_refs: Vec<std::rc::Weak<IfaceRef>>,
     rds: std::collections::HashMap<Rc<str>, rd::Reservation>,
     pub(crate) pending_attrs: crate::attrs::PendingAttrs,
     pub tables: Vec<Rc<TableConfig>>,
@@ -236,6 +239,7 @@ impl Config {
         Config {
             file_name: file_name.into(),
             protos: vec![],
+            iface_refs: vec![],
             rds: Default::default(),
             pending_attrs: Default::default(),
             tables: vec![],
@@ -412,6 +416,7 @@ impl Core {
         if let Err(msg) = rds {
             return p.err(msg);
         }
+        p.finish_ifaces();
         p.cf.text_size = p.lex.size;
         let files = ConfigFiles {
             inputs: p.lex.files,

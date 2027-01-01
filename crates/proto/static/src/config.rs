@@ -44,7 +44,7 @@ impl KnownHops {
         let hash = |l: &Rc<[Hop]>| {
             // The other options seldom differ.
             let mut h = self.hasher.build_hasher();
-            l.iter().for_each(|n| (n.via, n.weight, n.iface.as_ref().map(|i| i.index.get())).hash(&mut h));
+            l.iter().for_each(|n| (n.via, n.weight, n.iface.as_ref().map(|i| &i.name)).hash(&mut h));
             h.finish()
         };
         let number = hash(new);
@@ -93,7 +93,7 @@ pub struct Recursive {
 pub struct Hop {
     /// `NONE` for a device route.
     pub via: IpAddr,
-    pub iface: Option<Rc<Iface>>,
+    pub iface: Option<Rc<IfaceRef>>,
     pub labels: CompactVec<u32>,
     pub onlink: bool,
     /// Weight minus one.
@@ -103,7 +103,7 @@ pub struct Hop {
 impl PartialEq for Hop {
     fn eq(&self, o: &Hop) -> bool {
         self.via == o.via
-            && same_iface(self.iface.as_ref(), o.iface.as_ref())
+            && self.iface == o.iface
             && self.labels.len() == o.labels.len()
             && (self.labels.is_empty() || self.labels == o.labels)
             && self.onlink == o.onlink
@@ -251,7 +251,7 @@ fn hop(p: &mut Parser<'_>) -> CfResult<Hop> {
             h.iface = p.ipa_scope()?;
         }
         Val::String(s) => {
-            h.iface = Some(p.core.if_get_by_name(&s));
+            h.iface = Some(p.iface_ref(s));
             if p.at("%") {
                 return p.syntax_error();
             }
@@ -261,7 +261,7 @@ fn hop(p: &mut Parser<'_>) -> CfResult<Hop> {
     loop {
         if p.eat_kw("dev")? {
             let name = p.text()?;
-            h.iface = Some(p.core.if_get_by_name(&name));
+            h.iface = Some(p.iface_ref(name));
         } else if p.eat_kw("mpls")? {
             h.labels = p.label_stack()?.into_iter().collect();
         } else if p.eat_kw("onlink")? {
@@ -400,6 +400,27 @@ fn index_routes(routes: &mut Vec<StaticRoute>) {
 mod tests {
     use super::*;
     use bird_testkit::Lab;
+
+    #[test]
+    fn named_next_hops_are_shared_by_declaration() {
+        let mut core = Core::new(vec![&crate::STATIC]);
+        let text = r#"protocol static s {
+            disabled; ipv4;
+            route 10.0.0.0/8 via 192.0.2.1%port0;
+            route 11.0.0.0/8 via 192.0.2.1 dev "port1";
+            route 12.0.0.0/8 via 192.0.2.1 dev "port0";
+            route 13.0.0.0/8 via "port0";
+        }"#;
+        let cf = core.config_parse_str("test.conf", text).unwrap();
+        let routes = &cf.protos[0].spec::<StaticConfig>().routes;
+        let hops = |i: usize| routes[i].hops();
+        assert!(!std::ptr::eq(hops(0), hops(1)));
+        assert!(std::ptr::eq(hops(0), hops(2)));
+        let iface = |i| hops(i)[0].iface.as_ref().unwrap();
+        assert!(Rc::ptr_eq(iface(0), iface(3)));
+        assert_ne!(iface(0), iface(1));
+        assert!(core.ifaces.list.is_empty());
+    }
 
     /// Next hops of routes are kept once when they are the same.
     #[test]

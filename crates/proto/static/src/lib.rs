@@ -284,7 +284,8 @@ impl Static {
             let mut flags = NeighFlags::STICKY;
             flags.set(NeighFlags::ONLINK, h.onlink || is_onlink);
             flags.set(NeighFlags::IFACE, h.via.is_zero());
-            let Some(n) = core.neigh_find(self.id, h.via, h.iface.as_ref(), flags) else {
+            let iface = h.iface.as_ref().map(|i| i.published());
+            let Some(n) = core.neigh_find(self.id, h.via, iface.as_ref(), flags) else {
                 log_warn!("Invalid next hop {} of static route {}", h.via, r.net);
                 continue;
             };
@@ -645,6 +646,11 @@ fn show_hop(out: &mut String, h: &Hop, s: &HopState) {
 
 impl Proto for Static {
     proto_common!();
+
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        let routes = &self.cf.spec::<StaticConfig>().routes;
+        routes.iter().flat_map(StaticRoute::hops).filter_map(|h| h.iface.as_ref()).for_each(visit);
+    }
 
     fn start(&mut self, core: &mut Core) -> PState {
         igp_tables(&self.cf).tables().for_each(|t| core.rt_lock_table(t));

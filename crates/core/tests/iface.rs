@@ -2,6 +2,7 @@
 
 mod common;
 
+use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
 use common::{hooks, hooks_with, FakeConfig, Lab, FAKE};
 
@@ -249,20 +250,22 @@ fn feed_of_a_starting_protocol() {
     assert_eq!(h, ["f: iface eth0 up+create", "f: addr 10.0.0.1 up+create", "f: iface eth1 create"]);
 }
 
+fn update_device(core: &mut Core, name: &str, index: u32, flags: IfFlags, master_index: u32) {
+    let i = core.if_update(IfaceUpdate {
+        name: name.into(),
+        index,
+        flags,
+        mtu: 1500,
+        master_index,
+        lladdr: MacAddr::default(),
+        attrs: None,
+    });
+    core.if_end_partial_update(&i);
+}
+
 /// Interface with a master, or another VRF.
 fn device(l: &mut Lab, name: &str, index: u32, flags: IfFlags, master_index: u32) {
-    l.run(|core| {
-        let i = core.if_update(IfaceUpdate {
-            name: name.into(),
-            index,
-            flags,
-            mtu: 1500,
-            master_index,
-            lladdr: MacAddr::default(),
-            attrs: None,
-        });
-        core.if_end_partial_update(&i);
-    });
+    l.run(|core| update_device(core, name, index, flags, master_index));
     l.settle();
 }
 
@@ -290,6 +293,294 @@ fn vrf() {
     );
     assert!(l.cli("show protocols all a").contains("  VRF:            red\n"));
     assert!(l.cli("show protocols all b").contains("  VRF:            default\n"));
+}
+
+struct Device {
+    id: ProtoId,
+    live_started: bool,
+}
+
+impl Proto for Device {
+    proto_common!();
+
+    fn start(&mut self, core: &mut Core) -> PState {
+        self.live_started = core.find_proto("live").is_some_and(|id| core.protos[id].active);
+        let red = core.ifaces.list.iter().find(|i| i.name == "red").unwrap().clone();
+        assert!(red.has(IfFlags::SHUTDOWN));
+        update_device(core, "red", 10, UP | IfFlags::VRF, 0);
+        assert_eq!(red.index.get(), 10);
+        update_device(core, "blue", 20, UP | IfFlags::VRF, 0);
+        PState::Up
+    }
+    fn reconfigure(&mut self, _: &mut Core, _: &Rc<ProtoConfig>) -> bool {
+        true
+    }
+}
+
+fn lab_with_device_scan() -> Lab {
+    static DEVICE: ProtoClass = ProtoClass {
+        id: ProtoClassId::Device,
+        start_keywords: &["device"],
+        init: |_, id, _| Box::new(Device { id, live_started: false }),
+        ..bird_testkit::DUMMY
+    };
+    Lab::new(&[&FAKE, &DEVICE])
+}
+
+#[test]
+fn cold_start_binds_the_first_device_scan() {
+    let mut l = lab_with_device_scan();
+    let text = r#"protocol fake live { vrf "red"; } protocol device scan { vrf "red"; }"#;
+    l.configure(text);
+    let first = l.proto("live").id;
+    let scan = l.proto("scan").id;
+    l.configure(text);
+    assert_eq!(l.proto("scan").id, scan);
+    assert_eq!(l.proto("live").id, first);
+
+    l.iface_delete("red");
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    l.configure(text);
+    assert_ne!(l.proto("live").id, first);
+}
+
+#[test]
+fn active_device_keeps_its_binding_across_a_rescan() {
+    struct Rescan {
+        id: ProtoId,
+    }
+    impl Proto for Rescan {
+        proto_common!();
+
+        fn start(&mut self, core: &mut Core) -> PState {
+            update_device(core, "red", 10, UP | IfFlags::VRF, 0);
+            PState::Up
+        }
+        fn reconfigure(&mut self, core: &mut Core, _: &Rc<ProtoConfig>) -> bool {
+            update_device(core, "red", 11, UP | IfFlags::VRF, 0);
+            true
+        }
+    }
+    static DEVICE: ProtoClass = ProtoClass {
+        id: ProtoClassId::Device,
+        start_keywords: &["device"],
+        init: |_, id, _| Box::new(Rescan { id }),
+        ..bird_testkit::DUMMY
+    };
+
+    for settle in [true, false] {
+        let mut l = Lab::new(&[&DEVICE]);
+        let text = r#"protocol device scan { vrf "red"; }"#;
+        assert_eq!(l.commit(text, Reconfig::Hard), CommitResult::Done);
+        let id = l.proto("scan").id;
+        assert_eq!(l.proto("scan").vrf.as_ref().unwrap().index.get(), 10);
+        if settle {
+            l.settle();
+        }
+
+        // This instance started on index 10 even if its first event has yet to run.
+        assert_eq!(l.configure(text), CommitResult::Done);
+        assert_eq!(l.proto("scan").id, id);
+        assert_eq!(l.proto("scan").vrf.as_ref().unwrap().index.get(), 11);
+        l.configure(text);
+        assert_ne!(l.proto("scan").id, id, "settle={settle}");
+        // Its replacement scanned during deferred cleanup. That scan must
+        // not trigger another replacement on the very next commit.
+        let replacement = l.proto("scan").id;
+        l.configure(text);
+        assert_eq!(l.proto("scan").id, replacement, "settle={settle}");
+    }
+}
+
+#[test]
+fn adding_device_binds_new_names_after_the_first_device_scan() {
+    let mut l = lab_with_device_scan();
+    l.configure(r#"protocol fake keep { vrf "blue"; }"#);
+    let keep = l.proto("keep").id;
+    let text = r#"protocol fake keep { vrf "blue"; }
+                  protocol fake live { vrf "red"; }
+                  protocol device scan {}"#;
+    l.configure(text);
+    assert_eq!(l.proto("keep").id, keep);
+    let live = l.proto("live").id;
+    l.configure(text);
+    // Only keep had already started when its placeholder became a device.
+    assert_ne!(l.proto("keep").id, keep);
+    assert_eq!(l.proto("live").id, live);
+}
+
+#[test]
+fn first_device_scan_during_reconfiguration() {
+    let text = r#"protocol fake live { vrf "red"; } protocol device scan { vrf "red"; }"#;
+    // A disabled instance can be replaced and started before new instances
+    // are added. Preserve the identity that live actually started with.
+    for (before, started) in [
+        (r#"template fake saved { vrf "red"; } protocol fake other {}"#, false),
+        ("protocol fake live { disabled; }", true),
+        ("protocol device scan { disabled; }", false),
+        ("protocol fake live { disabled; } protocol device scan { disabled; }", true),
+        ("protocol device scan { disabled; } protocol fake live { disabled; }", false),
+        (r#"protocol device scan { disabled; } protocol fake live { disabled; vrf "red"; }"#, false),
+        (r#"protocol fake removed { vrf "red"; }"#, false),
+        ("protocol fake removed { neighbor fe80::1%red sticky; }", false),
+    ] {
+        let mut l = lab_with_device_scan();
+        l.configure(before);
+        l.configure(text);
+        let scan = l.proto("scan").id;
+        assert_eq!(l.core.proto_ref::<Device>(scan).unwrap().live_started, started, "{before}");
+        let live = l.proto("live").id;
+        l.configure(text);
+        assert_eq!(l.proto("live").id != live, started, "{before}");
+        assert_eq!(l.proto("scan").id != scan, started, "{before}");
+    }
+}
+
+#[test]
+fn first_device_scan_before_an_existing_user() {
+    let mut l = lab_with_device_scan();
+    l.configure(r#"protocol device scan { disabled; } protocol fake live { vrf "red"; }"#);
+    let old = l.proto("live").id;
+    let text = r#"protocol device scan {} protocol fake live { vrf "red"; }"#;
+    l.configure(text);
+    let live = l.proto("live").id;
+    // The old instance saw the placeholder. Its replacement sees the device.
+    assert_ne!(live, old);
+    l.configure(text);
+    assert_eq!(l.proto("live").id, live);
+}
+
+#[test]
+fn first_device_scan_respects_protocol_specific_references() {
+    for (before, started) in [("protocol fake other {}", false), ("protocol fake live { disabled; }", true)] {
+        let mut l = lab_with_device_scan();
+        l.configure(before);
+        l.configure(
+            r#"protocol fake live { neighbor fe80::1%red sticky; }
+               protocol device scan { vrf "red"; }"#,
+        );
+        // Only the neighbor can have used the shared binding before the scan.
+        let red = l.core.if_find_by_name("red").unwrap();
+        assert_eq!(l.proto("scan").cf.vrf != Some(IfaceRef::bound(&red)), started, "{before}");
+    }
+}
+
+#[test]
+fn queued_interface_names_do_not_pin_devices() {
+    let mut l = lab("protocol fake blocker { slow stop; }");
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    let old = Rc::downgrade(&l.core.if_find_by_name("red").unwrap());
+    assert_eq!(l.configure("protocol fake live {}"), CommitResult::Progress);
+    assert_eq!(l.configure(r#"protocol fake live { vrf "cancelled"; }"#), CommitResult::Queued);
+    assert_eq!(l.run(Core::config_undo), CommitResult::Unqueued);
+    let text = r#"protocol fake live { vrf "red"; neighbor fe80::1%port0 sticky; }"#;
+    assert_eq!(l.configure(text), CommitResult::Queued);
+    assert_eq!(l.core.ifaces.list.len(), 1);
+    l.run(|core| {
+        core.if_start_update();
+        core.if_end_update();
+    });
+    l.settle();
+    assert!(old.upgrade().is_none());
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    let current = l.core.if_find_by_name("red").unwrap();
+    common::finish(&mut l, "blocker");
+    assert!(Rc::ptr_eq(l.proto("live").vrf.as_ref().unwrap(), &current));
+    assert_eq!(l.proto("live").cf.vrf, Some(IfaceRef::bound(&current)));
+    assert_eq!(l.core.ifaces.list.len(), 2);
+    let port = l.core.ifaces.list.iter().find(|i| i.name == "port0").unwrap();
+    assert!(port.has(IfFlags::SHUTDOWN));
+}
+
+#[test]
+fn preview_uses_the_current_identity_of_a_placeholder() {
+    let text = r#"protocol fake live { vrf "red"; }"#;
+    let mut l = lab(text);
+    let running = l.proto("live").cf.clone();
+    let pending = l.core.config_parse_str("test.conf", text).unwrap();
+    let vrf = &pending.protos[0].vrf;
+    assert!(running.vrf.as_ref().unwrap().published().has(IfFlags::SHUTDOWN));
+    assert_ne!(&running.vrf, vrf);
+    assert!(IfaceRef::same_for_reconfigure(&running.vrf, vrf));
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    assert!(!IfaceRef::same_for_reconfigure(&running.vrf, vrf));
+    assert!(vrf.as_ref().unwrap().get().is_none());
+}
+
+#[test]
+fn preview_and_commit_preserve_only_the_same_attachment() {
+    let mut l = Lab::new(&[&FAKE]);
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    device(&mut l, "blue", 20, UP | IfFlags::VRF, 0);
+    device(&mut l, "port", 1, UP, 10);
+    let text = r#"protocol fake live { vrf "port"; }"#;
+    l.configure(text);
+    let first = l.proto("live").id;
+    let pending = l.core.config_parse_str("test.conf", text).unwrap();
+    let vrf = pending.protos[0].vrf.clone();
+    for flags in [UP - IfFlags::LINK_UP, UP - IfFlags::ADMIN_UP, UP] {
+        device(&mut l, "port", 1, flags, 10);
+        assert!(IfaceRef::same_for_reconfigure(&l.proto("live").cf.vrf, &vrf));
+        l.configure(text);
+        assert_eq!(l.proto("live").id, first);
+    }
+    let running = l.proto("live").cf.clone();
+    device(&mut l, "port", 1, UP, 20);
+    device(&mut l, "port", 1, UP, 10);
+    assert!(!IfaceRef::same_for_reconfigure(&running.vrf, &vrf));
+    assert!(vrf.as_ref().unwrap().get().is_none());
+    l.run(|core| core.config_commit(pending, Reconfig::Hard, Btime::ZERO));
+    l.settle();
+    assert_ne!(l.proto("live").id, first);
+    assert_ne!(l.proto("live").cf.vrf, running.vrf);
+    assert_eq!(l.proto("live").cf.vrf, vrf);
+}
+
+#[test]
+fn binding_detects_master_deletion_before_port_resolution() {
+    let mut core = Core::default();
+    update_device(&mut core, "red", 10, UP | IfFlags::VRF, 0);
+    update_device(&mut core, "port", 1, UP, 10);
+    let port = core.if_find_by_index(1).unwrap();
+    let red = core.if_find_by_index(10).unwrap();
+    let running = IfaceRef::bound(&port);
+    update_device(&mut core, "red", 10, IfFlags::VRF | IfFlags::MULTICAST, 0);
+    assert_eq!(running, IfaceRef::bound(&port));
+    core.if_delete(&red);
+    assert_ne!(running, IfaceRef::bound(&port));
+    update_device(&mut core, "red", 10, UP | IfFlags::VRF, 0);
+    assert_ne!(running, IfaceRef::bound(&port));
+}
+
+#[test]
+fn undo_binds_the_current_interface_generation() {
+    let mut l = Lab::new(&[&FAKE]);
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    let red = l.core.if_find_by_name("red").unwrap();
+    let original = IfaceRef::bound(&red);
+    l.configure(r#"protocol fake live { vrf "red"; } protocol fake blocker { slow stop; }"#);
+    let old = l.proto("live").cf.clone();
+    assert_eq!(old.vrf.as_ref(), Some(&original));
+    let target = r#"protocol fake live { vrf "red"; }"#;
+    assert_eq!(l.configure(target), CommitResult::Progress);
+    let intermediate = l.proto("live").cf.clone();
+    assert_eq!(intermediate.vrf, old.vrf);
+    assert!(!Rc::ptr_eq(intermediate.vrf.as_ref().unwrap(), old.vrf.as_ref().unwrap()));
+    assert_eq!(l.run(Core::config_undo), CommitResult::Queued);
+    l.iface_delete("red");
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    assert!(Rc::ptr_eq(&red, &l.core.if_find_by_name("red").unwrap()));
+    let current = IfaceRef::bound(&red);
+    assert_ne!(original, current);
+    assert_eq!(old.vrf.as_ref(), Some(&original));
+    assert!(!IfaceRef::same_for_reconfigure(&intermediate.vrf, &old.vrf));
+    let before = l.proto("live").id;
+    common::finish(&mut l, "blocker");
+    assert_ne!(l.proto("live").id, before);
+    assert_eq!(l.proto("live").cf.vrf.as_ref(), Some(&current));
+    assert_eq!(intermediate.vrf.as_ref(), Some(&original));
+    assert!(IfaceRef::same_for_reconfigure(&l.proto("live").cf.vrf, &intermediate.vrf));
+    assert!(Rc::ptr_eq(l.proto("live").vrf.as_ref().unwrap(), &red));
 }
 
 /// A given interface may be outside of the VRF, for example in a static route

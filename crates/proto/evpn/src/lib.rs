@@ -116,6 +116,7 @@ struct Flood {
 struct Evpn {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
+    device: Option<Rc<Iface>>,
     eth: Option<ChannelId>,
     evpn: Option<ChannelId>,
     rd: Rd,
@@ -161,9 +162,11 @@ impl Evpn {
         core.protos[id].wants = Wants::IFACES | Wants::ROUTES;
         core.protos[id].rejects_own = true;
         core.protos[id].any_order = true;
+        let encap = cf.spec::<EvpnConfig>().encaps.first();
         Evpn {
             id,
             cf: cf.clone(),
+            device: encap.and_then(|e| e.device.as_ref()).map(|i| i.published()),
             eth,
             evpn,
             rd: Rd::NONE,
@@ -195,7 +198,7 @@ impl Evpn {
         self.config().encaps.first()
     }
     fn device(&self) -> Option<&Rc<Iface>> {
-        self.encap()?.device.as_ref()
+        self.device.as_ref()
     }
 
     // Start and end
@@ -461,7 +464,7 @@ impl Evpn {
 
     fn receiver(&self) -> Option<Receiver<'_>> {
         let encap = self.encap()?;
-        Some(Receiver { device: encap.device.as_ref()?, is_default: encap.is_default })
+        Some(Receiver { device: self.device()?, is_default: encap.is_default })
     }
     /// Convert a route which can be used.
     fn receive(
@@ -810,10 +813,8 @@ impl Evpn {
         let number = |v: Option<u32>| v.unwrap_or(0);
         let root = self.tunnel.as_ref().and_then(|t| t.root);
         let router = self.tunnel.as_ref().map(|t| t.router);
-        let is_same_encap = |a: &Encap, b: &Encap| {
-            a.device.as_ref().map(|i| &i.name) == b.device.as_ref().map(|i| &i.name)
-                && (a.router == b.router || Some(b.router) == router)
-        };
+        let is_same_encap =
+            |a: &Encap, b: &Encap| a.device == b.device && (a.router == b.router || Some(b.router) == router);
         old.rd == new.rd
             && (old.vni == new.vni || new.vni.is_some() && new.vni == root.map(|r| r.vni))
             && number(old.vid) == number(new.vid)
@@ -901,6 +902,10 @@ fn is_static(a: &Rta) -> bool {
 
 impl Proto for Evpn {
     bird_core::proto_common!();
+
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.config().encaps.iter().filter_map(|e| e.device.as_ref()).for_each(visit);
+    }
 
     /// Wait for the tunnel device (`evpn_start`).
     fn start(&mut self, core: &mut Core) -> PState {

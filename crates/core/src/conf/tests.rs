@@ -88,6 +88,14 @@ impl Drop for Dir {
 }
 
 #[test]
+fn superseded_interface_names_leave_no_slots() {
+    let options: String = (0..256).map(|n| format!(r#"vrf "unused{n}";"#)).collect();
+    let cf = parse(&format!(r#"protocol dummy {{ {options} vrf "red"; }}"#)).unwrap();
+    assert_eq!(cf.iface_refs.len(), 1);
+    assert_eq!(&*cf.iface_refs[0].upgrade().unwrap().name, "red");
+}
+
+#[test]
 fn global_options() {
     let cf = parse_with_proto(
         "router id 1.2.3.4; hostname \"abc\"; define a = 5; watchdog timeout 1500 ms; watchdog warning 7 ms;

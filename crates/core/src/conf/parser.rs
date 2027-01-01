@@ -21,10 +21,9 @@
 use super::keywords::{meaning, AttrNames, Word};
 use super::lexer::{is_same, Lexer, Pos, Tok};
 use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
-use super::{CfError, CfResult, Config, ProtoConfig};
+use super::{CfError, CfResult, Config, IfaceRef, ProtoConfig};
 use crate::filter::block::Block;
 use crate::filter::{AttrDef, Line, Ty, Val};
-use crate::iface::Iface;
 use crate::log::Level;
 use crate::table::TableConfig;
 use crate::Core;
@@ -44,6 +43,7 @@ pub struct Parser<'a> {
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
     pub(super) declarations: HashMap<Rc<str>, Rc<ProtoConfig>>,
+    pub(super) iface_names: HashMap<Rc<str>, Rc<IfaceRef>>,
     table_orders: Vec<TableOrder>,
     pub(super) labelled: Vec<super::igp::Labelled>,
     pub(super) vpn_imports: Vec<(Rc<str>, Rc<TableConfig>)>,
@@ -101,6 +101,7 @@ impl<'a> Parser<'a> {
             scope,
             replaced_spec: None,
             declarations: HashMap::new(),
+            iface_names: HashMap::new(),
             table_orders: vec![],
             labelled: vec![],
             vpn_imports: vec![],
@@ -520,12 +521,12 @@ impl<'a> Parser<'a> {
         self.value(ip_token, |v| if let Val::Ip(a) = v { Some(*a) } else { None }, "IP address expected")
     }
     /// `[%iface]`
-    pub fn ipa_scope(&mut self) -> CfResult<Option<Rc<Iface>>> {
+    pub fn ipa_scope(&mut self) -> CfResult<Option<Rc<IfaceRef>>> {
         if !self.eat("%")? {
             return Ok(None);
         }
         let s = self.symbol()?;
-        Ok(Some(self.core.if_get_by_name(&s.name)))
+        Ok(Some(self.iface_ref(s.name.clone())))
     }
     /// Number or IPv4 address, as for router IDs.
     pub fn idval(&mut self) -> CfResult<u32> {

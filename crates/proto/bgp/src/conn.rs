@@ -134,7 +134,7 @@ impl BgpProto {
             D_EVENTS,
             "Connecting to {}{} from local address {}{}",
             par.daddr,
-            scope_text(par.daddr, cf.iface.as_ref()),
+            scope_text(par.daddr, self.iface.as_ref()),
             par.saddr,
             scope_text(par.saddr, par.iface.as_ref())
         );

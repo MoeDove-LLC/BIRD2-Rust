@@ -222,20 +222,23 @@ impl Core {
     /// Pass the configuration to all modules. Returns `true` when it was
     /// accepted by all of them immediately.
     fn config_do_commit(&mut self, change: Change) -> bool {
-        let (new, ty) = match change {
+        let (new, ty, timeout) = match change {
             Change::New(mut cf, ty, timeout) => {
                 let candidate = Rc::get_mut(&mut cf).expect("unpublished configuration is private");
                 candidate.pending_attrs.publish(&mut self.custom_attrs);
                 self.conf.undo = self.config.as_ref().map(|_| ty);
-                if timeout > Btime::ZERO {
-                    self.update_time();
-                    let timer = self.config_timer();
-                    self.timer_start(timer, timeout);
-                }
-                (cf, ty)
+                (cf, ty, timeout)
             }
-            Change::Undo(ty) => (self.conf.old.take().expect("undo without previous configuration"), ty),
+            Change::Undo(ty) => {
+                (self.conf.old.take().expect("undo without previous configuration"), ty, Btime::ZERO)
+            }
         };
+        new.bind_ifaces(self);
+        if timeout > Btime::ZERO {
+            self.update_time();
+            let timer = self.config_timer();
+            self.timer_start(timer, timeout);
+        }
         self.conf.generation += 1;
         self.conf.undo_failed = false;
         let old = self.config.replace(new.clone());

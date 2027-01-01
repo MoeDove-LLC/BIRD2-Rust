@@ -13,7 +13,7 @@ use crate::arena::Id;
 use crate::attrs::{Eattr, Rta, RteSrc};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::cli::{CliCommand, CliRef};
-use crate::conf::{CfResult, Parser, ProtoConfig};
+use crate::conf::{CfResult, IfaceRef, Parser, ProtoConfig};
 use crate::evloop::EventId;
 use crate::filter::{AttrDef, FilterRef};
 use crate::iface::{IfChange, Ifa, Iface};
@@ -254,6 +254,9 @@ pub trait Proto: Any {
     /// copy of it for another thread.
     fn debug_changed(&mut self, core: &mut Core) {}
 
+    /// Visit the protocol-specific interface references used by this instance.
+    /// The core visits the common VRF option separately.
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {}
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {}
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {}
     fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {}

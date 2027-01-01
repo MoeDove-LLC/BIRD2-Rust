@@ -60,7 +60,7 @@ pub struct FakeConfig {
     once: bool,
     /// Number of announced routes 10.X.0.0/16.
     routes: u32,
-    neighbors: Vec<(IpAddr, Option<Rc<Iface>>, NeighFlags)>,
+    neighbors: Vec<(IpAddr, Option<Rc<IfaceRef>>, NeighFlags)>,
     interfaces: bool,
     lock: Option<IpAddr>,
     /// Take part in the recovery after a graceful restart.
@@ -101,7 +101,7 @@ fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         loop {
             if p.eat_kw("dev")? {
                 let name = p.text()?;
-                iface = Some(p.core.if_get_by_name(&name));
+                iface = Some(p.iface_ref(name));
                 if a.is_zero() {
                     flags |= NeighFlags::IFACE;
                 }
@@ -166,6 +166,7 @@ impl Proto for Fake {
         let cf = self.cf.clone();
         let c = cf.spec::<FakeConfig>();
         for (a, iface, flags) in &c.neighbors {
+            let iface = iface.as_ref().map(|i| i.published());
             let found = core.neigh_find(self.id, *a, iface.as_ref(), *flags);
             let text = found.as_ref().map_or("none".into(), |n| reach(n));
             self.note(core, &format!("neighbor {a} {text}"));
@@ -222,6 +223,9 @@ impl Proto for Fake {
         true
     }
 
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.cf.spec::<FakeConfig>().neighbors.iter().filter_map(|(_, i, _)| i.as_ref()).for_each(visit);
+    }
     fn if_notify(&mut self, core: &mut Core, c: IfChange, i: &Rc<Iface>) {
         self.note(core, &format!("iface {} {}", i.name, changes(c)));
     }

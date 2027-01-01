@@ -89,7 +89,7 @@ const SCAN_REST: i64 = 10;
 
 #[derive(Clone, Debug)]
 struct BridgeConfig {
-    device: Option<Rc<Iface>>,
+    device: Option<Rc<IfaceRef>>,
     vlan_filtering: bool,
     scan_time: Btime,
 }
@@ -102,8 +102,7 @@ impl Default for BridgeConfig {
 fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     if p.eat_kws(&["bridge", "device"])? {
         let name = p.text()?;
-        let iface = p.core.if_get_by_name(&name);
-        cf.spec_mut::<BridgeConfig>().device = Some(iface);
+        cf.spec_mut::<BridgeConfig>().device = Some(p.iface_ref(name));
     } else if p.eat_kws(&["vlan", "filtering"])? {
         cf.spec_mut::<BridgeConfig>().vlan_filtering = p.bool()?;
     } else if p.eat_kws(&["scan", "time"])? {
@@ -178,6 +177,7 @@ impl Withdrawal {
 struct Bridge {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
+    device: Option<Rc<Iface>>,
     main: Option<ChannelId>,
     timer: Option<TimerId>,
     retry_event: Option<EventId>,
@@ -227,6 +227,7 @@ impl Bridge {
         Bridge {
             id,
             cf: cf.clone(),
+            device: cf.spec::<BridgeConfig>().device.as_ref().map(|i| i.published()),
             main,
             timer: None,
             retry_event: None,
@@ -247,10 +248,10 @@ impl Bridge {
         self.cf.spec()
     }
     fn index(&self) -> u32 {
-        self.config().device.as_ref().map_or(0, |i| i.index.get())
+        self.device.as_ref().map_or(0, |i| i.index.get())
     }
     fn is_device(&self, i: &Rc<Iface>) -> bool {
-        self.config().device.as_ref().is_some_and(|d| Rc::ptr_eq(d, i))
+        self.device.as_ref().is_some_and(|d| Rc::ptr_eq(d, i))
     }
 
     // Start and end
@@ -259,7 +260,7 @@ impl Bridge {
     /// (`kbr_check_iface`, `kbr_sys_start`).
     fn check(&self, core: &Core) -> Result<(), (bird_core::log::Level, String)> {
         use bird_core::log::Level::{Err as Problem, Warn};
-        let Some(i) = &self.config().device else { return Ok(()) };
+        let Some(i) = &self.device else { return Ok(()) };
         if iface_attr(i, EA_IFACE_TYPE) != Some(IF_TYPE_BRIDGE) {
             return Err((Problem, format!("Interface {} is not a bridge", i.name)));
         }
@@ -281,7 +282,7 @@ impl Bridge {
     /// Begin work if it is possible. The same problem is not logged again when
     /// something else has changed.
     fn try_start(&mut self, core: &mut Core, is_new: bool) {
-        let is_up = self.config().device.as_ref().is_some_and(|i| i.is_up());
+        let is_up = self.device.as_ref().is_some_and(|i| i.is_up());
         if !is_up || core.protos[self.id].state != PState::Start {
             return;
         }
@@ -328,7 +329,7 @@ impl Bridge {
             core.with_proto::<Bridge, _>(id, |p, core| p.notice(core, n));
         };
         core.krt_watch(id, EventKinds::FDB, Rc::new(watch));
-        if let (true, Some(i)) = (self.config().vlan_filtering, &self.config().device) {
+        if let (true, Some(i)) = (self.config().vlan_filtering, &self.device) {
             let topic = format!("vlan:{}", i.name);
             let hook = move |core: &mut Core, msg: &dyn std::any::Any| {
                 let Some(msg) = msg.downcast_ref::<VlanRequest>() else { return };
@@ -994,6 +995,10 @@ impl Kernel for Netlink<'_> {
 impl Proto for Bridge {
     bird_core::proto_common!();
 
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.config().device.iter().for_each(visit);
+    }
+
     fn start(&mut self, _core: &mut Core) -> PState {
         PState::Start
     }
@@ -1003,9 +1008,8 @@ impl Proto for Bridge {
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let c = new.spec::<BridgeConfig>();
-        let is_same = c.device.as_ref().is_some_and(|i| self.is_device(i));
         let id = self.id;
-        if !is_same || c.vlan_filtering != self.config().vlan_filtering {
+        if c.device != self.config().device || c.vlan_filtering != self.config().vlan_filtering {
             return false;
         }
         if !core.proto_configure_channels(self, id, new) {

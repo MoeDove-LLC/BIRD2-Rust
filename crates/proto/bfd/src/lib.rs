@@ -349,7 +349,8 @@ impl Bfd {
         let text =
             format!("{}{}", n.cf.addr, n.cf.iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name)));
         let name = core.protos[self.id].name.clone();
-        match core.neigh_find(self.id, n.cf.addr, n.cf.iface.as_ref(), NeighFlags::STICKY) {
+        let iface = n.cf.iface.as_ref().map(|i| i.published());
+        match core.neigh_find(self.id, n.cf.addr, iface.as_ref(), NeighFlags::STICKY) {
             None => log_err!("{name}: Invalid remote address {text}"),
             Some(nb) if self.neighbors.iter().any(|x| x.is_at(&nb)) => {
                 log_err!("{name}: Duplicate neighbor {}", n.cf.addr)
@@ -404,7 +405,10 @@ impl Bfd {
         removed.into_iter().for_each(|mut n| stop_neighbor(core, &mut n));
         std::mem::swap(&mut self.neighbors, &mut kept);
         for cf in new.neighbors.iter() {
-            if !self.neighbors.iter().any(|n| n.cf == *cf) {
+            if let Some(n) = self.neighbors.iter_mut().find(|n| n.cf == *cf) {
+                // An undo may rebind the old configuration's interface.
+                n.cf = cf.clone();
+            } else {
                 self.start_neighbor(core, cf.clone());
             }
         }
@@ -486,6 +490,10 @@ fn merge_options(core: &Core, requests: &[BfdRequestId], cf: &IfaceConfig) -> (P
 
 impl Proto for Bfd {
     proto_common!();
+
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.config().neighbors.iter().filter_map(|n| n.iface.as_ref()).for_each(visit);
+    }
 
     fn start(&mut self, core: &mut Core) -> PState {
         let pid = self.id;

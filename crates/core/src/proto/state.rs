@@ -13,7 +13,6 @@ use crate::channel::ChState;
 use crate::conf::Config;
 use crate::evloop::{Owner, TimerId};
 use crate::log::Level;
-use crate::iface::same_iface;
 use crate::{die, log_info, trace};
 use std::collections::HashMap;
 
@@ -77,7 +76,7 @@ impl Core {
             main_channel: None,
             main_source: None,
             src_info: None,
-            vrf: cf.vrf.clone(),
+            vrf: cf.vrf.as_ref().map(|v| v.published()),
             vrf_set: cf.vrf_set,
             mpls_channel: None,
             mpls_map: None,
@@ -173,8 +172,14 @@ impl Core {
             let parent = self.protos[pid].cf.parent.as_ref().and_then(|p| self.protos.get(p.proto.get()));
             let is_recovering =
                 self.pstate.recovery.is_starting() || parent.is_some_and(|p| p.gr_recovery) || p.gr_recovery;
+            let before = (p.class.id == ProtoClassId::Device).then(|| self.if_generation());
             self.protos[pid].gr_recovery = is_recovering;
             if let Some(state) = self.with_inst(pid, |p, core| p.start(core)) {
+                // Bind the first scan before the device becomes active. Its
+                // start event can run after another configuration has committed.
+                if let (Some(before), Some(config)) = (before, &self.config) {
+                    config.refresh_ifaces_after_scan(self, before);
+                }
                 self.proto_notify_state(pid, state);
             }
         }
@@ -460,7 +465,10 @@ impl Core {
                 order.sort_by_key(|pid| !self.protos[*pid].class.id.makes_paths());
             }
             for pid in order {
+                // Enabling or reconfiguring device may scan before later instances switch.
+                let before = self.if_generation();
                 self.proto_commit(pid, new, old, force_restart);
+                new.refresh_ifaces_after_scan(self, before);
                 self.run_deferred();
             }
         }
@@ -587,7 +595,7 @@ impl Core {
             || nc.class.id != oc.class.id
             || nc.net_type != oc.net_type
             || nc.disabled != p.disabled
-            || !same_iface(nc.vrf.as_ref(), oc.vrf.as_ref())
+            || !IfaceRef::same_for_reconfigure(&oc.vrf, &nc.vrf)
             || nc.vrf_set != oc.vrf_set
         {
             return false;

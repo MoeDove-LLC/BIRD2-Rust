@@ -248,7 +248,7 @@ fn neighbor_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
         c.ipatt = Some(Rc::new(p.iface_patt(false)?));
     } else if p.eat_kw("interface")? {
         let name = p.text()?;
-        c.iface = Some(p.core.if_get_by_name(&name));
+        c.iface = Some(p.iface_ref(name));
     } else {
         return Ok(false);
     }

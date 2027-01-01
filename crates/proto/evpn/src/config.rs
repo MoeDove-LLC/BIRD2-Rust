@@ -22,7 +22,7 @@ pub struct EvpnConfig {
 /// Encapsulation in VXLAN, the only one which is supported.
 #[derive(Clone)]
 pub struct Encap {
-    pub device: Option<Rc<Iface>>,
+    pub device: Option<Rc<IfaceRef>>,
     /// Zero when it is to be learned from the device.
     pub router: IpAddr,
     /// Use it for routes which do not specify any.
@@ -80,7 +80,7 @@ fn parse_encap(p: &mut Parser<'_>) -> CfResult<Encap> {
     p.opt_block(|p| {
         if p.eat_kws(&["tunnel", "device"])? {
             let name = p.text()?;
-            e.device = Some(p.core.if_get_by_name(&name));
+            e.device = Some(p.iface_ref(name));
         } else if p.eat_kws(&["router", "address"])? {
             e.router = p.ipa()?;
         } else if p.eat_kw("default")? {

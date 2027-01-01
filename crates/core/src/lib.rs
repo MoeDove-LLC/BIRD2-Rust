@@ -55,7 +55,7 @@ pub mod prelude {
     pub use crate::attrs::*;
     pub use crate::channel::*;
     pub use crate::cli::{Cli, CliAction, CliCommand, CliRef};
-    pub use crate::conf::{CfError, CfResult, Parser, ProtoConfig, Tok};
+    pub use crate::conf::{CfError, CfResult, IfaceRef, Parser, ProtoConfig, Tok};
     pub use crate::dump::Dump;
     pub use crate::evloop::{proto_hook, EventId, Hook, Owner, TimerId};
     pub use crate::filter::{AttrDef, DynAttr, FilterRef, FilterResult, Ty, Val};

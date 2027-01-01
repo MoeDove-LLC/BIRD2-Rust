@@ -625,7 +625,7 @@ impl Parser<'_> {
                 None
             } else {
                 let name = self.text()?;
-                Some(self.core.if_get_by_name(&name))
+                Some(self.iface_ref(name))
             };
             cf.vrf_set = true;
         } else {

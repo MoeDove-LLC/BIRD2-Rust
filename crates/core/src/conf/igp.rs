@@ -117,7 +117,7 @@ impl IgpName {
 }
 
 fn has_same_vrf(a: &ProtoConfig, b: &ProtoConfig) -> bool {
-    a.vrf.as_ref().map(Rc::as_ptr) == b.vrf.as_ref().map(Rc::as_ptr)
+    a.vrf == b.vrf
 }
 
 /// A channel with labelled routes, and where it looks for their next hops.

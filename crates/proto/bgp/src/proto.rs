@@ -492,6 +492,7 @@ pub struct BgpProto {
     pub id: ProtoId,
     pub cf: Rc<ProtoConfig>,
     pub conf: Rc<BgpConfig>,
+    pub(crate) iface: Option<Rc<Iface>>,
     pub local_ip: IpAddr,
     pub remote_ip: IpAddr,
     pub local_as: u32,
@@ -603,6 +604,7 @@ impl BgpProto {
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {
             info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
+            iface: conf.iface.as_ref().map(|i| i.published()),
             input_peer: [].into(),
             prepared: None,
             id,
@@ -775,6 +777,9 @@ impl Proto for BgpProto {
         self.show_info(core, cli)
     }
 
+    fn visit_ifaces(&self, visit: &mut dyn FnMut(&Rc<IfaceRef>)) {
+        self.conf.iface.iter().for_each(visit);
+    }
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
         self.iface_changed(core, change, i)
     }
