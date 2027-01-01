@@ -2,7 +2,7 @@
 """Segment routing in a large area, in the whole daemon with OSPF. The original has no segment routing, so OSPF alone is
 measured for comparison, and with `--ospfd` that of FRR, which has to be in the directory OTHERS (see
 `scenarios/others.py`). The numbers of the state machine alone come from
-`cargo run --release -p bird-proto-sr --example load`.
+`cargo run --release -p bird-proto-sr --example sr_load`.
 
     sr_area.py [--new target/release/bird] [--routers 5000] [--sids 4] [--repeat 1] [--ospfd]
 

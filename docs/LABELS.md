@@ -505,8 +505,8 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
   protocol `kernel` would remove their routes.
 - Labels are accepted from interfaces with neighbors in the IGP, and for 30 s after the last one was lost.
 
-Measured by `cargo run --release -p bird-proto-sr --example load` with 5000 routers, 20000 SIDs and 4 equal next hops, on
-the same computer as above:
+Measured by `cargo run --release -p bird-proto-sr --example sr_load` with 5000 routers, 20000 SIDs and 4 equal next hops,
+on the same computer as above.
 
 | | Time | Changed entries and paths |
 |---|---|---|

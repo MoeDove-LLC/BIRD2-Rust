@@ -1,5 +1,5 @@
 //! Time and memory of many labels: one router with many neighbors, each of which has a label
-//! for every class. `cargo run --release -p bird-proto-ldp --example load -- 20000 20`
+//! for every class. `cargo run --release -p bird-proto-ldp --example ldp_load -- 20000 20`
 //!
 //! Prints time and memory of each step.
 

@@ -2,7 +2,7 @@
 """Many labels of LDP in the whole daemon: a router with many neighbors, each of which has a label for every
 network. The original has no LDP. With `--ldpd`, that of FRR is measured as well, which has to be in the directory
 OTHERS (see `scenarios/others.py`). The numbers of the state machines alone come from
-`cargo run --release -p bird-proto-ldp --example load`.
+`cargo run --release -p bird-proto-ldp --example ldp_load`.
 
     ldp_labels.py [--new target/release/bird] [--networks 20000] [--neighbors 20] [--repeat 1] [--ldpd]
 """
