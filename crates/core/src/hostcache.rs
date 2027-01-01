@@ -10,8 +10,8 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::{IfFlags, Iface};
 use crate::proto::{rte_preference, D_EVENTS, D_ROUTES};
 use crate::table::{
-    groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
-    NETS_PER_RUN,
+    groups_of, log_limited, table_trace, Change, Net, PolicyDecision, RaMode, Routes, Rte, RteFlags, Table,
+    TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -635,6 +635,7 @@ impl Core {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
                 let tab = &mut self.tables[t];
                 tab.nhu.cursor = None;
+                tab.finish_watched_update();
                 table_trace(
                     tab,
                     D_EVENTS,
@@ -675,18 +676,30 @@ impl Core {
         }
         let (n, before) = (net.addr.clone(), net.routes.clone());
         let mut updates = vec![];
+        let mut rewritten = false;
         for (i, old) in before.iter().enumerate() {
             let (attrs, is_lacking) = if old.flags.contains(RteFlags::WATCHED) {
                 let (attrs, is_usable) = self.watch_next_hops(t, old);
                 // A lost route stays unresolved for diagnostics and limits.
                 // Its previous policy decision cannot authorize a new exit.
-                let changed = attrs.is_some()
-                    || old.flags.contains(RteFlags::UNRESOLVED)
-                    || self.tables[t].watched_index_changed(old);
-                if is_usable && changed && self.policy_recheck(t, &n, old) {
-                    continue;
-                }
-                (attrs, !is_usable)
+                let moved = self.tables[t].watched_index_changed(old) || attrs.is_some();
+                let blocked = if moved || is_usable && old.flags.contains(RteFlags::UNRESOLVED) {
+                    match self.policy_recheck(t, &n, old, attrs.as_ref(), moved, is_usable) {
+                        PolicyDecision::Use => false,
+                        PolicyDecision::Replay => continue,
+                        PolicyDecision::Block => true,
+                        PolicyDecision::Rewrite(mut new) => {
+                            // Like a new import, this route has no cached group tag.
+                            new.pflags = 0;
+                            rewritten = true;
+                            updates.push((i, old, new));
+                            continue;
+                        }
+                    }
+                } else {
+                    false
+                };
+                (attrs, !is_usable || blocked)
             } else {
                 let attrs = self.rte_updated_attrs(t, old);
                 let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
@@ -725,9 +738,13 @@ impl Core {
         if let Some(groups) = groups {
             if let Some(first) = routes.first_mut() {
                 // The flags are about valid routes only. Without them, all routes are compared.
-                first.set_net_flags(if is_validity_changed { 0 } else { net_flags });
+                first.set_net_flags(if is_validity_changed || rewritten { 0 } else { net_flags });
             }
-            if (groups.is_needed)(&mut routes, None, None) {
+            // A policy rewrite can change both group membership and winners
+            // while every route stays valid. Compare the whole prefix once.
+            let regroup =
+                if rewritten { routes.sole().is_none() } else { (groups.is_needed)(&mut routes, None, None) };
+            if regroup {
                 (groups.select)(&mut routes, None);
             }
             net_flags = routes.first().map_or(0, |r| r.pflags);

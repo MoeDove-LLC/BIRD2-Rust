@@ -225,20 +225,18 @@ impl Core {
         let mut reasons = [None; BATCH];
         let mut routes = [const { None }; BATCH];
         for ((i, reason), route) in part.iter_mut().zip(&mut reasons).zip(&mut routes) {
-            let mut new = i.new.take();
             let Some((_, in_table)) = self.importing_channel(ch) else { break };
-            if let Some(in_table) = in_table {
-                new = match self.rte_update_in(ch, in_table, &i.net, new, &i.src) {
-                    Ok(new) => new,
-                    Err(Unchanged) => continue,
-                }
-            }
-            *reason = Some(if new.is_some() { Reason::Update } else { Reason::Withdraw });
+            let new = match self.receive_input(ch, &i.net, i.new.take(), &i.src, in_table) {
+                Ok(new) => new,
+                Err(Unchanged) => continue,
+            };
             if let Some(new) = new {
                 self.channels[ch].stats.imp_updates_received += 1;
-                *route = self.rte_process(ch, &i.net, new);
+                let (result, why) = self.rte_process(ch, &i.net, new);
+                (*route, *reason) = (result, Some(why));
             } else {
                 self.channels[ch].stats.imp_withdraws_received += 1;
+                *reason = Some(Reason::Withdraw);
             }
         }
         self.rta_lookup_all(&mut routes[..part.len()]);
@@ -258,7 +256,7 @@ impl Core {
             let Some(reason) = reason else { continue };
             match (slot, route.take()) {
                 (Err(place), Some(new)) if !is_limited && new.is_valid() => {
-                    self.record_addition(ch, t, net, place, new);
+                    self.record_addition(ch, t, net, place, new, reason);
                 }
                 (slot, route) => {
                     if let Some(change) = self.rte_store(ch, &net, slot, route, &i.src, reason) {
@@ -304,7 +302,15 @@ impl Core {
     }
     /// Add a valid route to a network which was not in the table. This is what happens
     /// with most routes when a table is filled, so everything is done at once.
-    fn record_addition(&mut self, ch: ChannelId, t: TableId, net: NetAddr, place: Vacancy, mut new: Rte) {
+    fn record_addition(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        net: NetAddr,
+        place: Vacancy,
+        mut new: Rte,
+        reason: Reason,
+    ) {
         let now = self.now();
         let s = &mut self.channels[ch].stats;
         s.imp_updates_accepted += 1;
@@ -312,6 +318,7 @@ impl Core {
         s.pref_routes += 1;
         let tab = &mut self.tables[t];
         (new.id, new.lastmod) = (tab.alloc_id(), now.into());
+        tab.watched.received(new.id, reason, &new);
         tab.net_insert(place, &net, new.clone().into());
         tab.rt_count += 1;
         tab.last_rt_change = now;

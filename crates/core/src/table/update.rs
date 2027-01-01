@@ -22,12 +22,15 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-/// Why a route is changed; decides about statistics only.
+/// Why a route is changed and whether its original input is still usable.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reason {
     /// An update by the protocol, even when it was rejected and removes the
     /// previous version of the route.
     Update,
+    /// An update whose watched next hop or other attributes were changed
+    /// by policy without retaining a pre-policy copy.
+    Rewritten,
     Withdraw,
     /// Removal by the table, as after the end of a refresh cycle.
     Discard,
@@ -154,14 +157,42 @@ impl Core {
         src: &Rc<RteSrc>,
         in_table: Option<TableId>,
     ) {
-        let new = match in_table {
-            None => new,
-            Some(t) => match self.rte_update_in(ch, t, n, new, src) {
-                Ok(new) => new,
-                Err(Unchanged) => return,
-            },
+        if let Ok(new) = self.receive_input(ch, n, new, src, in_table) {
+            self.rte_update2(ch, n, new, src)
+        }
+    }
+
+    /// Both import paths reach this point, but local replays do not. A
+    /// withdrawal can cover a gap even when there is no route to remove.
+    pub(super) fn receive_input(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        in_table: Option<TableId>,
+    ) -> Result<Option<Rte>, Unchanged> {
+        let withdrawal = new.is_none();
+        let result = match in_table {
+            None => {
+                self.cancel_filtered_retry(ch, n, src);
+                Ok(new)
+            }
+            Some(t) => self.rte_update_in(ch, t, n, new, src),
         };
-        self.rte_update2(ch, n, new, src)
+        if self.channels.get(ch).is_some_and(|c| c.rt.gateway_gaps.is_some()) {
+            // The import table may refuse a new path before policy sees it.
+            // An unchanged stored input counts. Without an import table,
+            // policy sees the input before the independent admission checks.
+            if withdrawal
+                || result.is_ok()
+                || in_table
+                    .is_some_and(|t| self.tables[t].fib.find(n).and_then(|net| net.find_src(src)).is_some())
+            {
+                self.cover_gateway_gap(ch, n, src);
+            }
+        }
+        result
     }
 
     /// The part of an update after the import table (`rte_update2`).
@@ -173,12 +204,12 @@ impl Core {
         };
         self.channels[ch].stats.imp_updates_received += 1;
         // A rejected update removes the previous version of the route.
-        let new = self.rte_process(ch, n, new);
-        self.rte_recalculate(ch, n, new, src, Reason::Update)
+        let (new, reason) = self.rte_process(ch, n, new);
+        self.rte_recalculate(ch, n, new, src, reason)
     }
 
     /// Check a received route, run the import filter and account flaps.
-    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, new: Rte) -> Option<Rte> {
+    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, new: Rte) -> (Option<Rte>, Reason) {
         let event = self.damping_event(ch, &new);
         self.filter_input(ch, n, new, event)
     }
@@ -189,7 +220,7 @@ impl Core {
         n: &NetAddr,
         mut new: Rte,
         event: Option<FlapEvent>,
-    ) -> Option<Rte> {
+    ) -> (Option<Rte>, Reason) {
         new.sender = ch.into();
 
         let c = &self.channels[ch];
@@ -198,13 +229,24 @@ impl Core {
             ProtoClassId::Bgp => c.can_replay(),
             _ => false,
         };
+        let track_gap = c.in_table.is_none()
+            && c.proto == new.src.proto
+            && matches!(c.in_filter, FilterRef::Filter(_))
+            && super::policy::unicast_input(n, &new.src);
+        // Compare only across this invocation of the filter. An existing
+        // third-party hop or a kept rejection may still carry the input.
+        let flags = new.flags;
+        let was_watched = flags.contains(RteFlags::WATCHED);
+        let retry_filtered = c.in_keep_filtered && !c.disabled;
+        let original = (track_gap && (was_watched || retry_filtered) && c.in_filter.changes_routes())
+            .then(|| new.attrs.clone());
         if !self.rte_validate(n, &new) {
             if replayable {
                 self.policy_wait(ch, n, &new.src, None);
             }
             self.channels[ch].stats.imp_updates_invalid += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "invalid");
-            return None;
+            return (None, Reason::Update);
         }
 
         // Evaluate the received rule on import and on local replay, before policy.
@@ -223,13 +265,17 @@ impl Core {
                 result == FilterResult::Accept
             }
         };
-        let accepted = if replayable {
-            let (accepted, missing) = self.track_policy(run);
+        let (accepted, missing) =
+            if replayable || track_gap { self.track_policy(run) } else { (run(), None) };
+        let watched = track_gap && new.flags.contains(RteFlags::WATCHED);
+        let kept_failure = retry_filtered && missing.is_some() && original.is_some();
+        let rewritten = (watched || kept_failure)
+            && (new.flags != flags || original.is_some_and(|a| new.policy_rewritten(a)));
+        if replayable || kept_failure && !rewritten {
             self.policy_wait(ch, n, &new.src, missing);
-            accepted
-        } else {
-            run()
-        };
+        } else if let Some(hop) = missing {
+            self.missing_gateway_input(ch, n, &new.src, hop);
+        }
         if !accepted {
             new.flags |= RteFlags::FILTERED;
             self.channels[ch].stats.imp_updates_filtered += 1;
@@ -241,20 +287,28 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }
         }
-        let is_lacking = if new.flags.contains(RteFlags::WATCHED) {
-            let (attrs, is_usable) = self.watch_next_hops(self.channels[ch].table, &new);
-            new.attrs = attrs.unwrap_or(new.attrs);
-            !is_usable
+        if self.resolve_import(ch, &mut new) && new.is_unresolved() {
+            self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
+        }
+        let reason = if watched && rewritten { Reason::Rewritten } else { Reason::Update };
+        ((accepted || self.channels[ch].in_keep_filtered).then_some(new), reason)
+    }
+
+    /// Resolve and subscribe to the final next hop. Report a missing hop.
+    pub(super) fn resolve_import(&mut self, ch: ChannelId, new: &mut Rte) -> bool {
+        let lacking = if new.flags.contains(RteFlags::WATCHED) {
+            let (attrs, usable) = self.watch_next_hops(self.channels[ch].table, new);
+            if let Some(a) = attrs {
+                new.attrs = a;
+            }
+            !usable
         } else {
             self.lacks_next_hop(ch, &new.attrs)
         };
-        if is_lacking {
-            new.flags |= RteFlags::UNRESOLVED;
-            if new.is_unresolved() {
-                self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");
-            }
+        if lacking {
+            new.flags.insert(RteFlags::UNRESOLVED);
         }
-        (accepted || self.channels[ch].in_keep_filtered).then_some(new)
+        lacking
     }
 
     /// Basic checks of a route (`rte_validate`).
@@ -385,17 +439,21 @@ impl Core {
             // concern a route refused earlier.
             if old.sender != ch && old.sender_proto(self) != pid {
                 if new.is_some() {
+                    self.filtered_input_refused(ch, n, src);
                     self.report_collision(t, ch, n);
                 }
                 return None;
             }
             if let Some(new) = new.as_ref().filter(|new| rte_same(old, new)) {
                 if let (Ok(slot), Some(i)) = (slot, old_place) {
+                    let id = old.id;
+                    self.tables[t].watched.received(id, reason, new);
                     self.rte_refresh(ch, n, (slot, i), new);
                 }
                 return None;
             }
         } else if has_rx_limit && !self.check_rx_limit(ch, n, new.as_ref()) {
+            self.filtered_input_refused(ch, n, src);
             self.damping_refused(ch, n, src);
             return None;
         }
@@ -412,6 +470,7 @@ impl Core {
         let now = self.now();
         if let Some(new) = &mut new {
             new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
+            self.tables[t].watched.received(new.id, reason, new);
             (new.sender, new.lastmod, new.pflags) = (ch.into(), now.into(), 0);
         }
 
@@ -440,6 +499,9 @@ impl Core {
             self.rt_net_removed(t);
             (net.addr, Selection { old: net.routes.take_first(), ..Selection::default() })
         };
+        if let Some(r) = change.old.as_ref().filter(|r| r.is_filtered()) {
+            self.cancel_filtered_retry(ch, &n, &r.src);
+        }
         if is_recording && !is_labelled {
             self.record_change(ch, t, n, change, Reason::Discard);
         } else {
@@ -804,7 +866,7 @@ impl Core {
         match reason {
             _ if is_ok(new) => c.stats.imp_updates_accepted += 1,
             // A rejected update is not a withdraw, even if it removes the route.
-            Reason::Update => {}
+            Reason::Update | Reason::Rewritten => {}
             _ if is_ok(old) => c.stats.imp_withdraws_accepted += 1,
             Reason::Withdraw => c.stats.imp_withdraws_ignored += 1,
             Reason::Discard => {}
@@ -1181,10 +1243,10 @@ impl Core {
                     // The first real announcement still starts the comparison
                     // for damping. Import policy may exempt this path.
                     if self.channels[ch].damping.is_some() {
-                        let result = self.rte_process(ch, n, new);
+                        let (result, reason) = self.rte_process(ch, n, new);
                         if !result.as_ref().is_some_and(Rte::is_imported) {
                             self.channels[ch].stats.imp_updates_received += 1;
-                            self.rte_recalculate(ch, n, result, src, Reason::Update);
+                            self.rte_recalculate(ch, n, result, src, reason);
                             return Err(Unchanged);
                         }
                     }
@@ -1193,7 +1255,7 @@ impl Core {
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
         } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
-            self.channels[ch].input_state = InputState::Limited;
+            self.channel_mark_input_gap(ch, InputState::Limited);
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }
@@ -1320,21 +1382,7 @@ impl Core {
         self.tables[t].fib.compact();
     }
 
-    /// Retry a retained BGP path after a policy-selected exit changed.
-    /// The callback belongs to a specific channel and import table.
-    pub(crate) fn replay_bgp_input(&mut self, ch: ChannelId, input: TableId, n: &NetAddr, src: &Rc<RteSrc>) {
-        self.rte_updates_done();
-        let Some(c) = self.channels.get(ch) else { return };
-        if !c.can_replay() || c.in_table != Some(input) || self.protos[c.proto].class.id != ProtoClassId::Bgp
-        {
-            return;
-        }
-        let Some(net) = self.tables[input].fib.find(n) else { return };
-        let Some(r) = net.find_src(src).filter(|r| r.sender == ch) else { return };
-        self.replay_import(ch, n, r.clone());
-    }
-
-    fn replay_import(&mut self, ch: ChannelId, n: &NetAddr, mut r: Rte) {
+    pub(super) fn replay_import(&mut self, ch: ChannelId, n: &NetAddr, mut r: Rte) {
         // The next hop follows current reachability. Only a peer update can
         // confirm a retained path or remove its long-lived restart status.
         if let Some(a) = self.rte_updated_attrs(self.channels[ch].table, &r) {
@@ -1352,7 +1400,7 @@ impl Core {
         r.flags &= RteFlags::WATCHED | RteFlags::STALE;
         let src = r.src.clone();
         self.channels[ch].stats.imp_updates_received += 1;
-        let mut new = self.filter_input(ch, n, r, None);
+        let (mut new, reason) = self.filter_input(ch, n, r, None);
         // Reapply LLGR after policy, even on first admission. Discarding the
         // path here also invalidates its input for any subsequent replay.
         let eligible = new.as_ref().filter(|r| modified && !r.is_filtered());
@@ -1364,7 +1412,7 @@ impl Core {
                 }
             }
         }
-        self.rte_recalculate(ch, n, new, &src, Reason::Update);
+        self.rte_recalculate(ch, n, new, &src, reason);
     }
 
     /// Reload a part of the import table, returning `true` at the end. The

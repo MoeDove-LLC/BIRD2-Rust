@@ -9,7 +9,7 @@ use crate::cli::CliRef;
 use crate::evloop::Owner;
 use crate::log_err;
 use crate::mpls::MplsChannelSpec;
-use crate::proto::Wants;
+use crate::proto::{ProtoClassId, Wants};
 use crate::table::TableOpts;
 use bird_lib::digits::{pad, push_num};
 use bird_lib::Btime;
@@ -174,6 +174,7 @@ impl Core {
         match state {
             ChState::Start => {}
             ChState::Up => {
+                self.channels[ch].rt.input_generation += 1;
                 self.channel_start_export(ch);
                 // After the hook `channel_start`, which may set up tables.
                 self.defer_for(self.channels[ch].proto, move |core| {
@@ -459,6 +460,21 @@ impl Core {
         let count = c.in_table.map_or(0, |t| self.tables[t].rt_count);
         matches!(c.input_state, InputState::Gap | InputState::Limited) && c.rx_limit.config.admits(count)
     }
+    /// A gateway can recover or a receive limit can be relaxed during a
+    /// running refresh. The protocol checks the gap again before sending.
+    pub(crate) fn channel_request_refill(&mut self, ch: ChannelId) {
+        let c = &self.channels[ch];
+        if c.state != ChState::Up || self.protos[c.proto].class.id != ProtoClassId::Bgp {
+            return;
+        }
+        let (generation, input) = (c.rt.input_generation, c.in_table);
+        self.channel_hook(ch, move |p, core| {
+            let c = &core.channels[ch];
+            if c.rt.input_generation == generation && c.in_table == input && core.channel_recheck_refill(ch) {
+                p.refill_routes(core, ch);
+            }
+        });
+    }
     /// Give up a running reload (`rt_reload_channel_abort`), also a scheduled one.
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
@@ -500,9 +516,8 @@ impl Core {
         self.rt_refresh_begin(self.channels[ch].table, ch);
         self.rt_discard_stale(ch, |_, _| true);
         self.channel_setup_in_table(ch);
-        let c = &mut self.channels[ch];
-        c.input_state = InputState::Gap;
-        c.reloadable = true;
+        self.channel_mark_input_gap(ch, InputState::Gap);
+        self.channels[ch].reloadable = true;
         true
     }
     /// Keep all exported routes in a private table (`channel_setup_out_table`).
@@ -542,6 +557,7 @@ impl Core {
         cli_msg!(cli, -1006, "    Preference:     {}", c.preference);
         cli_msg!(cli, -1006, "    Input filter:   {}", c.in_filter.name());
         cli_msg!(cli, -1006, "    Output filter:  {}", c.out_filter.name());
+        self.show_gateway_gaps(cli, ch);
         if self.graceful_restart_is_active() {
             let opt = |f, text| if f { text } else { "" };
             cli_msg!(
@@ -556,7 +572,10 @@ impl Core {
         c.in_limit.show(cli, "Import limit:");
         c.out_limit.show(cli, "Export limit:");
         if c.state != ChState::Down {
-            c.show_stats(&self.channel_stats(ch), cli);
+            let policy = c.net_type.is_ip()
+                && c.in_table.is_none()
+                && self.protos[c.proto].class.id == ProtoClassId::Bgp;
+            c.show_stats(&self.channel_stats(ch), cli, policy);
         }
         self.damping_show_info(cli, ch);
     }
@@ -573,7 +592,7 @@ impl Channel {
     pub(crate) fn paused_with_input(&self) -> bool {
         self.state == ChState::Start && self.can_replay()
     }
-    fn show_stats(&self, s: &ChannelStats, cli: &CliRef) {
+    fn show_stats(&self, s: &ChannelStats, cli: &CliRef, gateway_policy: bool) {
         let filtered =
             if self.in_keep_filtered { format!("{} filtered, ", s.filt_routes) } else { String::new() };
         cli_msg!(
@@ -585,7 +604,8 @@ impl Channel {
             s.pref_routes
         );
         if s.unresolved_routes > 0 {
-            cli_msg!(cli, -1006, "    Not used:       {} without a reachable next hop", s.unresolved_routes);
+            let reason = if gateway_policy { "an eligible" } else { "a reachable" };
+            cli_msg!(cli, -1006, "    Not used:       {} without {reason} next hop", s.unresolved_routes);
         }
         cli_msg!(
             cli,

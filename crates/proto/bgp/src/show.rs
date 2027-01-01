@@ -178,6 +178,9 @@ impl BgpProto {
         }
         let state = ch.state;
         if state == ChState::Up {
+            if !self.route_refresh && core.channel_has_input_gap(c.id) {
+                cli_msg!(cli, -1006, "    Input refill:   Unavailable (no Route Refresh)");
+            }
             let link = if c.link_addr.is_zero() { String::new() } else { format!(" {}", c.link_addr) };
             cli_msg!(cli, -1006, "    BGP Next hop:   {}{link}", c.next_hop_addr);
         }

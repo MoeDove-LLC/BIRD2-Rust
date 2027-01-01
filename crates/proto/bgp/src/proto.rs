@@ -77,6 +77,8 @@ bitflags::bitflags! {
         const BEGIN_REFRESH = 2;
         /// Routes, and an end mark after them.
         const UPDATE = 4;
+        /// Only while the original automatic reason still holds.
+        const REFILL = 8;
     }
 }
 
@@ -288,6 +290,9 @@ pub struct BgpChannel {
     pub labels: LabelStacks,
     pub feed_state: FeedState,
     pub load_state: FeedState,
+    pub(crate) input_refresh: Option<bird_core::table::InputRefresh>,
+    pub(crate) refill_after: bool,
+    pub(crate) refill_warned: bool,
 
     /// The neighbor could do graceful restart.
     pub gr_ready: bool,
@@ -342,6 +347,9 @@ impl BgpChannel {
             labels: LabelStacks::SINGLE,
             feed_state: FeedState::None,
             load_state: FeedState::None,
+            input_refresh: None,
+            refill_after: false,
+            refill_warned: false,
             gr_ready: false,
             gr_active: GrActive::None,
             gr_started: Btime::ZERO,
@@ -845,6 +853,11 @@ impl Proto for BgpProto {
                 }
             }
             None => {}
+        }
+    }
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.request_refill(core, i);
         }
     }
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {

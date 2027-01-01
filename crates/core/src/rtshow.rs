@@ -644,7 +644,11 @@ impl Show {
         if r.flags.contains(RteFlags::FLOW_INVALID) {
             cli_msg!(cli, -1007, "\tnot used: unreachable (FlowSpec validation failed)");
         }
-        if r.is_unresolved() {
+        if r.is_unresolved() && core.tables[self.table().table].gateway_needs_input(r.id) {
+            cli_msg!(cli, -1007, "\tnot used: gateway policy needs the original input");
+        } else if r.is_unresolved() && core.tables[self.table().table].gateway_blocked(r.id) {
+            cli_msg!(cli, -1007, "\tnot used: no eligible next hop under the import policy");
+        } else if r.is_unresolved() {
             let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
             let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
             let place = a.hostentry.as_ref().map_or(String::new(), |he| {

@@ -228,6 +228,8 @@ pub(super) struct Code {
     pub result: Option<u32>,
     /// The code or a function called by it may change attributes of the route.
     pub changes_route: bool,
+    /// A move to another interface may change the result of the filter.
+    reads_interface: bool,
     /// The same with `roa_check` or `aspa_check`
     pub uses_rpki: bool,
 }
@@ -309,10 +311,12 @@ impl Code {
         let (mut top, mut slots) = (vars, vars);
         // Most of code is short and without conditions, which need further passes.
         let (mut changes_route, mut uses_rpki, mut has_conditions) = (false, false, false);
+        let mut reads_interface = false;
         let complete = |mut i: Inst| {
             i.assign_slots(&mut top);
             slots = slots.max(top);
             changes_route = changes_route || i.op.changes_route();
+            reads_interface = reads_interface || i.reads_interface();
             uses_rpki = uses_rpki || i.op.uses_rpki();
             has_conditions |= matches!(i.op, Op::And(_) | Op::Or(_) | Op::JumpUnless(_) | Op::JumpIf(_));
             Inst { op: i.op, first: place(i.first), arg: place(i.arg), to: i.to, line: i.line }
@@ -323,7 +327,16 @@ impl Code {
             join_tests(&mut ops);
         }
         let result = (top > vars).then_some(vars);
-        Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route, uses_rpki }
+        Code {
+            ops,
+            values: values.into(),
+            attrs: attrs.into(),
+            slots,
+            result,
+            changes_route,
+            reads_interface,
+            uses_rpki,
+        }
     }
     /// Definition of an attribute used by an instruction
     pub fn attr(&self, p: Place) -> Option<&DynAttr> {
@@ -370,6 +383,18 @@ impl Arg {
 }
 
 impl Inst {
+    fn reads_interface(&self) -> bool {
+        use StaticAttr::{Ifindex, Ifname};
+        let reads = |arg: &Arg| matches!(arg, Arg::Rta(Ifname | Ifindex));
+        reads(&self.first)
+            || reads(&self.arg)
+            || match &self.op {
+                Op::RtaGet(Ifname | Ifindex) => true,
+                Op::Call(f) => f.body.get().is_none_or(Line::reads_interface),
+                _ => false,
+            }
+    }
+
     /// Number of slots for variables which it uses
     fn variables(&self) -> u32 {
         let slots = |a: &Arg| if let Arg::Slot(s) = a { s + 1 } else { 0 };
@@ -558,6 +583,10 @@ impl Line {
     /// May the code change attributes of the route?
     pub fn changes_route(&self) -> bool {
         self.0.changes_route
+    }
+
+    pub(crate) fn reads_interface(&self) -> bool {
+        self.0.reads_interface
     }
 
     /// Does the code or a function called by it use `roa_check` or `aspa_check`?

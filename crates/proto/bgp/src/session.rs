@@ -73,6 +73,9 @@ impl BgpProto {
 
         c.active = loc.ready && rem.ready;
         c.pending = ChanPending::empty();
+        c.input_refresh = None;
+        c.refill_after = false;
+        c.refill_warned = false;
         (c.feed_state, c.load_state) = (FeedState::None, FeedState::None);
         if remote.gr_aware {
             // It implies that the neighbor will send End-of-RIB.
@@ -202,6 +205,8 @@ impl BgpProto {
         (c.next_hop_addr, c.link_addr) = (IpAddr::NONE, IpAddr::NONE);
         c.next_hop_ifa = None;
         c.pending = ChanPending::empty();
+        c.input_refresh = None;
+        c.refill_after = false;
         c.tx.clear();
         c.origins.clear();
         core.timer_stop(c.stale_timer);

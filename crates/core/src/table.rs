@@ -22,7 +22,8 @@ mod tests;
 mod update;
 mod watched;
 
-pub use policy::MissingHop;
+pub(crate) use policy::PolicyDecision;
+pub use policy::{InputRefresh, MissingHop};
 pub use routes::Routes;
 pub use targets::WantedTargets;
 pub(crate) use update::groups_of;
@@ -349,6 +350,11 @@ pub(crate) enum PipeTrail {
 /// State of a channel related to routing tables.
 #[derive(Clone, Default, Debug)]
 pub struct ChannelRt {
+    /// Paths for which a gateway decision needs a fresh input from the peer.
+    gateway_gaps: Option<Box<policy::GatewayGaps>>,
+    pub(crate) input_generation: u64,
+    /// A request sent before this loss does not prove input coverage.
+    last_input_gap: u64,
     pub(crate) reload_pass: Option<Box<replay::Replay>>,
     pub(crate) feed_pass: Option<Box<replay::Replay>>,
     /// Protocol is still revalidating locally generated routes in batches.
@@ -401,6 +407,7 @@ pub(crate) struct RtState {
     /// Channel whose export filter is running.
     pub(crate) export_to: Cell<ChannelId>,
     invalid_log: RateLimit,
+    policy_log: RateLimit,
     pipe_log: RateLimit,
     pub(crate) hostcache_log: RateLimit,
 }
@@ -415,6 +422,7 @@ impl Default for RtState {
             way_changes: 0,
             export_to: Cell::new(ChannelId::NONE),
             invalid_log: RateLimit::log_default(),
+            policy_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
             hostcache_log: RateLimit::log_default(),
         }
@@ -664,6 +672,7 @@ impl Table {
         self.trie_refs.clear();
         self.id_map = Hmap::new();
         self.id_map.set(0);
+        self.watched = WatchedHops::default();
         self.released_ids.clear();
         true
     }
@@ -676,6 +685,7 @@ impl Table {
     /// The identifier of a removed route may be used again as soon as all channels
     /// know about the removal.
     fn release_id(&mut self, id: u32) {
+        self.watched.forget(id);
         if self.waiting.is_empty() && !self.announcing {
             self.id_map.clear(id);
         } else {

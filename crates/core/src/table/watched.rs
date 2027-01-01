@@ -4,19 +4,23 @@
 //! are marked, and after a change they are examined by the walk which updates recursive next
 //! hops. A route which cannot be used waits for the interface as other unresolved ones.
 
-use super::{Rte, TableId};
+use super::{update::Reason, Rte, TableId};
 use crate::attrs::{nexthop_sort, Nexthop, Rta};
 use crate::iface::{Ifa, Iface, IfaceTable};
 use crate::neighbor::NeighFlags;
 use crate::proto::ProtoId;
 use crate::Core;
-use bird_lib::Scope;
+use bird_lib::{bits::Bmap, Scope};
 use hashbrown::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// What the routes of a table with the flag `WATCHED` depend on.
 #[derive(Default)]
 pub(crate) struct WatchedHops {
+    /// Only allocated for watched policy rewrites or denials. Route ids
+    /// survive an attribute change, but are released on removal.
+    policy: Option<Box<PolicyRoutes>>,
     /// A replacement with the same name reuses the Iface object. Keep
     /// its first observed index until all users have been rechecked.
     ifaces: HashMap<*const Iface, u32>,
@@ -28,7 +32,53 @@ pub(crate) struct WatchedHops {
     has_lost: bool,
 }
 
+#[derive(Default)]
+struct PolicyRoutes {
+    rewritten: Bmap,
+    blocked: Bmap,
+    /// A new input can arrive after an interface was renumbered but
+    /// before the walk has visited this route. Consumed by that walk.
+    confirmed: BTreeMap<u32, u32>,
+}
+
 impl WatchedHops {
+    pub(super) fn received(&mut self, id: u32, reason: Reason, r: &Rte) {
+        if reason == Reason::Rewritten {
+            let p = self.policy.get_or_insert_default();
+            p.rewritten.set(id);
+            p.blocked.clear(id);
+            p.confirmed.remove(&id);
+            if let Some(i) = r.attrs.nexthop().and_then(|nh| nh.iface.as_ref()) {
+                let index = i.index.get();
+                if [&self.ifaces, &self.previous]
+                    .iter()
+                    .any(|m| m.get(&Rc::as_ptr(i)).is_some_and(|old| *old != index))
+                {
+                    p.confirmed.insert(id, index);
+                }
+            }
+        } else if reason == Reason::Update {
+            self.forget(id);
+        }
+    }
+
+    pub(super) fn forget(&mut self, id: u32) {
+        if let Some(p) = &mut self.policy {
+            p.rewritten.clear(id);
+            p.blocked.clear(id);
+            p.confirmed.remove(&id);
+        }
+    }
+
+    pub(super) fn rewritten(&self, id: u32) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.rewritten.test(id))
+    }
+
+    pub(super) fn block(&mut self, id: u32, missing_hop: bool) {
+        self.policy.get_or_insert_default().blocked.set(id);
+        self.has_lost |= missing_hop;
+    }
+
     pub(super) fn begin_update(&mut self) {
         std::mem::swap(&mut self.previous, &mut self.ifaces);
         self.ifaces.clear();
@@ -38,12 +88,31 @@ impl WatchedHops {
 }
 
 impl super::Table {
-    pub(crate) fn watched_index_changed(&self, r: &Rte) -> bool {
-        r.attrs
-            .nh
-            .iter()
-            .filter_map(|nh| nh.iface.as_ref())
-            .any(|i| self.watched.previous.get(&Rc::as_ptr(i)).is_some_and(|index| *index != i.index.get()))
+    pub(crate) fn finish_watched_update(&mut self) {
+        self.watched.previous.clear();
+        if self.nhu.is_idle() {
+            if let Some(p) = &mut self.watched.policy {
+                p.confirmed.clear();
+            }
+        }
+    }
+
+    pub(crate) fn gateway_blocked(&self, id: u32) -> bool {
+        self.watched.policy.as_ref().is_some_and(|p| p.blocked.test(id))
+    }
+
+    pub(crate) fn gateway_needs_input(&self, id: u32) -> bool {
+        self.gateway_blocked(id) && self.watched.rewritten(id)
+    }
+
+    pub(crate) fn watched_index_changed(&mut self, r: &Rte) -> bool {
+        let confirmed = self.watched.policy.as_mut().and_then(|p| p.confirmed.remove(&r.id));
+        r.attrs.nh.iter().enumerate().any(|(k, nh)| {
+            let Some(i) = &nh.iface else { return false };
+            let old =
+                confirmed.filter(|_| k == 0).or_else(|| self.watched.previous.get(&Rc::as_ptr(i)).copied());
+            old.is_some_and(|index| index != i.index.get())
+        })
     }
 }
 
@@ -138,7 +207,7 @@ impl Core {
         (attrs, is_ok)
     }
     /// Interface which leads to a next hop, as when a filter sets it.
-    fn find_watched(&self, r: &Rte, nh: &Nexthop) -> Option<Rc<Iface>> {
+    pub(super) fn find_watched(&self, r: &Rte, nh: &Nexthop) -> Option<Rc<Iface>> {
         let known = nh.iface.as_ref();
         let found = if nh.gw.is_zero() {
             known.filter(|i| i.is_up()).cloned()

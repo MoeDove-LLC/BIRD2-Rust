@@ -577,9 +577,13 @@ impl BgpProto {
     fn next_channel_message(&mut self, core: &mut Core, side: Side, buf: &mut Vec<u8>) -> Fired {
         while let Some(i) = self.channel_to_send(side) {
             let pending = self.channels[i].pending;
-            if pending.contains(ChanPending::ROUTE_REFRESH) {
-                self.channels[i].pending -= ChanPending::ROUTE_REFRESH;
-                return self.refresh_message(core, i, buf, RR_REQUEST);
+            let requests = ChanPending::ROUTE_REFRESH | ChanPending::REFILL;
+            if pending.intersects(requests) {
+                self.channels[i].pending -= requests;
+                if self.take_refresh_request(core, i, pending) {
+                    return self.refresh_message(core, i, buf, RR_REQUEST);
+                }
+                continue;
             }
             if pending.contains(ChanPending::BEGIN_REFRESH) {
                 self.channels[i].pending -= ChanPending::BEGIN_REFRESH;

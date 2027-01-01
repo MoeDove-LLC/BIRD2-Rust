@@ -138,8 +138,10 @@ impl StaticAttr {
         let a = r.attrs_mut();
         match (self, v) {
             (StaticAttr::From, Val::Ip(ip)) => {
-                a.preserve_flow_originator();
-                a.from = ip;
+                if a.from != ip {
+                    a.preserve_flow_originator();
+                    a.from = ip;
+                }
             }
             (StaticAttr::Gw, Val::Ip(gw)) => {
                 let old = a.nh.first();

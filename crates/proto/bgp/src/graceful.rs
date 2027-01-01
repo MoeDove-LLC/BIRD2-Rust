@@ -224,6 +224,8 @@ impl BgpProto {
         core.channel_graceful_restart_unlock(c.id);
         if c.gr_active != GrActive::None {
             self.restart_done(core, i);
+        } else if std::mem::take(&mut c.refill_after) {
+            self.request_refill(core, i);
         }
     }
 
@@ -240,11 +242,10 @@ impl BgpProto {
         c.load_state = FeedState::Refreshing;
         core.damping_refresh(c.id);
         begin_input(core, c.id);
-        if core.channels[c.id].in_table.is_some() {
-            core.channels[c.id].input_state.begin_refresh();
-        }
-        // A repeated BoRR replaces the set of stale paths, not the deadline.
+        // A repeated BoRR replaces the set of stale paths, but cannot
+        // move the coverage boundary or erase refusals during this feed.
         if first {
+            c.input_refresh = Some(core.channel_begin_refresh(c.id, c.input_refresh.take()));
             self.limit_stale(core, i);
         }
     }
@@ -255,14 +256,21 @@ impl BgpProto {
             self.info.report(Level::Warn, text);
             return;
         }
-        finish_input(core, self.channels[i].id, true);
+        let c = &mut self.channels[i];
+        if let Some(mark) = c.input_refresh.take() {
+            core.channel_complete_refresh(c.id, mark);
+        }
         self.finish_refresh(core, i);
     }
     fn finish_refresh(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         c.load_state = FeedState::None;
+        c.input_refresh = None;
         core.timer_stop(c.refresh_timer);
         end_input(core, c.id);
+        if std::mem::take(&mut c.refill_after) {
+            self.request_refill(core, i);
+        }
     }
 
     /// Import all routes again, from the import table or from the neighbor
@@ -280,10 +288,71 @@ impl BgpProto {
     }
     /// Ask the neighbor for all its routes.
     pub(crate) fn request_refresh(&mut self, core: &mut Core, i: usize) {
-        if self.conn.is_some() && self.route_refresh {
+        if self.can_refresh(core, i) {
             core.damping_refresh(self.channels[i].id);
             self.schedule_channel(core, i, ChanPending::ROUTE_REFRESH);
         }
+    }
+
+    fn can_refresh(&mut self, core: &Core, i: usize) -> bool {
+        let c = &mut self.channels[i];
+        let ch = &core.channels[c.id];
+        if !c.active
+            || ch.state != ChState::Up
+            || ch.disabled
+            || !self.conn.is_some_and(|side| self.conns[side].state == ConnState::Established)
+        {
+            return false;
+        }
+        if !self.route_refresh && !std::mem::replace(&mut c.refill_warned, true) {
+            self.info
+                .report(Level::Warn, format_args!("Cannot refill {} input without Route Refresh", ch.name));
+        }
+        self.route_refresh
+    }
+
+    /// A feed in progress can cover more than the original request.
+    /// Recheck new triggers together after the end marker or timeout.
+    pub(crate) fn request_refill(&mut self, core: &mut Core, i: usize) {
+        if !self.can_refresh(core, i) {
+            return;
+        }
+        let c = &mut self.channels[i];
+        if c.gr_active != GrActive::None || !matches!(c.afi, Afi::IPV4 | Afi::IPV6) {
+            return;
+        }
+        if c.load_state != FeedState::None {
+            c.refill_after = true;
+            return;
+        }
+        self.schedule_channel(core, i, ChanPending::REFILL);
+    }
+
+    pub(crate) fn take_refresh_request(&mut self, core: &mut Core, i: usize, pending: ChanPending) -> bool {
+        if !self.can_refresh(core, i) {
+            return false;
+        }
+        let c = &mut self.channels[i];
+        let explicit = pending.contains(ChanPending::ROUTE_REFRESH);
+        if pending.contains(ChanPending::REFILL) {
+            if c.load_state != FeedState::None {
+                c.refill_after = true;
+                return explicit;
+            }
+            let needed = core.channel_take_refill(c.id, (c.afi.afi(), c.afi.safi()));
+            if !explicit {
+                if !needed {
+                    return false;
+                }
+                core.damping_refresh(c.id);
+            }
+        }
+        // A request may receive no BoRR. Keep the earliest possible
+        // boundary without blocking a later, independent recovery.
+        if self.enhanced_refresh && c.load_state == FeedState::None {
+            c.input_refresh.get_or_insert_with(|| core.channel_refresh_boundary(c.id));
+        }
+        true
     }
 
     /// `bgp_feed_begin`
