@@ -461,7 +461,8 @@ Start the new daemon with `-R` nevertheless, and use `graceful restart` in OSPF,
 
 - Routes of VPNs stay in the kernel until there are new paths, so packets which begin at this router go on.
 - Paths are there again as soon as OSPF has found the neighbors on them. Until all are back, or its grace period is over, OSPF has no
-  routes around a missing one: they could lead packets in circles.
+  routes around a missing one: they could lead packets in circles. After a start of the computer, nothing is left in the kernel, so
+  OSPF waits for the dead interval only.
 - Labels of the previous daemon stay in the kernel until 60 s after the recovery, and nobody else gets them before. So a
   packet with an old label never comes to a wrong VPN. For this, a range should have twice as many labels as are used.
 - Settings of the kernel stay, too, and are not taken back later.

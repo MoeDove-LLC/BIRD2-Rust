@@ -281,7 +281,8 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
   neighbor could lead to routers which send the packets back (RFC 3623 2.1). Therefore OSPF leaves out routes which are not as before
   the restart (`Via::Missing`), and its other routes can be followed from the first one on. So nothing waits for a neighbor which
   does not come back but the paths over it, whose old entries stay. It was wrong to let `ldp` and `sr` wait for the end of the recovery
-  instead: they have to know which IGP their routes are from, also behind a pipe, and OSPF may wait for minutes.
+  instead: they have to know which IGP their routes are from, also behind a pipe, and OSPF may wait for minutes. After a start of the
+  computer there are no old entries (`graceful_restart_has_kept`), and OSPF gives up a neighbor after the dead interval.
 - `ldp` and `sr` keep the daemon in its recovery until a second after that of the IGP (`PathRecovery`): services look for their paths
   meanwhile, and protocol `kernel` would remove their routes.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
