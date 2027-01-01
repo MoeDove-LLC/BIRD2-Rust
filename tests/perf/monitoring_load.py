@@ -10,7 +10,7 @@ import random
 
 from benchmark import count, drain
 from bgp_table import address, link, networks, sender, static_routes
-from phases import Sink, check, parse_arguments, run_loads, start_measured
+from phases import Sink, check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -71,7 +71,10 @@ def bmp(args, node, impl):
     return [meter]
 
 
-LOADS = (mrt, bmp)
+LOADS = {
+    mrt: plan("mrt dump", "mrt dump with a filter"),
+    bmp: plan("both tables are sent to a station", "routes are withdrawn", "routes are received"),
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000), LOADS)

@@ -23,6 +23,7 @@ import time
 
 from benchmark import count as route_count
 from meter import Meter, check, common_arguments, main
+from phases import plan
 
 HELLO, DBDES, REQUEST, UPDATE, ACK = 1, 2, 3, 4, 5
 MORE, MASTER = 2, 1
@@ -458,4 +459,10 @@ if __name__ == "__main__":
     p.add_argument("--static", type=int, default=20_000)
     p.add_argument("--neighbors", type=int, default=3)
     p.add_argument("--changes", type=int, default=20)
-    main(p, run)
+    main(p, run, lambda a: (
+        plan("database learned and flooded", "database sent to a new neighbor", delivery=True)
+        + plan(f"{a.changes} changes of links", f"{min(a.changes, a.external)} changes of external routes")
+        + plan("all external routes changed", delivery=a.external > 0)
+        + plan("static routes exported", "static routes withdrawn", delivery=a.static > 0)
+        + plan("nothing for 10 s", "protocol disabled")
+    ))

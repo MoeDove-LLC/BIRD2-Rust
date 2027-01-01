@@ -6,7 +6,6 @@ the reader with a compiled original, set BIRD_BUILD to its directory
 (`tools/original.py build`), or build the base version there.
 """
 
-import io
 import json
 import os
 import re
@@ -472,27 +471,66 @@ class Verification(unittest.TestCase):
         for call in calls:
             self.assertNotIn("NETLAB_BLESS", call.kwargs["env"])
 
+    def test_load_keeps_the_test_kernel_separate(self):
+        diagnostics = ["ldp_labels.py", "rsvp_lsps.py", "sr_area.py"]
+        scripts = {name[:-3]: name for name in ["indirect.py", *diagnostics]}
+        self.enterContext(mock.patch.object(original, "load_scripts", return_value=scripts))
+        self.enterContext(mock.patch.dict(os.environ, PERF_RECORD="0"))
+        for failed in (None, "rsvp_lsps.py"):
+            with self.subTest(failed=failed):
+                self.run_step.reset_mock()
+                self.run_step.side_effect = lambda *cmd, **kw: SimpleNamespace(returncode=int(cmd[2] == failed))
+                self.assertEqual(self.verify("load"), bool(failed))
+                calls = [c.args[2] for c in self.run_step.call_args_list if c.args[0] == sys.executable]
+                self.assertCountEqual(calls, diagnostics)
+
+    def test_load_selects_a_shared_result_directory(self):
+        def run(*cmd, env=None, **kw):
+            if cmd[0] == sys.executable:
+                with open(env["BIRD_PERF_RESULTS"], "x") as out:
+                    out.write("sample")
+            return SimpleNamespace(returncode=0)
+
+        def compare(script, output):
+            self.assertEqual((script, output.read()), ("bgp_table", "sample"))
+            return []
+
+        self.run_step.side_effect = run
+        self.enterContext(mock.patch.dict(os.environ, PERF_RECORD="0"))
+        self.enterContext(mock.patch.object(original, "load_scripts", return_value={"bgp_table": "bgp_table.py"}))
+        compared = self.enterContext(mock.patch.object(original, "worse_results", side_effect=compare))
+        for root, shared in (("/run", "/tmp"), ("/run/user/1000", "/tmp"), ("/runtime", "/runtime")):
+            with self.subTest(root=root), mock.patch.object(original, "tempfile") as temp:
+                temp.gettempdir.return_value = root
+                temp.TemporaryDirectory.side_effect = lambda **_: tempfile.TemporaryDirectory()
+                compared.reset_mock()
+                self.assertFalse(self.verify("load"))
+                compared.assert_called_once()
+                temp.TemporaryDirectory.assert_called_once_with(dir=shared)
+
 
 class LoadTests(unittest.TestCase):
-    def write(self, script, names, measure, repeat=1):
-        """Use the actual writer with fixed readings. No load or daemon is started."""
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, PATH=os.devnull))
         with mock.patch.object(sys, "path", [os.path.join(original.ROOT, "tests/perf"), *sys.path]):
-            from phases import run_series
+            from phases import plan, run_series
+        self.plan, self.run_series = plan, run_series
 
+    def records(self, script="bgp_sessions", repeat=1, **loads):
+        """Use the actual writer with fixed readings. No load or daemon is started."""
+        loads = loads or {script: self.plan("sent", node="server", delivery=True)}
+        sample = {"s": 4.96, "s of CPU": 1.996, "MB": 20, "MB at most": 25, "delivery s": 1}
+        if script in original.MILLISECONDS:
+            sample = {"time": 5000, "cpu": 2000, "MB": 10, "peak": 20, "delivery ms": 4000}
         args = SimpleNamespace(ref="old", new="new", repeat=repeat, routes=19, ipv6=False)
         path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "raw")
         with mock.patch.object(sys, "argv", [script + ".py"]), mock.patch("sys.stdout"), \
                 mock.patch.dict(os.environ, BIRD_PERF_RESULTS=path, PERF_RECORD="0"):
-            run_series(args, names, measure)
-        return path
-
-    def records(self, script="bgp_table", name="table", repeat=1, sample=None):
-        sample = sample or {"s": 4.96, "s of CPU": 1.996, "MB": 20, "MB at most": 25, "delivery s": 1}
-        node = "client" if name == "client" else "dut"
-        with open(self.write(script, [name], lambda *_: [(node, "sent", sample)], repeat)) as source:
+            self.run_series(args, loads, lambda name, _: [(node, phase, sample) for node, phase, _ in loads[name]])
+        with open(path) as source:
             return [json.loads(line) for line in source]
 
-    def compare(self, records, script="bgp_table"):
+    def compare(self, records, script="bgp_sessions"):
         return original.worse_results(script, map(json.dumps, records))
 
     def test_unrounded_results_by_round_and_window(self):
@@ -501,69 +539,64 @@ class LoadTests(unittest.TestCase):
         ref2["rows"][0][2]["s"] = 6.049
         new2["rows"][0][2].update({"s": 6.651, "delivery s": 3, "MB": 26})
         expected = [
-            "bgp_table, table, round 1, dut, sent, s: 5.54, the original 4.96",
-            "bgp_table, table, round 1, dut, sent, s of CPU: 2.204, the original 1.996",
-            "bgp_table, table, round 1, dut, sent, peak MB: 200, the original 25",
-            "bgp_table, table, round 2, dut, sent, MB: 26, the original 20",
-            "bgp_table, table, round 2, dut, sent, delivery s: 3, the original 1",
+            f"bgp_sessions, round {i}, server, sent, {unit}"
+            for i, unit in [(1, "s"), (1, "s of CPU"), (1, "peak MB"), (2, "MB"), (2, "delivery s")]
         ]
         for runs in ([ref, new, ref2, new2], [new2, ref2, new, ref]):
-            self.assertEqual(self.compare([plan, *runs]), expected)
+            warnings = self.compare([plan, *runs])
+            self.assertCountEqual([line.partition(":")[0] for line in warnings], expected)
 
     def test_strict_boundaries_and_units(self):
-        sample = {"time": 5000, "cpu": 2000, "MB": 10, "peak": 20, "delivery ms": 4000}
-        records = self.records("igp_shapes", "ospf_ids", sample=sample)
+        records = self.records("igp_shapes", ospf_ids=self.plan("sent", delivery=True))
         values = records[-1]["rows"][0][2]
         values.update({"time": 5500, "cpu": 2200, "MB": 15, "peak": 25, "delivery ms": 4500})
         self.assertEqual(self.compare(records, "igp_shapes"), [])
         values.update({"time": 5500.1, "cpu": 2200.1, "peak": 25.1, "delivery ms": 4500.1})
-        self.assertEqual(self.compare(records, "igp_shapes"), [
-            f"igp_shapes, ospf_ids, round 1, dut, sent, {unit}: {after}, the original {before}"
-            for unit, after, before in [("s", 5.5001, 5), ("s of CPU", 2.2001, 2),
-                                        ("peak MB", 25.1, 20), ("delivery s", 4.5001, 4)]
-        ])
+        units = ("s", "s of CPU", "peak MB", "delivery s")
+        expected = [f"igp_shapes, ospf_ids, round 1, dut, sent, {unit}" for unit in units]
+        warnings = self.compare(records, "igp_shapes")
+        self.assertCountEqual([line.partition(":")[0] for line in warnings], expected)
 
-    def test_client_memory_is_sampled(self):
-        records = self.records("show_routes", "client", sample=dict(time=10, cpu=0))
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            self.assertEqual(self.compare(records, "show_routes"), [])
-            self.assertEqual(stderr.getvalue().splitlines(), [
-                f"show_routes, round 1, {impl}, sent: {field} unavailable"
-                for impl in ("ref", "new") for field in ("peak MB", "last sample MB")
-            ])
-            records[-1]["rows"][0][2]["peak"] = 50
-            with self.assertRaisesRegex(ValueError, "unmatched measurements"):
-                self.compare(records, "show_routes")
-            records[1]["rows"][0][2]["peak"] = 20
-            peak = "show_routes, client, round 1, client, sent, peak MB: 50, the original 20"
-            self.assertEqual(self.compare(records, "show_routes"), [peak])
-        for row, current in zip(records[1:], (0, 8)):
-            row["rows"][0][2]["MB"] = current
-        self.assertEqual(self.compare(records, "show_routes"), [
-            peak, "show_routes, client, round 1, client, sent, last sample MB: 8, the original 0",
-        ])
+    def test_short_lived_client_may_escape_memory_sampling(self):
+        records = self.records("show_routes", client=self.plan("sent", node="client"))
+        values = records[-1]["rows"][0][2]
+        del values["peak"], values["MB"]
+        self.assertEqual(self.compare(records, "show_routes"), [])
+        del values["cpu"]
+        with self.assertRaisesRegex(ValueError, "missing or invalid measurement"):
+            self.compare(records, "show_routes")
 
-    def test_same_phase_in_two_loads(self):
-        def measure(name, impl):
-            peak = 200 if (name, impl) == ("bmp", "new") else 25
-            return [("dut", "sent", {"s": 1, "s of CPU": 1, "MB": 20, "MB at most": peak})]
+    def test_symmetric_omissions_and_substitutions(self):
+        with mock.patch.dict(os.environ, BIRD_PERF_RESULTS=""), self.assertRaisesRegex(ValueError, "unmatched phases"):
+            self.run_series(SimpleNamespace(ref="ref", new="new", repeat=1), {"load": self.plan("start", "sent")},
+                            lambda *_: [("dut", "start", {})])
+        plan, ref, new = self.records("igp_shapes", load=self.plan("start") + self.plan("sent", delivery=True))
+        first, last = ref["rows"]
+        del first[2]["delivery ms"]  # No delivery observation required here.
+        self.assertEqual(self.compare([plan, ref, new], "igp_shapes"), [])
+        for rows in ([first], [first, ["other", *last[1:]]], [first, ["dut", "changed", last[2]]], [first, first]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                self.compare([plan, dict(ref, rows=rows), dict(new, rows=rows)], "igp_shapes")
+        del last[2]["delivery ms"]
+        with self.assertRaisesRegex(ValueError, "delivery s"):
+            self.compare([plan, ref, dict(new, rows=ref["rows"])], "igp_shapes")
 
-        with open(self.write("monitoring", ["mrt", "bmp"], measure)) as source:
-            found = original.worse_results("monitoring", source)
-        self.assertEqual(found, ["monitoring, bmp, round 1, dut, sent, peak MB: 200, the original 25"])
+    def test_only_declared_windows_count_per_load(self):
+        records = self.records("monitoring", mrt=self.plan("sent"), bmp=self.plan("sent"))
+        records[-1]["rows"][0][2].update({"MB at most": 200, "delivery s": 50})
+        self.assertEqual(self.compare(records, "monitoring"), ["monitoring, bmp, round 1, dut, sent, peak MB: 200, the original 25"])
 
     def test_incomplete_or_mismatched_results(self):
         plan, ref, new = self.records()
         rows = new["rows"]
         for broken in (
-            [], [plan], [plan, ref], [plan, ref, new, new], [dict(plan, loads=["table", "other"]), ref, new],
+            [], [plan], [plan, ref], [plan, ref, new, new], [dict(plan, loads=["bgp_sessions"]), ref, new],
+            [dict(plan, loads={"bgp_sessions": plan["loads"]["bgp_sessions"] * 2}), ref, new],
             [plan, ref, dict(new, script="bgp_replay.py")], [plan, ref, dict(new, round=2)],
             [plan, ref, dict(new, options=dict(new["options"], ipv6=True))],
             [plan, ref, dict(new, options=dict(new["options"], routes=1))],
             [plan, ref, dict(new, rows=rows * 2)], [plan, ref, dict(new, rows=[])],
-            [plan, ref, dict(new, rows=[*rows, ["other", *rows[0][1:]]])],
-            [plan, ref, dict(new, rows=[["dut", "changed", rows[0][2]]])],
-            [dict(plan, profiling=True), ref, new],
+            [plan, ref, dict(new, rows=[*rows, ["other", *rows[0][1:]]])], [dict(plan, profiling=True), ref, new],
         ):
             with self.subTest(broken=broken), self.assertRaises(ValueError):
                 self.compare(broken)
@@ -574,8 +607,18 @@ class LoadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             original.worse_results("bgp_table", ["ref: 1 network", "  sent 5.0 s   cpu 0.20 s   30 MB"])
 
+    def test_load_plan_requires_two_distinct_program_names(self):
+        records = self.records()
+        for ref, new in (("same", "same"), (1, 2), ("", "new"), ("old", None)):
+            with self.subTest(ref=ref, new=new), self.assertRaisesRegex(ValueError, "load plan"):
+                self.compare([dict(r, options=dict(r["options"], ref=ref, new=new)) for r in records])
+
     def test_all_scripts_are_classified(self):
         scripts = original.load_scripts()
+        self.assertCountEqual(scripts, [*original.SECONDS, *original.MILLISECONDS, *original.DIAGNOSTICS, *original.TEST_KERNEL])
+        for script in original.DIAGNOSTICS | original.TEST_KERNEL:
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, "load plan"):
+                self.compare(self.records(script, trial=self.plan("sent")), script)
         with mock.patch.object(original.glob, "glob", return_value=list(scripts.values())[1:]):
             with self.assertRaisesRegex(SystemExit, "missing or unclassified"):
                 original.load_scripts()

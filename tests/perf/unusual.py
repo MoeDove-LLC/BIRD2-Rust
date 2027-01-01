@@ -15,7 +15,7 @@ import random
 from benchmark import count
 from bgp_table import attributes, networks
 from kernel_table import batch, prepare, in_kernel
-from phases import check, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -318,10 +318,26 @@ def nested_prefixes(args, node, impl):
     return table_work(args, node, impl, [f"route {text(*n)} via 10.0.0.{2 + i // 5 % 50};" for i, n in enumerate(sorted(nets))])
 
 
-LOADS = (
-    kernel_tables, kernel_ipv6, kernel_multipath, kernel_metrics, many_tables, roa_same_prefix, roa_ipv6, static_order,
-    static_multipath, definitions, sets, bgp_protocols, random_order, equal_attributes, nested_prefixes,
+KERNEL = plan("routes are installed", "refeed and a scan", "routes are removed")
+ROA = plan("records are added", "routes are checked", "show route of the ROA table", "records are removed")
+CONFIG = plan("start", "configure check", "configure without changes", "show symbols")
+TABLE = plan(
+    "start", "show route", "show route all", "show route count", "mrt dump", "pipe is enabled", "reload of the static protocol",
+    "routes go to the kernel", "routes are removed from the kernel", "routes are removed",
 )
+LOADS = {
+    kernel_tables: plan("start", "routes of others are learned", "they are deleted", "configure", "show protocols all", "show route table all"),
+    kernel_ipv6: KERNEL, kernel_multipath: KERNEL, kernel_metrics: KERNEL,
+    many_tables: plan("start", "show route for, in all tables", "show route count table all", "show protocols all",
+                      "configure", "reload", "routes are removed"),
+    roa_same_prefix: ROA, roa_ipv6: ROA,
+    static_order: plan("start", "reversed order", "random order", "one more at the beginning", "other next hops", "every second one"),
+    static_multipath: plan("start", "show route all", "show static", "configure", "the interface goes down", "it comes up"),
+    definitions: CONFIG, sets: CONFIG,
+    bgp_protocols: plan("start", "configure without changes", "show protocols", "show protocols all", "show protocols of one",
+                        "restart all", "disable a pattern", "all are removed"),
+    random_order: TABLE, equal_attributes: TABLE, nested_prefixes: TABLE,
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, size=100), LOADS)

@@ -14,6 +14,7 @@ import time
 
 from bgp_table import Meter, channels, check_channels, compare, networks, static_routes
 from benchmark import Lab, common_arguments, enter_namespace, positive
+from phases import plan
 
 
 def client(i):
@@ -108,7 +109,9 @@ def main():
     args = p.parse_args()
     enter_namespace()
     nets = networks(args.routes)
-    compare(args, lambda impl: run(args, impl, nets))
+    compare(args, lambda impl: run(args, impl, nets), plan(
+        "all sessions established", "routes sent to all", "routes sent again", "routes withdrawn", node="server", delivery=True,
+    ))
 
 
 if __name__ == "__main__":

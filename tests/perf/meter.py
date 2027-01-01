@@ -85,7 +85,7 @@ class Meter(BaseMeter):
         self.report(what, busy=self.settle(condition, quiet))
 
 
-def main(parser, run):
+def main(parser, run, phases):
     """Main program of a load test."""
     parser.add_argument("--only", choices=["ref", "new"], help="run just one of the programs")
     args = parser.parse_args()
@@ -104,4 +104,4 @@ def main(parser, run):
         with Lab.for_run(args) as lab:
             run(args, impl, lab)
 
-    compare(args, run_one)
+    compare(args, run_one, phases(args))

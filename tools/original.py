@@ -16,8 +16,11 @@ until the case is reviewed. Steps of `verify` are "tests", "recorded",
 OSPF. "repaired" requires each daemon to satisfy its own expected results on
 the same inputs. It fails if a previously recorded difference disappears.
 
-"load" checks each round separately. For a standalone paired load test,
-set BIRD_PERF_RESULTS to a new file to keep the plan and unrounded samples.
+"load" checks wall time and CPU for each paired phase in each round, plus
+current and peak memory for daemons. Only phases marked for delivery also
+have a delivery time budget. Run indirect.py separately in a test kernel.
+For a standalone paired load test, set BIRD_PERF_RESULTS to a new file to
+keep the plan and unrounded samples.
 """
 
 import argparse
@@ -126,9 +129,17 @@ def from_sources(original):
     return files
 
 
+def result_directory():
+    # netlab mounts a private /run over e.g. TMPDIR=/run/user/1000.
+    root = os.path.realpath(tempfile.gettempdir())
+    if os.path.commonpath((root, "/run")) == "/run":
+        root = "/tmp"
+    return tempfile.TemporaryDirectory(dir=root)
+
+
 def from_daemons(original):
     """Files made by running it, which needs namespaces."""
-    with tempfile.TemporaryDirectory() as d:
+    with result_directory() as d:
         out = os.path.join(d, "files")
         cmd = [sys.executable, __file__, "daemons", original.bird, "--out", out]
         subprocess.run(cmd + (["--libs", original.libs] if original.libs else []), check=True)
@@ -240,11 +251,13 @@ MILLISECONDS = {
     "config_load", "idle", "igp_shapes", "kernel_table", "monitoring_load", "roa_table",
     "show_routes", "unusual", "vpn_table",
 }
-# Separate experiments without comparable ref/new phase measurements.
-DIAGNOSTICS = {"indirect", "ldp_labels", "rsvp_lsps", "sr_area"}
+# These run without comparable ref/new phase measurements.
+DIAGNOSTICS = {"ldp_labels", "rsvp_lsps", "sr_area"}
+# These assume that the caller has already isolated the kernel.
+TEST_KERNEL = {"indirect"}
 NOISE = {
     "s": Decimal("0.5"), "delivery s": Decimal("0.5"), "s of CPU": Decimal("0.2"),
-    "MB": 5, "last sample MB": 5, "peak MB": 5,
+    "MB": 5, "peak MB": 5,
 }
 
 
@@ -254,42 +267,44 @@ def load_scripts():
         with open(path) as source:
             if source.readline().startswith("#!"):
                 scripts[os.path.basename(path)[:-3]] = path
-    if mismatch := scripts.keys() ^ (SECONDS | MILLISECONDS | DIAGNOSTICS):
+    if mismatch := scripts.keys() ^ (SECONDS | MILLISECONDS | DIAGNOSTICS | TEST_KERNEL):
         sys.exit(f"missing or unclassified load scripts: {sorted(mismatch)}")
     return scripts
 
 
-def measurements(script, run, rows):
-    """Normalize the two meters' units without rounding or substituting missing data."""
-    name, number, impl = run
+def measurements(script, run, planned, rows):
+    """Require every planned observation, even if both programs omitted it."""
     ms = script in MILLISECONDS
-    client = (script, name) == ("show_routes", "client")
-    fields = {"s": "time", "s of CPU": "cpu", "peak MB": "peak"} if ms else {
-        "s": "s", "s of CPU": "s of CPU", "peak MB": "MB at most",
-    }
-    fields["last sample MB" if client else "MB"] = "MB"
+    client = (script, run[0]) == ("show_routes", "client")
+    role = "client" if client else "server" if script == "bgp_sessions" else "dut"
+    for group in (planned, rows):
+        if not isinstance(group, list) or not group or any(not isinstance(row, list) or len(row) != 3 for row in group):
+            raise ValueError(f"{run}: missing or invalid measurement rows")
+    required = {}
+    for node, phase, delivery in planned:
+        if node != role or not isinstance(phase, str) or not phase or phase in required or type(delivery) is not bool:
+            raise ValueError(f"{run}: invalid planned measurement: {node}, {phase}")
+        required[phase] = delivery
+    # A CLI can exit before the first post-exec sample. Only server
+    # memory is reliable enough to require in each pair.
+    fields = {"s": "time", "s of CPU": "cpu"} if ms else {"s": "s", "s of CPU": "s of CPU"}
+    if not client:
+        fields.update({"peak MB": "peak" if ms else "MB at most", "MB": "MB"})
     fields["delivery s"] = "delivery ms" if ms else "delivery s"
     cells = {}
-    if not isinstance(rows, list) or not rows or any(not isinstance(row, list) or len(row) != 3 for row in rows):
-        raise ValueError(f"{name}: missing or invalid measurement rows")
     for node, phase, values in rows:
-        if not all(isinstance(k, str) and k for k in (node, phase)) or not isinstance(values, dict):
-            raise ValueError(f"{name}: invalid measurement")
-        if (node == "client") != client:
-            raise ValueError(f"invalid endpoint: {node}, {phase}")
+        if node != role or not isinstance(phase, str) or phase not in required or not isinstance(values, dict):
+            raise ValueError(f"{run}: duplicate or unexpected measurement: {node}, {phase}")
+        delivery = required.pop(phase)
         for unit, field in fields.items():
-            key = node, phase, unit
-            if key in cells:
-                raise ValueError(f"duplicate measurement: {key}")
-            if field not in values and unit == "delivery s":
-                continue
-            if client and field in ("peak", "MB") and field not in values:
-                print(f"{script}, round {number}, {impl}, {phase}: {unit} unavailable", file=sys.stderr)
+            if unit == "delivery s" and not delivery:
                 continue
             value = values.get(field)
             if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or value < 0:
-                raise ValueError(f"missing or invalid measurement: {key}")
-            cells[key] = Decimal(value) / 1000 if ms and field in ("time", "cpu", "delivery ms") else value
+                raise ValueError(f"{run}: missing or invalid measurement: {node}, {phase}, {unit}")
+            cells[node, phase, unit] = Decimal(value) / 1000 if ms and field in ("time", "cpu", "delivery ms") else value
+    if required:
+        raise ValueError(f"{run}: missing phases: {list(required)}")
     return cells
 
 
@@ -309,13 +324,14 @@ def worse_results(script, output):
 
     records = map(decode, output)
     plan = next(records, {})
-    names, options = plan.get("loads"), plan.get("options", {})
+    loads, options = plan.get("loads"), plan.get("options", {})
     repeat = options.get("repeat")
     if (
         script not in SECONDS | MILLISECONDS or plan.get("script") != script + ".py"
-        or not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names)
-        or len(set(names)) != len(names) or type(repeat) is not int or repeat < 1
-        or not options.get("ref") or not options.get("new") or options.get("only") or plan.get("profiling") is not False
+        or not isinstance(loads, dict) or not loads or not all(loads)
+        or type(repeat) is not int or repeat < 1
+        or not all(isinstance(options.get(side), str) and options[side] for side in ("ref", "new"))
+        or options["ref"] == options["new"] or options.get("only") or plan.get("profiling") is not False
     ):
         raise ValueError("missing or invalid load plan")
     series, worse = {}, []
@@ -323,18 +339,17 @@ def worse_results(script, output):
         key = record.get("load"), record.get("round"), record.get("impl")
         if record.get("script") != plan["script"] or record.get("options") != options:
             raise ValueError(f"different script or arguments for {key}")
-        if key[0] not in names or key[2] not in ("ref", "new") or type(key[1]) is not int or key in series:
+        if (not isinstance(key[0], str) or key[0] not in loads or key[2] not in ("ref", "new")
+                or type(key[1]) is not int or key in series):
             raise ValueError(f"duplicate or invalid round: {key}")
-        series[key] = measurements(script, key, record.get("rows", []))
-    expected = {(n, i, p) for n in names for i in range(1, repeat + 1) for p in ("ref", "new")}
+        series[key] = measurements(script, key, loads[key[0]], record.get("rows"))
+    expected = {(n, i, p) for n in loads for i in range(1, repeat + 1) for p in ("ref", "new")}
     if missing := expected ^ series.keys():
         raise ValueError(f"missing or unexpected runs: {missing}")
-    for name in names:
+    for name in loads:
         label = script if name == script else f"{script}, {name}"
         for number in range(1, repeat + 1):
             ref, new = (series[name, number, impl] for impl in ("ref", "new"))
-            if ref.keys() != new.keys() or ref.keys() != series[name, 1, "ref"].keys():
-                raise ValueError(f"{name}, round {number}: unmatched measurements")
             for key, before in ref.items():
                 node, phase, unit = key
                 after = new[key]
@@ -386,8 +401,11 @@ def verify(args):
         if os.environ.get("PERF_RECORD", "0") != "0":
             sys.exit("run profiled loads separately from verification")
         failed, worse = False, []
-        with tempfile.TemporaryDirectory() as directory:
+        with result_directory() as directory:
             for script, path in load_scripts().items():
+                if script in TEST_KERNEL:
+                    print(f"{script}: skipped, run separately in a test kernel")
+                    continue
                 if script in DIAGNOSTICS:
                     print(f"{script}: separate diagnostic, no paired measurements")
                     failed |= run(*python, path, *both).returncode != 0
@@ -406,7 +424,7 @@ def verify(args):
         if worse:
             print("\n".join(["", "Worse than the original:", *worse]))
         elif not failed:
-            print("\nNo regression above the thresholds in paired measurements.")
+            print("\nNo regression above the thresholds in planned paired measurements.")
         return failed or bool(worse)
 
     steps = {f.__name__: f for f in (tests, recorded, interop, random, repaired, load)}

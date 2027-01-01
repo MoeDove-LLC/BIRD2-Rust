@@ -7,7 +7,7 @@
 
 import time
 
-from phases import parse_arguments, run_loads, start_measured
+from phases import parse_arguments, plan, run_loads, start_measured
 
 ROUTER = """
 router id 192.0.2.%(id)d;
@@ -66,4 +66,5 @@ def minimal(args, node, impl):
 LOADS = (usual, minimal)
 
 if __name__ == "__main__":
-    run_loads(parse_arguments(__doc__, LOADS, seconds=60), LOADS)
+    args = parse_arguments(__doc__, LOADS, seconds=60)
+    run_loads(args, dict.fromkeys(LOADS, plan("start", f"{args.seconds} s without changes")))

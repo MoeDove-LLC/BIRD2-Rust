@@ -29,7 +29,7 @@ from pathlib import Path
 
 from benchmark import Lab, common_arguments, count, enter_namespace, positive
 from netlab import check  # noqa: E402
-from phases import Process, counter_delta, process_cpu, run_series, show
+from phases import Process, counter_delta, plan, process_cpu, run_series, show
 
 
 def networks(count, ipv6=False):
@@ -249,10 +249,10 @@ class Meter(Process):
         self.lab.phase_deadline = self.t + 600
 
 
-def compare(args, run, names=None):
+def compare(args, run, phases=None, *, loads=None):
     def measure(name, impl):
         Meter.results = {impl: []}
-        if names is None:
+        if loads is None:
             run(impl)
         else:
             run(impl, name)
@@ -260,7 +260,7 @@ def compare(args, run, names=None):
             raise ValueError(f"{name}: measured the wrong program for {impl}")
         return Meter.results[impl]
 
-    run_series(args, [Path(sys.argv[0]).stem] if names is None else names, measure)
+    run_series(args, {Path(sys.argv[0]).stem: phases} if loads is None else loads, measure)
 
 
 def finish(nodes, deadline, quiet=0.4, *, ready=None, wanted="idle daemons"):
@@ -395,7 +395,12 @@ def main():
     check(args.senders >= 2, "at least two senders are needed")
     enter_namespace()
     nets = networks(args.routes, args.ipv6)
-    compare(args, lambda impl: run(args, impl, nets))
+    batch = changed_routes(len(nets))
+    compare(args, lambda impl: run(args, impl, nets), plan(
+        *(f"table {i} received and sent" for i in range(1, args.senders + 1)),
+        *(f"{CHANGES} {kind}-path changes ({batch} each)" for kind in ("best", "other")),
+        "best session lost", "session cycled and table resent", "reload of a session", "all sessions lost", "5 s later",
+    ))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,8 @@ another daemon is the sender, their number depends on the speed of the tested on
 With `--filter`, routes are changed by an import filter, or there is also an export
 filter for every receiver, which looks for communities as those of route servers do.
 After each phase receivers must have the expected prefixes. `--check` also compares
-their attributes between implementations.
+their attributes between implementations. Socket reads do not identify delivery
+of a particular change, so there is no delivery time budget here.
 """
 
 import collections
@@ -29,6 +30,7 @@ import time
 from bgp_table import CHANGES, Meter, add_tables, changed_routes, check_channels, compare, finish, import_updates, networks
 from benchmark import Lab, common_arguments, count, enter_namespace, positive, scale
 from netlab import Failure, check, same_binary, sh
+from phases import plan
 from tools.bgp_wire import KEEPALIVE, OPEN, UPDATE, Wrong, attributes, header, message, messages, nlris, parts
 
 DUT_AS = 65000
@@ -112,7 +114,7 @@ class Neighbor(threading.Thread):
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((family.address(i), 179))
         self.listener.listen(1)
-        self.sk, self.received, self.last, self.sessions = None, [], 0.0, 0
+        self.sk, self.received, self.sessions = None, [], 0
         self.start()
 
     def run(self):
@@ -136,7 +138,6 @@ class Neighbor(threading.Thread):
                     size = 0
                 if not size:
                     break
-                self.last = time.monotonic()
                 if self.keeps:
                     self.received.append(bytes(buffer[:size]))
             sk.close()
@@ -277,6 +278,23 @@ def config(args, family):
     return "\n".join(out)
 
 
+def change_phase(args, i, chunks):
+    return f"{len(chunks)} changes ({changed_routes(args.routes)} each) from n{i}"
+
+
+def withdrawal_phase(i, total):
+    return "withdrawal of all routes" + f" of sender {i}" * (total > 1)
+
+
+def phases(args, load):
+    rest = max(1, args.senders - 1)
+    names = [f"table {i} received and sent" for i in range(1, args.senders + 1)]
+    names.append(change_phase(args, args.senders, load.changes))
+    if args.senders > 1:
+        names += [change_phase(args, 1, load.other_changes), "last sender lost"]
+    return plan(*names, "table sent to a new session", *(withdrawal_phase(i, rest) for i in range(1, rest + 1)), "5 s later")
+
+
 def run(args, impl, load, results):
     family = Family(args.ipv6)
     lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
@@ -314,20 +332,15 @@ def run(args, impl, load, results):
                     peer, target = updates
                     check(import_updates(dut, peer) >= target, f"missing input changes from {peer}")
                 delivery = min(deadline, time.monotonic() + 30)
-                received = []
                 for r in receivers:
-                    routes, counts = states[r]
-                    before = counts["announced"] + counts["withdrawn"]
+                    routes = states[r][0]
                     pending = set(replaced) if prefer_last else set()
                     stream = r.drain(sessions[r], lambda: not pending and routes.keys() == active.keys(), delivery)
                     apply_updates(stream, family.afi, states[r], allowed=load.networks, pending=pending)
                     check(time.monotonic() < delivery, f"incomplete delivery to receiver {r.i}")
-                    if counts["announced"] + counts["withdrawn"] > before and r.last >= m.t:
-                        received.append(r.last)
                 if args.check:
                     for r in receivers:
                         results[impl].append((what, r.i, fingerprint(states[r][0], active)))
-                return max(received, default=None)
 
             m.restart()
             deadline = lab.phase_deadline
@@ -347,7 +360,7 @@ def run(args, impl, load, results):
         def change(s, chunks, replaced=()):
             peer, batch = f"n{s.i}", changed_routes(args.routes)
             target = import_updates(dut, peer) + len(chunks) * batch
-            label = f"{len(chunks)} changes ({batch} each) from {peer}"
+            label = change_phase(args, s.i, chunks)
             step(label, lambda: s.send_slowly(chunks), replaced, (peer, target))
 
         change(senders[-1], load.changes, load.changed)
@@ -364,7 +377,7 @@ def run(args, impl, load, results):
         rest = senders[: max(1, len(senders) - 1)]
         for i, s in enumerate(rest):
             imports[f"n{s.i}"] = 0
-            step("withdrawal of all routes" + f" of sender {i + 1}" * (len(rest) > 1), lambda: s.send(load.withdrawal))
+            step(withdrawal_phase(i + 1, len(rest)), lambda: s.send(load.withdrawal))
         check(count(dut, table=table_name) == 0, "some routes are left")
         m.restart()
         time.sleep(5)
@@ -426,7 +439,7 @@ def main():
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
     load, results = Load(args), collections.defaultdict(list)
-    compare(args, lambda impl: run(args, impl, load, results))
+    compare(args, lambda impl: run(args, impl, load, results), phases(args, load))
     if args.check:
         for a, b in zip(results["ref"], results["new"], strict=True):
             check(a == b, f"{a[0]}: different attributes on receiver {a[1]}")

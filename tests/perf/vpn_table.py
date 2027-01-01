@@ -14,7 +14,7 @@ import random
 
 from benchmark import count
 from bgp_table import networks
-from phases import check, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -225,7 +225,16 @@ def bridge(args, node, impl):
     return phases(args, node, impl, config, "b", ["t2"], n, quiet=3, results=installed)
 
 
-LOADS = (l3vpn, evpn, aggregator, pipe, bridge, many_l3vpn, many_evpn, many_pipes)
+TABLE = plan(
+    "configuration only", "routes of s1", "changes of a part", "changes are taken back", "reload of s1",
+    "restart of the protocol", "configure", "show route", "show route all", "show protocols all", "removal",
+)
+MANY = plan("start", "a route comes and goes, 20 times", "configure", "restart of a protocol, 5 times",
+            "show protocols all", "configure undo")
+LOADS = {
+    l3vpn: TABLE, evpn: TABLE, aggregator: TABLE + plan("routes of s2", "routes of s3"), pipe: TABLE, bridge: TABLE,
+    many_l3vpn: MANY, many_evpn: MANY, many_pipes: MANY,
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000, instances=200), LOADS)

@@ -317,8 +317,7 @@ def parse_arguments(description, loads, **numbers):
 
 
 def run_loads(args, loads):
-    """Run every load with every implementation. A load is a function (args, node, impl)
-    which returns its meters."""
+    """Each load maps a function (args, node, impl) returning meters to its plan."""
     enter_namespace()
     selected = {f.__name__: f for f in loads if not args.loads or f.__name__ in args.loads}
 
@@ -333,10 +332,15 @@ def run_loads(args, loads):
                 for m in meters for phase, values in m.results
             ]
 
-    run_series(args, selected, measure)
+    run_series(args, {name: loads[f] for name, f in selected.items()}, measure)
 
 
-def run_series(args, names, measure):
+def plan(*phases, node="dut", delivery=False):
+    """Required rows, marked when a delivery time must also be measured."""
+    return [(node, p, delivery) for p in phases]
+
+
+def run_series(args, loads, measure):
     """Keep the plan and each program's unrounded results separate from the display."""
     path = os.environ.get("BIRD_PERF_RESULTS")
     script = os.path.basename(sys.argv[0])
@@ -347,11 +351,13 @@ def run_series(args, names, measure):
             with open(path, mode) as out:
                 print(json.dumps(dict(script=script, options=vars(args), **data), allow_nan=False), file=out)
 
-    names = list(names)
-    if not names or len(names) != len(set(names)):
-        raise ValueError("empty or duplicate load names")
-    record("x", loads=names, profiling=profiling)
-    for name in names:
+    if not loads or not all(loads.values()):
+        raise ValueError("empty load plan")
+    record("x", loads=loads, profiling=profiling)
+    for name, phases in loads.items():
+        expected = {(node, phase) for node, phase, _ in phases}
+        if len(expected) != len(phases):
+            raise ValueError(f"{name}: duplicate phase in load plan")
         for number in range(1, args.repeat + 1):
             if args.repeat > 1:
                 print(f"{name}, round {number}:", flush=True)
@@ -360,8 +366,8 @@ def run_series(args, names, measure):
                 rows = measure(name, impl)
                 record("a", load=name, round=number, impl=impl, rows=rows)
                 samples = {(node, phase): values for node, phase, values in rows}
-                if not samples or len(samples) != len(rows):
-                    raise ValueError(f"{name}, round {number}, {impl}: empty or duplicate measurements")
+                if samples.keys() != expected or len(samples) != len(rows):
+                    raise ValueError(f"{name}, round {number}, {impl}: duplicate or unmatched phases {expected ^ samples.keys()}")
                 results[impl] = samples
             if profiling:
                 print(f"{name}: profiling requested, no comparison")
@@ -370,8 +376,6 @@ def run_series(args, names, measure):
 
 
 def compare(name, ref, new):
-    if ref.keys() != new.keys():
-        raise ValueError(f"{name}: unmatched phases {ref.keys() ^ new.keys()}")
     units = dict.fromkeys(k for values in (*ref.values(), *new.values()) for k in values)
     print(f"\n{name + ': new / ref':46}" + "".join(f" {unit:>8}" for unit in units))
     for (node, phase), values in ref.items():

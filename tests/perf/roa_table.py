@@ -14,7 +14,7 @@ import threading
 
 from benchmark import count
 from bgp_table import networks
-from phases import check, listen_in, parse_arguments, run_loads, start_measured
+from phases import check, listen_in, parse_arguments, plan, run_loads, start_measured
 
 SESSION = 77
 
@@ -128,7 +128,10 @@ def rpki(args, node, impl):
     return [meter]
 
 
-LOADS = (rpki,)
+LOADS = {rpki: plan(
+    "records are loaded", "restart of the session", "routes are checked", "reload of all routes",
+    "some records removed", "they are added again", "the session is closed",
+)}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, records=500_000, routes=1_000_000, changes=1000), LOADS)

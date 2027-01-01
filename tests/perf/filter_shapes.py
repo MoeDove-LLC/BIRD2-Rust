@@ -11,7 +11,7 @@ sizes of sets are multiplied by `--size`, so two runs show what grows faster tha
 import random
 
 from bgp_table import compare, networks
-from filters import run, wrapped
+from filters import filter_plan, run, wrapped
 from benchmark import common_arguments, enter_namespace, parse_loads, positive, scale
 
 TESTS = {
@@ -125,7 +125,8 @@ def main():
         "many calls": len(nets),  # 35 - 5 * net.len wraps as an unsigned int.
         "deep recursion": sum(int(n.split("/")[1]) > 20 for n in nets),
     }
-    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filter_shapes"))
+    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filter_shapes"),
+            filter_plan(args, TESTS))
 
 
 if __name__ == "__main__":

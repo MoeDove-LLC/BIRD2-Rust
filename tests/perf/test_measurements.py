@@ -1,10 +1,14 @@
 """Phase samples using fixed counters, clocks and process observations."""
 
+import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from meter import Meter as LoadMeter
 from phases import Meter, counter_delta, measure_program
+from show_routes import client
 
 
 class Measurements(unittest.TestCase):
@@ -38,6 +42,33 @@ class Measurements(unittest.TestCase):
             m.node.lab.stop_profiler.side_effect = lambda: setattr(clock, "return_value", 17)
             Meter.report(m, "load", delivered=12)
         self.assertEqual(m.results[0][1], {"time": 5000, "cpu": 4000, "delivery ms": 2000, "MB": 7, "peak": 9})
+
+    @patch("show_routes.start")
+    @patch("show_routes.measure_program")
+    def test_paired_clients_need_distinct_programs(self, measure, start):
+        node = Mock()
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=tmp):
+            here, other = Path(tmp), Path(tmp) / "other"
+            other.mkdir()
+            for root in (here, other):
+                for name in ("bird", "birdcl"):
+                    (root / name).write_bytes(name.encode())
+                    (root / name).chmod(0o700)
+                node.lab.binaries = {"ref": "bird", "new": root / "bird"}
+                with self.assertRaisesRegex(ValueError, "distinct birdcl"):
+                    client(None, node, "ref")
+            candidate = other / "birdcl"
+            candidate.write_bytes(b"candidate")
+            candidate.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "birdcl"):
+                client(None, node, "ref")
+            start.assert_not_called()
+            candidate.chmod(0o700)
+            client(None, node, "new")
+            node.lab.binaries["new"] = None
+            client(None, node, "ref")
+            programs = {(c.args[1], Path(c.args[3])) for c in measure.call_args_list}
+            self.assertEqual(programs, {("ref", here / "birdcl"), ("new", candidate)})
 
     @patch("phases.show")
     @patch("phases.counters", return_value=[])

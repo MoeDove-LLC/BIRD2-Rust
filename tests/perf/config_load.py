@@ -9,7 +9,7 @@ import random
 
 from bgp_table import attributes, networks
 from kernel_table import gateways, prepare
-from phases import parse_arguments, run_loads, start_measured
+from phases import parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -125,7 +125,9 @@ protocol bgp client%(i)d from route_client {
     return phases(node, impl, config + clients, config + clients.replace("Client number 7\"", "Changed\"").replace("limit 1009 ", "limit 2000 "))
 
 
-LOADS = (static_routes, static_attributes, prefix_sets, filter_code, protocols)
+LOADS = dict.fromkeys((static_routes, static_attributes, prefix_sets, filter_code, protocols), plan(
+    "start", "configure check", "configure without changes", "configure with a small change", "configure undo", "everything is removed",
+))
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=100_000, prefixes=100_000, protocols=1000), LOADS)

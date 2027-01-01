@@ -17,6 +17,7 @@ from ipaddress import ip_network
 from bgp_table import Meter, compare, networks, static_routes
 from benchmark import Lab, common_arguments, count, counts, enter_namespace, parse_loads, positive
 from netlab import check
+from phases import plan
 
 TESTS = {
     "true": "true",
@@ -230,14 +231,21 @@ def run(args, impl, config, tests, expected, *, workload):
         m.report("filter of a pipe")
 
 
+def filter_plan(args, names):
+    selected = [name for name in names if not args.names or name in args.names]
+    return plan("configuration (time only)", *selected)
+
+
 def main():
     p = common_arguments(__doc__)
     p.add_argument("--routes", type=positive, default=50_000)
     p.add_argument("--rounds", type=positive, default=5)
-    args = parse_loads(p, [*TESTS, "filter of a pipe"])
+    names = [*TESTS, "filter of a pipe"]
+    args = parse_loads(p, names)
     enter_namespace()
     config, expected = configuration(networks(args.routes), random.Random(1))
-    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filters"))
+    compare(args, lambda impl: run(args, impl, config, TESTS, expected, workload="filters"),
+            filter_plan(args, names))
 
 
 if __name__ == "__main__":

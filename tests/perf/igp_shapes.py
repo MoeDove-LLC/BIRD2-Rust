@@ -24,7 +24,7 @@ import meter
 import ospf_area
 from benchmark import count as route_count
 from ospf_area import TESTED, V2, Speaker
-from phases import check, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 10.255.0.1; protocol device { scan time 3600; }\n"
 
@@ -525,14 +525,29 @@ def babel_interfaces(args, node, impl):
     return vectors(args, node, impl, "babel", 2, 2000, ifaces=scaled(args, 100))
 
 
-LOADS = (
-    ospf_areas, ospf_forwarding, ospf_ids, ospf_attributes, ospf_ecmp, ospf_large_lsas, ospf_neighbors, ospf_interfaces,
-    ospf_instances, rip_neighbors, rip_single_path, rip_random, rip_interfaces, rip_instances, babel_neighbors, babel_random,
-    babel_interfaces, babel_instances,
+INSTANCES = plan("start", "static routes exported", "nothing for 20 s", "static routes withdrawn", "configure", "protocols disabled")
+VECTORS = plan(
+    "equal metrics", "the same again", "random metrics and tags", "one after another is worse", "one after another is better",
+    "one after another withdraws", "nothing for 30 s", "protocol disabled",
 )
+LOADS = {
+    ospf_areas: plan("databases learned", "10 changes in the backbone", "10 changes in another area", "nothing for 5 s", "protocol disabled"),
+    ospf_forwarding: plan("database learned", "10 changes of links", "10 changes of external routes"),
+    ospf_ids: plan("exported", "withdrawn", delivery=True),
+    ospf_attributes: plan("exported", "withdrawn", "exported again", "withdrawn again", delivery=True),
+    ospf_ecmp: plan("database learned", "20 changes of links"),
+    ospf_large_lsas: plan("database learned", "10 changes of a leaf", "10 changes of all networks"),
+    ospf_neighbors: plan("nothing for 5 s", "a half of neighbors lost"),
+    ospf_interfaces: plan("start", "nothing for 20 s", "10 interfaces go down", "they come up", "protocol restarted")
+                     + plan("static routes exported", delivery=True),
+    ospf_instances: INSTANCES, rip_neighbors: VECTORS, rip_single_path: VECTORS, rip_random: VECTORS, rip_interfaces: VECTORS,
+    rip_instances: INSTANCES, babel_neighbors: VECTORS, babel_random: VECTORS, babel_interfaces: VECTORS, babel_instances: INSTANCES,
+}
 
 if __name__ == "__main__":
     # The original needs space on its stack for every changed route of OSPF.
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
-    run_loads(parse_arguments(__doc__, LOADS, size=100), LOADS)
+    args = parse_arguments(__doc__, LOADS, size=100)
+    LOADS[ospf_neighbors] += plan("database flooded", "all changed", delivery=scaled(args, 40) > 1)
+    run_loads(args, LOADS)

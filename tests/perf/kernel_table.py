@@ -14,7 +14,7 @@ import time
 
 from benchmark import count
 from bgp_table import networks
-from phases import check, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, plan, run_loads, start_measured
 
 GATEWAYS = 16
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
@@ -157,7 +157,12 @@ def installed(args, node, impl):
     return [meter, again]
 
 
-LOADS = (learned, installed)
+LOADS = {
+    learned: plan("start and learning", "scan without changes", "half of routes deleted by their owner",
+                  "scan of the remaining half", "they are added again", "all routes deleted by their owner"),
+    installed: plan("routes are installed", "scan without changes", "all routes flushed by another program",
+                    "scan which installs them again", "routes are removed", "start with old routes, which are removed"),
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000, scan_time=0), LOADS)

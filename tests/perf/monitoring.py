@@ -15,6 +15,7 @@ import sys
 from bgp_table import Meter, compare, networks
 from benchmark import Lab, common_arguments, count as route_count, enter_namespace, parse_loads, positive
 from netlab import check
+from phases import plan
 
 HEAD = "router id 192.0.2.1; protocol device {}\n"
 TOOL = [sys.executable, os.path.abspath(__file__), "--tool"]
@@ -122,11 +123,15 @@ def main():
         return cache(int(sys.argv[3])) if sys.argv[2] == "cache" else station()
     p = common_arguments(__doc__)
     p.add_argument("--routes", type=positive, default=300_000)
-    tests = (rpki, mrt, bmp)
+    tests = {
+        rpki: plan("records from a cache"),
+        mrt: plan("configuration only", "5 dumps of the table", "dump with a filter"),
+        bmp: plan("routes without monitoring", "monitoring of the table", "withdrawals with monitoring", "announcements with monitoring"),
+    }
     args = parse_loads(p, (t.__name__ for t in tests))
     enter_namespace()
     selected = {t.__name__: t for t in tests if not args.names or t.__name__ in args.names}
-    compare(args, lambda impl, name: run(args, impl, selected[name]), selected)
+    compare(args, lambda impl, name: run(args, impl, selected[name]), loads={name: tests[f] for name, f in selected.items()})
 
 
 if __name__ == "__main__":

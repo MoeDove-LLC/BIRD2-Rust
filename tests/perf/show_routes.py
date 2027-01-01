@@ -4,18 +4,25 @@
     show_routes.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
                    [--routes 200000] [--lookups 20000] [commands|client]
 
-The client is `birdcl` from the directory of the daemon. The client test times successful
-execution with stdout redirected to /dev/null. Only the commands test checks route keys.
+Each daemon uses the `birdcl` in its directory. A comparison requires distinct clients.
+The client test times successful execution with stdout redirected to /dev/null. CPU
+includes the Python launcher. Wall time runs from releasing the launcher until the client
+is reaped. A short command can finish between polls, so its last and peak memory readings
+are diagnostic only.
+
+Only the commands test checks route keys.
 Its wall time includes reading and checking each listing as it arrives. Expected keys
 are indexed before timing and count replies are compared after sampling.
 """
 
 import os
 import random
+import shutil
 from functools import partial
 
 from bgp_table import networks, static_routes
-from phases import measure_program, parse_arguments, run_loads, start_measured
+from netlab import same_binary
+from phases import measure_program, parse_arguments, plan, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -75,17 +82,40 @@ def commands(args, node, impl):
     return [meter]
 
 
+CLIENT_COMMANDS = ("show route", "show route all", "show status")
+
+
+def client_for(daemon):
+    # Resolve bare commands like the daemon launcher, retaining the chosen directory.
+    program = shutil.which(daemon)
+    if not program:
+        raise ValueError(f"cannot run daemon {daemon}")
+    path = os.path.join(os.path.dirname(program) or ".", "birdcl")
+    if not shutil.which(path):
+        raise ValueError(f"cannot run client {path}")
+    return path
+
+
 def client(args, node, impl):
     """The command line client"""
+    programs = {side: client_for(daemon) for side, daemon in node.lab.binaries.items() if daemon}
+    if len(programs) == 2 and same_binary(programs["new"], programs["ref"]):
+        raise ValueError("client comparison requires distinct birdcl programs")
     start(args, node, impl)
-    program = os.path.join(os.path.dirname(node.lab.binaries[impl]), "birdcl")
-    results = []
-    for what in ("show route", "show route all", "show status"):
-        results.append(measure_program(node, impl, f"birdcl {what}", program, "-s", node.path("ctl"), *what.split()))
-    return results
+    return [
+        measure_program(node, impl, f"birdcl {what}", programs[impl], "-s", node.path("ctl"), *what.split())
+        for what in CLIENT_COMMANDS
+    ]
 
 
-LOADS = (commands, client)
+LOADS = {
+    commands: plan(
+        "show route", "show route all", "show route count, 10 times", "show route where, few match",
+        "show route filter, half matches", "show route export p", "show route in 32.0.0.0/3", "show route for",
+        "show route of a network, all", "show status, protocols, symbols", "show memory",
+    ),
+    client: plan(*(f"birdcl {what}" for what in CLIENT_COMMANDS), node="client"),
+}
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=200_000, lookups=20_000), LOADS)

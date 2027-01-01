@@ -16,6 +16,7 @@ from bgp_replay import DUT_AS, UPDATE, Family, Neighbor, attribute, lab_link, me
 from bgp_table import Meter, compare, finish, networks
 from benchmark import Lab, common_arguments, count, enter_namespace, parse_loads, scale
 from netlab import check, sh
+from phases import plan
 
 ADD_PATH = b"\x45\x04\0\x01\x01\x03"
 REFRESH = b"\x02\0\x46\0"
@@ -450,6 +451,27 @@ def shape_lost_next_hops(b):
 
 
 SHAPES = {name[6:]: f for name, f in list(globals().items()) if name.startswith("shape_")}
+TABLE = ("announced", "changed", "withdrawn")
+STEPS = {
+    "equal": ("announced", "changed", "announced again", "withdrawn", "withdrawn again"),
+    "distinct": ("announced", "changed", "announced again", "withdrawn"),
+    "scattered": ("announced", "changed", "withdrawn one by one"),
+    "long": TABLE,
+    "flaps": ("other networks", "changes of attributes", "announced and withdrawn"),
+    "slow_receiver": ("ten tables", "one network changes", "the neighbor reads"),
+    "paths_of_one": TABLE, "paths": TABLE, "paths_random": TABLE, "paths_sorted": TABLE,
+    "paths_med": [f"deterministic {mode}, {order}{suffix}" for order in ("equal", "rising", "falling")
+                  for mode in ("off", "on") for suffix in ("", ", worse", ", withdrawn")],
+    "refresh": ("announced", "the same again", "a half again"),
+    "reload": ("announced", "without a change", "another filter", "withdrawn"),
+    "flowspec": TABLE,
+    "mesh": ("announced", "changed", "export again", "filter changed", "withdrawn", "announced again", "all disabled"),
+    "tables": ("announced", "changed", "all disabled"),
+    "same_networks": ("announced", "one session lost", "withdrawn", "announced again", "all disabled"),
+    "rejected": TABLE, "private_export": TABLE,
+    "recursive": ("announced", "IGP changed", "IGP changed back", "withdrawn"),
+    "lost_next_hops": ("announced", "next hops lost", "next hops found", "withdrawn"),
+}
 
 
 def run(args, impl, name):
@@ -471,9 +493,12 @@ def main():
     p = common_arguments(__doc__)
     p.add_argument("--size", type=scale, default=1)
     args = parse_loads(p, SHAPES)
+    if len(args.names) != len(set(args.names)):
+        p.error("duplicate shape")
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")
-    compare(args, lambda impl, name: run(args, impl, name), args.names or SHAPES)
+    loads = {name: plan(*(f"{name.replace('_', ' ')}: {step}" for step in STEPS[name])) for name in args.names or SHAPES}
+    compare(args, lambda impl, name: run(args, impl, name), loads=loads)
 
 
 if __name__ == "__main__":

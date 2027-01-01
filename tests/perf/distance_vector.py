@@ -21,6 +21,7 @@ import time
 
 from benchmark import count as route_count
 from meter import Meter, check, common_arguments, main
+from phases import plan
 
 
 class Rip:
@@ -261,6 +262,21 @@ def answer(speakers, running):
             next(s for s in speakers if s.sk is sk).read()
 
 
+def neighbor_phase(i):
+    names = {0: "the first neighbor", 1: "a better neighbor", 2: "a worse neighbor"}
+    return "routes of " + names.get(i, f"neighbor {i + 1}")
+
+
+def phases(args):
+    # Some updates are silent. Only the static batch requires a change at the observer.
+    return plan(
+        *(neighbor_phase(i) for i in range(args.neighbors)),
+        "the same updates from all", "changed metrics from all", "best routes withdrawn", "announced by all again",
+        f"{min(20, args.routes)} changes, one after another", "periodic updates for 30 s", "withdrawn by all",
+        "nothing for 30 s", "protocol disabled",
+    ) + plan("static routes exported", "static routes withdrawn", delivery=args.static > 0)
+
+
 def load(args, fmt, dut, m, speakers, observer):
     nets = range(args.routes)
     metrics = [fmt.metrics[min(i, len(fmt.metrics) - 1)] for i in range(args.neighbors)]
@@ -284,10 +300,8 @@ def load(args, fmt, dut, m, speakers, observer):
         for s, metric in zip(speakers, metrics):
             s.announce(nets, metric + change)
 
-    names = {0: "the first neighbor", 1: "a better neighbor", 2: "a worse neighbor"}
     for i, s in enumerate(speakers):
-        name = names.get(i, f"neighbor {i + 1}")
-        measure(f"routes of {name}", lambda: s.announce(nets, metrics[i]))
+        measure(neighbor_phase(i), lambda: s.announce(nets, metrics[i]))
         has(args.routes)
     measure("the same updates from all", all_announce)
     measure("changed metrics from all", lambda: all_announce(fmt.change))
@@ -333,4 +347,4 @@ if __name__ == "__main__":
     p.add_argument("--routes", type=int, default=20_000)
     p.add_argument("--static", type=int, default=10_000)
     p.add_argument("--neighbors", type=int, default=4)
-    main(p, run)
+    main(p, run, phases)
