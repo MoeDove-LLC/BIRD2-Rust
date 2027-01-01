@@ -58,6 +58,11 @@ impl Core {
         let has = |i: &Rc<Iface>| !i.has(IfFlags::SHUTDOWN) && !is_in_vrf(i) && addresses(i).contains(&a);
         self.ifaces.list.iter().any(has)
     }
+    /// Why a protocol cannot begin yet which needs labels and this address, for its status.
+    pub fn path_obstacle(&self, a: Ip4) -> Option<String> {
+        let of_address = || (!self.has_stable_address(a)).then(|| format!("Waiting for address {a}"));
+        self.mpls_obstacle(0).or_else(of_address)
+    }
     /// Links to other routers which work now, with our address on them.
     pub fn path_links(&self) -> impl Iterator<Item = (&Rc<Iface>, Ip4)> {
         let is_usable = |i: &Iface| {

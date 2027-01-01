@@ -840,7 +840,7 @@ impl PathTables {
 pub fn path_attributes(a: Rta, metric: u32, label: Option<u32>) -> Rta;
 // crates/core/src/paths/own.rs: addresses of this router outside of VRFs, and those of its loopbacks;
 // `has_stable_address`, `path_loopback`, `path_use_loopback` (for explicit null), `path_links` (interfaces for such
-// protocols), `is_in_vrf`. crates/core/src/paths/show.rs: `label_text`, `time_since`
+// protocols), `path_obstacle` (why ldp and rsvp wait), `is_in_vrf`. crates/core/src/paths/show.rs: `label_text`, `time_since`
 pub struct OwnAddresses { pub all: BTreeSet<Ip4>, pub loopback: BTreeSet<Ip4> }
 
 // crates/core/src/egress.rs: labels of `gateway indirect`

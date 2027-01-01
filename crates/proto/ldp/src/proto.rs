@@ -15,7 +15,7 @@ use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::paths::{path_preexport, OwnAddresses, PathChannels, PathTables, PATH_HOOKS};
 use bird_core::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::{self, Arguments, Display, Formatter, Write};
+use std::fmt::{Arguments, Write};
 
 /// Class to be registered in the core.
 pub static LDP: ProtoClass = ProtoClass {
@@ -53,7 +53,7 @@ pub(crate) struct Ldp {
     /// configuration may be the router ID, which changes with that of the daemon.
     pub transport: Ip4,
     /// What the protocol waits for in the state `start`, as the log has said.
-    obstacle: Option<Obstacle>,
+    obstacle: Option<String>,
     /// A new one at every start.
     pub speaker: Speaker,
     /// Fires at the next time when the speaker or sockets have something to do.
@@ -94,23 +94,6 @@ pub(crate) struct Ldp {
     /// Limits for messages which neighbors cause.
     pub log_sessions: RateLimit,
     pub log_errors: RateLimit,
-}
-
-/// Why the protocol cannot begin.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Obstacle {
-    /// The kernel would drop packets with our labels.
-    Kernel,
-    Address(Ip4),
-}
-impl Display for Obstacle {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            // Protocol `kernel` logs the command which changes that.
-            Obstacle::Kernel => f.write_str("Kernel has no MPLS"),
-            Obstacle::Address(a) => write!(f, "Waiting for address {a}"),
-        }
-    }
 }
 
 /// A neighbor, from its first Hello.
@@ -278,28 +261,21 @@ impl Ldp {
         self.wake(core);
     }
 
-    fn find_obstacle(&self, core: &Core) -> Option<Obstacle> {
-        if core.mpls_obstacle(0).is_some() {
-            return Some(Obstacle::Kernel);
-        }
-        (!core.has_stable_address(self.transport)).then_some(Obstacle::Address(self.transport))
-    }
     /// Why there is nothing to show, unless the protocol is up.
     pub fn why_not_up(&self, core: &Core) -> Option<String> {
         match core.protos[self.id].state {
             PState::Up => None,
-            PState::Start => self.obstacle.map(|o| o.to_string()),
+            PState::Start => self.obstacle.clone(),
             _ => Some("is not up".into()),
         }
     }
     /// Begin when nothing is missing any more. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
         self.transport = self.conf().transport_address(core.proto_router_id(&self.cf));
-        let new = self.find_obstacle(core);
-        let old = std::mem::replace(&mut self.obstacle, new);
-        if let Some(o) = new {
-            if old != new {
-                self.log_obstacle(core, o);
+        let old = std::mem::replace(&mut self.obstacle, core.path_obstacle(self.transport));
+        if self.obstacle.is_some() {
+            if old != self.obstacle {
+                self.log_obstacle(core);
             }
             // The administrator should hear about all settings at once.
             let links = self.wanted_links(core);
@@ -318,17 +294,18 @@ impl Ldp {
         self.wake(core);
         true
     }
-    fn log_obstacle(&self, core: &Core, o: Obstacle) {
+    fn log_obstacle(&self, core: &Core) {
         let name = self.name(core);
-        match o {
-            Obstacle::Kernel => {
+        match core.mpls_obstacle(0) {
+            Some(why) => {
                 log_warn!(
-                    "{name}: {o}. Waiting until it accepts labels, protocol kernel has logged the command"
+                    "{name}: {why}. Waiting until it accepts labels, protocol kernel has logged the command"
                 )
             }
-            Obstacle::Address(a) => log_warn!(
-                "{name}: Transport address {a} is not an address of this router. Waiting for it, or use \
-                 the option 'transport address'"
+            None => log_warn!(
+                "{name}: Transport address {} is not an address of this router. Waiting for it, or use \
+                 the option 'transport address'",
+                self.transport
             ),
         }
     }

@@ -243,12 +243,8 @@ impl Rsvp {
 
     /// Why the protocol cannot begin.
     pub fn obstacle(&self, core: &Core) -> Option<String> {
-        // Protocol `kernel` has logged the command which changes that.
-        let of_kernel = core.mpls_obstacle(0);
-        if of_kernel.is_some() {
-            return of_kernel;
-        }
-        (!core.has_stable_address(self.router)).then(|| format!("Waiting for address {}", self.router))
+        // When it is the kernel, protocol `kernel` has logged the command which changes that.
+        core.path_obstacle(self.router)
     }
     /// Why there is nothing to show, unless the protocol is up.
     pub fn why_not_up(&self, core: &Core) -> Option<String> {
