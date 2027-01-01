@@ -34,6 +34,22 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 需要 amd64 和 Debian 12、Ubuntu 22.04 或更新的系统。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。
 
+## Nix 和 NixOS
+
+flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 的 `services.bird` 模块使用：
+
+    inputs.bird2-rust.url = "github:MoeDove-LLC/BIRD2-Rust";
+
+    # NixOS 模块里（`inputs` 通过 `specialArgs` 传入）
+    services.bird = {
+      enable = true;
+      package = inputs.bird2-rust.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      config = builtins.readFile ./bird.conf;
+    };
+
+也可以用 `overlays.default`，它添加 `pkgs.bird2-rust`，不影响 nixpkgs 里的 `bird2` 和 `bird3`。
+只编译程序：`nix build github:MoeDove-LLC/BIRD2-Rust`。
+
 ## 编译和安装
 
 只支持 Linux。需要 Rust（测试过的版本写在 `.github/workflows/ci.yml` 里）和 C 编译器 GCC

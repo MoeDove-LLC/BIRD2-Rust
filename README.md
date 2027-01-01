@@ -41,6 +41,23 @@ back by itself when the new one does not work.
 
 This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.md](docs/INSTALL.md).
 
+## Nix and NixOS
+
+The flake has the package `bird2-rust` for x86_64 and aarch64, to be used together with
+the module `services.bird` of NixOS:
+
+    inputs.bird2-rust.url = "github:MoeDove-LLC/BIRD2-Rust";
+
+    # In a module of NixOS, which gets `inputs` by `specialArgs`
+    services.bird = {
+      enable = true;
+      package = inputs.bird2-rust.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      config = builtins.readFile ./bird.conf;
+    };
+
+`overlays.default` adds it as `pkgs.bird2-rust`; `bird2` and `bird3` of nixpkgs stay as they are.
+`nix build github:MoeDove-LLC/BIRD2-Rust` only builds the programs.
+
 ## Build and install
 
 Linux only. Needed are Rust (the version tested is in `.github/workflows/ci.yml`) and a
