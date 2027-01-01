@@ -9,6 +9,7 @@ use crate::proto::Rsvp;
 use crate::speaker::Arrival;
 use crate::trace;
 use bird_core::log::Level;
+use bird_core::paths::is_in_vrf;
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
 use bird_core::sys::sysctl::router_alert_obstacles;
@@ -50,17 +51,27 @@ impl Link {
 impl Rsvp {
     fn wanted_links(&self, core: &Core) -> BTreeMap<u32, Link> {
         let link = |(i, local): (&Rc<Iface>, Ip4)| {
-            let cf = iface_patt_find(&self.conf().ifaces, i, None)?.clone();
+            let cf = self.link_config(i)?.clone();
             let (iface, mtu, unsent) = (i.clone(), i.mtu.get(), (local, vec![]));
             Some((i.index.get(), Link { iface, cf, local, mtu, sk: None, unsent, is_blocked: false }))
         };
         core.path_links().filter_map(link).collect()
     }
+    /// Options of an interface which is one of ours, also while it is down.
+    fn link_config(&self, i: &Iface) -> Option<&Rc<IfaceConfig>> {
+        iface_patt_find(&self.conf().ifaces, i, None).filter(|_| !is_in_vrf(i))
+    }
+    fn update_label_ifaces(&self, core: &mut Core, links: &BTreeMap<u32, Link>) {
+        let is_ours = |i: &Iface| self.link_config(i).is_some();
+        core.path_use_ifaces(self.id, links.values().map(|l| &l.iface), is_ours, self.conf().explicit_null);
+    }
+    /// The administrator should hear about all settings at once, also while the protocol waits for something else.
+    pub(crate) fn name_label_ifaces(&self, core: &mut Core) {
+        self.update_label_ifaces(core, &self.wanted_links(core));
+    }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
-        if self.conf().explicit_null {
-            core.path_use_loopback(self.id);
-        }
         let wanted = self.wanted_links(core);
+        self.update_label_ifaces(core, &wanted);
         let mut old = std::mem::replace(&mut self.links, wanted);
         let (mut changed, mut new) = (vec![], vec![]);
         for (index, link) in &mut self.links {
@@ -74,17 +85,16 @@ impl Rsvp {
                 before => {
                     if let Some(b) = before {
                         changed.push((*index, None));
-                        close_link(core, self.id, b);
+                        close_link(core, b);
                         self.writers.push(*index);
                     }
-                    core.mpls_use_iface(self.id, &link.iface, true);
                     changed.push((*index, Some(link.options())));
                     new.push(*index);
                 }
             }
         }
         for (index, link) in old {
-            close_link(core, self.id, link);
+            close_link(core, link);
             self.writers.push(index);
             changed.push((index, None));
         }
@@ -119,7 +129,7 @@ impl Rsvp {
         self.open_sockets(core, missing.collect::<Vec<_>>());
     }
     pub(crate) fn close_sockets(&mut self, core: &mut Core) {
-        std::mem::take(&mut self.links).into_values().for_each(|l| close_link(core, self.id, l));
+        std::mem::take(&mut self.links).into_values().for_each(|l| close_link(core, l));
         self.writers.clear();
     }
     /// The kernel has refused a packet, for example as the interface was just turned off.
@@ -206,8 +216,7 @@ pub(crate) fn wrong_settings<'a>(links: impl Iterator<Item = &'a Link>) -> BTree
     links.flat_map(found).map(|(why, command)| (command, why)).collect()
 }
 
-fn close_link(core: &mut Core, pid: ProtoId, l: Link) {
-    core.mpls_use_iface(pid, &l.iface, false);
+fn close_link(core: &mut Core, l: Link) {
     if let Some(sk) = l.sk {
         core.sk_close(sk);
     }

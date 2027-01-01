@@ -113,21 +113,9 @@ impl Ldp {
     fn link_config(&self, i: &Iface) -> Option<&Rc<IfaceConfig>> {
         iface_patt_find(&self.conf().ifaces, i, None).filter(|_| !is_in_vrf(i))
     }
-    /// Neighbors on links send packets with labels. Nobody else may do that: who can, gets to any VPN (RFC 8402 8.1).
-    ///
-    /// An interface which is down for a moment remains, as its neighbors keep our labels.
     pub(crate) fn update_label_ifaces(&self, core: &mut Core, links: &BTreeMap<u32, Link>) {
-        // Another value of `explicit null` restarts the protocol, which ends all of its wishes.
-        let is_ours = |i: &Rc<Iface>| i.has(IfFlags::LOOPBACK) || self.link_config(i).is_some();
-        let used = core.mpls_used_ifaces().filter(|(_, users)| users.contains(&self.id));
-        let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_ours(i)).collect();
-        others.iter().for_each(|i| core.mpls_use_iface(self.id, i, false));
-        for l in links.values() {
-            core.mpls_use_iface(self.id, &l.iface, true);
-        }
-        if self.conf().explicit_null {
-            core.path_use_loopback(self.id);
-        }
+        let is_ours = |i: &Iface| self.link_config(i).is_some();
+        core.path_use_ifaces(self.id, links.values().map(|l| &l.iface), is_ours, self.conf().explicit_null);
     }
     pub(crate) fn update_links(&mut self, core: &mut Core) {
         let now = core.now();

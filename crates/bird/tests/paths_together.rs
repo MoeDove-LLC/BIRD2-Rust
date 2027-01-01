@@ -621,6 +621,45 @@ fn random_histories() {
     }
 }
 
+/// Labels are accepted from the interfaces of the options, also without a carrier, as neighbors keep our labels then. They are
+/// accepted from `lo` only as long as somebody needs that. It does not matter whether the protocol was waiting.
+#[test]
+fn interfaces_which_accept_labels() {
+    for (kind, address) in [("ldp", "transport address"), ("rsvp", "router address")] {
+        for waits in [false, true] {
+            let what = format!("{kind} had to wait before: {waits}");
+            let address = if waits { format!("{address} 192.0.2.99;") } else { String::new() };
+            let mut r = Ring::new(1);
+            let configure = |r: &mut Ring, ifaces: &str, options: &str| {
+                let p = match kind {
+                    "ldp" => ldp("table lsp4;", "", options),
+                    _ => rsvp("table lsp4;", "", options),
+                };
+                let protos = vec![p.replace("l*", ifaces)];
+                r.net.configure(0, &Config { ranges: srgb(0), protos }.text());
+                r.net.run(secs(10));
+            };
+            let used = |r: &Ring| {
+                let used = r.net.lab(0).core.mpls_used_ifaces();
+                let mut list: Vec<_> = used.map(|(i, _)| i.name.to_string()).collect();
+                list.sort();
+                list.join(" ")
+            };
+            configure(&mut r, "l*", &format!("explicit null; {address}"));
+            assert_eq!(used(&r), "l0 l3 lo", "{what}");
+            configure(&mut r, "l*", "");
+            assert_eq!(used(&r), "l0 l3", "{what}");
+            let i = r.net.lab(0).core.if_find_by_name("l0").unwrap();
+            let (index, flags) = (i.index.get(), i.flags.get() - IfFlags::LINK_UP);
+            r.net.lab_mut(0).iface_flags("l0", index, flags, &["10.0.0.1/24"]);
+            r.net.run(secs(40));
+            assert_eq!(used(&r), "l0 l3", "{what}, l0 has no carrier");
+            configure(&mut r, "l3", "");
+            assert_eq!(used(&r), "l3", "{what}");
+        }
+    }
+}
+
 /// A route whose next hop is reached by a path is no way for that path: both would stay as they are, whatever the IGP says.
 #[test]
 fn recursive_routes() {

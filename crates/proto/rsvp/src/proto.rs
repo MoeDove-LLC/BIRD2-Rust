@@ -264,6 +264,7 @@ impl Rsvp {
                     self.name(core)
                 );
             }
+            self.name_label_ifaces(core);
             return false;
         }
         self.tables.warn_without_kernel(core);

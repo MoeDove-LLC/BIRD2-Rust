@@ -322,11 +322,12 @@ labels. `sr` waits for all labels of its blocks, as others compute them without 
 - With `mpls setup`, protocol `kernel` raises the limit when somebody asks for a range (`mpls_range`, `mpls_range_reserve`,
   `MplsNotice::Range`). It answers at once, so it is known before the first label whether that was refused, and neighbors hear of none
   then. `sr` keeps its old blocks when it cannot have the new ones.
-- `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
+- `ldp` and `rsvp` name the interfaces of their options (`path_use_ifaces`), already while they wait, so the log has all missing
+  commands at once. One which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
+  taken out of the options is not.
+- `sr` names those with a neighbor in the IGP, and for 30 s after that, as its neighbors may not have heard of the failure.
 - With explicit null, Linux takes the label off and looks at the next one as if the packet had come from `lo`, so all three name
-  that as well (`path_use_loopback`), also when it is there later.
-- An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
-  taken out of the configuration is not.
+  that as well, also when it is there later.
 - When protocol `kernel` restarts or gets another name, there is none for a moment. Its last answer counts until the next one
   comes (`mpls_kernel`), so nobody begins, ends or warns because of that. When no other one will come, all hear that.
 - When the daemon ends, `ldp` ends before protocol `kernel`, and its wishes with it. Protocol `kernel` ignores that: before a
@@ -841,7 +842,7 @@ impl PathTables {
 /// Metric of the IGP and our label for a path, in its attributes.
 pub fn path_attributes(a: Rta, metric: u32, label: Option<u32>) -> Rta;
 // crates/core/src/paths/own.rs: addresses of this router outside of VRFs, and those of its loopbacks;
-// `has_stable_address`, `path_loopback`, `path_use_loopback` (for explicit null), `path_links` (interfaces for such
+// `has_stable_address`, `path_loopback`, `path_use_ifaces` (who may send us labels), `path_links` (interfaces for such
 // protocols), `path_obstacle` (why ldp and rsvp wait), `is_in_vrf`. crates/core/src/paths/show.rs: `label_text`, `time_since`
 pub struct OwnAddresses { pub all: BTreeSet<Ip4>, pub loopback: BTreeSet<Ip4> }
 

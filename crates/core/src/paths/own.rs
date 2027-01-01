@@ -44,11 +44,25 @@ impl Core {
     pub fn path_loopback(&self) -> Option<&Rc<Iface>> {
         self.ifaces.list.iter().find(|i| i.is_up() && i.has(IfFlags::LOOPBACK) && !is_in_vrf(i))
     }
-    /// Neighbors send packets for this router with the label explicit null. Linux takes it off and looks at the next one as
-    /// if the packet had come from the loopback, so labels have to be accepted there. To be repeated when
-    /// interfaces have changed.
-    pub fn path_use_loopback(&mut self, pid: ProtoId) {
-        if let Some(lo) = self.path_loopback().cloned() {
+    /// Neighbors on these links send packets with labels to a protocol. Nobody else may do that: who can, gets to any
+    /// VPN (RFC 8402 8.1). To be repeated when interfaces or options have changed.
+    ///
+    /// A link which is down for a moment remains, as its neighbors keep our labels: as long as `is_ours` says that the
+    /// options have it. With explicit null, neighbors send packets for this router with this label. Linux takes it off
+    /// and looks at the next one as if the packet had come from the loopback, so labels have to be accepted there, too.
+    pub fn path_use_ifaces<'a>(
+        &mut self,
+        pid: ProtoId,
+        links: impl IntoIterator<Item = &'a Rc<Iface>>,
+        is_ours: impl Fn(&Iface) -> bool,
+        has_explicit_null: bool,
+    ) {
+        let is_kept = |i: &Iface| if i.has(IfFlags::LOOPBACK) { has_explicit_null } else { is_ours(i) };
+        let used = self.mpls_used_ifaces().filter(|(_, users)| users.contains(&pid));
+        let others: Vec<_> = used.map(|(i, _)| i.clone()).filter(|i| !is_kept(i)).collect();
+        others.iter().for_each(|i| self.mpls_use_iface(pid, i, false));
+        links.into_iter().for_each(|i| self.mpls_use_iface(pid, i, true));
+        if let Some(lo) = self.path_loopback().filter(|_| has_explicit_null).cloned() {
             self.mpls_use_iface(pid, &lo, true);
         }
     }
