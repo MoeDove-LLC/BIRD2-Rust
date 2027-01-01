@@ -339,6 +339,17 @@ impl Exported<'_> {
         route.attrs.source.is_path() || route.attrs.nh.iter().any(|nh| nh.labels.len() > passed(nh))
     }
 
+    /// May packets for the route have labels of services below ours? Implicit null would say that the path ends here. So
+    /// they would come with such a label alone, which means something else in our own table. Packets to a usual network
+    /// have none, and our table adds those of the path.
+    fn needs_label(&self) -> bool {
+        let Exported { channel: c, route, .. } = *self;
+        let a = &route.attrs;
+        let is_labelled = || a.eattrs.find(EA_LABEL_STACK).is_some() || a.nh.iter().any(|nh| nh.labels_orig > 0);
+        // Labels of EVPN are not for the path.
+        c.desc.net.is_vpn() || c.desc.mpls && c.afi != Afi::EVPN && (a.source.is_path() || is_labelled())
+    }
+
     /// Gateway of the route which can be used by the neighbor
     /// (`bgp_use_gateway`).
     fn gateway(&self) -> Option<&Nexthop> {
@@ -375,10 +386,7 @@ impl Exported<'_> {
                 None => {
                     is_local = true;
                     let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
-                    // Implicit null would say that the path ends here. Packets would come with the label of a service alone,
-                    // which means something else in our own table. Labels of EVPN are not for the path.
-                    let has_labels = c.desc.mpls && c.afi != Afi::EVPN || c.desc.net.is_vpn();
-                    if label.is_none() && has_labels && self.is_through_path() {
+                    if label.is_none() && self.needs_label() && self.is_through_path() {
                         return Err("This router has no MPLS label for the route".into());
                     }
                     (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())

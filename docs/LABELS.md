@@ -146,7 +146,7 @@ says the same in more words.
 | LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only (`path_label_of`) |
 | `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |
-| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose gateway needs labels which the neighbor would not get, so our own address and label are sent (RFC 8277 3.2.2). A route over a path for which we have no label is not sent in labelled channels |
+| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose gateway needs labels which the neighbor would not get, so our own address and label are sent (RFC 8277 3.2.2). A path, a route of a VPN or one with a label itself, for which we have none, is not sent in labelled channels: implicit null would say that the path ends here |
 | An IGP announces a route over a path with the first router of the path as its next hop, and others send plain packets there | OSPF (forwarding address, RFC 2328 A.4.5) and RIP (RFC 2453 4.4) announce no gateway which gets labels from us |
 
 ### Colors

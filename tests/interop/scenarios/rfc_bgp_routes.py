@@ -143,5 +143,17 @@ def test_rpki_changes(lab, a, b):
     check(has_route(), "the route was removed")
 
 
-for t in [v for k, v in list(globals().items()) if k.startswith("test_")]:
+def test_usual_route_over_labels(lab, a, b):
+    """A usual route whose next hop is reached with labels, in a channel `ipv4 mpls` without labels of ours. As the original does, it is
+    sent with implicit null: packets come without a label, and n1 forwards them by its table."""
+    (n1, n2), (c1, c2) = nodes(lab, a, b)
+    n1.start(a, c1 + """
+protocol static igp1 { ipv4; route 192.0.2.9/32 via 10.1.0.9 mpls 100; }
+protocol static s1 { ipv4; route 10.5.0.0/16 recursive 192.0.2.9; }
+""" + session(2, "ipv4 mpls { import none; export where net = 10.5.0.0/16; next hop self; };"))
+    n2.start(b, c2 + session(1, "ipv4 mpls { import all; export none; };"))
+    lab.wait(lambda: "10.5.0.0/16" in n2.routes("protocol b1"), 15, "the route")
+
+
+for t in [v for k, v in list(globals().items()) if k.startswith("test_") and v is not test_usual_route_over_labels]:
     t.new_only = True

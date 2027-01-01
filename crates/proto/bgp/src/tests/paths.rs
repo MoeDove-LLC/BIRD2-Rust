@@ -237,7 +237,41 @@ fn routes_without_own_label() {
     };
     assert_eq!(path("via 10.0.0.7 mpls 100 label 1000"), is_sent(0));
     assert_eq!(["via 10.0.0.7 mpls 100", "via 10.0.0.7"].map(path), [is_refused; 2]);
-    // A network of ours
-    let own = "protocol static s2 { ipv4 { table t1; }; route 192.0.2.7/32 blackhole; }";
-    assert_eq!(sent("ipv4 mpls", own, "next hop self;"), is_sent(3));
+    // Packets to a usual network have no labels below ours, whether it is here or behind a path. Our table adds those of the path
+    // then. One which has a label itself may be the way to a service.
+    let usual = |route: &str| {
+        let route = format!("route 192.0.2.7/32 {route};");
+        let source = format!("protocol static s2 {{ ipv4 {{ table t1; }}; igp table lsp4; {route} }}");
+        sent("ipv4 mpls", &source, "next hop self;")
+    };
+    assert_eq!(["blackhole", "recursive 192.0.2.9", "recursive 192.0.2.8"].map(usual), [is_sent(3); 3]);
+    assert_eq!(usual("recursive 192.0.2.9 mpls 300"), is_refused);
+}
+
+/// The same for routes from another neighbor: one of a labelled family is a path, also with implicit null, and one without labels is not.
+#[test]
+fn received_routes_without_own_label() {
+    let sent = |family: &str, nlri: &str| {
+        let config = format!(
+            "{TABLES}
+             protocol paths ldp1 {{ ipv4 {{ table lsp4; }}; path 192.0.2.9/32 via 10.0.0.7 mpls 100; }}
+             protocol bgp b0 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001; multihop;
+               {family} {{ table t1; igp table lsp4; import all; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+               ipv4 mpls {{ table t1; import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[&PATHS], &config);
+        let base = "40010100 400200 40050400000064";
+        let update = match family {
+            "ipv4" => update("", &format!("{base} 400304 c0000209"), nlri),
+            _ => update("", &format!("{base} 900e000f 000104 04 c0000209 00 {nlri}"), ""),
+        };
+        w.receive("b0", &update).unwrap();
+        let msgs = w.sent("b1").concat();
+        // Our address and implicit null
+        let text = super::hex("0a000001 00 28 000031 0a01");
+        msgs.windows(text.len()).any(|x| x == text)
+    };
+    assert!(sent("ipv4", "10 0a01"));
+    assert!(!sent("ipv4 mpls", "28 0012c1 0a01") && !sent("ipv4 mpls", "28 000031 0a01"));
 }

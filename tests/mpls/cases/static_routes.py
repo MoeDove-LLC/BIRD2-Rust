@@ -71,3 +71,28 @@ def chain(lab, family, own, on_link, null):
         check(label_routes(n) == {}, f"{n.name} left {label_routes(n)}")
         check(not refused(n), f"{n.name}: {refused(n)}")
     return f"{2 * COUNT} packets each with a label, explicit and implicit null"
+
+
+def test_usual_route_over_labels(lab):
+    """c has a session with a for labelled routes of another AS, and a has a usual route over a path of static labels to b. a has no label
+    for it, so it announces implicit null. Packets of c come without a label, and a sends them over the path."""
+    c, a, p, b = (router(lab, n, f"192.0.2.{i}/32") for i, n in enumerate("capb", 1))
+    for i, (x, y) in enumerate(((c, a), (a, p), (p, b)), 1):
+        link(lab, x, y, (f"10.0.{i}.1/24", f"10.0.{i}.2/24"))
+    b.ip("addr", "add", "10.5.0.1/32", "dev", "lo")
+
+    def start(node, number, pushes="", swaps="", session=""):
+        node.start("new", COMMON.format(number=number, family="ipv4", pushes=pushes, swaps=swaps) + session)
+
+    bgp = "protocol bgp g {{ local 10.0.1.{} as 6500{}; neighbor 10.0.1.{} as 6500{}; connect delay time 1; ipv4 mpls {{ {} }}; }}".format
+    start(b, 4, swaps='route mpls 200 via "lo";')
+    start(p, 3, swaps="route mpls 100 via 10.0.3.2 mpls 200;")
+    start(a, 2, "route 192.0.2.4/32 via 10.0.2.2 mpls 100; route 10.5.0.0/16 recursive 192.0.2.4;",
+          session=bgp(2, 2, 1, 1, "import none; export where net = 10.5.0.0/16;"))
+    start(c, 1, session=bgp(1, 1, 2, 2, "import all; export none;"))
+    lab.wait_up(c, "g", "Established")
+    lab.wait(lambda: 100 in label_routes(p) and 200 in label_routes(b), 10, "label routes")
+    lab.wait(lambda: " 100 " in a.ip("route", "show", "proto", "bird", "10.5.0.0/16"), 10, "the route of a")
+    lab.wait(lambda: c.ip("route", "show", "proto", "bird", "10.5.0.0/16"), 10, "the route of c")
+    there = send(c, b, "10.0.1.1", "10.5.0.1", COUNT)
+    check(len(there) == COUNT, f"{len(there)} packets of {COUNT} came")
