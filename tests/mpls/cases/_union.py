@@ -57,11 +57,11 @@ ipv4 table red4; ipv4 table blue4; vpn4 table vpntab;
 {vrfs}
 protocol kernel k6 {{ ipv6 {{ export where source = RTS_BGP; }}; merge paths on; scan time 2; {gr} }}
 protocol static svc4 {{ ipv4; route 198.51.100.{i}/32 blackhole; }}
-protocol static svc6 {{ ipv6; route 2001:db8:100::{i}/128 blackhole; }}
+protocol static svc6 {{ ipv6; {svc6} }}
 protocol bgp refl {{
   local 192.0.2.{i} as 65000; neighbor 192.0.2.7 as 65000; connect delay time 1; connect retry time 2; error wait time 1, 4; {bgp_gr}
   ipv4 {{ igp table {plain_igp}; {gateway} import all; export where proto = "svc4"; }};
-  ipv6 {{ extended next hop; igp table {table}; {gateway} import all; export where proto = "svc6"; }};
+  {ipv6} {{ extended next hop; igp table {table}; {gateway} import all; export where proto = "svc6"; }};
   ipv4 mpls {{ table lu4; igp table {table}; {gateway} import all; {lu_export} }};
   vpn4 mpls {{ table vpntab; igp table {table}; {gateway} import all; export all; }};
   mpls {{ table mtab; }};
@@ -86,7 +86,7 @@ vpn4 table vpntab;
 protocol pipe pbgp {{ table lu4; peer table master4; import none; export where source = RTS_BGP; }}
 template bgp edges {{ local 192.0.2.7 as 65000; rr client; connect delay time 1; connect retry time 2; error wait time 1, 4; {bgp_gr}
   ipv4 {{ table svc4; igp table master4; import all; export all; next hop keep; }};
-  ipv6 {{ extended next hop; igp table master4; import all; export all; next hop keep; }};
+  {ipv6} {{ extended next hop; igp table master4; import all; export all; next hop keep; }};
   ipv4 mpls {{ table lu4; igp table {table}; import all; export all; next hop keep; }};
   vpn4 mpls {{ table vpntab; igp table master4; import all; export all; next hop keep; }};
   mpls {{ table mtab; }}; }}
@@ -139,6 +139,8 @@ DEFAULTS = {
     "wait": "",
     "refresh": "refresh 30 s;",
     "plain_igp": None,
+    # IPv6 services have labels of their own (RFC 4798).
+    "labelled6": False,
 }
 
 
@@ -251,6 +253,9 @@ class Union:
         v["costs"] = "".join(f'interface "to-r{j}" {{ type ptp; hello 1; dead 3; retransmit 2; cost {c}; {s["bfd"]} }};' for j, c in s["costs"].items())
         v["costs"] += "".join(f'interface "to-r{j}" {{ type ptp; hello 4; dead 16; }};' for j in s["slow"])
         v["tunnels"] = "\n  ".join(s["tunnels"])
+        v["ipv6"] = "ipv6 mpls" if s["labelled6"] else "ipv6"
+        net6 = f"2001:db8:100::{i}/128"
+        v["svc6"] = f'mpls {{ table mtab; label policy prefix; }}; route {net6} via "lo";' if s["labelled6"] else f"route {net6} blackhole;"
         v["plain_igp"] = s["plain_igp"] or s["table"]
         v["lu_export"] = "export where source = RTS_BGP || source = RTS_STATIC; next hop self;" if i == 3 else "export none;"
         v["tables"] = "ipv4 table svc4;" if i == 7 else ""

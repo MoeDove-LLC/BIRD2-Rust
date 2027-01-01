@@ -694,3 +694,58 @@ def test_reboot(lab):
     first, second = (max(net.table[f"r1 reboots, {x} -R"].values()) for x in ("without", "with"))
     check(second < first + 5000, f"no packets for {second / 1000:.0f} s with -R, and for {first / 1000:.0f} s without")
     end(net)
+
+
+@kept
+def test_new_meaning(lab):
+    """A VPN has one label, then one for each network, and back. Others use the old ones for a moment, so they must not belong to another
+    VPN at once. That is so where somebody takes labels directly, as LDP does at r1. At r8, only protocol `indirect` does."""
+    net = Union(lab)
+    net.state[8]["indirect"] = True
+    net.start_all()
+    net.wait_for_all(60)
+    flows = [net.flow(*x) for x in (("red", 2, 1), ("blue", 3, 1), ("red", 1, 8), ("blue", 2, 8), ("red", 3, 8))]
+    net.begin(flows, 0.005)
+    for i in (1, 8):
+        for k in range(6):
+            do(net, f"r{i}: policy prefix {k}", lambda: net.set(i, policy="prefix"))
+            do(net, f"r{i}: policy vrf {k}", lambda: net.set(i, policy="vrf"))
+    net.finish()
+    end(net)
+
+
+def explicit_null(lab, **protocols):
+    """IPv6 goes over the paths of IPv4, and the last router wants to have explicit null, which is that of IPv4. Linux takes a packet of
+    IPv6 behind it for one of IPv4 and drops it, so services have labels of their own."""
+    net = Union(lab)
+    for i in net.routers:
+        if i != 8:
+            net.state[i].update(labelled6=True, **protocols)
+    net.state[3]["tunnels"] = (tunnel(1),) if protocols["rsvp"] else ()
+    net.start_all()
+    net.wait_for_all(60)
+    time.sleep(3)
+    net.begin([net.flow("v4", 3, 1), net.flow("v6", 3, 1)])
+    do(net, "quiet", lambda: None)
+    do(net, "r1: explicit null", lambda: net.set(1, ldp_options="explicit null;", rsvp_options="explicit null;", sid_flags="explicit null;"), 5)
+    # OSPF tells others after some seconds.
+    time.sleep(8)
+    net.finish()
+    lost = net.table["r1: explicit null"]
+    end(net)
+    check(max(lost.values()) < 1000, f"milliseconds without packets: {lost}")
+
+
+@kept
+def test_ipv6_explicit_null_ldp(lab):
+    explicit_null(lab, ldp=True, sr=False, rsvp=False)
+
+
+@kept
+def test_ipv6_explicit_null_sr(lab):
+    explicit_null(lab, ldp=False, sr=True, rsvp=False)
+
+
+@kept
+def test_ipv6_explicit_null_rsvp(lab):
+    explicit_null(lab, ldp=True, sr=True, rsvp=True)
