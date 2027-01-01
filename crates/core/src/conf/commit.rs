@@ -9,7 +9,8 @@
 use super::Config;
 use crate::cli::Cli;
 use crate::evloop::{EventId, Owner, TimerId};
-use crate::{log_err, log_info, log_warn, Core};
+use crate::sysdep::PreparedOutputs;
+use crate::{log_err, log_info, Core};
 use bird_lib::Btime;
 use super::keywords::AttrNames;
 use std::rc::{Rc, Weak};
@@ -102,10 +103,20 @@ type CommitHook = fn(&mut Core, &Rc<Config>, Option<&Rc<Config>>);
 /// core.
 #[derive(Clone, Copy, Default)]
 pub struct SysdepHooks {
-    /// Switch logs and control sockets (`sysdep_commit`).
+    /// Manage the process logger, control sockets and event loop limits.
+    pub manage_outputs: bool,
+    /// Observe bound tables and filters before protocols switch. On cold start,
+    /// an automatic router ID may still need the first interface scan.
     pub commit: Option<CommitHook>,
     /// Everything is down, the daemon may exit (`sysdep_shutdown_done`).
     pub shutdown_done: Option<fn(&mut Core)>,
+}
+
+impl SysdepHooks {
+    /// Embedded cores leave process-wide settings alone by default.
+    pub fn daemon() -> Self {
+        Self { manage_outputs: true, commit: None, shutdown_done: Some(Core::sysdep_shutdown_done) }
+    }
 }
 
 impl Core {
@@ -161,7 +172,7 @@ impl Core {
 
     /// Check the candidate before changing timers or consuming an undo.
     /// Repeat after queueing because the active sessions may have changed.
-    fn prepare_config(&self, change: &Change) -> Result<(), String> {
+    fn prepare_config(&self, change: &Change) -> Result<Option<PreparedOutputs>, String> {
         let (cf, ty, timed) = match change {
             Change::New(cf, ty, timeout) => (cf, ty, *timeout > Btime::ZERO),
             Change::Undo(ty) => {
@@ -169,16 +180,30 @@ impl Core {
             }
         };
         cf.pending_attrs.check(self)?;
-        if *ty == Reconfig::Soft {
-            self.check_soft_reconfiguration(cf, timed)?;
+        // Use the same effective name for the session decision and the logger.
+        // Undo restores the result of the previous lookup, including failure.
+        let mut hostname = cf.hostname.borrow().clone();
+        if hostname.is_none() && !cf.shutdown && matches!(change, Change::New(..)) {
+            hostname = bird_sys::proc::hostname();
         }
-        self.prepare_rds(cf)
+        if *ty == Reconfig::Soft {
+            self.check_soft_reconfiguration(cf, timed, hostname.as_deref().unwrap_or_default())?;
+        }
+        self.prepare_rds(cf)?;
+        // A queue slot holds declarations only. Shutdown inherits the current writers.
+        if self.conf.configuring || cf.shutdown {
+            return Ok(None);
+        }
+        self.prepare_outputs(cf, hostname).map(Some)
     }
 
     /// Use a new configuration (`config_commit`). A nonzero timeout asks for a
     /// confirmation. Must not be called from hooks of protocols.
     pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
-        self.try_config_commit(cf, ty, timeout).unwrap_or(CommitResult::Rejected)
+        self.try_config_commit(cf, ty, timeout).unwrap_or_else(|msg| {
+            crate::log::diagnostic(crate::log::Level::Err, format_args!("{msg}"));
+            CommitResult::Rejected
+        })
     }
 
     /// Return this request's diagnostic directly to the submitting client.
@@ -195,17 +220,12 @@ impl Core {
             return Err(reason.into());
         }
         // The running configuration may have changed since this one was parsed.
-        let large = cf.is_large();
-        let change = Change::New(Rc::new(cf), ty, timeout);
-        if let Err(msg) = self.prepare_config(&change) {
-            crate::log::diagnostic(crate::log::Level::Err, format_args!("{msg}"));
-            return Err(msg);
-        }
-        self.conf.undo_session = Weak::new();
-        if large {
-            // What was used by the parser should not be there together with new tables.
+        if cf.is_large() {
             crate::sys::proc::release_memory();
         }
+        let change = Change::New(Rc::new(cf), ty, timeout);
+        let outputs = self.prepare_config(&change)?;
+        self.conf.undo_session = Weak::new();
         if self.conf.configuring {
             if self.conf.queued.is_some() {
                 log_info!("Queueing new configuration, ignoring the one already queued");
@@ -215,11 +235,11 @@ impl Core {
             self.conf.enqueue(change);
             return Ok(CommitResult::Queued);
         }
-        Ok(self.commit_result(change))
+        Ok(self.commit_result(change, outputs))
     }
 
-    fn commit_result(&mut self, change: Change) -> CommitResult {
-        let result = self.config_do_commit(change);
+    fn commit_result(&mut self, change: Change, outputs: Option<PreparedOutputs>) -> CommitResult {
+        let result = self.config_do_commit(change, outputs);
         if result == CommitResult::Done {
             self.config_done();
         }
@@ -227,7 +247,7 @@ impl Core {
     }
 
     /// Pass the published configuration to all modules.
-    fn config_do_commit(&mut self, change: Change) -> CommitResult {
+    fn config_do_commit(&mut self, change: Change, outputs: Option<PreparedOutputs>) -> CommitResult {
         let (new, ty, timeout) = match change {
             Change::New(mut cf, ty, timeout) => {
                 let candidate = Rc::get_mut(&mut cf).expect("unpublished configuration is private");
@@ -249,6 +269,9 @@ impl Core {
         let dropped = std::mem::replace(&mut self.conf.old, old.clone());
         self.conf.is_large |= new.is_large() || dropped.is_some_and(|c| c.is_large());
         self.conf.configuring = true;
+        if let Some(outputs) = outputs {
+            self.sysdep_commit(&new, outputs);
+        }
         if let Some(old) = &old {
             if !new.shutdown {
                 log_info!("Reconfiguring");
@@ -257,14 +280,14 @@ impl Core {
             self.config_add_obstacle(old);
         }
         let old_ref = old.as_ref();
-        if let Some(commit) = self.sysdep.commit {
-            commit(self, &new, old_ref);
-        }
         self.global_commit(&new, old_ref);
         self.mpls_commit(&new, old_ref);
         self.rt_commit(&new, old_ref);
         // Compare filters only after their table references have been bound.
         crate::filter::filter_commit(&new, old.as_deref());
+        if let Some(commit) = self.sysdep.commit {
+            commit(self, &new, old_ref);
+        }
         if let Err(msg) = self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft) {
             // The initial configuration is already active. Let the launcher
             // release the PID file and listeners before terminating.
@@ -296,16 +319,6 @@ impl Core {
     }
 
     fn global_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
-        if self.mrtdump.as_ref().map(|f| f.name()) != new.mrtdump_file.as_deref() {
-            self.mrtdump = new.mrtdump_file.as_deref().map(crate::bgpwatch::MrtLog::new);
-        }
-        if new.hostname.borrow().is_none() {
-            let name = bird_sys::proc::hostname();
-            if name.is_none() {
-                log_warn!("Cannot determine hostname");
-            }
-            *new.hostname.borrow_mut() = name;
-        }
         new.router_id.set(self.config_router_id(new, old.map(Rc::as_ref), &crate::log::log_msg));
     }
 
@@ -360,19 +373,21 @@ impl Core {
             };
             // Retiring instances have now gone away and the router ID may
             // depend on an interface which has changed in the meantime.
-            if let Err(msg) = self.prepare_config(&change) {
-                log_err!("Cannot apply queued configuration: {msg}");
-                if let Change::Undo(ty) = change {
-                    self.conf.undo = Some(ty);
-                    self.conf.undo_failed = true;
-                } else if self.conf.undo.is_none() {
-                    self.conf.old = None;
+            let outputs = match self.prepare_config(&change) {
+                Ok(outputs) => outputs,
+                Err(msg) => {
+                    log_err!("Cannot apply queued configuration: {msg}");
+                    if let Change::Undo(ty) = change {
+                        self.conf.undo = Some(ty);
+                        self.conf.undo_failed = true;
+                    } else if self.conf.undo.is_none() {
+                        self.conf.old = None;
+                    }
+                    self.conf.undo_session = Weak::new();
+                    return;
                 }
-                self.conf.undo_session = Weak::new();
-                return;
-            }
-            log_info!("Reconfiguring to queued configuration");
-            if self.config_do_commit(change) != CommitResult::Done {
+            };
+            if self.config_do_commit(change, outputs) != CommitResult::Done {
                 return;
             }
         }
@@ -413,18 +428,17 @@ impl Core {
         }
         let Some(ty) = self.conf.undo else { return Ok(CommitResult::Nothing) };
         let change = Change::Undo(ty);
-        if let Err(msg) = self.prepare_config(&change) {
+        let outputs = self.prepare_config(&change).inspect_err(|msg| {
             log_err!("Cannot undo configuration: {msg}");
             self.conf.undo_failed = true;
-            return Err(msg);
-        }
+        })?;
         self.conf.undo = None;
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
             self.conf.enqueue(change);
             return Ok(CommitResult::Queued);
         }
-        Ok(self.commit_result(change))
+        Ok(self.commit_result(change, outputs))
     }
 
     /// State of reconfiguration and time remaining to the automatic undo.
@@ -474,7 +488,7 @@ impl Core {
             return None;
         }
         Some(move |core: &mut Core| {
-            core.commit_result(shutdown);
+            core.commit_result(shutdown, None);
         })
     }
 

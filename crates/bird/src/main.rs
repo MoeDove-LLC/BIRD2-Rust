@@ -89,8 +89,7 @@ fn run(opts: Options) {
     let mut core = Core::new(CLASSES.to_vec());
     core.libraries = libraries::LIBRARIES;
     core.params = params;
-    core.sysdep =
-        SysdepHooks { commit: Some(Core::sysdep_commit), shutdown_done: Some(Core::sysdep_shutdown_done) };
+    core.sysdep = SysdepHooks::daemon();
 
     let user = opts.user.as_deref().map(|u| {
         proc::find_user(u).unwrap_or_else(|| die!("Cannot find user '{u}'"))

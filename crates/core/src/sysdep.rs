@@ -1,8 +1,9 @@
 //! Reactions to signals, use of global options by the main loop, logs and
 //! control sockets, dumps to files (`sysdep/unix/main.c`).
 
+use crate::bgpwatch::PreparedMrt;
 use crate::cli::CliRef;
-use crate::conf::{Config, Reconfig};
+use crate::conf::{Config, OutputTarget, Reconfig};
 use crate::dump::Dump;
 use crate::evloop::LoopLimits;
 use crate::log::Level;
@@ -14,7 +15,12 @@ use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::rc::Rc;
+
+/// Owned resources carried straight into publication, never into a queue.
+pub(crate) struct PreparedOutputs {
+    mrt: PreparedMrt,
+    hostname: Option<String>,
+}
 
 /// Describes a part of the state.
 pub type DumpFn = fn(&Core, &mut Dump<'_>);
@@ -74,16 +80,44 @@ impl Core {
         self.protos_dump_all(out);
     }
 
-    /// Use global options of a new configuration.
-    pub fn sysdep_commit(&mut self, new: &Rc<Config>, _old: Option<&Rc<Config>>) {
-        // The shutdown configuration inherits the current outputs.
-        if !new.shutdown {
-            if let Err(e) = crate::log::log_switch(false, &new.logs, new.syslog_name.as_deref()) {
-                crate::log_err!("{e}");
-            }
+    /// Acquire outputs only once the configuration can be published. The logger
+    /// revalidates its writers under its lock as the very last fallible step.
+    pub(crate) fn prepare_outputs(
+        &self,
+        cf: &Config,
+        hostname: Option<String>,
+    ) -> Result<PreparedOutputs, String> {
+        cf.check_output_files().map_err(|e| e.to_string())?;
+        let mrt = match &cf.mrtdump_file {
+            None => PreparedMrt::Disabled,
+            Some(name) => PreparedMrt::prepare(self.mrtdump.as_ref(), Some(name)).map_err(|e| {
+                let msg = format_args!("Unable to open MRTDump file '{name}': {e}");
+                cf.output_error(&OutputTarget::Mrt(name.clone()), msg).to_string()
+            })?,
+        };
+        if !self.sysdep.manage_outputs {
+            return Ok(PreparedOutputs { mrt, hostname });
         }
-        crate::log::log_set_names(None, new.hostname.borrow().as_deref());
-        crate::log::log_set_time_format(&new.tf_log);
+        let fail = |(i, msg)| cf.output_error(&OutputTarget::Log(i), msg).to_string();
+        let logs = crate::log::prepare(&cf.logs, cf.syslog_name.as_deref(), hostname.as_deref(), &cf.tf_log)
+            .map_err(fail)?;
+        if let Some(key) = mrt.identity() {
+            logs.check_mrt(key).map_err(fail)?;
+        }
+        logs.apply().map_err(fail)?;
+        Ok(PreparedOutputs { mrt, hostname })
+    }
+
+    /// Install the rest of the prepared settings without yielding to the event loop.
+    pub(crate) fn sysdep_commit(&mut self, new: &Config, outputs: PreparedOutputs) {
+        outputs.mrt.apply(&mut self.mrtdump);
+        if outputs.hostname.is_none() {
+            crate::log_warn!("Cannot determine hostname");
+        }
+        *new.hostname.borrow_mut() = outputs.hostname;
+        if !self.sysdep.manage_outputs {
+            return;
+        }
         self.set_loop_limits(LoopLimits {
             latency_debug: new.latency_debug,
             latency_limit: new.latency_limit,

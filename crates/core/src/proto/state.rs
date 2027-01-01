@@ -528,7 +528,12 @@ impl Core {
         cf.parent = Some(parent);
         Some(Rc::new(cf))
     }
-    pub(crate) fn check_soft_reconfiguration(&self, new: &Config, timed: bool) -> Result<(), String> {
+    pub(crate) fn check_soft_reconfiguration(
+        &self,
+        new: &Config,
+        timed: bool,
+        hostname: &str,
+    ) -> Result<(), String> {
         // A soft change can leave old SAFI 129 paths in place, hiding unicast
         // routes even if the VRF is added by a later commit. Undo is soft too.
         if let Some(old) = self.config.as_ref().filter(|old| old.vpn_multicast != new.vpn_multicast) {
@@ -544,9 +549,6 @@ impl Core {
         }
         let router_id =
             std::cell::LazyCell::new(|| self.config_router_id(new, self.config.as_deref(), &|_, _| {}));
-        let hostname = std::cell::LazyCell::new(|| {
-            new.hostname.borrow().clone().or_else(bird_sys::proc::hostname).unwrap_or_default()
-        });
         for &pid in &self.proto_order {
             let p = &self.protos[pid];
             // The slot may still run A after publishing B. A further change
@@ -570,7 +572,7 @@ impl Core {
             let undo = check_undo.then(|| SoftUndo {
                 protos: &new.protos,
                 router_id: *router_id,
-                hostname: hostname.as_str(),
+                hostname,
                 restart: if p.reconfiguring {
                     !current.compatible_with(&cf)
                 } else {

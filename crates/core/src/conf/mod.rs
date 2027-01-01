@@ -211,12 +211,7 @@ impl OutputDeclaration {
         };
         let result = match mode {
             ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
-            ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
-            ReadMode::Load => std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(bird_lib::text::path(name))
-                .map(drop),
+            ReadMode::Load | ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
         };
         result.map_err(|e| self.error(format_args!("Unable to open {what} '{name}': {}", errno_text(&e))))
     }
@@ -391,7 +386,7 @@ pub enum ReadError {
 /// What to do with output declarations during this read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadMode {
-    /// Normal startup and reload still open each file to detect failures.
+    /// Startup and reload check access now and acquire writers at publication.
     Load,
     /// Online configuration check, with the daemon's credentials.
     Check,

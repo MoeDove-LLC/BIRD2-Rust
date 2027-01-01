@@ -218,10 +218,10 @@ fn check_output_paths() {
     cf.check_output_files().unwrap();
     assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
     assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
-    // A normal load still checks all declarations, including the superseded one.
+    // Reading a candidate also checks every declaration without opening it.
     let cf = core.config_read_file(&conf).unwrap();
     assert_eq!(cf.mrtdump_file.as_deref(), Some(last.as_str()));
-    assert!(Path::new(&first).is_file() && Path::new(&last).is_file());
+    assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
 }
 
 #[test]

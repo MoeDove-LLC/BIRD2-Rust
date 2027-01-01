@@ -48,6 +48,7 @@ use bird_lib::{Btime, IpAddr, NetType};
 use std::rc::Rc;
 
 mod file;
+pub(crate) use file::PreparedMrt;
 pub use file::{mrt_error, MrtFile};
 
 /// Ends of a connection as known at the time of an event.

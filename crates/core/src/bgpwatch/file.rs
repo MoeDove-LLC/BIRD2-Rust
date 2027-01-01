@@ -1,6 +1,9 @@
 //! Table dumps and message logs must never interleave on one file. Even with
 //! a single writer here, another process may append data. Never truncate it.
 
+use super::MrtLog;
+use crate::output::{open_output, CreatedFile};
+use bird_sys::proc::{check_output, Access};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
@@ -20,6 +23,52 @@ static FILES: LazyLock<Mutex<HashMap<Identity, State>>> = LazyLock::new(Mutex::d
 
 fn identity(m: &Metadata) -> Identity {
     (m.dev(), m.ino())
+}
+
+/// Only the effective global mrtdump declaration reserves a writer. A hard
+/// link may change the name to watch for rotation without changing the writer.
+pub(crate) enum PreparedMrt {
+    Disabled,
+    Reuse { name: Box<str>, id: Identity },
+    Open { log: MrtLog, created: Option<CreatedFile> },
+}
+
+impl PreparedMrt {
+    pub(crate) fn prepare(current: Option<&MrtLog>, name: Option<&str>) -> io::Result<Self> {
+        let Some(name) = name else { return Ok(Self::Disabled) };
+        let path = bird_lib::text::path(name);
+        let metadata = check_output(&path, Access::Write)?;
+        if let (Some(file), Some(m)) = (current.and_then(|log| log.file.as_ref()), metadata) {
+            if file.matches(&m) {
+                return Ok(Self::Reuse { name: name.into(), id: file.id });
+            }
+        }
+        let (file, created) = open_output(&path, File::options().append(true))?;
+        let mut log = MrtLog::new(name);
+        log.file = Some(MrtFile::register(file)?);
+        Ok(Self::Open { log, created })
+    }
+
+    pub(crate) fn identity(&self) -> Option<Identity> {
+        match self {
+            Self::Disabled => None,
+            Self::Reuse { id, .. } => Some(*id),
+            Self::Open { log, .. } => log.file.as_ref().map(|file| file.id),
+        }
+    }
+
+    pub(crate) fn apply(self, current: &mut Option<MrtLog>) {
+        match self {
+            Self::Disabled => *current = None,
+            Self::Reuse { name, .. } => current.as_mut().unwrap().name = name,
+            Self::Open { log, created } => {
+                if let Some(created) = created {
+                    created.keep();
+                }
+                *current = Some(log);
+            }
+        }
+    }
 }
 
 /// An exclusive MRT writer, including via aliases and after a rename.
@@ -126,8 +175,74 @@ pub fn mrt_error(e: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::temp_dir;
+    use bird_lib::Btime;
+    use std::fs;
     use std::io::Read;
     use std::os::fd::{AsFd, OwnedFd};
+
+    #[test]
+    fn prepared_mrtdump_follows_the_published_alias() {
+        let dir = temp_dir("mrt-alias");
+        let (path, alias) = (dir.join("out"), dir.join("alias"));
+        let mut current = None;
+        let prepared = PreparedMrt::prepare(None, path.to_str()).unwrap();
+        let id = prepared.identity().unwrap();
+        prepared.apply(&mut current);
+        fs::hard_link(&path, &alias).unwrap();
+        let prepared = PreparedMrt::prepare(current.as_ref(), alias.to_str()).unwrap();
+        assert_eq!(prepared.identity(), Some(id));
+        assert_eq!(current.as_ref().unwrap().name(), path.to_str().unwrap());
+        prepared.apply(&mut current);
+        current.as_mut().unwrap().write(b"old", Btime::secs(10));
+        fs::remove_file(&alias).unwrap();
+        current.as_mut().unwrap().write(b"new", Btime::secs(12));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(&alias).unwrap(), b"new");
+        PreparedMrt::prepare(current.as_ref(), None).unwrap().apply(&mut current);
+        assert!(current.is_none());
+        MrtFile::open(&alias, false).unwrap();
+    }
+
+    #[test]
+    fn prepared_mrtdump_switches_rotated_files_only_on_apply() {
+        let dir = temp_dir("mrt-rotate");
+        let (path, moved) = (dir.join("out"), dir.join("out.1"));
+        let prepare = |current| PreparedMrt::prepare(current, path.to_str()).unwrap();
+        let mut current = None;
+        prepare(None).apply(&mut current);
+        current.as_mut().unwrap().write(b"old", Btime::secs(10));
+        fs::rename(&path, &moved).unwrap();
+        let prepared = prepare(current.as_ref());
+        assert!(path.is_file());
+        drop(prepared);
+        assert!(!path.exists());
+        assert!(MrtFile::open(&moved, false).is_err());
+
+        fs::write(&path, b"new").unwrap();
+        prepare(current.as_ref()).apply(&mut current);
+        current.as_mut().unwrap().write(b"!", Btime::secs(10));
+        assert_eq!(fs::read(&moved).unwrap(), b"old");
+        assert_eq!(fs::read(&path).unwrap(), b"new!");
+        MrtFile::open(&moved, false).unwrap();
+    }
+
+    #[test]
+    fn prepared_mrtdump_respects_other_writers_and_incomplete_files() {
+        let dir = temp_dir("mrt-reserve");
+        let (path, alias) = (dir.join("out"), dir.join("alias"));
+        let mut other = MrtFile::open(&path, true).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let prepare = || PreparedMrt::prepare(None, alias.to_str());
+        assert_eq!(prepare().err().unwrap().kind(), io::ErrorKind::ResourceBusy);
+        other.write_all(b"partial").unwrap();
+        drop(other);
+        assert!(prepare().err().unwrap().to_string().contains("Incomplete MRT output"));
+        assert_eq!(fs::read(&path).unwrap(), b"partial");
+        fs::write(&path, []).unwrap();
+        drop(prepare().unwrap());
+        MrtFile::open(&path, false).unwrap();
+    }
 
     #[test]
     fn short_write_counts_only_accepted_bytes_of_failed_record() {

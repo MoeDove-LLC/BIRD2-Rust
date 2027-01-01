@@ -1,12 +1,14 @@
 //! Admission, retirement and timeout of configurations in a single core.
 
-use bird_core::conf::{CommitResult, CommitResult::*, Reconfig, Reconfig::*};
-use bird_core::log::Level;
+use bird_core::conf::{CommitResult, CommitResult::*, Reconfig, Reconfig::*, SysdepHooks};
+use bird_core::log::{log_switch, Level, LogConfig, LogTarget};
 use bird_core::prelude::*;
 use bird_core::sys::signal::{self, Request};
 use bird_testkit::{Lab, DUMMY};
 use std::cell::Cell;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 const LIMIT: Btime = Btime::secs(60);
 const PLAIN: &str = "protocol dummy d {}";
@@ -50,11 +52,16 @@ fn commit(lab: &mut Lab, text: &str, ty: Reconfig, timeout: Btime) -> CommitResu
     })
 }
 
+fn lock_spare(lab: &mut Lab) -> TableId {
+    let t = lab.table("spare").config.table.get();
+    lab.core.rt_lock_table(t);
+    t
+}
+
 fn blocked(timeout: Btime) -> (Lab, TableId) {
     let mut lab = Lab::new(&[&PROBE]);
     assert_eq!(lab.configure(EXTRA), Done);
-    let t = *lab.core.table_order.iter().find(|&&t| lab.core.tables[t].name == "spare").unwrap();
-    lab.core.rt_lock_table(t);
+    let t = lock_spare(&mut lab);
     assert_eq!(commit(&mut lab, PLAIN, Soft, timeout), Progress);
     lab.settle();
     (lab, t)
@@ -328,8 +335,7 @@ fn failed_dequeue_keeps_only_an_available_undo() {
         }
         assert_eq!(lab.configure(EXTRA), Done);
         let old = Rc::downgrade(lab.core.config.as_ref().unwrap());
-        let t = *lab.core.table_order.iter().find(|&&t| lab.core.tables[t].name == "spare").unwrap();
-        lab.core.rt_lock_table(t);
+        let t = lock_spare(&mut lab);
         assert_eq!(if consumed { lab.run(Core::config_undo) } else { lab.configure(PLAIN) }, Progress);
         assert_eq!(commit(&mut lab, PLAIN, Soft, LIMIT), Queued);
         refuse_soft(&mut lab, true);
@@ -384,11 +390,152 @@ fn shutdown_precedes_last_unlock_and_reload() {
     }
 }
 
+// Lab captures messages per thread, but switching the daemon's targets affects the whole process.
+struct Outputs {
+    dir: PathBuf,
+    _logger: MutexGuard<'static, ()>,
+}
+
+impl Drop for Outputs {
+    fn drop(&mut self) {
+        let stderr = LogConfig { target: LogTarget::Stderr, mask: !0, terminal: true };
+        let _ = log_switch(false, &[stderr], None);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn output_lab() -> (Lab, Outputs) {
+    static LOGGER: Mutex<()> = Mutex::new(());
+    let guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    let dir = loop {
+        let path = std::env::temp_dir().join(format!("bird-outputs-{}-{n}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => panic!("{}: {e}", path.display()),
+        }
+    };
+    let mut lab = Lab::new(&[&PROBE]);
+    lab.core.sysdep = SysdepHooks::daemon();
+    (lab, Outputs { dir, _logger: guard })
+}
+
+#[test]
+fn queued_files_wait_for_publication() {
+    let (mut lab, files) = output_lab();
+    assert_eq!(lab.configure(&format!("log stderr all; {EXTRA}")), Done);
+    let t = lock_spare(&mut lab);
+    let active = files.dir.join("active.log");
+    assert_eq!(lab.configure(&format!(r#"log "{}" all; {PLAIN}"#, active.display())), Progress);
+    let current = lab.core.config.clone().unwrap();
+
+    let pending = files.dir.join("pending");
+    fs::create_dir(&pending).unwrap();
+    let log = pending.join("new.log");
+    let mrt = files.dir.join("new.mrt");
+    let input = files.dir.join("bird.conf");
+    let text = format!(r#"log "{}" all; mrtdump "{}"; {PLAIN}"#, log.display(), mrt.display());
+    fs::write(&input, text).unwrap();
+    let cf = lab.run(|core| core.config_read_file(&input).unwrap());
+    assert!(!log.exists() && !mrt.exists());
+    assert_eq!(lab.run(|core| core.config_commit(cf, Hard, LIMIT)), Queued);
+    assert!(!log.exists() && !mrt.exists());
+    assert_eq!(lab.run(Core::config_undo), Unqueued);
+    assert!(!log.exists() && !mrt.exists());
+
+    lab.core.params.config_name = input;
+    lab.run(Core::async_config);
+    assert_eq!(lab.core.config_status(), (Queued, None));
+    assert!(!log.exists() && !mrt.exists());
+    fs::remove_file(&lab.core.params.config_name).unwrap();
+    fs::remove_dir(pending).unwrap();
+    lab.core.rt_unlock_table(t);
+    lab.settle();
+    assert!(lab.log_level(Level::Err).iter().any(|s| s.contains("new.log")));
+    assert_eq!(lab.core.config_status(), (Done, None));
+    assert_eq!(lab.core.config_generation(), 2);
+    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &current));
+    assert!(!log.exists() && !mrt.exists());
+    log_info!("after failed dequeue");
+    assert!(fs::read_to_string(active).unwrap().contains("after failed dequeue"));
+    assert_eq!(lab.run(Core::config_undo), Done);
+}
+
+#[test]
+fn failed_log_preparation_discards_only_new_files() {
+    let (mut lab, files) = output_lab();
+    let active = files.dir.join("active.log");
+    assert_eq!(lab.configure(&format!(r#"log "{}" all; {PLAIN}"#, active.display())), Done);
+    let mrt = files.dir.join("new.mrt");
+    let log = files.dir.join("new.log");
+    let ring = files.dir.join("ring");
+    let text = format!(
+        r#"mrtdump "{}"; log "{}" all; log fixed "{}" 16384 all; {PLAIN}"#,
+        mrt.display(),
+        log.display(),
+        ring.display()
+    );
+    let cf = lab.run(|core| core.config_parse_str("test.conf", &text).unwrap());
+    fs::write(&ring, b"keep").unwrap();
+    assert_eq!(lab.run(|core| core.config_commit(cf, Hard, LIMIT)), Rejected);
+    assert_eq!(lab.core.config_generation(), 1);
+    assert_eq!(lab.core.config_status(), (Done, None));
+    assert_eq!(fs::read(ring).unwrap(), b"keep");
+    assert!(!mrt.exists() && !log.exists());
+    log_info!("after failed preparation");
+    assert!(fs::read_to_string(active).unwrap().contains("after failed preparation"));
+}
+
+#[test]
+fn missing_log_directory_allows_explicit_undo_retry() {
+    for manual in [true, false] {
+        let (mut lab, files) = output_lab();
+        let dir = files.dir.join("original");
+        let moved = files.dir.join("moved");
+        fs::create_dir(&dir).unwrap();
+        let log = dir.join("old.log");
+        let mrt = files.dir.join("old.mrt");
+        let text = format!(r#"log "{}" all; mrtdump "{}"; {PLAIN}"#, log.display(), mrt.display());
+        assert_eq!(lab.configure(&text), Done);
+        assert!(log.is_file() && mrt.is_file());
+        let old = lab.core.config.clone().unwrap();
+        let active = files.dir.join("active.log");
+        let text = format!(r#"log "{}" all; {PLAIN}"#, active.display());
+        assert_eq!(commit(&mut lab, &text, Hard, LIMIT), Done);
+        let current = lab.core.config.clone().unwrap();
+        fs::remove_file(&mrt).unwrap();
+        fs::rename(&dir, &moved).unwrap();
+        if manual {
+            assert_eq!(lab.run(Core::config_undo), Rejected);
+        } else {
+            lab.advance(LIMIT + Btime::secs(1));
+        }
+        assert_eq!(lab.core.config_status(), (Rejected, None));
+        assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &current));
+        assert!(!mrt.exists());
+        log_info!("after failed undo");
+        assert!(fs::read_to_string(&active).unwrap().contains("after failed undo"));
+
+        fs::rename(moved, dir).unwrap();
+        lab.advance(LIMIT + Btime::secs(1));
+        assert_eq!(lab.core.config_generation(), 2);
+        assert_eq!(lab.run(Core::config_undo), Done);
+        assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
+        assert_eq!(lab.core.config_generation(), 3);
+        assert!(mrt.is_file());
+        log_info!("after successful retry");
+        let restored = fs::read_to_string(log).unwrap();
+        assert!(restored.contains("after successful retry") && !restored.contains("after failed undo"));
+        assert!(!fs::read_to_string(active).unwrap().contains("after successful retry"));
+        assert_eq!(lab.run(Core::config_undo), Nothing);
+    }
+}
+
 #[test]
 fn shutdown_does_not_reopen_the_log() {
-    let mut lab = Lab::new(&[&PROBE]);
-    lab.core.sysdep.commit = Some(Core::sysdep_commit);
-    let path = std::env::temp_dir().join(format!("bird-shutdown-{}.log", std::process::id()));
+    let (mut lab, files) = output_lab();
+    let path = files.dir.join("shutdown.log");
     assert_eq!(lab.configure(&format!("log \"{}\" all; {PLAIN}", path.display())), Done);
     fs::remove_file(&path).unwrap();
     lab.run(Core::async_shutdown);

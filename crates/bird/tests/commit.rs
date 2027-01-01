@@ -220,6 +220,7 @@ fn shutdown() {
         shutdown_done: Some(|core| {
             note(format!("done {}", core.protos_iter().count()));
         }),
+        ..SysdepHooks::default()
     };
     lab.configure(&config("a b"));
     lab.run(|core| core.order_shutdown(false));
@@ -253,12 +254,24 @@ fn shutdown_during_reconfiguration() {
 #[test]
 fn router_id_is_kept() {
     let mut lab = Lab::new(&[&SLOW]);
+    lab.core.sysdep.commit = Some(|core, new, old| {
+        note(new.router_id.get().to_string());
+        let vrps = new.root_scope.find("vrps").unwrap().table().unwrap();
+        assert!(core.tables.contains(vrps.table.get()));
+        assert_eq!(new.root_scope.find("valid").unwrap().same.get(), old.is_some());
+    });
+    let config = "roa4 table vrps;
+        filter valid { if roa_check(vrps, net, 1) = ROA_VALID then accept; reject; }
+        protocol dummy a {}";
     lab.run(|core| {
         for (text, id) in [("router id 1.2.3.4;", 0x0102_0304), ("", 0x0102_0304), ("router id 5;", 5)] {
-            let cf = core.config_parse_str("t.conf", &format!("{text} protocol dummy a {{ }}")).unwrap();
-            core.config_commit(cf, Reconfig::Hard, Btime::ZERO);
+            let cf = core.config_parse_str("t.conf", &format!("{text} {config}")).unwrap();
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            assert_eq!(CALLS.take(), [id.to_string()]);
             assert_eq!(core.config.as_ref().unwrap().router_id.get(), id);
         }
+        assert_eq!(core.config_undo(), CommitResult::Done);
+        assert_eq!(CALLS.take(), [0x0102_0304_u32.to_string()]);
     });
 }
 

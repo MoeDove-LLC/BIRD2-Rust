@@ -8,6 +8,9 @@ mod prepare;
 mod target;
 
 pub use prepare::{log_switch, test_open};
+pub(crate) use prepare::prepare;
+#[cfg(test)]
+use prepare::Prepared;
 
 use bird_lib::text::{self, encode};
 use bird_lib::{
@@ -135,14 +138,19 @@ struct Logger {
     syslog_name: Option<String>,
 }
 
-static LOGGER: Mutex<Logger> = Mutex::new(Logger {
+const INITIAL_LOGGER: Logger = Logger {
     name: Cow::Borrowed("bird"),
     hostname: None,
     time_format: Cow::Borrowed("%F %T.%3f"),
     debug: DebugOut::Off,
     targets: None,
     syslog_name: None,
-});
+};
+
+#[cfg(not(test))]
+static LOGGER: Mutex<Logger> = Mutex::new(INITIAL_LOGGER);
+#[cfg(test)]
+use switch_tests::LOGGER;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Logging must work even after a panic of a thread which was logging.
@@ -518,14 +526,16 @@ macro_rules! trace {
 }
 
 #[cfg(test)]
+mod switch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Targets are global, so there is one test for all of them.
     #[test]
     fn targets_and_masks() {
-        let dir = std::env::temp_dir().join(format!("bird-log-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = switch_tests::isolate();
+        let dir = crate::testutil::temp_dir("log-targets");
         let path = |n: &str| dir.join(n).to_str().unwrap().to_owned();
         let file = |n: &str, mask| LogConfig {
             target: LogTarget::File { name: path(n), limit: 0, backup: String::new() },
@@ -535,24 +545,23 @@ mod tests {
         let read = |n: &str| std::fs::read_to_string(path(n)).unwrap();
         let errors = file("err", Level::Err.mask() | Level::Fatal.mask());
         log_switch(false, &[file("all", !0), errors.clone()], None).unwrap();
-        log_set_time_format(&TimeFormat { fmt1: "%Y".into(), fmt2: None, limit: Btime::ZERO });
+        log_set_time_format(&TimeFormat { fmt1: "test%%".into(), fmt2: None, limit: Btime::ZERO });
         crate::log_info!("hello {}", 1);
         crate::log_err!("problem");
         let long = "a".repeat(5000);
         crate::log_warn!("{long}");
-        let year = real_time("%Y");
         let all = read("all");
-        assert!(all.starts_with(&format!("{year} <INFO> hello 1\n{year} <ERR> problem\n")), "{all}");
+        assert!(all.starts_with("test% <INFO> hello 1\ntest% <ERR> problem\n"), "{all}");
         assert!(all.contains(&long));
-        assert_eq!(read("err"), format!("{year} <ERR> problem\n"));
+        assert_eq!(read("err"), "test% <ERR> problem\n");
 
         // An impossible set leaves the old one in effect.
-        let bad = LogConfig {
-            target: LogTarget::File { name: "/nonexistent/log".into(), limit: 0, backup: String::new() },
-            ..errors.clone()
-        };
+        let bad = file("missing/log", !0);
         let e = log_switch(false, &[errors.clone(), bad], None).unwrap_err();
-        assert_eq!(e, "Unable to open log file '/nonexistent/log': No such file or directory");
+        assert_eq!(
+            e,
+            format!("Unable to open log file '{}': No such file or directory", path("missing/log"))
+        );
         crate::log_info!("still here");
         assert!(read("all").contains("still here"));
 
@@ -560,9 +569,7 @@ mod tests {
         std::fs::rename(path("err"), path("err.1")).unwrap();
         log_switch(false, &[errors], None).unwrap();
         crate::log_err!("new file");
-        assert_eq!(read("err"), format!("{year} <ERR> new file\n"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        lock(&LOGGER).targets = None;
+        assert_eq!(read("err"), "test% <ERR> new file\n");
     }
 
     /// A panic of the logger must not wait for the logger.

@@ -200,10 +200,11 @@ impl Pending {
 /// adopt a file still subject to cleanup by an earlier preparation.
 static SWITCH: Mutex<()> = Mutex::new(());
 
-struct Prepared {
+pub(crate) struct Prepared {
     targets: Vec<Pending>,
     created: Vec<CreatedFile>,
     syslog_name: Option<String>,
+    settings: Option<(Option<String>, Cow<'static, str>)>,
     initial: bool,
     _switch: MutexGuard<'static, ()>,
 }
@@ -219,6 +220,7 @@ impl Prepared {
             targets: Vec::with_capacity(targets.len()),
             created: vec![],
             syslog_name: syslog_name.map(str::to_owned),
+            settings: None,
             initial,
             _switch: guard,
         };
@@ -258,10 +260,19 @@ impl Prepared {
         Ok(prepared)
     }
 
+    pub(crate) fn check_mrt(&self, key: FileId) -> Result<(), Error> {
+        for (i, target) in self.targets.iter().enumerate() {
+            if target.file == Some(key) || target.backup().is_some_and(|(_, id)| id == key) {
+                return Err((i, "Log file or backup conflicts with MRTDump file".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// The last rejectable step of configuration. Validate every destination
     /// before taking a writer or changing the contents of a ring file.
     /// Retire unclaimed writers after installing the new list (`log_close`).
-    fn apply(mut self) -> Result<(), Error> {
+    pub(crate) fn apply(mut self) -> Result<(), Error> {
         let mut logger = lock(&LOGGER);
         for (i, t) in self.targets.iter_mut().enumerate() {
             t.validate(logger.targets.as_deref_mut().unwrap_or_default()).map_err(|e| (i, e))?;
@@ -280,6 +291,10 @@ impl Prepared {
         let syslog = new.iter().any(|t| matches!(t.out, Output::Syslog));
         let name = syslog.then(|| self.syslog_name.unwrap_or_else(|| logger.name.to_string()));
         logger.set_syslog_name(name);
+        if let Some((hostname, format)) = self.settings {
+            logger.hostname = hostname;
+            logger.time_format = format;
+        }
         let report_stderr = !problems.is_empty()
             && !new.iter().any(|t| matches!(t.out, Output::Stderr) && t.mask & Level::Err.mask() != 0);
         logger.targets = Some(new);
@@ -294,6 +309,19 @@ impl Prepared {
         }
         Ok(())
     }
+}
+
+/// Use the effective hostname of this publication, including an explicit
+/// absence when the system name could not be obtained.
+pub(crate) fn prepare(
+    targets: &[LogConfig],
+    syslog_name: Option<&str>,
+    hostname: Option<&str>,
+    tf: &TimeFormat,
+) -> Result<Prepared, Error> {
+    let mut prepared = Prepared::new(false, targets, syslog_name)?;
+    prepared.settings = Some((hostname.map(str::to_owned), tf.fmt1.clone()));
+    Ok(prepared)
 }
 
 /// Initial setup and callers changing destinations only retain the current
