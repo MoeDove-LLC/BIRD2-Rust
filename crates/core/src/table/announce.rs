@@ -457,7 +457,9 @@ impl Core {
         let is_important =
             about.best || !is_recursive(c.new_best) && (is_recursive(c.new) || is_recursive(c.old));
         self.rt_notify_hostcache(t, n, is_important);
-        self.rt_schedule_notify(t);
+        if c.new.is_some() || c.old.is_none_or(|r| !r.discarded_authorization(n)) {
+            self.rt_schedule_notify(t);
+        }
     }
     #[cold]
     fn snapshot(&self, t: TableId, n: &NetAddr) -> Box<Routes> {

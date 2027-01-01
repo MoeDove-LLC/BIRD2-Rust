@@ -120,7 +120,7 @@ fn trie_with_shared_prefixes() {
     assert!(w.core.tables[t].trie_refs.is_empty());
 }
 
-/// A covering ROA remains after the first withdrawal, regardless of walk order.
+/// A channel flush withdraws one covering ROA at a time, regardless of walk order.
 #[test]
 fn validation_during_prune() {
     both(NetType::Roa4, |w, t, ch| {
@@ -137,10 +137,38 @@ fn validation_during_prune() {
                 assert_eq!(core.tables[c.table].roa_check(&ip4("10.0.0.0/8"), 65003), expected);
             });
         });
-        w.core.rt_refresh_begin(t, ch);
-        w.core.rt_refresh_end(t, ch);
+        w.core.protos[w.core.channels[ch].proto].active_channels = 1;
+        w.core.channel_close(ch);
         w.run_table(t);
         assert_eq!(w.stats(listener.ch).exp_withdraws_accepted, 2);
+    });
+}
+
+#[test]
+fn roa_refresh() {
+    both(NetType::Roa4, |w, t, a| {
+        let b = w.source(t, "b");
+        let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn };
+        let check = |w: &World, asn| w.core.tables[t].roa_check(&ip4("10.1.2.0/24"), asn);
+        for asn in [1, 2, 3] {
+            add(w, a, &roa(asn), Rtd::None);
+        }
+        add(w, b, &roa(2), Rtd::None);
+        w.core.rt_refresh_begin(t, a);
+        add(w, a, &roa(3), Rtd::None);
+        assert_eq!(check(w, 1), Roa::Valid);
+        w.core.rt_refresh_end(t, a);
+
+        // The first route is still waiting for pruning. The second source counts.
+        let best = w.core.tables[t].fib.find(&roa(2)).unwrap().best().unwrap();
+        assert!(best.flags.contains(RteFlags::DISCARD));
+        assert_eq!((check(w, 1), check(w, 2), check(w, 3)), (Roa::Invalid, Roa::Valid, Roa::Valid));
+        w.withdraw(b, &roa(2), 0);
+        assert_eq!(check(w, 2), Roa::Invalid);
+        w.withdraw(a, &roa(3), 0);
+        assert_eq!(check(w, 1), Roa::Unknown);
+        w.run_table(t);
+        assert_eq!(check(w, 1), Roa::Unknown);
     });
 }
 
@@ -215,17 +243,19 @@ fn roa_as0() {
     });
 }
 
+fn add_aspa(w: &mut World, ch: ChannelId, asn: u32, providers: &[u32]) {
+    let data: Vec<u8> = providers.iter().flat_map(|a| a.to_be_bytes()).collect();
+    let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
+    a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &data);
+    let src = w.src(ch, 0);
+    w.core.rte_update(ch, &NetAddr::Aspa { asn }, Some(Rte::new(a, &src)), &src);
+}
 /// Table of authorizations; no provider means `transit`.
 fn aspa_table(w: &mut World, list: &[(u32, &[u32])]) -> TableId {
     let t = w.table("at", NetType::Aspa, |_| {});
     let ch = w.source(t, "source");
     for (asn, providers) in list {
-        let providers = if providers.is_empty() { &[0] } else { *providers };
-        let data: Vec<u8> = providers.iter().flat_map(|a| a.to_be_bytes()).collect();
-        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
-        a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &data);
-        let src = w.src(ch, 0);
-        w.core.rte_update(ch, &NetAddr::Aspa { asn: *asn }, Some(Rte::new(a, &src)), &src);
+        add_aspa(w, ch, *asn, if providers.is_empty() { &[0] } else { providers });
     }
     t
 }
@@ -234,6 +264,22 @@ fn path(asns: &[u32]) -> Vec<u8> {
     let mut p = vec![aspath::AS_PATH_SEQUENCE, asns.len() as u8];
     p.extend(asns.iter().rev().flat_map(|a| a.to_be_bytes()));
     p
+}
+
+#[test]
+fn aspa_refresh() {
+    let mut w = World::new();
+    let t = w.table("at", NetType::Aspa, |_| {});
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    let check = |w: &World, provider| w.core.tables[t].aspa_check(&path(&[1, provider]), true);
+    add_aspa(&mut w, a, 1, &[2]);
+    add_aspa(&mut w, b, 1, &[3]);
+    w.core.rt_refresh_begin(t, a);
+    assert_eq!((check(&w, 2), check(&w, 3)), (Aspa::Valid, Aspa::Valid));
+    w.core.rt_refresh_end(t, a);
+    assert_eq!((check(&w, 2), check(&w, 3)), (Aspa::Invalid, Aspa::Valid));
+    w.withdraw(b, &NetAddr::Aspa { asn: 1 }, 0);
+    assert_eq!(check(&w, 2), Aspa::Unknown);
 }
 
 /// `t_aspa_check` of `filter/test.conf`

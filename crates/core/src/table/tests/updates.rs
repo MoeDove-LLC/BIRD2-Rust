@@ -1157,10 +1157,89 @@ fn settled_changes() {
         assert_eq!(at(&mut w, s, true), 1);
     }
     assert_eq!(at(&mut w, 120, true), 2);
+    // An ordinary table still changes when the routes are actually removed.
+    w.core.rt_refresh_begin(t, a);
+    w.core.rt_refresh_end(t, a);
+    assert!(w.core.tables[t].base_settle_time.is_none());
+    w.run_table(t);
+    assert!(w.core.tables[t].base_settle_time.is_some());
     let users = w.core.tables[t].use_count;
     w.core.rt_unsubscribe(t, id);
     w.core.rt_unsubscribe(t, id);
     assert_eq!(w.core.tables[t].use_count, users - 1);
+}
+
+#[test]
+fn settled_authorizations() {
+    let mut w = World::new();
+    let t = w.table("roa", NetType::Roa4, |_| {});
+    let ch = w.source(t, "cache");
+    let src = w.src(ch, 0);
+    let roa = NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn: 1 };
+    let publish = |w: &mut World| {
+        let r = Rte::new(Rta::new(Rts::Rpki, Scope::Universe, Rtd::None), &src);
+        w.core.rte_update(ch, &roa, Some(r), &src);
+    };
+    publish(&mut w);
+    let seen = Rc::new(RefCell::new(vec![]));
+    let log = seen.clone();
+    let hook = Rc::new(move |core: &mut Core| log.borrow_mut().push(core.tables[t].roa_check(&net(0), 1)));
+    w.core.rt_subscribe(t, Owner::Core, hook);
+    let timer = w.core.tables[t].settle_timer;
+    let expire = |w: &mut World, ms| {
+        assert_eq!(w.core.timer_expires(timer), w.core.now() + Btime::millis(ms));
+        w.core.evloop.now += Btime::millis(ms);
+        w.core.timer_stop(timer);
+        w.core.rt_settle_timer(t);
+    };
+
+    // Confirming a stale route does not change any answer.
+    w.core.evloop.now += Btime::secs(2);
+    w.core.rt_refresh_begin(t, ch);
+    publish(&mut w);
+    w.core.rt_refresh_end(t, ch);
+    assert!(!w.core.timer_active(timer));
+
+    // Both changes can settle before the prune runs.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    expire(&mut w, 1000);
+    assert_eq!(*seen.borrow(), [Roa::Unknown]);
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    assert!(!w.core.timer_active(timer));
+    publish(&mut w);
+    expire(&mut w, 1000);
+    assert_eq!(*seen.borrow(), [Roa::Unknown, Roa::Valid]);
+
+    // A quicker recovery moves the deadline and coalesces both changes.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    w.core.evloop.now += Btime::millis(500);
+    publish(&mut w);
+    expire(&mut w, 500);
+    assert_eq!(seen.borrow().len(), 2);
+    expire(&mut w, 500);
+    assert_eq!(*seen.borrow(), [Roa::Unknown, Roa::Valid, Roa::Valid]);
+
+    // Reclaiming a discarded route does not start another settling window.
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    let changed = w.core.now();
+    expire(&mut w, 1000);
+    w.run_table(t);
+    assert_eq!(w.core.tables[t].last_rt_change, changed);
+    assert!(!w.core.timer_active(timer));
+
+    // A kept, filtered route never authorized the prefix.
+    w.core.channels[ch].in_filter = FilterRef::Reject;
+    w.core.channels[ch].in_keep_filtered = true;
+    publish(&mut w);
+    assert_eq!(w.stats(ch).filt_routes, 1);
+    w.core.rt_refresh_begin(t, ch);
+    w.core.rt_refresh_end(t, ch);
+    publish(&mut w);
+    assert!(!w.core.timer_active(timer));
 }
 
 /// Before a protocol is stopped, it learns about all changes.

@@ -1,7 +1,7 @@
 //! Lookups which do not modify the table: longest match, origin validation and
 //! validation of AS paths.
 
-use super::{Aspa, Net, Roa, Table};
+use super::{Aspa, Net, Roa, Rte, RteFlags, Table};
 use crate::aspath;
 use crate::attrs::EA_ASPA_PROVIDERS;
 use bird_lib::{Ip4, Ip6, NetAddr, NetType};
@@ -26,6 +26,14 @@ fn shorten(n: &NetAddr, len: u8) -> NetAddr {
         NetAddr::Ip4 { prefix, .. } => NetAddr::ip4(prefix.and(Ip4::mkmask(len)), len),
         NetAddr::Ip6 { prefix, .. } => NetAddr::ip6(prefix.and(Ip6::mkmask(len)), len),
         _ => n.clone(),
+    }
+}
+
+impl Net {
+    /// Stale routes still authorize during a refresh. Once it ends, a discarded
+    /// route may remain first until pruning, ahead of another source for this key.
+    fn authorizations(&self) -> impl Iterator<Item = &Rte> {
+        self.valid().filter(|r| !r.flags.contains(RteFlags::DISCARD))
     }
 }
 
@@ -127,7 +135,7 @@ impl Table {
                 };
                 let is_match = asn != 0 && a == asn && max_pxlen >= n.pxlen();
                 // There may be thousands of others, whose routes do not matter.
-                if !is_match && covered || r.best().is_none() {
+                if !is_match && covered || r.authorizations().next().is_none() {
                     return false;
                 }
                 covered = true;
@@ -208,7 +216,7 @@ impl Table {
     fn aspa_providers(&self, asn: u32, left: Option<u32>, right: Option<u32>) -> Option<(bool, bool)> {
         let net = self.fib.find(&NetAddr::Aspa { asn })?;
         let mut found = None;
-        for list in net.valid().filter_map(|r| r.attrs.eattrs.get_data(EA_ASPA_PROVIDERS)) {
+        for list in net.authorizations().filter_map(|r| r.attrs.eattrs.get_data(EA_ASPA_PROVIDERS)) {
             let has =
                 |asn: Option<u32>| asn.is_some_and(|a| list.chunks_exact(4).any(|c| c == a.to_be_bytes()));
             let (up, down) = found.unwrap_or((false, false));

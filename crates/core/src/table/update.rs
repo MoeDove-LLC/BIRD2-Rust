@@ -72,6 +72,11 @@ impl Rte {
         self.flags & FLAGS == o.flags & FLAGS
     }
     const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
+
+    /// Subscribers already lost this authorization at the end of refresh.
+    pub(super) fn discarded_authorization(&self, n: &NetAddr) -> bool {
+        self.flags.contains(RteFlags::DISCARD) && n.net_type().is_validation()
+    }
 }
 
 /// Changes for [`Core::rte_update_after_hook`], `None` for a withdrawn route.
@@ -712,18 +717,27 @@ impl Core {
         }
     }
 
+    /// A confirmation can restore an authorization before pruning removes it.
+    fn confirm_route(&mut self, t: TableId, n: &NetAddr, pos: (u32, usize)) {
+        let r = self.stored_route_mut(t, pos);
+        let restored = r.discarded_authorization(n) && r.is_valid();
+        r.flags -= Rte::REFRESH;
+        if restored {
+            self.rt_validation_changed(t);
+        }
+    }
+
     /// An identical route may also be a replay of a still unconfirmed input.
     fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize), new: &Rte) {
-        let r = self.stored_route_mut(self.channels[ch].table, pos);
+        let t = self.channels[ch].table;
         if new.flags.contains(RteFlags::STALE) {
-            r.flags |= RteFlags::STALE;
+            self.stored_route_mut(t, pos).flags |= RteFlags::STALE;
         } else {
-            r.flags -= Rte::REFRESH;
+            self.confirm_route(t, n, pos);
         }
-        if !r.is_filtered() {
-            let r = r.clone();
+        if !new.is_filtered() {
             self.channels[ch].stats.imp_updates_ignored += 1;
-            self.rte_trace_in(D_ROUTES, ch, n, &r, "ignored");
+            self.rte_trace_in(D_ROUTES, ch, n, new, "ignored");
         }
     }
 
@@ -803,7 +817,7 @@ impl Core {
             *counter = counter.saturating_sub(1);
         }
         let t = &mut self.tables[c.table];
-        if is_ok(new) || is_ok(old) {
+        if is_ok(new) || old.is_some_and(|r| r.is_imported() && !r.discarded_authorization(n)) {
             t.last_rt_change = now;
         }
         t.rt_count = t.rt_count + new.is_some() as u32 - old.is_some() as u32;
@@ -1162,7 +1176,7 @@ impl Core {
                     let main = self.channels[ch].table;
                     let same = |r: &Rte| r.sender == ch && Rc::ptr_eq(&r.src, src);
                     if let Some(place) = self.find_route(main, n, same) {
-                        self.stored_route_mut(main, place).flags -= Rte::REFRESH;
+                        self.confirm_route(main, n, place);
                     }
                     // The first real announcement still starts the comparison
                     // for damping. Import policy may exempt this path.

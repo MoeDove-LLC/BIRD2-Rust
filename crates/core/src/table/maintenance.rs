@@ -55,12 +55,20 @@ impl Core {
     /// Set flags of routes imported by a channel; tells whether there were any.
     fn flag_routes(&mut self, t: TableId, ch: ChannelId, on: RteFlags, off: RteFlags, set: RteFlags) -> bool {
         let mut found = false;
+        let discarding = set == RteFlags::DISCARD && self.tables[t].addr_type.is_validation();
+        let mut lost = false;
         let ch = ShortId::from(ch);
         for r in self.tables[t].fib.iter_mut().flat_map(|n| n.routes.iter_mut()) {
             if r.sender == ch && r.flags.contains(on) && !r.flags.intersects(off) {
+                if discarding && !lost {
+                    lost = r.is_valid() && !r.flags.contains(RteFlags::DISCARD);
+                }
                 r.flags |= set;
                 found = true;
             }
+        }
+        if lost {
+            self.rt_validation_changed(t);
         }
         found
     }
@@ -85,6 +93,15 @@ impl Core {
         self.trace_refresh(ch, "end");
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::DISCARD) {
             self.rt_schedule_prune(t);
+        }
+    }
+    /// Invalidate an expired cache in one pass. The ensuing channel flush
+    /// removes the routes and announces their withdrawals.
+    pub fn rt_expire_authorizations(&mut self, t: TableId, ch: ChannelId) {
+        self.rte_updates_done();
+        debug_assert!(self.tables[t].addr_type.is_validation());
+        if self.channels[ch].stats.imp_routes != 0 {
+            self.flag_routes(t, ch, RteFlags::empty(), RteFlags::DISCARD, RteFlags::DISCARD);
         }
     }
     /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
@@ -360,6 +377,13 @@ impl Core {
     }
 
     // Subscriptions
+
+    /// Marking or clearing DISCARD can change a validation lookup without
+    /// replacing the route. Use the same settling window as for an update.
+    pub(super) fn rt_validation_changed(&mut self, t: TableId) {
+        self.tables[t].last_rt_change = self.now();
+        self.rt_schedule_notify(t);
+    }
 
     /// Get notified after changes, once they settle down (`rt_subscribe`).
     pub fn rt_subscribe(&mut self, t: TableId, owner: Owner, hook: Hook) -> SubscriptionId {

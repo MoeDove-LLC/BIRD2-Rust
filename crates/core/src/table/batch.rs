@@ -350,7 +350,9 @@ impl Core {
             return;
         }
         s.pref_routes = s.pref_routes.saturating_sub(1);
-        tab.last_rt_change = now;
+        if !old.discarded_authorization(&net) {
+            tab.last_rt_change = now;
+        }
         let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);
         let place = changes.routes.len() as u32;
         changes.routes.push(old);

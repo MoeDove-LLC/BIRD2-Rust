@@ -505,9 +505,16 @@ impl Rpki {
             return self.withdraw_records(core);
         }
         // A restart also aborts any transfer or publication in progress.
-        self.close_socket(core);
-        self.state = State::Down;
+        self.stop_session(core);
         core.proto_notify_state(self.id, PState::Down);
+    }
+
+    /// Both expiry and administrative shutdown retire this source before
+    /// the channel flush removes its records in the background.
+    pub(super) fn stop_session(&mut self, core: &mut Core) {
+        self.close_socket(core);
+        self.for_channels(core, Core::rt_expire_authorizations);
+        self.state = State::Down;
     }
 
     // Received data
@@ -1143,4 +1150,120 @@ fn without_length(mut net: NetAddr) -> (NetAddr, u8) {
 /// Attributes of all routes, except for providers.
 fn attributes(preference: u16) -> Rta {
     Rta { pref: preference, ..Rta::new(Rts::Rpki, Scope::Universe, Rtd::None) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_core::aspath::{prepend, AS_PATH_SEQUENCE};
+    use bird_core::conf::{CommitResult, Reconfig};
+    use bird_core::table::{Aspa, Roa};
+    use bird_testkit::Lab;
+
+    #[test]
+    fn expiry_before_prune() {
+        // Open just the channels. Disabled instances never start a transport.
+        let mut lab = Lab::new(&[&crate::RPKI]);
+        let one = "roa4 table r4; aspa table att;
+        protocol rpki a { disabled; roa4; aspa; remote 192.0.2.1; }";
+        let both = format!("{one} protocol rpki b {{ disabled; roa4; aspa; remote 192.0.2.2; }}");
+        assert_eq!(lab.commit(&both, Reconfig::Hard), CommitResult::Done);
+        let (a, b) = (lab.proto("a").id, lab.proto("b").id);
+        let (only_a, shared) = (Ip4(0xc000_0200), Ip4(0xc633_6400));
+        let roa = |prefix| NetAddr::Roa4 { prefix, pxlen: 24, max_pxlen: 24, asn: 65001 };
+        for (pid, provider) in [(a, 65002u32), (b, 65003u32)] {
+            lab.core.proto_notify_state(pid, PState::Up);
+            lab.core
+                .with_proto(pid, |p: &mut Rpki, core| {
+                    p.state = State::SyncRunning;
+                    if pid == a {
+                        p.use_roa(core, roa(only_a), true);
+                    }
+                    p.use_roa(core, roa(shared), true);
+                    p.use_aspa(core, (65001, provider.to_be_bytes().into()));
+                })
+                .unwrap();
+        }
+        lab.core.run_deferred();
+        let origins =
+            |l: &Lab| [only_a, shared].map(|p| l.table("r4").roa_check(&NetAddr::ip4(p, 24), 65001));
+        let providers = |l: &Lab| {
+            let path = prepend(&[], AS_PATH_SEQUENCE, 65001);
+            [65002, 65003].map(|p| l.table("att").aspa_check(&prepend(&path, AS_PATH_SEQUENCE, p), true))
+        };
+        assert_eq!(origins(&lab), [Roa::Valid, Roa::Valid]);
+        assert_eq!(providers(&lab), [Aspa::Valid, Aspa::Valid]);
+        lab.core.with_proto(a, Rpki::expire_hook).unwrap();
+        lab.core.run_deferred();
+        assert_eq!(lab.channel("a").state, ChState::Flushing);
+        assert_eq!(lab.table("r4").rt_count, 3);
+        assert_eq!(origins(&lab), [Roa::Unknown, Roa::Valid]);
+        assert_eq!(providers(&lab), [Aspa::Invalid, Aspa::Valid]);
+
+        // Removing the remaining source must invalidate it before its channels drain.
+        assert_eq!(lab.commit(one, Reconfig::Hard), CommitResult::Progress);
+        assert_eq!(lab.table("r4").rt_count, 3);
+        assert_eq!(origins(&lab), [Roa::Unknown; 2]);
+        assert_eq!(providers(&lab), [Aspa::Unknown; 2]);
+    }
+
+    #[test]
+    fn undo_keeps_current_records_and_their_expiry_epoch() {
+        let mut lab = Lab::new(&[&crate::RPKI]);
+        let config =
+            |options: &str| format!("roa4 table r4; protocol rpki a {{ roa4; remote 192.0.2.1; {options} }}");
+        // Open channels without a transport, then commit the baseline on the running instance.
+        assert_eq!(lab.commit(&config("disabled;"), Reconfig::Hard), CommitResult::Done);
+        let pid = lab.proto("a").id;
+        lab.core.proto_notify_state(pid, PState::Up);
+        lab.core.protos[pid].disabled = false;
+        assert_eq!(lab.commit(&config(""), Reconfig::Hard), CommitResult::Done);
+        let timer = lab.core.timer_new(
+            Owner::Proto(pid),
+            Btime::ZERO,
+            Btime::ZERO,
+            proto_hook(pid, Rpki::expire_hook),
+        );
+        lab.core
+            .with_proto(pid, |p: &mut Rpki, _| {
+                p.expire_timer = timer;
+                p.state = State::SyncStart;
+            })
+            .unwrap();
+
+        let publish = |lab: &mut Lab, prefix, serial, expire| {
+            lab.core
+                .with_proto(pid, |p: &mut Rpki, core| {
+                    p.cache_response(core, 7).unwrap();
+                    let net = NetAddr::Roa4 { prefix, pxlen: 24, max_pxlen: 24, asn: 65001 };
+                    p.records.add_roa(&net, true);
+                    let intervals = Intervals { refresh: 300, retry: 60, expire };
+                    p.end_of_data(core, 7, serial, Some(intervals)).unwrap();
+                    p.use_records(core);
+                })
+                .unwrap();
+            lab.core.run_deferred();
+        };
+        let (old, new) = (Ip4(0xc000_0200), Ip4(0xc633_6400));
+        publish(&mut lab, old, 1, 1800);
+        let temporary = config("ignore max length; expire keep 600;");
+        assert_eq!(lab.commit(&temporary, Reconfig::Hard), CommitResult::Done);
+        Lab::skip_time(Btime::secs(30));
+        lab.core.update_time();
+        let received = lab.core.now();
+        publish(&mut lab, new, 2, 900);
+        assert_eq!(lab.core.timer_expires(timer), received + Btime::secs(600));
+
+        Lab::skip_time(Btime::secs(30));
+        lab.core.update_time();
+        assert_eq!(lab.core.config_undo(), CommitResult::Done);
+        assert_eq!(lab.core.timer_expires(timer), received + Btime::secs(900));
+        let check = |lab: &Lab, prefix, len| lab.table("r4").roa_check(&NetAddr::ip4(prefix, len), 65001);
+        assert_eq!(check(&lab, old, 24), Roa::Unknown);
+        // The current projection remains active until a full replacement.
+        assert_eq!(check(&lab, new, 25), Roa::Valid);
+        publish(&mut lab, new, 3, 900);
+        assert_eq!(check(&lab, new, 24), Roa::Valid);
+        assert_eq!(check(&lab, new, 25), Roa::Invalid);
+    }
 }

@@ -7,10 +7,11 @@
 //! - [`transport`]: opening and closing of connections, name resolution,
 //! - `ssh`, `tls`: secure connections, made in a thread of their own (`helper`).
 //!
-//! Received records get to tables at the end of a synchronisation, those which decide about the
-//! same route together. The protocol is `Up` while it is connected. Routes are kept when the connection
-//! is lost, until they expire or the next complete synchronisation replaces them. They are
-//! removed at once when the cache works in another session than they are from.
+//! The protocol is `Up` while connected. Records normally reach tables at End of Data.
+//! Reaching the staging limit publishes a batch early. If that transfer fails before
+//! End of Data, the source loses even its older records.
+//! Otherwise a disconnect preserves accepted records until replacement, expiry, invalidation
+//! of their session or administrative shutdown.
 
 mod config;
 #[cfg(feature = "secure")]
@@ -288,8 +289,7 @@ impl Proto for Rpki {
         PState::Start
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
-        self.close_socket(core);
-        self.state = State::Down;
+        self.stop_session(core);
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
