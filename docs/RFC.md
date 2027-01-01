@@ -285,7 +285,7 @@ protocol bgp {
   - Old behaviour: `next hop keep` in the channel, meant for routers which only distribute routes
 - **IPv4 next hops of IPv6 VPNs** (RFC 4659 3.2.1.2)
   - Before: In a network with IPv4 only, VPN-IPv6 routes needed `extended next hop` on both sides. Without it, received ones with an IPv4 next hop were withdrawn, and own ones could not be sent.
-  - Now: An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address.
+  - Now: An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address but `::1`, as `lo` between loopbacks.
 
 ## Protocol aggregator
 

@@ -127,6 +127,29 @@ def test_ipv6_vpn_over_ipv4(lab, a, b):
 test_ipv6_vpn_over_ipv4.new_only = True
 
 
+def test_ipv6_vpn_between_loopbacks(lab, a, b):
+    """The same with sessions between addresses of loopbacks, as in docs/MPLS.md: `lo` has the address ::1, which is no next hop
+    for anybody else."""
+    n1, n2 = nodes = [lab.node("n1"), lab.node("n2")]
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    for i, n in enumerate(nodes, 1):
+        n.ip("addr", "add", f"192.0.2.{i}/32", "dev", "lo")
+        n.ip("route", "add", f"192.0.2.{3 - i}/32", "via", f"10.0.0.{3 - i}", "src", f"192.0.2.{i}")
+        impl = (a, b)[i - 1]
+        # The original announces ::1 without the option.
+        options = "extended next hop on; " if impl == "ref" else ""
+        conf = L3VPN.format(i=i, j=3 - i).replace("next hop self; extended next hop on; ", options).replace("direct;", "multihop;")
+        n.start(impl, conf + f"protocol static {{ ipv4; route 192.0.2.{3 - i}/32 via 10.0.0.{3 - i}; }}")
+    for n, i in ((n1, 2), (n2, 1)):
+        lab.wait_up(n, "b1", "Established")
+        lab.wait(lambda: f"10.{i}.0.0/16" in n.routes("table vrf4"), 15, "IPv4 routes of the other site")
+        check("invalid address ::1" not in n.log(), n.log()[-500:])
+        lab.wait(lambda: f"2001:db8:{i}::/48" in n.routes("table vrf6"), 5, "IPv6 routes of the other site")
+
+
+test_ipv6_vpn_between_loopbacks.new_only = True
+
+
 BRIDGE_CMD = "/sbin/bridge"
 
 EVPN = """

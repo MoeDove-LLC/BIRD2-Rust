@@ -216,7 +216,9 @@ impl BgpProto {
             let neigh = self.neigh.clone().or_else(|| core.neigh_find(self.id, src, None, NeighFlags::empty()));
             if let Some(iface) = neigh.and_then(|n| n.iface()) {
                 let preferred = if c.afi.is_ipv4() { &iface.addr4 } else { &iface.addr6 };
-                addr = preferred.borrow().as_ref().map_or(IpAddr::NONE, |a| a.ip);
+                // Nobody else could use that of `lo`, where sessions between loopbacks begin.
+                let is_usable = |a: &&Rc<Ifa>| a.scope > Scope::Host;
+                addr = preferred.borrow().as_ref().filter(is_usable).map_or(IpAddr::NONE, |a| a.ip);
             }
         }
         // The network has IPv4 only, RFC 4659 3.2.1.2.

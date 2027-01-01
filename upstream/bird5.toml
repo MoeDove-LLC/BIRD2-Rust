@@ -196,9 +196,9 @@ tests = ["next_hops_of_vpn_routes", "l3vpn_next_hop"]
 title = "IPv4 next hops of IPv6 VPNs"
 rfc = "RFC 4659 3.2.1.2"
 before = "In a network with IPv4 only, VPN-IPv6 routes needed `extended next hop` on both sides. Without it, received ones with an IPv4 next hop were withdrawn, and own ones could not be sent."
-now = "An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address."
+now = "An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address but `::1`, as `lo` between loopbacks."
 files = ["crates/proto/bgp/src/nexthop.rs", "crates/proto/bgp/src/session.rs", "crates/proto/bgp/src/config.rs"]
-tests = ["ipv6_vpn_over_ipv4", "IPv4 next hops of IPv6 VPNs", "IGP tables of IPv6 VPNs by default"]
+tests = ["ipv6_vpn_over_ipv4", "IPv4 next hops of IPv6 VPNs", "IGP tables of IPv6 VPNs by default", "vpn.ipv6_vpn_between_loopbacks"]
 
 [["Protocol aggregator"]]
 title = "ATOMIC_AGGREGATE and AGGREGATOR of aggregates"
