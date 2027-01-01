@@ -96,7 +96,7 @@ fn config_text(msg: fmt::Arguments<'_>, limit: usize) -> (String, bool) {
     struct Line(String, usize);
     impl fmt::Write for Line {
         fn write_str(&mut self, s: &str) -> fmt::Result {
-            let part = line_prefix(s, self.1 - self.0.len());
+            let part = text::prefix(s, self.1 - self.0.len());
             self.0.push_str(part);
             if part.len() == s.len() {
                 Ok(())
@@ -116,7 +116,7 @@ pub(crate) fn config_line(msg: fmt::Arguments<'_>) -> String {
     const TEXT_LIMIT: usize = LINE_SIZE - 7;
     let (mut text, cut) = config_text(msg, TEXT_LIMIT);
     if cut {
-        text.truncate(line_prefix(&text, TEXT_LIMIT - CUT.len()).len());
+        text.truncate(text::prefix(&text, TEXT_LIMIT - CUT.len()).len());
         text.push_str(CUT);
     }
     text
@@ -180,6 +180,12 @@ pub struct Cli {
 }
 pub type CliRef = Rc<Cli>;
 
+/// The prefix is ASCII. Escaped octets only shrink when sent.
+fn line_fits(prefix: usize, body: &str) -> bool {
+    let limit = LINE_SIZE - 2 - prefix;
+    body.len() <= limit || text::encoded_len(body) <= limit
+}
+
 impl Cli {
     /// Session without a connection, collecting its output.
     pub fn detached() -> CliRef {
@@ -221,7 +227,7 @@ impl Cli {
         if !write(&mut out) {
             return out.truncate(start);
         }
-        if out.len() - start < LINE_SIZE - 1 && !out[body..].contains('\n') {
+        if !out[body..].contains('\n') && line_fits(body - start, &out[body..]) {
             out.push('\n');
             return self.last_reply.set(reply);
         }
@@ -239,7 +245,7 @@ impl Cli {
         let mut out = self.out.borrow_mut();
         let start = out.len();
         self.last_reply.set(self.push_code(&mut out, code));
-        if out.len() - start + text.len() >= LINE_SIZE - 1 {
+        if !line_fits(out.len() - start, text) {
             out.truncate(start);
             drop(out);
             let code = match code {
@@ -346,20 +352,12 @@ impl Cli {
     }
 }
 
-fn line_prefix(line: &str, max: usize) -> &str {
-    let mut end = line.len().min(max);
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    &line[..end]
-}
-
 /// Parts of a line which fit to the limit together with the mark and the end.
 fn short_lines(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
     std::iter::from_fn(move || {
         let line = rest?;
-        let part = line_prefix(line, LINE_SIZE - 2);
+        let part = text::prefix(line, LINE_SIZE - 2);
         let next = &line[part.len()..];
         rest = (!next.is_empty()).then_some(next);
         Some(part)
@@ -583,7 +581,7 @@ impl Core {
         }
         match self.cli_parse(cli, line) {
             Ok(action) => action(self, cli),
-            Err(e) => cli_msg!(cli, 9001, "{}", e.msg),
+            Err(e) => cli.config_msg(9001, format_args!("{}", e.msg)),
         }
     }
 

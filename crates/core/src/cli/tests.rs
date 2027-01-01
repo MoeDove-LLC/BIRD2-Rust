@@ -76,17 +76,63 @@ fn encoding_of_replies() {
 }
 
 #[test]
-fn long_lines_are_replaced() {
-    let c = Cli::detached();
-    // The limit includes the prefix.
-    cli_msg!(c, -1002, "{}", "a".repeat(LINE_SIZE - 7));
-    cli_msg!(c, -1002, "{}", "b".repeat(LINE_SIZE - 3));
-    cli_msg!(c, -1002, "{}", "c".repeat(LINE_SIZE - 2));
-    cli_msg!(c, 0, "{}", "d".repeat(LINE_SIZE - 6));
-    let out = c.take_output();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!((lines[0].len(), lines[1].len()), (LINE_SIZE - 2, LINE_SIZE - 2));
-    assert_eq!(lines[2..], ["8000-<line overflow>", "8000 <line overflow>"]);
+fn reply_limits_count_original_octets() {
+    for tail in [b"x".as_slice(), "é".as_bytes(), "\u{10ff80}".as_bytes(), b"\xff"] {
+        let c = Cli::detached();
+        let first = format!("{}{}", "x".repeat(4089 - tail.len()), text::decode(tail));
+        let next = format!("abcd{first}");
+        cli_msg!(c, -1002, "{first}");
+        cli_msg!(c, -1002, "{next}");
+        cli_msg!(c, -1002, "{next}!");
+        cli_msg!(c, 0, "{first}!");
+        let reply = c.take_output();
+        let sizes: Vec<_> = reply.lines().take(2).map(|s| text::encode(s).len()).collect();
+        assert_eq!(sizes, [4094, 4094], "{tail:?}");
+        assert_eq!(reply, format!("1002-{first}\n {next}\n8000-<line overflow>\n8000 <line overflow>\n"));
+
+        cli_msg!(c, -1002, "{first}!");
+        c.end();
+        assert_eq!(c.take_output(), "8000-<line overflow>\n0000 \n");
+
+        cli_msg!(c, 1002, "{first}\n{next}\n{first}!\n");
+        assert_eq!(c.take_output(), format!("1002-{first}\n {next}\n8000 <line overflow>\n"));
+    }
+}
+
+#[test]
+fn eval_keeps_original_octets() {
+    let mut core = Core::new(vec![]);
+    for bytes in [b"x".as_slice(), "é".as_bytes(), b"\xff", "\u{10ff80}".as_bytes()] {
+        let value = text::decode(bytes).repeat(1024 / bytes.len());
+        let command = format!("eval \"{value}\"");
+        assert!(text::encode(&command).len() <= COMMAND_SIZE);
+        let reply = core.cli_run(&command);
+        assert_eq!(reply, format!("0023 {value}\n"), "{bytes:?}");
+    }
+}
+
+#[test]
+fn long_syntax_errors_keep_the_reply_code() {
+    let mut core = Core::new(vec![]);
+    let start = "9001 syntax error, unknown symbol ";
+    assert_eq!(core.cli_run("configure x"), format!("{start}x\n"));
+    let line = format!("configure {}", "x".repeat(4080));
+    assert!(line.len() <= COMMAND_SIZE);
+    let reply = core.cli_run(&line);
+    assert!(reply.starts_with(start) && reply.ends_with(" [truncated]\n"), "{reply}");
+    assert_eq!(reply.len(), LINE_SIZE - 1);
+}
+
+#[test]
+fn long_echo_lines_keep_original_characters() {
+    let prefix = "x".repeat(LINE_SIZE - 6);
+    assert_eq!(short_lines(&format!("{prefix}\u{10ff7f}")).count(), 1);
+    let character = "\u{10ffff}".as_bytes();
+    let msg = format!("{prefix}{}", text::decode(character));
+    let mut parts = short_lines(&msg);
+    assert_eq!(parts.next().unwrap().len(), prefix.len());
+    assert_eq!(&*text::encode(parts.next().unwrap()), character);
+    assert_eq!(parts.next(), None);
 }
 
 #[test]
@@ -396,7 +442,6 @@ fn pending_reload_does_not_follow_undo() {
 #[test]
 fn candidate_messages_follow_the_request() {
     let (mut core, _, other) = configured("diagnostics");
-    let cli = Cli::detached();
     std::fs::write(
         &other,
         r#"function marker() -> int { print "reading file"; return 9; }
@@ -404,14 +449,14 @@ fn candidate_messages_follow_the_request() {
     )
     .unwrap();
     for command in ["configure", "configure soft", "configure check"] {
+        let cli = Cli::detached();
         let line = format!("{command} (filename())");
         let bad = format!("{line} garbage");
         let (e, log) = log_capture(|| core.cli_parse(&cli, &bad).err().unwrap());
-        cli_msg!(cli, 9001, "{}", e.msg);
-        let reply = cli.take_output();
-        assert_eq!(reply, format!("1000-<INFO> evaluated name\n9001 {}\n", e.msg));
+        let info = "1000-<INFO> evaluated name\n";
+        assert_eq!(cli.take_output(), info);
         assert!(log.is_empty());
-        assert_eq!(core.cli_run(&bad), reply);
+        assert_eq!(core.cli_run(&bad), format!("{info}9001 {}\n", e.msg));
         let (reply, log) = log_capture(|| core.cli_run(&line));
         assert!(log.is_empty(), "{log:?}");
         assert!(reply.contains("evaluated name") && reply.contains("reading file"), "{reply}");
@@ -447,6 +492,32 @@ fn candidate_early_exit_reports_to_the_caller() {
         assert!(reply.lines().last().unwrap().starts_with(code), "{reply}");
         assert!(reply.ends_with(&format!("{reason}\n")), "{reply}");
     }
+}
+
+#[test]
+fn candidate_final_line_keeps_original_characters() {
+    let character = text::decode("\u{10ff80}".as_bytes());
+    let prefix = "x".repeat(LINE_SIZE - 7 - character.len());
+    let exact = config_line(format_args!("{prefix}{character}"));
+    assert_eq!(text::encode(&exact)[prefix.len()..], *"\u{10ff80}".as_bytes());
+    let invalid = text::decode(b"\xf4\x8f\xbe\xff!");
+    let raw = config_line(format_args!("{prefix}{invalid}"));
+    assert_eq!(text::encode(&raw)[prefix.len()..], *b"\xf4 [truncated]");
+    let cut = config_line(format_args!("{prefix}{character}!"));
+    assert_eq!(text::encode(&cut)[prefix.len()..], *b" [truncated]");
+}
+
+#[test]
+fn candidate_messages_keep_original_characters() {
+    let character = text::decode("\u{10ffff}".as_bytes());
+    let prefix = "x".repeat(LINE_SIZE - 16 - 8);
+    let mut report = ConfigMessages::default();
+    report.push(Level::Info, format_args!("{prefix}{character}"));
+    let cli = Cli::detached();
+    report.finish(Some(&cli));
+    let output = cli.take_output();
+    let rest = output.strip_prefix("1000-<INFO> ").unwrap().strip_prefix(&prefix).unwrap();
+    assert_eq!(&*text::encode(rest), b"\n <WARN> Configuration diagnostics truncated\n");
 }
 
 #[test]

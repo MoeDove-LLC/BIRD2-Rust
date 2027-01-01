@@ -56,6 +56,38 @@ pub fn encode(text: &str) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Number of original octets without allocating the encoded text.
+pub fn encoded_len(text: &str) -> usize {
+    if !text.as_bytes().contains(&LEAD) {
+        return text.len();
+    }
+    text.chars().map(|c| if octet(c).is_some() { 1 } else { c.len_utf8() }).sum()
+}
+
+/// Longest prefix within `limit` bytes of internal storage that keeps each
+/// original UTF-8 character whole. Invalid octets can be kept individually.
+pub fn prefix(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let part = &text[..text.floor_char_boundary(limit)];
+    // A character in the range reserved for octets is stored as four escapes.
+    // Its first escape may be among the last three characters of the prefix.
+    let lead = part.char_indices().rev().take(3).find(|(_, c)| octet(*c) == Some(LEAD));
+    let Some((start, _)) = lead else { return part };
+    let mut chars = text[start..].chars();
+    let mut bytes = [0; 4];
+    for byte in &mut bytes {
+        let Some(b) = chars.next().and_then(octet) else { return part };
+        *byte = b;
+    }
+    if std::str::from_utf8(&bytes).is_ok() {
+        &text[..start]
+    } else {
+        part
+    }
+}
+
 /// Name of a file.
 pub fn path(name: &str) -> PathBuf {
     OsString::from_vec(encode(name).into_owned()).into()
@@ -64,6 +96,30 @@ pub fn path(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_keeps_complete_characters_and_individual_invalid_octets() {
+        let parts: &[&[u8]] = &[
+            b"a",
+            "ž".as_bytes(),
+            b"\xf4",
+            b"\x8f",
+            b"\xbe",
+            "\u{10ff80}".as_bytes(),
+            "\u{10ffff}".as_bytes(),
+        ];
+        let bytes = parts.concat();
+        let text = decode(&bytes);
+        let mut end = 0;
+        for part in parts {
+            let next = end + decode(part).len();
+            for limit in end..next {
+                assert_eq!(prefix(&text, limit), &text[..end], "{limit}");
+            }
+            end = next;
+        }
+        assert_eq!(prefix(&text, end), text);
+    }
 
     #[test]
     fn everything_returns() {
@@ -80,6 +136,7 @@ mod tests {
         ];
         for s in samples {
             let text = decode(s);
+            assert_eq!(encoded_len(&text), s.len(), "{s:?}");
             assert_eq!(*encode(&text), **s, "{s:?}");
             assert_eq!(decode(&encode(&text)), text);
         }
