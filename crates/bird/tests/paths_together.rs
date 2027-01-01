@@ -621,6 +621,48 @@ fn random_histories() {
     }
 }
 
+/// A route whose next hop is reached by a path is no way for that path: both would stay as they are, whatever the IGP says.
+#[test]
+fn recursive_routes() {
+    let mut wrong = vec![];
+    for kind in ["ldp", "rsvp", "sr"] {
+        // Two links between two routers
+        let mut net = Net::new(1);
+        let (a, b) = (net.node(CLASSES), net.node(CLASSES));
+        net.link(&[a, b]);
+        net.link(&[a, b]);
+        let text = |net: &Net, n: NodeId, more: &str, cost: u32| {
+            let tunnel = if n == 0 { "tunnel \"t\" { to 192.0.2.2; switch delay 1; };" } else { "" };
+            let p = match kind {
+                "ldp" => ldp("table lsp4;", "", ""),
+                "rsvp" => rsvp("table lsp4;", "", tunnel),
+                _ => sr("table lsp4;", "", &format!("prefix sid {}/32 index {};", net.addr(n), n + 1)),
+            };
+            let first = format!("interface \"l0\" {{ type ptp; hello 2; dead 8; cost {cost}; }};");
+            let text = Config { ranges: srgb(n), protos: vec![p, more.into()] }.text();
+            text.replace(
+                "interface \"l*\" { type ptp;",
+                &format!("{first} interface \"l*\" {{ type ptp; cost 20;"),
+            )
+        };
+        // Packets for b itself go the same way as those of services.
+        let recursive = "protocol static t { ipv4; igp table lsp4; route 192.0.2.2/32 recursive 192.0.2.2; }";
+        for more in ["", recursive] {
+            for (cost, best) in [(100, "l1"), (10, "l0"), (100, "l1")] {
+                net.configure(a, &text(&net, a, more, cost));
+                let of_b = text(&net, b, "", cost);
+                net.configure(b, &of_b);
+                net.run(secs(100));
+                let path = net.lab(a).routes("lsp4");
+                if path.len() != 1 || !path[0].contains(&format!("%{best} ")) {
+                    wrong.push(format!("{kind}, cost of l0 is {cost}, of l1 20, {more:?}: {path:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A block of segment routing moves, and labels for adjacencies come from where it was. The old labels of the block rest
 /// beside the new ones, and a network which gets its route only now has one of them, too. No adjacency may have the same.
 #[test]

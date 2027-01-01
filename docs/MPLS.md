@@ -280,7 +280,7 @@ protocol ldp {
 | Option | Default | Meaning |
 |---|---|---|
 | `ipv4 { table <name>; ... }` | required | Table of paths. It can be the main table, see below |
-| `igp table <name>` | main table | Routes for which labels are distributed. Those of BGP and those with labels of others are never followed |
+| `igp table <name>` | main table | Routes for which labels are distributed. Those of BGP, those with a recursive next hop and those with labels of others are never followed |
 | `export <filter>` | all hosts | Networks with labels. VPNs need just the addresses of routers, which are networks with a length of 32 bits. Addresses of our own loopbacks always have a label |
 | `transport address <ip>` | router ID | It has to be an address of this router, and others need a route to it. The protocol waits until it is there |
 | `keepalive time <time>` | 180 s | A session without any message for this time ends. The lower value of both routers counts |
@@ -454,7 +454,7 @@ neighbor is another one than the common link, because of its cost. `ttl security
 | `is not an interface of ldp1`, `no Hellos from this router` | The way of OSPF leads over a link without LDP, see below |
 | `no route in master4` | The address is not known as a network of its own (`/32`) |
 | `the export filter refuses its routes in master4` | Our own option `export` |
-| `only routes of BGP or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
+| `only routes of BGP, with a recursive next hop or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
 | `there is no free one` | See `No free labels` at the end of this chapter |
 
 ### Packets are lost although everything looks right
@@ -822,7 +822,7 @@ protocol rsvp {
 | Option | Default | Meaning |
 |---|---|---|
 | `ipv4 { table <name>; ... }` | required | Table of paths. `export` chooses the routes which are followed, as with LDP |
-| `igp <protocol>` | all routes | Follow only routes of this protocol, which is defined above. Those of BGP and those with labels are never followed |
+| `igp <protocol>` | all routes | Follow only routes of this protocol, which is defined above. Those of BGP, those with a recursive next hop and those with labels are never followed |
 | `router address <ip>` | router ID | The protocol waits until it is an address of this router. Another one ends all LSPs |
 | `explicit null <switch>` | off | Tunnels which end here have the label 0 instead of none. It needs `net.mpls.conf.lo.input=1`, otherwise all packets of VPNs are dropped |
 | `limit <number>` | 10000 | LSPs of others which begin before us. More are refused |
@@ -898,7 +898,7 @@ When it is another router, `show mpls path 192.0.2.2 table lsp4` there has the r
 |---|---|
 | `No route to the destination` | The router in brackets has no way to the last router |
 | ... `no route in master4` | OSPF has to announce the loopback: `interface "lo" { stub; };` at the last router |
-| ... `no route of ospf1 in`, `the export filter refuses its routes in`, `only routes of BGP or with labels of others are in` | The options `igp`, `export` or `igp table` of this protocol |
+| ... `no route of ospf1 in`, `the export filter refuses its routes in`, `only routes of BGP, with a recursive next hop or with labels of others are in` | The options `igp`, `export` or `igp table` of this protocol |
 | ... `the way leads over eth2, which is not an interface of rsvp1` | The option `interface` |
 | `No answer` | Path or its answer got lost, and nobody has said why. A next router which is `Silent` in `show rsvp neighbors` has never said anything: RSVP is missing on its interface, or a firewall drops IP protocol 46. Otherwise look at `show rsvp sessions` from router to router. Behind the last one which knows the tunnel, it is one of these, or Linux has dropped the message, see [above](#what-the-kernel-needs-for-rsvp-te) |
 | `Bad strict node in the explicit route` | The router in brackets has no way to the next hop of the list, or that router is down |
@@ -1115,7 +1115,7 @@ protocol sr {
 | `igp <name>` | the only one | Protocol `ospf v2` whose link states are read. Its router ID is ours |
 | `ipv4 { table <name>; ... }` | required | Table of paths. It can be the main table, as with LDP |
 | `igp table <name>` | main table | Routes which are followed. It has to be that of the IGP |
-| `export <filter>` | all | Networks whose SIDs are used. Routes of BGP and those with labels of others never are |
+| `export <filter>` | all | Networks whose SIDs are used. Routes of BGP, those with a recursive next hop and those with labels of others never are |
 | `prefix sid <prefix> index <n>` | none | SID of an address or network of this router, which OSPF has to announce, too. The index is not used by any other router. It counts from 0 and has to be in the global block |
 | `{ php off; }` | on | The router before us leaves our label on the packet, so packets can be counted by it |
 | `{ explicit null; }` | off | The router before us puts the label 0 in place of ours, which keeps the traffic class |
@@ -1296,7 +1296,7 @@ Everything has to be in one area.
 | `not a neighbor in the IGP` | The route leads to somebody else, as a static route does |
 | `no route in master4` | OSPF has no way there, or puts its routes into another table (`igp table`) |
 | `the export filter refuses its routes in master4` | Our own option `export` in the channel `ipv4` |
-| `only routes of BGP or with labels of others are in master4` | Those are not followed. The address has to come from OSPF |
+| `only routes of BGP, with a recursive next hop or with labels of others are in master4` | Those are not followed. The address has to come from OSPF |
 | `the import filter refuses the path` | Our own option `import` in the channel `ipv4` |
 | `not started yet, ...` | See the table above |
 

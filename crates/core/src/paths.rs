@@ -129,12 +129,15 @@ pub fn path_igp_table(cf: &ProtoConfig, ty: NetType) -> Option<&Rc<TableConfig>>
     PathChannels::configs(cf, ty)?[1].table.as_ref()
 }
 
-/// Refuse routes which cannot be followed: paths, routes with labels of somebody else, and routes of
-/// BGP, whose next hops are not on a link and which may be a million.
+/// Refuse routes which cannot be followed: paths, routes with labels of somebody else, routes of
+/// BGP, whose next hops are not on a link and which may be a million, and others whose next hops are looked for.
+/// These may be found by the very path which would follow them, and then both would stay whatever the IGP says. How
+/// such a route gets its next hops now does not matter: nobody hears of it when only that changes.
 pub fn path_preexport(r: &Rte) -> PreExport {
     let a = &r.attrs;
+    let is_of_bgp = a.source == Rts::Bgp || a.is_from_bgp_neighbor();
     let is_labelled = || a.nh.iter().any(|nh| !nh.labels.is_empty());
-    if a.source.is_path() || a.source == Rts::Bgp || a.is_from_bgp_neighbor() || is_labelled() {
+    if a.source.is_path() || is_of_bgp || a.hostentry.is_some() || is_labelled() {
         PreExport::Reject
     } else {
         PreExport::Process
@@ -208,10 +211,17 @@ impl Core {
     }
     /// The same for a protocol which follows the route of exactly this network.
     pub fn rt_why_not_exported(&self, ch: ChannelId, n: &NetAddr) -> String {
-        let routes: Vec<_> = self.tables[self.channels[ch].table].fib.find(n).into_iter().flat_map(|n| n.valid()).collect();
+        let routes: Vec<_> =
+            self.tables[self.channels[ch].table].fib.find(n).into_iter().flat_map(|n| n.valid()).collect();
         self.why_not_followed(ch, &routes, None, self.rt_best_exported(ch, n).is_some())
     }
-    fn why_not_followed(&self, ch: ChannelId, routes: &[&Rte], igp: Option<&str>, is_exported: bool) -> String {
+    fn why_not_followed(
+        &self,
+        ch: ChannelId,
+        routes: &[&Rte],
+        igp: Option<&str>,
+        is_exported: bool,
+    ) -> String {
         let c = &self.channels[ch];
         let is_from = |r: &Rte, name: &str| self.protos.get(r.src.proto).is_some_and(|p| *p.name == *name);
         let of_others = || routes.iter().filter(|r| r.sender_proto(self) != c.proto);
@@ -221,7 +231,7 @@ impl Core {
             Some(name) if of_igp.peek().is_none() => format!("no route of {name} in"),
             _ if is_exported => "packets are dropped by the route in".into(),
             _ if of_igp.all(|r| path_preexport(r) == PreExport::Reject) => {
-                "only routes of BGP or with labels of others are in".into()
+                "only routes of BGP, with a recursive next hop or with labels of others are in".into()
             }
             _ => String::from("the export filter refuses its routes in"),
         };

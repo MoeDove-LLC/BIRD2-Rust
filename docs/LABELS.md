@@ -142,6 +142,7 @@ says the same in more words.
 |---|---|
 | A path hides the IGP route on which it depends, is withdrawn because of that, and so on (`announce.rs:373`) | Protocols follow the IGP by a channel of the mode `Any`, refuse sources for which `Rts::is_path` is true, and take the best of the routes exported to them, not the best of the table |
 | LDP follows a route of SR and SR one of LDP, and both stay when the IGP route is gone | The same rule. It also works when a pipe brings paths back, as pipes keep the source |
+| A path follows a static route to the same router, whose next hop is found by this path. Both would stay, whatever the IGP says | Routes with a recursive next hop are refused as well (`path_preexport`) |
 | LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only |
 | `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |

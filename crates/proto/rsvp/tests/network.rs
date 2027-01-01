@@ -1027,7 +1027,7 @@ fn why_there_is_no_way() {
     assert_eq!(why(&mut c, tunnel, "to 198.51.100.8;"), "packets are dropped by the route in master4");
     assert_eq!(
         why(&mut c, tunnel, "to 198.51.100.7;"),
-        "only routes of BGP or with labels of others are in master4"
+        "only routes of BGP, with a recursive next hop or with labels of others are in master4"
     );
     assert_eq!(why(&mut c, tunnel, "to 192.0.2.1;"), "192.0.2.1 is an address of this router");
     let filter = "{ table lsp4; export none; }";

@@ -194,13 +194,21 @@ fn the_best_exported_route() {
     assert_eq!(gateway(&l).as_deref(), Some("10.0.0.3"));
     announce(&mut l, "j", None, |_| {});
     assert_eq!(gateway(&l).as_deref(), Some("10.0.0.2"));
-    // Routes which nobody can follow
-    announce(&mut l, "j", Some(3), |a| a.source = Rts::Sr);
-    announce(&mut l, "k", Some(4), |a| a.source = Rts::Bgp);
-    assert_eq!(gateway(&l).as_deref(), Some("10.0.0.2"));
-    announce(&mut l, "j", Some(3), |a| a.nh[0].labels.push(16));
-    announce(&mut l, "k", Some(4), |a| a.eattrs.set_int(EA_BGP_ORIGIN, 0, EaType::Int, 0));
-    assert_eq!(gateway(&l).as_deref(), Some("10.0.0.2"));
+    // Routes which nobody can follow. The last one came from BGP by way of another protocol, such as `l3vpn`.
+    l.configure(&text("all"));
+    let unwanted: [fn(&mut Rta); 5] = [
+        |a| a.source = Rts::Sr,
+        |a| a.source = Rts::Bgp,
+        |a| a.nh[0].labels.push(16),
+        |a| a.eattrs.set_int(EA_BGP_ORIGIN, 0, EaType::Int, 0),
+        |a| a.eattrs.set_data(EA_BGP_COMMUNITY, 0, EaType::IntSet, &[0; 4]),
+    ];
+    for change in unwanted {
+        announce(&mut l, "k", Some(4), |_| {});
+        assert_eq!(gateway(&l).as_deref(), Some("10.0.0.4"));
+        announce(&mut l, "k", Some(4), change);
+        assert_eq!(gateway(&l).as_deref(), Some("10.0.0.2"));
+    }
     announce(&mut l, "i", None, |_| {});
     assert_eq!(gateway(&l), None);
     l.configure(&text("none"));
