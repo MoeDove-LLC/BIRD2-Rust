@@ -228,7 +228,7 @@ def set_up_by_hand(net, limit=20000):
 @kept
 def test_limits(lab):
     """The administrator lowers the number of labels in the kernel, by steps and below everything, and raises it again. Then the
-    daemon does the settings itself. It fails now and then for the reason of `union_open.border_without_labels`."""
+    daemon does the settings itself."""
     net = Union(lab)
     for i in net.routers:
         net.state[i].update(setup="", rsvp=i != 8)
@@ -585,6 +585,25 @@ def test_middle_without_sr(lab):
     do(net, "r2: sr again", lambda: net.set(2, sr=True), 15)
     do(net, "r2: ldp again", lambda: net.set(2, ldp=True), 15)
     f = net.finish()
+    end(net)
+
+
+@kept
+def test_border_without_labels(lab):
+    """The range for LDP is full at the border router, so some networks have a path but no label there. The other provider
+    has to hear of no way to them: with implicit null for our address, its packets come with the label of the VPN alone, which
+    means something else here."""
+    net = Union(lab)
+    tiny = dict(ranges="label range tiny { start 500; length 2; };", ldp_range="label range tiny;")
+    net.start_all()
+    net.wait_for_all(60)
+    net.begin([*net.usual_flows(), net.flow("blue", 8, 2), net.flow("red", 8, 1)])
+    do(net, "quiet", lambda: None)
+    do(net, "r3: few labels for LDP", lambda: net.set(3, **tiny), 10)
+    do(net, "r3: many labels for LDP", lambda: net.set(3, ranges="", ldp_range=""), 30)
+    do(net, "r3: no sr", lambda: net.set(3, sr=False), 30)
+    do(net, "r3: few labels for LDP, no sr", lambda: net.set(3, **tiny), 10)
+    net.finish()
     end(net)
 
 

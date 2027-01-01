@@ -184,18 +184,20 @@ fn paths_are_not_passed_on() {
     }
 }
 
-/// RFC 8277 3.2.2: a route with our address has our label. Packets of a VPN without one would get to our own
-/// table, so such a route is not sent when we cannot send the gateway because it leads over a path.
+/// RFC 8277 3.2.2: a route with our address has our label. Without one, packets would come with what is below and get to
+/// our own table, so the route is not sent when we cannot send the gateway because it leads over a path. That happens to
+/// routes of a VPN without the channel `mpls`, and to paths when there are no free labels.
 #[test]
-fn vpn_routes_without_own_label() {
-    let sent = |mpls: &str, via: &str, options: &str| {
+fn routes_without_own_label() {
+    let sent = |channel: &str, source: &str, options: &str| {
+        let table = if channel.starts_with("vpn4") { "v4" } else { "t1" };
         let config = format!(
             "{TABLES}
              protocol paths ldp1 {{ ipv4 {{ table lsp4; }};
                path 192.0.2.9/32 via 10.0.0.7 mpls 100; path 192.0.2.8/32 via 10.0.0.8; }}
-             protocol static s1 {{ vpn4 {{ table v4; }}; {mpls} igp table lsp4; route 1:1 10.1.0.0/16 {via} mpls 300; }}
+             {source}
              protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
-               vpn4 mpls {{ table v4; import none; export all; {options} }}; }}"
+               {channel} {{ table {table}; import none; export all; {options} }}; }}"
         );
         let mut w = Wire::new(&[&STATIC, &PATHS], &config);
         let msgs = w.sent("b1").concat();
@@ -203,18 +205,39 @@ fn vpn_routes_without_own_label() {
         let known = ["0a000001 003e81", "0a000008 0012c1", "0a000009 0012c1", "0a000001 000031"];
         let found = known.iter().position(|text| {
             let (nh, label) = text.split_once(' ').unwrap();
-            let text = super::hex(&format!("{nh} 00 68 {label} 00000001 00000001 0a01"));
+            let text = match table {
+                "v4" => format!("{nh} 00 68 {label} 00000001 00000001 0a01"),
+                _ => format!("{nh} 00 38 {label} c0000207"),
+            };
+            let text = super::hex(&text);
             msgs.windows(text.len()).any(|x| x == text)
         });
-        (found, w.lab.log().iter().any(|m| m == "b1: This router has no MPLS label for the route of a VPN"))
+        let refused = "b1: This router has no MPLS label for the route";
+        (found, w.lab.log().iter().any(|m| m == refused))
+    };
+    let vpn = |mpls: &str, via: &str, options: &str| {
+        let route = format!("route 1:1 10.1.0.0/16 {via} mpls 300;");
+        let source = format!("protocol static s1 {{ vpn4 {{ table v4; }}; {mpls} igp table lsp4; {route} }}");
+        sent("vpn4 mpls", &source, options)
     };
     let (own, none) = ("mpls { table mt; domain md; };", "");
     let gateways = ["recursive 192.0.2.9", "recursive 192.0.2.8", "via 10.0.0.9"];
-    let is_sent = |place| (Some(place), false);
-    assert_eq!(gateways.map(|g| sent(own, g, "")), [0, 1, 2].map(is_sent));
-    assert_eq!(gateways.map(|g| sent(own, g, "next hop self;")), [0; 3].map(is_sent));
+    let (is_sent, is_refused) = (|place| (Some(place), false), (None, true));
+    assert_eq!(gateways.map(|g| vpn(own, g, "")), [0, 1, 2].map(is_sent));
+    assert_eq!(gateways.map(|g| vpn(own, g, "next hop self;")), [0; 3].map(is_sent));
     // The label of the static route belongs to the next hop itself.
-    assert_eq!(gateways.map(|g| sent(none, g, "")), [(None, true), is_sent(1), is_sent(2)]);
+    assert_eq!(gateways.map(|g| vpn(none, g, "")), [is_refused, is_sent(1), is_sent(2)]);
     // Without a path, implicit null is sent as the original does.
-    assert_eq!(gateways.map(|g| sent(none, g, "next hop self;")), [(None, true), is_sent(3), is_sent(3)]);
+    assert_eq!(gateways.map(|g| vpn(none, g, "next hop self;")), [is_refused, is_sent(3), is_sent(3)]);
+
+    // A path of our own for another provider, with our label 1000 or without one. It may lead to the very next router.
+    let path = |path: &str| {
+        let source = format!("protocol paths ldp2 {{ ipv4 {{ table t1; }}; path 192.0.2.7/32 {path}; }}");
+        sent("ipv4 mpls", &source, "next hop self;")
+    };
+    assert_eq!(path("via 10.0.0.7 mpls 100 label 1000"), is_sent(0));
+    assert_eq!(["via 10.0.0.7 mpls 100", "via 10.0.0.7"].map(path), [is_refused; 2]);
+    // A network of ours
+    let own = "protocol static s2 { ipv4 { table t1; }; route 192.0.2.7/32 blackhole; }";
+    assert_eq!(sent("ipv4 mpls", own, "next hop self;"), is_sent(3));
 }

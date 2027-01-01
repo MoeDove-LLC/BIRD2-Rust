@@ -375,9 +375,11 @@ impl Exported<'_> {
                 None => {
                     is_local = true;
                     let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
-                    // Packets of the VPN would come without any label (implicit null) and get to our own table.
-                    if label.is_none() && c.desc.net.is_vpn() && self.is_through_path() {
-                        return Err("This router has no MPLS label for the route of a VPN".into());
+                    // Implicit null would say that the path ends here. Packets would come with the label of a service alone,
+                    // which means something else in our own table. Labels of EVPN are not for the path.
+                    let has_labels = c.desc.mpls && c.afi != Afi::EVPN || c.desc.net.is_vpn();
+                    if label.is_none() && has_labels && self.is_through_path() {
+                        return Err("This router has no MPLS label for the route".into());
                     }
                     (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
                 }
