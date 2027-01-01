@@ -274,7 +274,11 @@ def test_limits(lab):
             do(net, f"r{i}: limit {limit} with setup", lambda: net.write(i, "platform_labels", limit), 25)
         do(net, f"r{i}: mpls setup off", lambda: net.set(i, setup=""))
     net.finish()
+    # There are labels below the limit for some routers, and `gateway indirect` takes these at once. The others follow when it is raised.
+    steps = ("r1: limit 1010", "red 1-2"), ("r1: limit 1010", "v4 1-2"), ("r1: limit 20000 after 1010", "v6 1-2")
+    pauses = {f"{s}, {flow}": round(net.table[s][flow]) for s, flow in steps}
     end(net, others=(4, 1))
+    check(max(pauses.values()) < 5000, f"milliseconds without packets: {pauses}")
 
 
 class Chaos:

@@ -325,6 +325,52 @@ fn no_free_labels() {
     assert_eq!((usual(&l), labels), (0, ["500 ", "501 "].map(String::from).into()));
 }
 
+/// The kernel accepts fewer labels than before, and more again. Nobody waits for the next look at labels.
+#[test]
+fn another_limit_of_labels() {
+    use bird_core::mpls::MplsKernel;
+    let mut l = lab();
+    let services = "route 10.1.0.0/16 recursive 192.0.2.1; route 10.2.0.0/16 recursive 192.0.2.2;";
+    let change = |l: &mut Lab, services: &str| {
+        l.configure(&(config(20, "", services) + "protocol kernel k { mpls { table mtab; }; }"));
+    };
+    // Protocol `indirect` begins before there is a kernel, which this test does not have.
+    l.configure(&config(20, "", services));
+    change(&mut l, services);
+    let kernel = l.proto("k").id;
+    let with =
+        |limit| MplsKernel { present: true, limit, loopback: true, is_ready: true, ..MplsKernel::default() };
+    l.run(|core| core.mpls_serve(kernel, with(1000), Rc::new(|_, _| {})));
+    l.settle();
+    let labels = |l: &Lab| {
+        let of_label = |r: String| {
+            r.split("%lo mpls ").nth(1).map_or(0, |t| t.split(' ').next().unwrap().parse().unwrap())
+        };
+        let list: Vec<u32> = l.routes("svc").into_iter().map(of_label).collect();
+        // Only those which are used have a route.
+        assert_eq!(l.routes("mtab").len(), list.iter().filter(|label| **label > 0).count());
+        list
+    };
+    assert_eq!(labels(&l), [100, 101]);
+    // The labels are free again before the others are needed.
+    change(&mut l, "");
+    later(&mut l);
+    change(&mut l, services);
+    assert_eq!(labels(&l), [102, 103]);
+    // They have rested.
+    (0..3).for_each(|_| later(&mut l));
+    warnings(&mut l);
+    let limit = |l: &mut Lab, limit| {
+        l.run(|core| core.mpls_kernel_changed(kernel, with(limit)));
+        l.settle();
+        (labels(l), warnings(l))
+    };
+    assert_eq!(limit(&mut l, 102), (vec![100, 101], vec![]));
+    let message = "i: Kernel accepts only labels below 101, so there is none for 192.0.2.2, its routes have usual next hops";
+    assert_eq!(limit(&mut l, 101), (vec![100, 0], vec![message.to_string()]));
+    assert_eq!(limit(&mut l, 1000), (vec![100, 104], vec![]));
+}
+
 /// A table goes away with the last routes whose next hops were looked for there. The label route is the last
 /// one which needs it.
 #[test]

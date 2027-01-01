@@ -222,6 +222,11 @@ impl Indirect {
         let mtu = self.cf.spec::<IndirectConfig>().mtu;
         self.range.is_some_and(|range| core.egress_open(self.id, self.mpls, range, mtu))
     }
+    fn kernel_changed(&mut self, core: &mut Core) {
+        if self.check(core) {
+            core.egress_limit_changed(self.id);
+        }
+    }
     fn on_timer(&mut self, core: &mut Core) {
         if self.check(core) {
             core.egress_tend(self.id);
@@ -238,7 +243,7 @@ impl Proto for Indirect {
     fn start(&mut self, core: &mut Core) -> PState {
         let hook = proto_hook(self.id, |p: &mut Indirect, core| p.on_timer(core));
         self.timer = core.timer_new(Owner::Proto(self.id), Btime::ZERO, Btime::ZERO, hook);
-        core.mpls_watch_kernel(self.id, proto_hook(self.id, |p: &mut Indirect, core| _ = p.check(core)));
+        core.mpls_watch_kernel(self.id, proto_hook(self.id, |p: &mut Indirect, core| p.kernel_changed(core)));
         if self.check(core) {
             PState::Up
         } else {

@@ -24,7 +24,7 @@ use crate::attrs::{Nexthop, Nexthops, Rta, Rtd, Rts};
 use crate::channel::ChannelId;
 use crate::hostcache::{rta_apply_hostentry, HostCache, HostEntry, Via};
 use crate::iface::{IfFlags, Iface};
-use crate::mpls::RangeId;
+use crate::mpls::{RangeId, MPLS_MAX_LABEL};
 use crate::proto::{ProtoClassId, ProtoId};
 use crate::rtshow::has_sync_error;
 use crate::table::{Rte, Table, TableId};
@@ -50,8 +50,10 @@ pub struct Egresses {
     routers: HashMap<Router, Egress>,
     /// Labels of all routers
     labels: Bmap,
-    /// Some routers have lost their last entry.
+    /// Some routers have lost their last entry, or got another label.
     has_unused: bool,
+    /// Labels which the kernel does not accept any more, whose routers have others. Some routes may still have them.
+    former: Vec<(u32, Router)>,
     /// Tables of the routers of a protocol which goes down
     locked: Vec<TableId>,
 }
@@ -201,6 +203,15 @@ impl Core {
             self.egress_import(label, Some(&host));
         }
         self.egress_look(pid, false);
+    }
+    /// The kernel accepts fewer or more labels now. Routers whose label it does not accept any more get another one at once, or
+    /// their routes get usual next hops. Others for which there was no label may get one.
+    pub fn egress_limit_changed(&mut self, pid: ProtoId) {
+        if let Some(s) = self.egress.server_of(pid).filter(|s| s.state == State::Open) {
+            s.is_short = false;
+            self.egress_update();
+            self.egress_settle();
+        }
     }
     /// To be called every few seconds: forget routers without routes, look whether label routes are in the
     /// kernel, and try to get labels again.
@@ -352,10 +363,16 @@ impl Core {
     }
     /// The way through the label of the router, which gets one when it has none.
     fn egress_way(&mut self, next: &Rc<HostEntry>) -> Option<Rc<Rta>> {
-        let s = self.egress.server.as_ref().filter(|s| s.state == State::Open)?;
+        let limit = self.mpls_kernel().map_or(MPLS_MAX_LABEL, |k| k.limit);
+        let Egresses { server, routers, former, has_unused, .. } = &mut self.egress;
+        let s = server.as_ref().filter(|s| s.state == State::Open)?;
         let router = Router::of(next);
-        if let Some(e) = self.egress.routers.get(&router) {
+        if let Some(e) = routers.get(&router).filter(|e| e.label < limit) {
             return e.is_usable().then(|| e.way.clone());
+        }
+        if let Some(e) = routers.remove(&router) {
+            former.push((e.label, router.clone()));
+            *has_unused = true;
         }
         if s.is_short {
             return None;
@@ -500,16 +517,19 @@ impl Core {
             return self.egress_left();
         }
         let used: HashSet<Router> = self.egress.hosts.iter().filter_map(|he| Router::of_host(he)).collect();
-        let unused = self.egress.routers.extract_if(|r, _| !used.contains(r));
-        for (router, e) in unused.collect::<Vec<_>>() {
-            self.egress_end_label(e.label, router);
+        let unused = self.egress.routers.extract_if(|r, _| !used.contains(r)).map(|(r, e)| (e.label, r));
+        let mut ended: Vec<_> = unused.collect();
+        ended.append(&mut self.egress.former);
+        for (label, router) in ended {
+            self.egress_end_label(label, router);
         }
     }
     /// Nobody needs the labels of the protocol which has gone down.
     fn egress_left(&mut self) {
         let Some(s) = self.egress.server.take() else { return };
-        for (router, e) in std::mem::take(&mut self.egress.routers) {
-            self.mpls_label_free(s.ch, e.label, REST);
+        let used = std::mem::take(&mut self.egress.routers).into_iter().map(|(router, e)| (e.label, router));
+        for (label, router) in used.chain(std::mem::take(&mut self.egress.former)) {
+            self.mpls_label_free(s.ch, label, REST);
             self.egress.locked.extend(router.tables);
         }
         self.egress.labels = Bmap::new();

@@ -558,7 +558,8 @@ protocol bgp pe9 {
 
 **Without labels, the option is the same as `gateway recursive`:** when there is no protocol `indirect`, when the kernel cannot do what
 is needed, when no label is free, or when the kernel has refused the route of a label for 10 to 20 s. The log says why, once, and `show
-protocols` shows it. Labels are used as soon as that is possible.
+protocols` shows it. Labels are used as soon as that is possible. When the kernel accepts fewer labels than before, routers get lower ones
+with the next scan of protocol `kernel`, as far as there are any.
 
 ### What it costs
 
