@@ -295,48 +295,81 @@ pub fn hostname() -> Option<String> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PidState {
+    Existing,
+    Created,
+    Written,
+}
+
 /// File with the process number. It is opened early, so that a problem is still
 /// reported to the terminal, and written when the final number is known.
 #[derive(Debug)]
 pub struct PidFile {
     path: std::path::PathBuf,
-    identity: (u64, u64),
-    owned: bool,
-    /// Open until the number is written.
-    file: Option<std::fs::File>,
+    dir: std::fs::File,
+    link: Option<std::fs::File>,
+    /// The writer until the number is written, then an O_PATH descriptor.
+    file: std::fs::File,
+    state: PidState,
 }
 
 impl PidFile {
+    // Pin each inode until cleanup so an unlinked inode cannot be recycled.
+    fn pin(path: &Path, flags: i32) -> io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options().read(true).custom_flags(libc::O_PATH | flags).open(path)
+    }
+
     pub fn open(path: &Path) -> io::Result<PidFile> {
         use std::os::unix::fs::OpenOptionsExt;
+        let dir = Self::pin(entry_parent(path), libc::O_DIRECTORY)?;
+        let mut link = None;
         let mut opts = std::fs::OpenOptions::new();
         // An old number stays there until the new one is written.
-        let (file, owned) = match opts.write(true).create_new(true).mode(0o664).open(path) {
-            Ok(file) => (file, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (opts.create_new(false).open(path)?, false),
+        let (file, state) = match opts.write(true).create_new(true).mode(0o664).open(path) {
+            Ok(file) => (file, PidState::Created),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let entry = Self::pin(path, libc::O_NOFOLLOW)?;
+                link = entry.metadata()?.is_symlink().then_some(entry);
+                (opts.create_new(false).open(path)?, PidState::Existing)
+            }
             Err(e) => return Err(e),
         };
-        let m = file.metadata()?;
-        Ok(PidFile { path: path.to_owned(), identity: (m.dev(), m.ino()), owned, file: Some(file) })
+        Ok(PidFile { path: path.to_owned(), dir, link, file, state })
     }
+
+    // Writing follows the final link, while unlink removes the name itself.
+    // Both must still be in place, even if another name leads to the same file.
+    fn unchanged(&self, target: std::fs::Metadata) -> io::Result<bool> {
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let file = id(self.file.metadata()?);
+        let entry = if let Some(link) = &self.link { id(link.metadata()?) } else { file };
+        Ok(file == id(target)
+            && id(self.dir.metadata()?) == id(entry_parent(&self.path).metadata()?)
+            && entry == id(self.path.symlink_metadata()?))
+    }
+
     pub fn write(&mut self) -> Result<(), CallError> {
+        if self.state == PidState::Written {
+            return Ok(());
+        }
         let err = |call| move |err| CallError { call, err };
-        let Some(mut file) = self.file.take() else { return Ok(()) };
-        let m = self.path.metadata().map_err(err("stat PID file"))?;
-        if (m.dev(), m.ino()) != self.identity {
+        let pin = Self::pin(&self.path, 0).map_err(err("open PID file"))?;
+        if !pin.metadata().and_then(|m| self.unchanged(m)).map_err(err("stat PID file"))? {
             return Err(err("PID file changed")(io::Error::from_raw_os_error(libc::ESTALE)));
         }
-        file.set_len(0).map_err(err("ftruncate"))?;
-        self.owned = true;
+        self.file.set_len(0).map_err(err("ftruncate"))?;
+        self.state = PidState::Written;
+        let mut file = std::mem::replace(&mut self.file, pin);
         file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
+
     pub fn unlink(&self) {
         // On unexpected EOF the parent still has the original descriptor.
         // Its offset advances only if the child wrote a PID before exiting.
-        let written = self.file.as_ref().is_some_and(|mut f| f.stream_position().is_ok_and(|n| n > 0));
-        if (self.owned || written)
-            && self.path.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
-        {
+        let owned = self.state != PidState::Existing || (&self.file).stream_position().is_ok_and(|n| n > 0);
+        if owned && self.path.metadata().and_then(|m| self.unchanged(m)).unwrap_or(false) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -507,10 +540,15 @@ mod tests {
         assert_eq!(Startup(writer).report(true).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
+    fn pid_dir(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bird-pid-{test}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn pid_file_cleanup_only_removes_our_entry() {
-        let dir = std::env::temp_dir().join(format!("bird-pid-cleanup-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = pid_dir("cleanup");
         let path = dir.join("pid");
         PidFile::open(&path).unwrap().unlink();
         assert!(!path.exists());
@@ -529,22 +567,120 @@ mod tests {
     }
 
     #[test]
-    fn pid_file_cleanup_after_an_unreported_write() {
-        let path = std::env::temp_dir().join(format!("bird-pid-shared-{}", std::process::id()));
-        std::fs::write(&path, "old\n").unwrap();
-        let f = PidFile::open(&path).unwrap();
-        // A duplicate shares the file offset, just as it would after fork.
-        let mut writer = f.file.as_ref().unwrap().try_clone().unwrap();
-        writer.write_all(b"123\n").unwrap();
-        drop(writer);
+    fn pid_file_cleanup_unlinks_only_the_configured_name() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = pid_dir("links");
+        let path = dir.join("pid");
+        let target = dir.join("target");
+        symlink("target", &path).unwrap();
+        assert_eq!(PidFile::open(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!target.exists());
+        fs::write(&target, "previous\n").unwrap();
+        let mut f = PidFile::open(&path).unwrap();
+        f.unlink();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous\n");
+        f.write().unwrap();
+        f.unlink();
+        assert!(!path.is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), format!("{}\n", std::process::id()));
+
+        fs::hard_link(&target, &path).unwrap();
+        let mut f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
         f.unlink();
         assert!(!path.exists());
+        assert!(target.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pid_file_replaced_link_or_target() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = pid_dir("relink");
+        let path = dir.join("pid");
+        let target = dir.join("target");
+        symlink("target", &path).unwrap();
+        for replace_link in [true, false] {
+            for before_write in [true, false] {
+                fs::write(&target, "previous\n").unwrap();
+                let mut f = PidFile::open(&path).unwrap();
+                if !before_write {
+                    f.write().unwrap();
+                }
+                if replace_link {
+                    fs::remove_file(&path).unwrap();
+                    symlink("target", &path).unwrap();
+                } else {
+                    fs::remove_file(&target).unwrap();
+                    fs::write(&target, "new\n").unwrap();
+                }
+                let expected = fs::read(&path).unwrap();
+                if before_write {
+                    assert!(f.write().is_err());
+                }
+                f.unlink();
+                assert!(path.is_symlink());
+                assert_eq!(fs::read(&path).unwrap(), expected);
+            }
+        }
+        let mut f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
+        fs::remove_file(&target).unwrap();
+        f.unlink();
+        assert!(path.is_symlink());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pid_file_in_a_replaced_parent_directory() {
+        use std::fs;
+
+        let dir = pid_dir("parent");
+        let parent = dir.join("run");
+        let old = dir.join("old");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("pid");
+        let mut f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
+        let mut pending = PidFile::open(&path).unwrap();
+        fs::rename(&parent, &old).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::hard_link(old.join("pid"), &path).unwrap();
+        assert!(pending.write().is_err());
+        f.unlink();
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pid_file_cleanup_after_an_unreported_write() {
+        use std::fs;
+
+        let dir = pid_dir("shared");
+        let path = dir.join("pid");
+        let target = dir.join("target");
+        fs::write(&target, "old\n").unwrap();
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        for name in [&path, &target] {
+            assert!(name.is_file());
+            let f = PidFile::open(name).unwrap();
+            // A duplicate shares the file offset, just as it would after fork.
+            let mut writer = f.file.try_clone().unwrap();
+            writer.write_all(b"123\n").unwrap();
+            drop(writer);
+            f.unlink();
+            assert_eq!(name.symlink_metadata().unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
     fn pid_file_replaced_before_write() {
-        let dir = std::env::temp_dir().join(format!("bird-pid-replaced-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = pid_dir("replaced");
         let path = dir.join("pid");
         let old = dir.join("old");
         std::fs::write(&path, "previous\n").unwrap();
@@ -565,7 +701,7 @@ mod tests {
         let mut f = PidFile::open(&path).unwrap();
         f.write().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
-        assert!(f.file.is_none(), "the file is not needed any more");
+        assert!(f.file.write_all(b"stale").is_err(), "the writer is closed");
         f.unlink();
         assert!(!path.exists());
     }
