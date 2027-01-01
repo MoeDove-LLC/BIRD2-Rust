@@ -151,7 +151,7 @@ def test_not_flaps(lab, a, b):
 
 def test_reconfiguration(lab, a, b):
     n = start(lab, a)
-    since = n.show("show protocols p1").splitlines()[-1]
+    since = n.changed_at("p1")
     flap(lab, n, 2)
     # Parameters change, history stays.
     n.reconfigure(config(damping=SLOW.replace("suppress 1500", "suppress 5000")))
@@ -165,7 +165,7 @@ def test_reconfiguration(lab, a, b):
     n.reconfigure(config(damping=""))
     lab.wait(lambda: is_used(n), 2, "release after damping was switched off")
     check(n.cli("show damping")[0][0] == 8003, "damping is still active")
-    check(n.show("show protocols p1").splitlines()[-1] == since, "the protocol was restarted")
+    check(n.is_unchanged("p1", since), "the protocol was restarted")
 
 
 def test_exemption(lab, a, b):

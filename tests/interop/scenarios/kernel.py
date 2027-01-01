@@ -480,13 +480,13 @@ def test_defects(lab, a, b):
     kernel([r1, r2], "routes")
 
     # Options which do not need a restart
-    since = n.show("show protocols k4").splitlines()[-1]
+    since = n.changed_at("k4")
     n.reconfigure(SYNC.replace("scan time 1; debug", "learn; scan time 2; debug"))
     n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static metric 9".split())
     lab.wait(lambda: "10.5.0.0/16" in n.routes(), 5, "a learned route")
     n.reconfigure(SYNC)
     lab.wait(lambda: "10.5.0.0/16" not in n.routes(), 5, "withdrawal of the learned route")
-    check(n.show("show protocols k4").splitlines()[-1] == since, "the protocol was restarted")
+    check(n.is_unchanged("k4", since), "the protocol was restarted")
 
     # Persistence does not mean to leave routes in an abandoned table.
     persist = SYNC.replace("scan time 1; debug", "persist; scan time 1; debug")

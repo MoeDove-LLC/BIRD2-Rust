@@ -172,6 +172,15 @@ class Node:
                 return w[3], " ".join(w[5:]) if len(w) > 5 else ""
         return None, None
 
+    def changed_at(self, name):
+        """When the state of a protocol has changed, in seconds of the day."""
+        hours, minutes, seconds = re.findall(r" (\d+):(\d+):(\d+\.\d+)", self.show(f"show protocols {name}"))[-1]
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+    def is_unchanged(self, name, since):
+        """Is `changed_at` the same as before? It is made from two clocks for each command, so the last digit varies."""
+        return abs(self.changed_at(name) - since) < 0.01
+
     def routes(self, args=""):
         """Networks shown by `show route`, with the text of each of them."""
         nets, cur = {}, None

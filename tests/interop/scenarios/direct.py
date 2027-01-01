@@ -147,7 +147,7 @@ def test_defects(lab, a, b):
     lab.wait(lambda: nets(n) == PREFIXES, 10, "routes")
 
     # Changes of options are applied without a restart.
-    since = n.show("show protocols d1").splitlines()[-1]
+    since = n.changed_at("d1")
     n.reconfigure(config("host yes;"))
     hosts = {"10.0.0.1/32", "10.0.0.2/32", "10.0.1.1/32", "2001:db8::1/128"}
     lab.wait(lambda: set(nets(n)) == hosts | set(PREFIXES), 10, "host routes")
@@ -155,7 +155,7 @@ def test_defects(lab, a, b):
     lab.wait(lambda: set(nets(n)) == hosts, 10, "removal of prefix routes")
     n.reconfigure(config())
     lab.wait(lambda: nets(n) == PREFIXES, 10, "original routes")
-    check(n.show("show protocols d1").splitlines()[-1] == since, "the protocol was restarted")
+    check(n.is_unchanged("d1", since), "the protocol was restarted")
 
     # The route of a network stays with its last address.
     n.ip("addr", "add", "2001:db8::2/64", "dev", "eth0", "nodad")

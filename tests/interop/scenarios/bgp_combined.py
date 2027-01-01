@@ -86,12 +86,12 @@ def test_same_link_local_addresses(lab, a, b):
         s = n1.show(f"show route protocol {p}")
         check(len(re.findall(rf"via fe80::2 on to-n{i}", s)) == 2, s)
     # Another password for one of them does not touch the other one.
-    since = n1.show("show protocols b3").splitlines()[-1].split()[4]
+    since = n1.changed_at("b3")
     n1.reconfigure(c1.replace("first", "third"))
     n2.reconfigure(conf(2, "third"))
     lab.wait(lambda: is_down(n1, "b2"), 5, "restart")
     up(lab, n1, proto="b2")
-    check(n1.show("show protocols b3").splitlines()[-1].split()[4] == since, n1.show("show protocols"))
+    check(n1.is_unchanged("b3", since), n1.show("show protocols"))
     # The restart of one neighbor does not touch the other one either.
     restart(n3, b, conf(3, "second"), "-R")
     lab.wait(lambda: is_restarting(n1, "b3") or not is_down(n1, "b3"), 5, "restart")
