@@ -9,7 +9,7 @@ use bird_core::sys::netlink::{Event, EventSocket, Events};
 use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
 use bird_proto_static::STATIC;
-use bird_testkit::Lab;
+use bird_testkit::{Lab, DUMMY};
 
 const UP: IfFlags = IfFlags::ADMIN_UP.union(IfFlags::LINK_UP).union(IfFlags::MULTIACCESS);
 const DOWN: IfFlags = IfFlags::MULTIACCESS;
@@ -75,6 +75,28 @@ impl Setup {
     }
 }
 
+/// The recovery of the daemon waits for this protocol, which never finds its neighbors.
+static LONELY: ProtoClass = ProtoClass {
+    name: "Lonely",
+    template: "lonely",
+    start_keywords: &["lonely"],
+    init: |core, id, cf| {
+        cf.channels.iter().for_each(|c| _ = core.proto_add_channel(id, c));
+        Box::new(Lonely { id })
+    },
+    ..DUMMY
+};
+struct Lonely {
+    id: ProtoId,
+}
+impl Proto for Lonely {
+    proto_common!();
+    fn start(&mut self, core: &mut Core) -> PState {
+        core.channel_graceful_restart_lock(core.protos[self.id].channels[0]);
+        PState::Up
+    }
+}
+
 fn net(n: &str) -> NetAddr {
     let (px, len) = n.split_once('/').unwrap();
     NetAddr::from_ipa(IpAddr::parse(px).unwrap(), len.parse().unwrap())
@@ -109,6 +131,31 @@ impl Monitor {
 }
 
 bird_core::sys::netns_tests! {
+    /// During the recovery, the kernel goes on with routes of the previous daemon. Without any, as after a start of the
+    /// computer, new ones are installed at once: otherwise BGP could not reach its neighbors over an IGP, and the
+    /// recovery would wait for that.
+    fn recovery_without_old_routes() {
+        let index = Setup::new().index;
+        for has_old in [true, false] {
+            if has_old {
+                cmd("ip route add 10.7.0.0/16 via 10.0.0.9 proto bird metric 32");
+            }
+            let mut l = Lab::new(&[&KERNEL, &STATIC, &LONELY]);
+            l.core.params.graceful_recovery = true;
+            l.iface_flags("d0", index[0], UP, &["10.0.0.1/24"]);
+            l.configure(
+                "protocol kernel k { graceful restart; scan time 1; ipv4 { export all; }; }
+                 protocol lonely { ipv4; } protocol static { ipv4; route 10.5.0.0/16 via 10.0.0.2; }",
+            );
+            l.wait(Btime::millis(2500));
+            assert!(l.cli("show status").contains("Graceful restart recovery in progress"));
+            let routes = cmd("ip route show proto bird");
+            let list: Vec<_> = routes.lines().filter_map(|r| r.split(' ').next()).collect();
+            assert_eq!(list, [if has_old { "10.7.0.0/16" } else { "10.5.0.0/16" }], "{routes}");
+            cmd("ip route flush proto bird");
+        }
+    }
+
     /// The first scan after the end of an interface may be faster than the kernel, which
     /// does not tell when it removes the routes.
     fn late_removal_of_routes() {

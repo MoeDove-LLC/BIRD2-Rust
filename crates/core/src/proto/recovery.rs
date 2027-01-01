@@ -84,13 +84,17 @@ impl Core {
                 continue;
             }
             for ch in self.protos[pid].channels.clone() {
-                let c = &mut self.channels[ch];
-                c.gr_lock = false;
-                let waiting = std::mem::take(&mut c.gr_wait);
-                if waiting && c.state == ChState::Up && c.export_state == ExportState::Down {
-                    self.channel_start_export(ch);
-                }
+                self.channels[ch].gr_lock = false;
+                self.channel_graceful_restart_go_on(ch);
             }
+        }
+    }
+    /// Export to the channel does not wait for the end of the recovery any more.
+    pub fn channel_graceful_restart_go_on(&mut self, ch: ChannelId) {
+        let c = &mut self.channels[ch];
+        let waiting = std::mem::take(&mut c.gr_wait);
+        if waiting && c.state == ChState::Up && c.export_state == ExportState::Down {
+            self.channel_start_export(ch);
         }
     }
 

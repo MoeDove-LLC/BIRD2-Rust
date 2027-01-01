@@ -400,7 +400,7 @@ def test_random(lab):
     seed, duration = int(os.environ.get("SEED") or 1), float(os.environ.get("DURATION") or 120)
     net = Union(lab)
     for i in net.routers:
-        # A recovery can wait for itself, see `test_recovery`.
+        # The recovery can wait for itself when a neighbor in BGP restarts as well and needs a new route for that.
         far = "".join(f"neighbor {LOOPBACK.format(j)} {{ ttl security off; }};" for j in range(1, 8) if j != i)
         net.state[i].update(rsvp=i != 8, wait="graceful restart wait 12;", ldp_options=far if os.environ.get("WIDE") else "")
     net.start_all()
@@ -643,3 +643,28 @@ def test_recovery_both(lab):
 @kept
 def test_recovery_sr(lab):
     restart_beside_slow_links(lab, ldp=False)
+
+
+@kept
+def test_reboot(lab):
+    """A router is started again as a whole, and its daemon always begins with -R. Its kernel has no routes, so new ones must not wait for
+    the end of a recovery, which needs them."""
+    net = Union(lab)
+    net.start_all()
+    net.wait_for_all(60)
+    time.sleep(8)
+    net.begin(interval=0.05)
+    do(net, "quiet", lambda: None)
+
+    def reboot(*options):
+        n = net.routers[1]
+        n.stop()
+        check(not n.ip("route", "show", "proto", "bird"), "routes are left")
+        net.start(1, *options)
+
+    do(net, "r1 reboots, without -R", reboot, 60)
+    do(net, "r1 reboots, with -R", lambda: reboot("-R"), 60)
+    net.finish()
+    first, second = (max(net.table[f"r1 reboots, {x} -R"].values()) for x in ("without", "with"))
+    check(second < first + 5000, f"no packets for {second / 1000:.0f} s with -R, and for {first / 1000:.0f} s without")
+    end(net)

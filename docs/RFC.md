@@ -809,3 +809,9 @@ protocol babel {
 - **Gateways which get labels are not announced by OSPF and RIP** (RFC 2328 A.4.5, RFC 2453 4.4)
   - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
   - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
+
+## Protocol kernel
+
+- **A start with -R without routes of a previous daemon**
+  - Before: Protocol `kernel` with `graceful restart` installed nothing until the end of the recovery. When the kernel has no routes, as after a start of the computer, BGP between loopbacks could not connect, since the routes of OSPF were not installed, and the recovery waited for BGP: 240 s without any routes.
+  - Now: When the first scan finds no routes of BIRD in a table of the kernel, new ones are installed there at once. So `-R` can be used for every start.
