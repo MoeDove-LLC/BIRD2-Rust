@@ -110,6 +110,18 @@ fn config_text(msg: fmt::Arguments<'_>, limit: usize) -> (String, bool) {
     (line.0, cut)
 }
 
+/// Use the same bounded text for a final reply and for a deferred failure.
+pub(crate) fn config_line(msg: fmt::Arguments<'_>) -> String {
+    const CUT: &str = " [truncated]";
+    const TEXT_LIMIT: usize = LINE_SIZE - 7;
+    let (mut text, cut) = config_text(msg, TEXT_LIMIT);
+    if cut {
+        text.truncate(line_prefix(&text, TEXT_LIMIT - CUT.len()).len());
+        text.push_str(CUT);
+    }
+    text
+}
+
 /// Received commands.
 #[derive(Default)]
 struct Input {
@@ -196,13 +208,7 @@ impl Cli {
     }
     /// Keep the original reply code even for a long path or parser error.
     pub(crate) fn config_msg(&self, code: i32, msg: fmt::Arguments<'_>) {
-        const CUT: &str = " [truncated]";
-        const TEXT_LIMIT: usize = LINE_SIZE - 7;
-        let (mut text, cut) = config_text(msg, TEXT_LIMIT);
-        if cut {
-            text.truncate(line_prefix(&text, TEXT_LIMIT - CUT.len()).len());
-            text.push_str(CUT);
-        }
+        let text = config_line(msg);
         self.msg(code, format_args!("{text}"));
     }
     /// The same for a text which is appended to the output by a function. Nothing is

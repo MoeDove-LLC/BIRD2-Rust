@@ -6,7 +6,7 @@ use crate::cli::{CliRef, PreparedCli};
 use crate::conf::{Config, OutputTarget, Reconfig};
 use crate::dump::Dump;
 use crate::evloop::LoopLimits;
-use crate::log::Level;
+use crate::log::{FixedFiles, Level};
 use crate::Core;
 use bird_lib::time::format_real_time;
 use bird_lib::{text, Btime};
@@ -21,6 +21,8 @@ pub(crate) struct PreparedOutputs {
     mrt: PreparedMrt,
     cli: Option<PreparedCli>,
     hostname: Option<String>,
+    pub(crate) previous: FixedFiles,
+    log_errors: Vec<String>,
 }
 
 /// Describes a part of the state.
@@ -87,6 +89,7 @@ impl Core {
         &self,
         cf: &Config,
         hostname: Option<String>,
+        undo: Option<&FixedFiles>,
     ) -> Result<PreparedOutputs, String> {
         cf.check_output_files().map_err(|e| e.to_string())?;
         let mrt = match &cf.mrtdump_file {
@@ -97,20 +100,35 @@ impl Core {
             })?,
         };
         if !self.sysdep.manage_outputs {
-            return Ok(PreparedOutputs { mrt, cli: None, hostname });
+            return Ok(PreparedOutputs {
+                mrt,
+                cli: None,
+                hostname,
+                previous: FixedFiles::new(),
+                log_errors: vec![],
+            });
         }
         let fail = |(i, msg)| cf.output_error(&OutputTarget::Log(i), msg).to_string();
-        let logs = crate::log::prepare(&cf.logs, cf.syslog_name.as_deref(), hostname.as_deref(), &cf.tf_log)
-            .map_err(fail)?;
-        if let Some(key) = mrt.identity() {
-            logs.check_mrt(key).map_err(fail)?;
+        let logs =
+            crate::log::prepare(&cf.logs, cf.syslog_name.as_deref(), hostname.as_deref(), &cf.tf_log, undo)
+                .map_err(fail)?;
+        if let Some(current) = &self.mrtdump {
+            logs.check_mrt(current.name(), current.identity()).map_err(fail)?;
+        }
+        if let Some(name) = &cf.mrtdump_file {
+            let key = mrt.identity();
+            if key.is_some_and(|key| logs.active_log(key)) {
+                let msg = format_args!("MRTDump file '{name}' conflicts with an active log");
+                return Err(cf.output_error(&OutputTarget::Mrt(name.clone()), msg).to_string());
+            }
+            logs.check_mrt(name, key).map_err(fail)?;
         }
         let cli = self.cli_prepare(cf).map_err(|(index, msg)| match index {
             Some(i) => cf.output_error(&OutputTarget::Cli(i), msg).to_string(),
             None => msg,
         })?;
-        logs.apply().map_err(fail)?;
-        Ok(PreparedOutputs { mrt, cli: Some(cli), hostname })
+        let (previous, log_errors) = logs.apply().map_err(fail)?;
+        Ok(PreparedOutputs { mrt, cli: Some(cli), hostname, previous, log_errors })
     }
 
     /// Install the rest of the prepared settings without yielding to the event loop.
@@ -127,7 +145,9 @@ impl Core {
             watchdog_warning: new.watchdog_warning,
             watchdog_timeout: new.watchdog_timeout,
         });
-        self.cli_publish(cli);
+        let mut problems = outputs.log_errors;
+        self.cli_publish(cli, &mut problems);
+        crate::log::report_switch_errors(problems, Some(self.config_generation()));
     }
 
     /// Everything is down after a request for shutdown, so leave the main loop.

@@ -665,7 +665,8 @@ fn many_sessions_and_sockets() {
     cf.cli.pop();
     let plan = core.cli_prepare(&cf).unwrap();
     assert_eq!(core.cli.listeners.len(), 1);
-    core.cli_publish(plan);
+    let mut problems = Vec::new();
+    core.cli_publish(plan, &mut problems);
     assert_eq!(mode("second"), 0o600);
     let mut a = Client::connect(&path("main"));
     let mut b = Client::connect(&path("second"));
@@ -696,7 +697,7 @@ fn many_sessions_and_sockets() {
     cf.cli = vec![socket(path("second")), second, main];
     let plan = core.cli_prepare(&cf).unwrap();
     assert_eq!((mode("main"), mode("second")), (0o660, 0o600));
-    core.cli_publish(plan);
+    core.cli_publish(plan, &mut problems);
     assert_eq!((ino("main"), ino("second")), before);
     assert_eq!((mode("main"), mode("second")), (0o666, 0o600));
     assert_eq!(core.cli.listeners.len(), 2);
@@ -708,16 +709,17 @@ fn many_sessions_and_sockets() {
     std::os::unix::fs::symlink(&d, path("link")).unwrap();
     cf.cli = vec![socket(path("link/main")), socket(path("./second"))];
     let plan = core.cli_prepare(&cf).unwrap();
-    core.cli_publish(plan);
+    core.cli_publish(plan, &mut problems);
     assert_eq!((ino("main"), ino("second"), core.cli.listeners.len()), (before.0, before.1, 2));
 
     // Only the main one stays without configuration, sessions are not closed.
     cf.cli = vec![];
     let plan = core.cli_prepare(&cf).unwrap();
-    core.cli_publish(plan);
+    core.cli_publish(plan, &mut problems);
     assert_eq!((mode("main"), ino("main")), (0o660, before.0));
     assert!(!std::path::Path::new(&path("second")).exists());
     assert_eq!(core.cli.sessions.len(), 2);
+    assert!(problems.is_empty(), "{problems:?}");
     core.cli_shutdown();
     assert!(!std::path::Path::new(&path("main")).exists());
 }

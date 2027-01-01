@@ -1,12 +1,13 @@
 //! Files and remote servers messages are written to.
 
 use super::{lock, log_msg, real_time, Level};
+use crate::output::file_id;
 use bird_lib::{text, IpAddr};
 use bird_sys::{errno_of, strerror};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::Builder;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use std::time::Duration;
 /// Is the file still the one found under the name?
 fn same_file(f: &File, name: &str) -> bool {
     match (f.metadata(), std::fs::metadata(text::path(name))) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        (Ok(a), Ok(b)) => file_id(&a) == file_id(&b),
         _ => false,
     }
 }
@@ -112,7 +113,7 @@ const RING_MARK: &str = "------ end of log, older messages follow ------\n";
 /// Log file of a constant size. The whole space is allocated at the beginning
 /// and lines are never split, the rest of the file is filled by empty lines.
 pub(super) struct RingLog {
-    pub(super) file: File,
+    pub(super) file: Arc<File>,
     size: u64,
     pos: u64,
     /// Another writer invalidated this file in place. Preserve its contents.
@@ -127,7 +128,7 @@ impl RingLog {
         if !meta.is_file() {
             return Err(io::Error::other("Not a regular file"));
         }
-        let mut ring = RingLog { file, size: meta.len(), pos: 0, lost: false };
+        let mut ring = RingLog { file: Arc::new(file), size: meta.len(), pos: 0, lost: false };
         if ring.size != 0 {
             ring.pos = ring
                 .find_mark()?
@@ -166,13 +167,14 @@ impl RingLog {
         Ok(())
     }
 
-    fn find_mark(&mut self) -> io::Result<Option<u64>> {
+    fn find_mark(&self) -> io::Result<Option<u64>> {
         let mark = RING_MARK.as_bytes();
-        self.file.seek(SeekFrom::Start(0))?;
+        let mut file = self.file.as_ref();
+        file.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::new();
         let mut start = 0;
         loop {
-            if (&self.file).take(1 << 20).read_to_end(&mut buf)? == 0 {
+            if file.take(1 << 20).read_to_end(&mut buf)? == 0 {
                 return Ok(None);
             }
             if let Some(i) = buf

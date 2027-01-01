@@ -9,8 +9,9 @@
 use super::Config;
 use crate::cli::Cli;
 use crate::evloop::{EventId, Owner, TimerId};
+use crate::log::FixedFiles;
 use crate::sysdep::PreparedOutputs;
-use crate::{log_err, log_info, Core};
+use crate::{log_info, Core};
 use bird_lib::Btime;
 use super::keywords::AttrNames;
 use std::rc::{Rc, Weak};
@@ -40,10 +41,28 @@ pub enum CommitResult {
     Nothing,
 }
 
+// Requests with no synchronous CLI reply report the reason once to the log.
+fn report_failure(msg: std::fmt::Arguments<'_>) {
+    let text = crate::cli::config_line(msg);
+    crate::log::diagnostic(crate::log::Level::Err, format_args!("{text}"));
+}
+
+fn undo_rejected(msg: String) -> CommitResult {
+    report_failure(format_args!("Cannot undo configuration: {msg}"));
+    CommitResult::Rejected
+}
+
 /// A change can run immediately or wait for the previous configuration to retire.
 enum Change {
     New(Rc<Config>, Reconfig, Btime),
-    Undo(Reconfig),
+    Undo(Undo),
+}
+
+/// Keep file identities with the single undo point, even while queued.
+/// Other users may hold a Config long after its undo point has expired.
+struct Undo {
+    ty: Reconfig,
+    files: FixedFiles,
 }
 
 /// A parsed write must still refer to the same publication and queue slot.
@@ -65,7 +84,7 @@ pub struct ConfState {
     /// Monotonic within this daemon, including when the same Config is reinstated.
     generation: u64,
     /// The previous configuration may be needed for retirement even after undo is consumed.
-    undo: Option<Reconfig>,
+    undo: Option<Undo>,
     /// A failed rollback still needs attention until a configuration is published.
     undo_failed: bool,
     queued: Option<Change>,
@@ -93,6 +112,15 @@ impl ConfState {
     fn enqueue(&mut self, change: Change) {
         self.queue_serial += 1;
         self.queued = Some(change);
+    }
+
+    fn failed_change(&mut self, change: Change) {
+        if let Change::Undo(undo) = change {
+            self.undo = Some(undo);
+            self.undo_failed = true;
+        } else if self.undo.is_none() {
+            self.old = None;
+        }
     }
 }
 
@@ -173,10 +201,11 @@ impl Core {
     /// Check the candidate before changing timers or consuming an undo.
     /// Repeat after queueing because the active sessions may have changed.
     fn prepare_config(&self, change: &Change) -> Result<Option<PreparedOutputs>, String> {
-        let (cf, ty, timed) = match change {
-            Change::New(cf, ty, timeout) => (cf, ty, *timeout > Btime::ZERO),
-            Change::Undo(ty) => {
-                (self.conf.old.as_ref().expect("undo without previous configuration"), ty, false)
+        let (cf, ty, timed, files) = match change {
+            Change::New(cf, ty, timeout) => (cf, *ty, *timeout > Btime::ZERO, None),
+            Change::Undo(undo) => {
+                let old = self.conf.old.as_ref().expect("undo without previous configuration");
+                (old, undo.ty, false, Some(&undo.files))
             }
         };
         cf.pending_attrs.check(self)?;
@@ -186,7 +215,7 @@ impl Core {
         if hostname.is_none() && !cf.shutdown && matches!(change, Change::New(..)) {
             hostname = bird_sys::proc::hostname();
         }
-        if *ty == Reconfig::Soft {
+        if ty == Reconfig::Soft {
             self.check_soft_reconfiguration(cf, timed, hostname.as_deref().unwrap_or_default())?;
         }
         self.prepare_rds(cf)?;
@@ -194,14 +223,14 @@ impl Core {
         if self.conf.configuring || cf.shutdown {
             return Ok(None);
         }
-        self.prepare_outputs(cf, hostname).map(Some)
+        self.prepare_outputs(cf, hostname, files).map(Some)
     }
 
     /// Use a new configuration (`config_commit`). A nonzero timeout asks for a
     /// confirmation. Must not be called from hooks of protocols.
     pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
         self.try_config_commit(cf, ty, timeout).unwrap_or_else(|msg| {
-            crate::log::diagnostic(crate::log::Level::Err, format_args!("{msg}"));
+            report_failure(format_args!("{msg}"));
             CommitResult::Rejected
         })
     }
@@ -247,16 +276,19 @@ impl Core {
     }
 
     /// Pass the published configuration to all modules.
-    fn config_do_commit(&mut self, change: Change, outputs: Option<PreparedOutputs>) -> CommitResult {
+    fn config_do_commit(&mut self, change: Change, mut outputs: Option<PreparedOutputs>) -> CommitResult {
         let (new, ty, timeout) = match change {
             Change::New(mut cf, ty, timeout) => {
                 let candidate = Rc::get_mut(&mut cf).expect("unpublished configuration is private");
                 candidate.pending_attrs.publish(&mut self.custom_attrs);
-                self.conf.undo = self.config.as_ref().map(|_| ty);
+                self.conf.undo = self.config.as_ref().filter(|_| !candidate.shutdown).map(|_| Undo {
+                    ty,
+                    files: outputs.as_mut().map(|o| std::mem::take(&mut o.previous)).unwrap_or_default(),
+                });
                 (cf, ty, timeout)
             }
-            Change::Undo(ty) => {
-                (self.conf.old.take().expect("undo without previous configuration"), ty, Btime::ZERO)
+            Change::Undo(undo) => {
+                (self.conf.old.take().expect("undo without previous configuration"), undo.ty, Btime::ZERO)
             }
         };
         new.bind_ifaces(self);
@@ -376,13 +408,9 @@ impl Core {
             let outputs = match self.prepare_config(&change) {
                 Ok(outputs) => outputs,
                 Err(msg) => {
-                    log_err!("Cannot apply queued configuration: {msg}");
-                    if let Change::Undo(ty) = change {
-                        self.conf.undo = Some(ty);
-                        self.conf.undo_failed = true;
-                    } else if self.conf.undo.is_none() {
-                        self.conf.old = None;
-                    }
+                    let target = if matches!(change, Change::Undo(_)) { "undo" } else { "configuration" };
+                    report_failure(format_args!("Cannot apply queued {target}: {msg}"));
+                    self.conf.failed_change(change);
                     self.conf.undo_session = Weak::new();
                     return;
                 }
@@ -404,7 +432,7 @@ impl Core {
 
     /// Return to the previous configuration, or forget the queued one.
     pub fn config_undo(&mut self) -> CommitResult {
-        self.try_config_undo().unwrap_or(CommitResult::Rejected)
+        self.try_config_undo().unwrap_or_else(undo_rejected)
     }
 
     pub(crate) fn try_config_undo(&mut self) -> Result<CommitResult, String> {
@@ -426,13 +454,15 @@ impl Core {
             log_info!("Removing queued configuration");
             return Ok(CommitResult::Unqueued);
         }
-        let Some(ty) = self.conf.undo else { return Ok(CommitResult::Nothing) };
-        let change = Change::Undo(ty);
-        let outputs = self.prepare_config(&change).inspect_err(|msg| {
-            log_err!("Cannot undo configuration: {msg}");
-            self.conf.undo_failed = true;
-        })?;
-        self.conf.undo = None;
+        let Some(undo) = self.conf.undo.take() else { return Ok(CommitResult::Nothing) };
+        let change = Change::Undo(undo);
+        let outputs = match self.prepare_config(&change) {
+            Ok(outputs) => outputs,
+            Err(msg) => {
+                self.conf.failed_change(change);
+                return Err(msg);
+            }
+        };
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
             self.conf.enqueue(change);
@@ -481,6 +511,7 @@ impl Core {
             log_info!("Shutting down");
         }
         self.conf.shutting_down = true;
+        self.conf.undo = None;
         self.config_timer_stop();
         if self.sysdep.manage_outputs {
             self.cli_close_extras();
@@ -549,8 +580,9 @@ impl Core {
         if let Some(cli) = self.conf.undo_session.upgrade() {
             self.cli_async(&cli, format_args!("Config timeout expired, starting undo"));
         }
-        if matches!(self.request_undo(), Err(_) | Ok(CommitResult::Nothing | CommitResult::Shutdown)) {
-            log_err!("Undo request failed");
+        let result = self.request_undo().unwrap_or_else(undo_rejected);
+        if matches!(result, CommitResult::Nothing | CommitResult::Shutdown) {
+            report_failure(format_args!("Undo request failed"));
         }
     }
 }

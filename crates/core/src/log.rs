@@ -7,10 +7,10 @@
 mod prepare;
 mod target;
 
-pub use prepare::{log_switch, test_open};
-pub(crate) use prepare::prepare;
 #[cfg(test)]
 use prepare::Prepared;
+pub use prepare::{log_switch, test_open};
+pub(crate) use prepare::{prepare, report_switch_errors, FixedFiles};
 
 use bird_lib::text::{self, encode};
 use bird_lib::{
@@ -123,7 +123,10 @@ enum DebugOut {
     #[default]
     Off,
     Stderr,
-    File(File),
+    File {
+        name: String,
+        file: File,
+    },
 }
 
 struct Logger {
@@ -203,7 +206,7 @@ impl Logger {
         let mut list = Vec::new();
         match self.debug {
             DebugOut::Off => list.push(target(Output::Syslog, false)),
-            DebugOut::File(_) => list.push(target(Output::Debug, false)),
+            DebugOut::File { .. } => list.push(target(Output::Debug, false)),
             DebugOut::Stderr => {}
         }
         if initial || matches!(self.debug, DebugOut::Stderr) {
@@ -225,7 +228,7 @@ impl DebugOut {
         let _ = match self {
             DebugOut::Off => Ok(()),
             DebugOut::Stderr => io::stderr().write_all(&encode(text)),
-            DebugOut::File(f) => f.write_all(&encode(text)),
+            DebugOut::File { file, .. } => file.write_all(&encode(text)),
         };
     }
 }
@@ -292,7 +295,10 @@ pub fn debug_init(file: &str) -> io::Result<()> {
     let out = if file.is_empty() {
         DebugOut::Stderr
     } else {
-        DebugOut::File(File::options().append(true).create(true).open(text::path(file))?)
+        DebugOut::File {
+            name: file.into(),
+            file: File::options().append(true).create(true).open(text::path(file))?,
+        }
     };
     lock(&LOGGER).debug = out;
     Ok(())

@@ -1,17 +1,27 @@
 //! Stage a switch without taking a writer away from the active logger.
 
 use super::*;
-use crate::output::{open_output, CreatedFile};
+use crate::output::{file_id, open_output, CreatedFile, FileId};
 use bird_sys::proc::{check_output, Access};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::FileTypeExt;
 
-type FileId = (u64, u64);
 type Error = (usize, String);
 
-fn id(m: &Metadata) -> FileId {
-    (m.dev(), m.ino())
+/// Pin the inodes of the previous configuration's fixed-size files until
+/// undo is consumed or replaced. An unlinked inode number can be recycled.
+pub(crate) type FixedFiles = HashMap<String, Arc<File>>;
+
+fn entry(name: &str) -> Option<FileId> {
+    text::path(name).symlink_metadata().ok().as_ref().map(file_id)
+}
+
+fn log_entry(target: &LogTarget) -> Option<FileId> {
+    match target {
+        LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => entry(name),
+        _ => None,
+    }
 }
 
 fn open_error(name: &str, e: io::Error) -> String {
@@ -47,12 +57,12 @@ impl Output {
     }
 }
 
-/// Only indices are borrowed from the current list. The writer, including
-/// its current position and any queued messages, stays live until handover.
+/// The writer, including its current position and any queued messages,
+/// stays live until handover. Only the file identity can outlive it.
 #[derive(Default)]
 struct Active {
     files: HashMap<FileId, (bool, Vec<usize>)>,
-    rings: HashMap<String, Option<FileId>>,
+    rings: FixedFiles,
     udp: HashMap<LogTarget, Vec<usize>>,
 }
 
@@ -60,11 +70,17 @@ impl Active {
     fn snapshot() -> Self {
         let mut active = Active::default();
         let logger = lock(&LOGGER);
+        if let DebugOut::File { file, .. } = &logger.debug {
+            if let Ok(m) = file.metadata() {
+                // The debug stream keeps its own descriptor across switches.
+                active.files.insert(file_id(&m), (false, vec![]));
+            }
+        }
         for (i, t) in logger.targets.as_deref().unwrap_or_default().iter().enumerate() {
             if let Some(file) = t.out.file() {
-                let key = file.metadata().ok().as_ref().map(id);
-                if let Some(LogTarget::FixedSize { name, .. }) = &t.cf {
-                    active.rings.insert(name.clone(), key);
+                let key = file.metadata().ok().as_ref().map(file_id);
+                if let (Some(LogTarget::FixedSize { name, .. }), Output::Ring(ring)) = (&t.cf, &t.out) {
+                    active.rings.insert(name.clone(), ring.file.clone());
                 }
                 if let Some(key) = key {
                     let fixed = matches!(t.out, Output::Ring(_));
@@ -83,12 +99,21 @@ impl Active {
         cf: &LogTarget,
         name: &str,
         created: &mut Vec<CreatedFile>,
+        undo: Option<&FixedFiles>,
     ) -> Result<(Source, FileId), String> {
         let fixed = matches!(cf, LogTarget::FixedSize { .. });
-        let expected = probe(name, fixed)?.as_ref().map(id);
+        let expected = probe(name, fixed)?.as_ref().map(file_id);
         if let Some(key) = expected {
-            if fixed && self.rings.get(name).is_some_and(|old| *old != Some(key)) {
-                return Err(format!("Fixed-size log '{name}' has been replaced"));
+            if fixed {
+                // A live writer may already have followed a rotation. When
+                // reopening a retired log, even an exact copy is a different file.
+                if let Some(file) = self.rings.get(name).or_else(|| undo?.get(name)) {
+                    if file_id(&file.metadata().map_err(|e| open_error(name, e))?) != key {
+                        return Err(format!("Fixed-size log '{name}' has been replaced"));
+                    }
+                } else if undo.is_some() {
+                    return Err(format!("Cannot verify previous fixed-size log '{name}'"));
+                }
             }
             if let Some((old_fixed, slots)) = self.files.get_mut(&key) {
                 if *old_fixed != fixed {
@@ -108,7 +133,7 @@ impl Active {
         }
         let err = |e| open_error(name, e);
         let (file, mut guard) = open_output(&text::path(name), &mut options).map_err(err)?;
-        let key = id(&file.metadata().map_err(err)?);
+        let key = file_id(&file.metadata().map_err(err)?);
         if expected != guard.is_none().then_some(key) {
             return Err(format!("Log file '{name}' changed while opening"));
         }
@@ -142,17 +167,21 @@ struct Pending {
 }
 
 impl Pending {
-    fn backup(&self) -> Option<(&str, FileId)> {
+    fn backup(&self) -> Option<(&str, Metadata)> {
         let LogTarget::File { limit, backup, .. } = &self.config.target else { return None };
         if *limit == 0 {
             return None;
         }
         // rename replaces the directory entry itself, including a symlink.
-        text::path(backup).symlink_metadata().ok().map(|m| (backup.as_str(), id(&m)))
+        text::path(backup).symlink_metadata().ok().map(|m| (backup.as_str(), m))
     }
 
     fn validate(&mut self, old: &mut [Target]) -> Result<(), String> {
         let Some(key) = self.file else { return Ok(()) };
+        // New control sockets have only just been acquired.
+        if let Some((name, _)) = self.backup().filter(|(_, m)| m.file_type().is_socket()) {
+            return Err(format!("Log backup '{name}' conflicts with a socket"));
+        }
         let out = match &mut self.source {
             Source::Reuse(i) => &mut old[*i].out,
             Source::New(out) => out,
@@ -169,7 +198,7 @@ impl Pending {
             Output::Ring(ring) => ring.recheck(opened.len()),
             _ => true,
         };
-        if meta.as_ref().map(id) != Some(key) || id(&opened) != key || !valid {
+        if meta.as_ref().map(file_id) != Some(key) || file_id(&opened) != key || !valid {
             return Err(format!("Log file '{name}' changed during preparation"));
         }
         Ok(())
@@ -202,7 +231,9 @@ static SWITCH: Mutex<()> = Mutex::new(());
 
 pub(crate) struct Prepared {
     targets: Vec<Pending>,
+    active_files: HashSet<FileId>,
     created: Vec<CreatedFile>,
+    previous: FixedFiles,
     syslog_name: Option<String>,
     settings: Option<(Option<String>, Cow<'static, str>)>,
     initial: bool,
@@ -210,7 +241,12 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    fn new(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<Self, Error> {
+    fn new(
+        initial: bool,
+        targets: &[LogConfig],
+        syslog_name: Option<&str>,
+        undo: Option<&FixedFiles>,
+    ) -> Result<Self, Error> {
         let guard = match SWITCH.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
@@ -218,7 +254,9 @@ impl Prepared {
         };
         let mut prepared = Self {
             targets: Vec::with_capacity(targets.len()),
+            active_files: HashSet::new(),
             created: vec![],
+            previous: FixedFiles::new(),
             syslog_name: syslog_name.map(str::to_owned),
             settings: None,
             initial,
@@ -231,7 +269,7 @@ impl Prepared {
             let source = match &cf.target {
                 LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
                     let (source, key) =
-                        active.file(&cf.target, name, &mut prepared.created).map_err(|e| (i, e))?;
+                        active.file(&cf.target, name, &mut prepared.created, undo).map_err(|e| (i, e))?;
                     let fixed = matches!(cf.target, LogTarget::FixedSize { .. });
                     if files.insert(key, fixed).is_some_and(|other| other || fixed) {
                         return Err((i, format!("Conflicting writers to fixed-size log '{name}'")));
@@ -252,17 +290,43 @@ impl Prepared {
             };
             prepared.targets.push(Pending { config: cf.clone(), source, file });
         }
+        // Protect both open files and their configured names. Replacing an
+        // unrelated symlink to a writer leaves the writer untouched.
+        let entries = std::cell::LazyCell::new(|| {
+            let mut entries: HashSet<_> = targets.iter().filter_map(|t| log_entry(&t.target)).collect();
+            let logger = lock(&LOGGER);
+            if let DebugOut::File { name, .. } = &logger.debug {
+                entries.extend(entry(name));
+            }
+            for t in logger.targets.iter().flatten() {
+                entries.extend(t.cf.as_ref().and_then(log_entry));
+            }
+            entries
+        });
         for (i, target) in prepared.targets.iter().enumerate() {
-            if let Some((name, _)) = target.backup().filter(|(_, key)| files.contains_key(key)) {
+            let Some((name, meta)) = target.backup() else { continue };
+            let key = file_id(&meta);
+            if files.contains_key(&key) || active.files.contains_key(&key) || entries.contains(&key) {
                 return Err((i, format!("Log backup '{name}' conflicts with an output file")));
             }
         }
+        prepared.active_files.extend(active.files.into_keys());
+        prepared.previous = active.rings;
         Ok(prepared)
     }
 
-    pub(crate) fn check_mrt(&self, key: FileId) -> Result<(), Error> {
+    pub(crate) fn active_log(&self, key: FileId) -> bool {
+        self.active_files.contains(&key)
+    }
+
+    pub(crate) fn check_mrt(&self, name: &str, key: Option<FileId>) -> Result<(), Error> {
+        let path = std::cell::LazyCell::new(|| entry(name));
+        let backup_conflicts = |(_, m)| {
+            let backup = Some(file_id(&m));
+            backup == key || backup == *path
+        };
         for (i, target) in self.targets.iter().enumerate() {
-            if target.file == Some(key) || target.backup().is_some_and(|(_, id)| id == key) {
+            if (key.is_some() && target.file == key) || target.backup().is_some_and(backup_conflicts) {
                 return Err((i, "Log file or backup conflicts with MRTDump file".into()));
             }
         }
@@ -272,7 +336,7 @@ impl Prepared {
     /// The last rejectable step of configuration. Validate every destination
     /// before taking a writer or changing the contents of a ring file.
     /// Retire unclaimed writers after installing the new list (`log_close`).
-    pub(crate) fn apply(mut self) -> Result<(), Error> {
+    pub(crate) fn apply(mut self) -> Result<(FixedFiles, Vec<String>), Error> {
         let mut logger = lock(&LOGGER);
         for (i, t) in self.targets.iter_mut().enumerate() {
             t.validate(logger.targets.as_deref_mut().unwrap_or_default()).map_err(|e| (i, e))?;
@@ -295,19 +359,32 @@ impl Prepared {
             logger.hostname = hostname;
             logger.time_format = format;
         }
-        let report_stderr = !problems.is_empty()
-            && !new.iter().any(|t| matches!(t.out, Output::Stderr) && t.mask & Level::Err.mask() != 0);
         logger.targets = Some(new);
         drop(logger);
-        // A resize can fail after the switch is irrevocable. Keep a fallback
-        // and report this separately from configuration rejection.
-        for e in problems {
-            if report_stderr {
-                let _ = writeln!(io::stderr(), "bird: {e}");
-            }
-            log_msg(Level::Err, format_args!("{e}"));
+        Ok((self.previous, problems))
+    }
+}
+
+/// A resize may fail after handover is irrevocable. Wait until the new
+/// configuration is visible before reporting its degraded destinations.
+pub(crate) fn report_switch_errors(problems: Vec<String>, generation: Option<u64>) {
+    if problems.is_empty() {
+        return;
+    }
+    let stderr = lock(&LOGGER)
+        .targets
+        .iter()
+        .flatten()
+        .any(|t| matches!(t.out, Output::Stderr) && t.mask & Level::Err.mask() != 0);
+    for problem in problems {
+        let msg = match generation {
+            Some(n) => format!("Configuration generation {n}: {problem}"),
+            None => problem,
+        };
+        if !stderr {
+            let _ = writeln!(io::stderr(), "bird: {msg}");
         }
-        Ok(())
+        log_msg(Level::Err, format_args!("{msg}"));
     }
 }
 
@@ -318,8 +395,9 @@ pub(crate) fn prepare(
     syslog_name: Option<&str>,
     hostname: Option<&str>,
     tf: &TimeFormat,
+    undo: Option<&FixedFiles>,
 ) -> Result<Prepared, Error> {
-    let mut prepared = Prepared::new(false, targets, syslog_name)?;
+    let mut prepared = Prepared::new(false, targets, syslog_name, undo)?;
     prepared.settings = Some((hostname.map(str::to_owned), tf.fmt1.clone()));
     Ok(prepared)
 }
@@ -327,5 +405,8 @@ pub(crate) fn prepare(
 /// Initial setup and callers changing destinations only retain the current
 /// host and time format. A rejected switch leaves all old targets active.
 pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<(), String> {
-    Prepared::new(initial, targets, syslog_name).and_then(Prepared::apply).map_err(|(_, e)| e)
+    let (_, problems) =
+        Prepared::new(initial, targets, syslog_name, None).and_then(Prepared::apply).map_err(|(_, e)| e)?;
+    report_switch_errors(problems, None);
+    Ok(())
 }

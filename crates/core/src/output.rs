@@ -1,9 +1,16 @@
-//! File creation during preparation of log and MRT outputs.
+//! File identity and exclusive creation for local outputs.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+pub(crate) type FileId = (u64, u64);
+
+/// Callers choose whether to identify a directory entry or its symlink target.
+pub(crate) fn file_id(m: &Metadata) -> FileId {
+    (m.dev(), m.ino())
+}
 
 /// A file created by this preparation. Pin the inode until cleanup, even if
 /// the writer is dropped first or fails to register.
@@ -48,8 +55,7 @@ impl Drop for CreatedFile {
         let Some(path) = &self.path else { return };
         let Ok(m) = path.symlink_metadata() else { return };
         let old = &self.expected;
-        if m.dev() == old.dev()
-            && m.ino() == old.ino()
+        if file_id(&m) == file_id(old)
             && m.nlink() == 1
             && m.len() == old.len()
             && (m.ctime(), m.ctime_nsec()) == (old.ctime(), old.ctime_nsec())

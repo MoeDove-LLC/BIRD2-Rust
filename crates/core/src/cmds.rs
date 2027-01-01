@@ -719,7 +719,7 @@ impl Core {
         cli_msg!(cli, -21, "Undo requested");
         match self.try_config_undo() {
             Ok(r) => reconfig_msg(cli, r),
-            Err(msg) => cli_msg!(cli, 8002, "{msg}"),
+            Err(msg) => cli.config_msg(8002, format_args!("{msg}")),
         }
     }
     fn cmd_reconfig_status(&mut self, cli: &CliRef) {

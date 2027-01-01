@@ -2,7 +2,7 @@
 //! a single writer here, another process may append data. Never truncate it.
 
 use super::MrtLog;
-use crate::output::{open_output, CreatedFile};
+use crate::output::{file_id, open_output, CreatedFile, FileId};
 use bird_sys::proc::{check_output, Access};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -12,24 +12,24 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
-type Identity = (u64, u64);
-
 enum State {
     Writing,
     Incomplete(Option<SystemTime>),
 }
 
-static FILES: LazyLock<Mutex<HashMap<Identity, State>>> = LazyLock::new(Mutex::default);
+static FILES: LazyLock<Mutex<HashMap<FileId, State>>> = LazyLock::new(Mutex::default);
 
-fn identity(m: &Metadata) -> Identity {
-    (m.dev(), m.ino())
+impl MrtLog {
+    pub(crate) fn identity(&self) -> Option<FileId> {
+        self.file.as_ref().map(|file| file.id)
+    }
 }
 
 /// Only the effective global mrtdump declaration reserves a writer. A hard
 /// link may change the name to watch for rotation without changing the writer.
 pub(crate) enum PreparedMrt {
     Disabled,
-    Reuse { name: Box<str>, id: Identity },
+    Reuse { name: Box<str>, id: FileId },
     Open { log: MrtLog, created: Option<CreatedFile> },
 }
 
@@ -49,11 +49,11 @@ impl PreparedMrt {
         Ok(Self::Open { log, created })
     }
 
-    pub(crate) fn identity(&self) -> Option<Identity> {
+    pub(crate) fn identity(&self) -> Option<FileId> {
         match self {
             Self::Disabled => None,
             Self::Reuse { id, .. } => Some(*id),
-            Self::Open { log, .. } => log.file.as_ref().map(|file| file.id),
+            Self::Open { log, .. } => log.identity(),
         }
     }
 
@@ -74,7 +74,7 @@ impl PreparedMrt {
 /// An exclusive MRT writer, including via aliases and after a rename.
 pub struct MrtFile {
     file: File,
-    id: Identity,
+    id: FileId,
     /// Bytes actually written since the last complete record or batch.
     pending: u64,
 }
@@ -87,7 +87,7 @@ impl MrtFile {
 
     pub fn register(file: File) -> io::Result<Self> {
         let m = file.metadata()?;
-        let id = identity(&m);
+        let id = file_id(&m);
         let mut files = FILES.lock().unwrap();
         match files.get(&id) {
             Some(State::Writing) => {
@@ -109,7 +109,7 @@ impl MrtFile {
     }
 
     pub fn matches(&self, metadata: &Metadata) -> bool {
-        identity(metadata) == self.id
+        file_id(metadata) == self.id
     }
 
     /// Access the completed temporary file using the same descriptor.

@@ -3,6 +3,7 @@
 
 use super::{CliConfig, CliState, Core, Owner, SockHooks, SockId};
 use crate::conf::Config;
+use crate::output::{file_id, FileId};
 use crate::sock::{Af, SkType, SockParams};
 use bird_lib::text;
 use bird_sys::{errno_of, proc, strerror, unix};
@@ -13,12 +14,6 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-type FileId = (u64, u64);
-
-fn id(m: &Metadata) -> FileId {
-    (m.dev(), m.ino())
-}
 
 fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
@@ -60,13 +55,14 @@ impl Place {
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
             .open(Self::parent(&path))?;
-        let key = (id(&fs::metadata(fd_path(&dir))?), name.to_owned());
+        let key = (file_id(&fs::metadata(fd_path(&dir))?), name.to_owned());
         Ok(Self { dir, key })
     }
 
     fn configured(&self, cf: &CliConfig) -> io::Result<PathBuf> {
         let path = text::path(&cf.name);
-        if path.file_name() != Some(&self.key.1) || id(&fs::metadata(Self::parent(&path))?) != self.key.0 {
+        if path.file_name() != Some(&self.key.1) || file_id(&fs::metadata(Self::parent(&path))?) != self.key.0
+        {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(path)
@@ -85,7 +81,7 @@ impl Place {
 
         let path = self.configured(cf)?;
         match (fs::symlink_metadata(path), fs::symlink_metadata(self.path())) {
-            (Ok(m), Ok(at)) if id(&m) == owned && id(&at) == owned => Ok(Some(m)),
+            (Ok(m), Ok(at)) if file_id(&m) == owned && file_id(&at) == owned => Ok(Some(m)),
             // Only a missing final component in the same directory permits a new bind.
             (Err(e), Err(at)) if e.kind() == NotFound && at.kind() == NotFound => Ok(None),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -97,7 +93,7 @@ impl Place {
     /// bind and listen even a new socket would refuse connections.
     fn remove_stale(&self, cf: &CliConfig, path: &Path) -> io::Result<bool> {
         let entry = self.pin()?;
-        let owned = id(&entry.metadata()?);
+        let owned = file_id(&entry.metadata()?);
         let check = || {
             let m = self.verify(cf, owned)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
             if !matches_main(cf, m.file_type().is_socket(), m.nlink(), m.uid()) {
@@ -117,7 +113,7 @@ impl Place {
     fn remove(&self, owned: FileId) {
         let path = self.path();
         let result = match fs::symlink_metadata(&path) {
-            Ok(m) if id(&m) == owned => fs::remove_file(&path),
+            Ok(m) if file_id(&m) == owned => fs::remove_file(&path),
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => return,
         };
@@ -145,7 +141,7 @@ impl Binding {
             }
         };
         let binding = Self { place, entry, owned };
-        if id(&binding.entry.metadata()?) != owned {
+        if file_id(&binding.entry.metadata()?) != owned {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(binding)
@@ -231,7 +227,7 @@ impl Pending {
         if !m.file_type().is_socket() {
             return Err(create(io::Error::from_raw_os_error(libc::ESTALE)));
         }
-        let binding = Binding::claim(place, id(&m)).map_err(create)?;
+        let binding = Binding::claim(place, file_id(&m)).map_err(create)?;
         binding.apply(&cf)?;
         unix::start_listening(fd.as_fd()).map_err(create)?;
         Ok(Self { cf, binding, fd })
@@ -329,7 +325,8 @@ impl Core {
     }
 
     /// Switch the set of active listeners (`cli_commit`).
-    pub(crate) fn cli_publish(&mut self, mut plan: PreparedCli) {
+    pub(crate) fn cli_publish(&mut self, mut plan: PreparedCli, problems: &mut Vec<String>) {
+        let mut disabled = |e| problems.push(format!("{e}. Listener disabled"));
         for mut l in std::mem::take(&mut self.cli.listeners) {
             if let Some(i) = plan.reuse.iter().position(|(sock, _)| *sock == l.sock) {
                 let (_, cf) = plan.reuse.swap_remove(i);
@@ -340,14 +337,14 @@ impl Core {
                         self.cli.listeners.push(l);
                         continue;
                     }
-                    Err(e) => crate::log_err!("{e}. Listener disabled"),
+                    Err(e) => disabled(e),
                 }
             }
             self.sk_close(l.sock);
         }
         for pending in plan.add {
             if let Err(e) = pending.binding.apply(&pending.cf) {
-                crate::log_err!("{e}. Listener disabled");
+                disabled(e);
             } else {
                 self.cli_register(pending);
             }
@@ -393,7 +390,7 @@ mod tests {
             mode: 0o600,
         };
         let place = Place::resolve(&cf).unwrap();
-        let binding = Binding::claim(place, id(&path.metadata().unwrap())).unwrap();
+        let binding = Binding::claim(place, file_id(&path.metadata().unwrap())).unwrap();
         (cf, binding)
     }
 
@@ -464,6 +461,31 @@ mod tests {
         ] {
             let extra = [main.clone(), CliConfig { name, ..main.clone() }];
             assert_eq!(wanted(Some(&main), &extra).err().unwrap().0, Some(1));
+        }
+    }
+
+    #[test]
+    fn late_listener_failures_join_other_publication_errors() {
+        let dir = crate::testutil::temp_dir("cli-handover");
+        let pending = |name: &str| {
+            let (cf, binding) = claim(&dir.join(name));
+            let fd = binding.entry.try_clone().unwrap().into();
+            Pending { cf, binding, fd }
+        };
+        let mut core = Core::new(vec![]);
+        core.cli_register(pending("reuse"));
+        let old = &core.cli.listeners[0];
+        let plan = PreparedCli { reuse: vec![(old.sock, old.cf.clone())], add: vec![pending("new")] };
+        fs::remove_file(dir.join("reuse")).unwrap();
+        fs::remove_file(dir.join("new")).unwrap();
+
+        let mut problems = vec!["log failure".to_owned()];
+        core.cli_publish(plan, &mut problems);
+        assert!(core.cli.listeners.is_empty());
+        assert_eq!(problems.len(), 3);
+        assert_eq!(problems[0], "log failure");
+        for name in ["/reuse", "/new"] {
+            assert!(problems.iter().any(|p| p.contains(name)));
         }
     }
 

@@ -1,6 +1,6 @@
 //! Admission, retirement and timeout of configurations in a single core.
 
-use bird_core::conf::{CommitResult, CommitResult::*, Reconfig, Reconfig::*, SysdepHooks};
+use bird_core::conf::{CommitResult, CommitResult::*, Config, Reconfig, Reconfig::*, SysdepHooks};
 use bird_core::log::{log_switch, Level, LogConfig, LogTarget};
 use bird_core::prelude::*;
 use bird_core::sys::signal::{self, Request};
@@ -58,13 +58,20 @@ fn lock_spare(lab: &mut Lab) -> TableId {
     t
 }
 
-fn blocked(timeout: Btime) -> (Lab, TableId) {
+fn blocked(timeout: Btime) -> (Lab, TableId, Rc<Config>) {
     let mut lab = Lab::new(&[&PROBE]);
     assert_eq!(lab.configure(EXTRA), Done);
+    let old = lab.core.config.clone().unwrap();
     let t = lock_spare(&mut lab);
     assert_eq!(commit(&mut lab, PLAIN, Soft, timeout), Progress);
     lab.settle();
-    (lab, t)
+    (lab, t, old)
+}
+
+#[track_caller]
+fn assert_active(lab: &Lab, expected: &Rc<Config>, generation: u64) {
+    assert_eq!(lab.core.config_generation(), generation);
+    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), expected));
 }
 
 // The normal CLI calls the action immediately. Other callers can hold it.
@@ -87,7 +94,7 @@ fn delayed_writes_do_not_follow_another_publication() {
     let confirm = parsed(&mut lab, "configure confirm");
     let undo = parsed(&mut lab, "configure undo");
     assert_eq!(lab.run(Core::config_undo), Done);
-    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &original));
+    assert_active(&lab, &original, 3);
     assert_eq!(apply(&mut lab), CHANGED);
 
     assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Done);
@@ -117,7 +124,7 @@ fn delayed_writes_expire_with_their_core() {
 
 #[test]
 fn delayed_writes_do_not_follow_a_replaced_or_cancelled_candidate() {
-    let (mut lab, t) = blocked(Btime::ZERO);
+    let (mut lab, t, _) = blocked(Btime::ZERO);
     let before = parsed(&mut lab, "configure undo");
     assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Queued);
     let first = lab.core.config_queue_id().unwrap();
@@ -189,7 +196,7 @@ fn expired_before_dispatch() {
 
 #[test]
 fn ordinary_event_before_timeout_cannot_confirm() {
-    let (mut lab, t) = blocked(LIMIT);
+    let (mut lab, t, _) = blocked(LIMIT);
     let observed = Rc::new(Cell::new(None));
     let during = observed.clone();
     let event = lab.core.event_new(
@@ -220,8 +227,7 @@ fn reload_preserves_the_deadline() {
     lab.run(Core::async_config);
     assert_eq!(lab.core.config_generation(), 2);
     lab.advance(Btime::secs(31));
-    assert_eq!(lab.core.config_generation(), 3);
-    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
+    assert_active(&lab, &old, 3);
     lab.run(Core::async_config);
     assert_eq!(lab.core.config_generation(), 4);
     assert_eq!(lab.core.config.as_ref().unwrap().router_id.get(), 3);
@@ -231,8 +237,7 @@ fn reload_preserves_the_deadline() {
 #[test]
 fn blocked_undo_cannot_be_replaced() {
     for manual in [true, false] {
-        let (mut lab, t) = blocked(LIMIT);
-        let old = lab.core.conf.old.clone().unwrap();
+        let (mut lab, t, old) = blocked(LIMIT);
         lab.log();
         lab.run(Core::async_config);
         assert_eq!(
@@ -257,8 +262,7 @@ fn blocked_undo_cannot_be_replaced() {
         lab.core.rt_unlock_table(t);
         lab.settle();
         assert_eq!(lab.core.config_queue_id(), None);
-        assert_eq!(lab.core.config_generation(), 3);
-        assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
+        assert_active(&lab, &old, 3);
         assert_eq!(lab.core.config_status(), (Done, None));
         assert_eq!(lab.run(Core::config_undo), Nothing);
     }
@@ -267,8 +271,7 @@ fn blocked_undo_cannot_be_replaced() {
 #[test]
 fn queued_timeout_can_be_replaced_or_cancelled() {
     for cancel in [false, true] {
-        let (mut lab, t) = blocked(Btime::ZERO);
-        let old = lab.core.conf.old.clone().unwrap();
+        let (mut lab, t, old) = blocked(Btime::ZERO);
         assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Queued);
         lab.advance(LIMIT + Btime::secs(1));
         assert_eq!(lab.run(Core::config_confirm), Nothing);
@@ -282,7 +285,7 @@ fn queued_timeout_can_be_replaced_or_cancelled() {
         if cancel {
             assert_eq!(lab.core.config_generation(), 2);
             assert_eq!(lab.run(Core::config_undo), Done);
-            assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
+            assert_active(&lab, &old, 3);
         } else {
             assert_eq!(lab.core.config_generation(), 3);
             assert_eq!(lab.core.config.as_ref().unwrap().router_id.get(), 3);
@@ -295,8 +298,7 @@ fn queued_timeout_can_be_replaced_or_cancelled() {
 fn rejected_undo_stops_the_timer_and_allows_retry() {
     for queued in [false, true] {
         for manual in [false, true] {
-            let (mut lab, t) = blocked(LIMIT);
-            let old = lab.core.conf.old.clone().unwrap();
+            let (mut lab, t, old) = blocked(LIMIT);
             let undo = parsed(&mut lab, "configure undo");
             if !queued {
                 lab.core.rt_unlock_table(t);
@@ -313,6 +315,9 @@ fn rejected_undo_stops_the_timer_and_allows_retry() {
                 lab.core.rt_unlock_table(t);
                 lab.settle();
             }
+            let errors = lab.log_level(Level::Err);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("probe refused"));
             assert_eq!(lab.core.config_status(), (Rejected, None));
             assert_eq!(lab.run(Core::config_confirm), Nothing);
             refuse_soft(&mut lab, false);
@@ -320,7 +325,7 @@ fn rejected_undo_stops_the_timer_and_allows_retry() {
             lab.advance(LIMIT + Btime::secs(1));
             assert_eq!(lab.core.config_generation(), 2);
             assert_eq!(lab.run(Core::config_undo), Done);
-            assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
+            assert_active(&lab, &old, 3);
             assert_eq!(lab.run(Core::config_undo), Nothing);
         }
     }
@@ -380,7 +385,7 @@ fn shutdown_precedes_last_unlock_and_reload() {
     check_shutdown(lab, None);
 
     for action in ["undo", "queued", "timeout"] {
-        let (mut lab, t) = blocked(if action == "timeout" { LIMIT } else { Btime::ZERO });
+        let (mut lab, t, _) = blocked(if action == "timeout" { LIMIT } else { Btime::ZERO });
         match action {
             "undo" => assert_eq!(lab.run(Core::config_undo), Queued),
             "queued" => assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Queued),
@@ -454,8 +459,7 @@ fn queued_files_wait_for_publication() {
     lab.settle();
     assert!(lab.log_level(Level::Err).iter().any(|s| s.contains("new.log")));
     assert_eq!(lab.core.config_status(), (Done, None));
-    assert_eq!(lab.core.config_generation(), 2);
-    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &current));
+    assert_active(&lab, &current, 2);
     assert!(!log.exists() && !mrt.exists());
     log_info!("after failed dequeue");
     assert!(fs::read_to_string(active).unwrap().contains("after failed dequeue"));
@@ -496,8 +500,16 @@ fn missing_log_directory_allows_explicit_undo_retry() {
         fs::create_dir(&dir).unwrap();
         let log = dir.join("old.log");
         let mrt = files.dir.join("old.mrt");
-        let text = format!(r#"log "{}" all; mrtdump "{}"; {PLAIN}"#, log.display(), mrt.display());
-        assert_eq!(lab.configure(&text), Done);
+        let text = format!(
+            r#"router id 10.0.0.1; log "{}" all; mrtdump "{}"; {PLAIN}"#,
+            log.display(),
+            mrt.display()
+        );
+        // A source location can make the failure longer than a CLI line.
+        let source = "𐐷界".repeat(700);
+        let cf = lab.run(|core| core.config_parse_str(&source, &text).unwrap());
+        assert_eq!(lab.run(|core| core.config_commit(cf, Hard, Btime::ZERO)), Done);
+        lab.settle();
         assert!(log.is_file() && mrt.is_file());
         let old = lab.core.config.clone().unwrap();
         let active = files.dir.join("active.log");
@@ -507,12 +519,18 @@ fn missing_log_directory_allows_explicit_undo_retry() {
         fs::remove_file(&mrt).unwrap();
         fs::rename(&dir, &moved).unwrap();
         if manual {
-            assert_eq!(lab.run(Core::config_undo), Rejected);
+            let reply = lab.cli("configure undo");
+            let error = reply.lines().last().unwrap();
+            assert!(error.starts_with("8002 ") && error.ends_with("[truncated]"));
+            assert!(lab.log_level(Level::Err).is_empty());
         } else {
             lab.advance(LIMIT + Btime::secs(1));
+            let errors = lab.log_level(Level::Err);
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].ends_with("[truncated]"));
         }
         assert_eq!(lab.core.config_status(), (Rejected, None));
-        assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &current));
+        assert_active(&lab, &current, 2);
         assert!(!mrt.exists());
         log_info!("after failed undo");
         assert!(fs::read_to_string(&active).unwrap().contains("after failed undo"));
@@ -521,14 +539,110 @@ fn missing_log_directory_allows_explicit_undo_retry() {
         lab.advance(LIMIT + Btime::secs(1));
         assert_eq!(lab.core.config_generation(), 2);
         assert_eq!(lab.run(Core::config_undo), Done);
-        assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
-        assert_eq!(lab.core.config_generation(), 3);
+        assert_active(&lab, &old, 3);
         assert!(mrt.is_file());
         log_info!("after successful retry");
         let restored = fs::read_to_string(log).unwrap();
         assert!(restored.contains("after successful retry") && !restored.contains("after failed undo"));
         assert!(!fs::read_to_string(active).unwrap().contains("after successful retry"));
         assert_eq!(lab.run(Core::config_undo), Nothing);
+    }
+}
+
+#[test]
+fn fixed_log_undo_rejects_empty_replacement() {
+    check_fixed_log_undo(0, UndoRequest::Manual);
+}
+
+#[test]
+fn fixed_log_undo_rejects_identical_copy_on_timeout() {
+    check_fixed_log_undo(16384, UndoRequest::Timeout);
+}
+
+#[test]
+fn fixed_log_undo_rejects_resized_copy_after_queueing() {
+    check_fixed_log_undo(32768, UndoRequest::Queued);
+}
+
+enum UndoRequest {
+    Manual,
+    Timeout,
+    Queued,
+}
+
+fn check_fixed_log_undo(replacement: usize, request: UndoRequest) {
+    let (mut lab, files) = output_lab();
+    let path = files.dir.join("ring");
+    let moved = files.dir.join("ring.old");
+    let active = files.dir.join("active.log");
+    fs::write(&path, []).unwrap();
+    assert_eq!(lab.configure(&format!(r#"log fixed "{}" 16384 all; {EXTRA}"#, path.display())), Done);
+    log_info!("before switch");
+    let old = lab.core.config.clone().unwrap();
+    let spare = matches!(request, UndoRequest::Queued).then(|| lock_spare(&mut lab));
+    let text = format!(r#"log "{}" all; {PLAIN}"#, active.display());
+    assert_eq!(commit(&mut lab, &text, Hard, LIMIT), if spare.is_some() { Progress } else { Done });
+    let current = lab.core.config.clone().unwrap();
+    if spare.is_some() {
+        assert_eq!(lab.run(Core::config_undo), Queued);
+    }
+
+    fs::rename(&path, &moved).unwrap();
+    let original = fs::read(&moved).unwrap();
+    assert_eq!(original.len(), 16384);
+    let mut bytes = original.clone();
+    bytes.resize(replacement, b'\n');
+    fs::write(&path, &bytes).unwrap();
+    match request {
+        UndoRequest::Manual => assert_eq!(lab.run(Core::config_undo), Rejected),
+        UndoRequest::Timeout => lab.advance(LIMIT + Btime::secs(1)),
+        UndoRequest::Queued => {
+            lab.core.rt_unlock_table(spare.unwrap());
+            lab.settle();
+        }
+    }
+    log_info!("after rejected undo");
+    assert!(lab.log_level(Level::Err).iter().any(|s| s.contains("has been replaced")));
+    assert!(fs::read(&path).unwrap() == bytes, "undo modified the {replacement}-byte replacement");
+    assert!(fs::read(&moved).unwrap() == original);
+    assert!(fs::read_to_string(&active).unwrap().contains("after rejected undo"));
+    assert_eq!(lab.core.config_status(), (Rejected, None));
+    assert_active(&lab, &current, 2);
+
+    fs::rename(&moved, &path).unwrap();
+    assert_eq!(lab.run(Core::config_undo), Done);
+    assert_active(&lab, &old, 3);
+    log_info!("after successful retry");
+    let restored = fs::read_to_string(&path).unwrap();
+    assert!(restored.contains("before switch") && restored.contains("after successful retry"));
+    assert!(!restored.contains("after rejected undo"));
+    assert_eq!(lab.run(Core::config_undo), Nothing);
+}
+
+#[test]
+fn fixed_log_undo_allows_rotation() {
+    for reuse in [false, true] {
+        let (mut lab, files) = output_lab();
+        let path = files.dir.join("ring");
+        let moved = files.dir.join("ring.old");
+        let fixed = |size| format!(r#"log fixed "{}" {size} all; {PLAIN}"#, path.display());
+        assert_eq!(lab.configure(&fixed(16384)), Done);
+        fs::rename(&path, &moved).unwrap();
+        let original = fs::read(&moved).unwrap();
+        if reuse {
+            assert_eq!(lab.configure(&fixed(32768)), Done);
+            log_info!("live ring");
+        } else {
+            assert_eq!(lab.configure(&format!("log stderr all; {PLAIN}")), Done);
+            assert!(!path.exists());
+        }
+        assert_eq!(lab.run(Core::config_undo), Done);
+        log_info!("after undo");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 16384);
+        assert_eq!(text.contains("live ring"), reuse);
+        assert!(text.contains("after undo"));
+        assert_eq!(fs::read(&moved).unwrap(), original);
     }
 }
 
