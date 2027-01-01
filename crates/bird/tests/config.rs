@@ -125,9 +125,14 @@ impl Drop for Dir {
 
 fn run_ours(dir: &Dir, at: &str) -> (bool, Vec<String>) {
     let file = dir.0.join("t.conf");
+    let parse = || {
+        let mut core = Core::new(classes::CLASSES.to_vec());
+        core.params.parse_only = true;
+        core.config_parse_file(&file)
+    };
     // A panic should be reported with the name of the case.
-    let parse = || log_capture(|| Core::new(classes::CLASSES.to_vec()).config_parse_file(&file));
-    let (r, log) = std::panic::catch_unwind(parse).unwrap_or_else(|_| panic!("{at}: parser panicked"));
+    let (r, log) =
+        std::panic::catch_unwind(|| log_capture(parse)).unwrap_or_else(|_| panic!("{at}: parser panicked"));
     let warnings = log.into_iter().map(|(_, m)| m);
     (r.is_ok(), warnings.chain(r.err().map(|e| e.to_string())).map(|m| dir.strip(&m)).collect())
 }

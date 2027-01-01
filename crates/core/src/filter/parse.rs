@@ -39,9 +39,22 @@ fn eval(p: &mut Parser<'_>, e: Expr) -> CfResult<Val> {
     if let Some(v) = e.as_const() {
         return Ok(v.clone());
     }
-    match p.core.f_eval(&e.line()) {
-        Ok(v) => Ok(v),
-        Err(_) => p.err("Runtime error while evaluating expression; see log for details"),
+    p.eval_constant(&e.line())
+}
+
+impl Parser<'_> {
+    pub(crate) fn eval_constant(&self, line: &Line) -> CfResult<Val> {
+        use super::interp::{run, EvalMode};
+        let report = |level, msg: std::fmt::Arguments<'_>| self.diagnose(level, msg);
+        let mode =
+            if self.lex.cli && self.report.is_none() { EvalMode::Runtime } else { EvalMode::Config(&report) };
+        run(self.core, line, None, &[], mode).map_err(|_| {
+            if self.report.is_some() {
+                self.error("Runtime error while evaluating expression")
+            } else {
+                self.error("Runtime error while evaluating expression; see log for details")
+            }
+        })
     }
 }
 fn int(p: &Parser<'_>, v: Val) -> CfResult<u32> {

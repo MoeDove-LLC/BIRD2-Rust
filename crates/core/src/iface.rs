@@ -4,7 +4,7 @@ use crate::dump::Dump;
 use crate::attrs::{Rta, EA_IFACE_TYPE, IF_TYPE_BRIDGE};
 use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
-use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
+use crate::{cli_msg, log_trace, log_warn, trace, Core};
 use bird_lib::ip::RouterId;
 use bird_lib::{Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Scope};
 use std::cell::{Cell, RefCell};
@@ -868,6 +868,15 @@ impl Core {
     /// Lowest IPv4 address of an interface which is up administratively, zero
     /// when there is none (`if_choose_router_id`).
     pub fn if_choose_router_id(&self, mask: Option<&IfacePatt>, old_id: u32) -> u32 {
+        self.choose_router_id(mask, old_id, &crate::log::log_msg)
+    }
+
+    pub(crate) fn choose_router_id(
+        &self,
+        mask: Option<&IfacePatt>,
+        old_id: u32,
+        report: crate::conf::Report<'_>,
+    ) -> u32 {
         let mut best: Option<(u32, &str)> = None;
         for i in &self.ifaces.list {
             if !i.has(IfFlags::ADMIN_UP) || i.has(IfFlags::SHUTDOWN) {
@@ -887,7 +896,10 @@ impl Core {
         }
         let Some((id, name)) = best else { return 0 };
         if id != old_id {
-            log_info!("Chosen router ID {} according to interface {name}", RouterId(id));
+            report(
+                crate::log::Level::Info,
+                format_args!("Chosen router ID {} according to interface {name}", RouterId(id)),
+            );
         }
         id
     }

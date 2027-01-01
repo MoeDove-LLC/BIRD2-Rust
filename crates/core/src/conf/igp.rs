@@ -5,7 +5,6 @@
 use super::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
 use crate::hostcache::{Via, Vias};
-use crate::log_warn;
 use crate::proto::ProtoClassId;
 use crate::table::TableConfig;
 use bird_lib::NetType;
@@ -205,11 +204,11 @@ impl Parser<'_> {
         for c in &self.labelled {
             let mut used = c.tables.ip4.iter().chain(&c.tables.ip6);
             if !used.any(|t| paths.iter().any(|p| Rc::ptr_eq(&p.1, t))) {
-                log_warn!(
+                self.warn_plain(format_args!(
                     "{}: Next hops are not looked for in table {}, which has the paths of {proto}, see option igp table",
                     c.channel,
                     table.name
-                );
+                ));
             }
         }
     }

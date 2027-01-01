@@ -8,7 +8,7 @@
 use crate::cmds::CommandIndex;
 use crate::conf::{CfResult, CliConfig, Config, Parser};
 use crate::evloop::{EventId, Owner};
-use crate::log::EchoRing;
+use crate::log::{EchoRing, Level};
 use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
 use crate::table::TableId;
 use crate::Core;
@@ -44,6 +44,72 @@ const OUTPUT_KEPT: usize = 1 << 16;
 const FORMATS_KEPT: usize = 4;
 /// Limit of log messages written at once.
 const ASYNC_MAX: usize = 4096;
+
+/// File expressions and the configuration they select share one budget. A
+/// successful load logs the messages, a check or failure replies to its caller.
+pub(crate) type ConfigReport = Rc<RefCell<ConfigMessages>>;
+
+#[derive(Default)]
+pub(crate) struct ConfigMessages {
+    items: Vec<(Level, String)>,
+    used: usize,
+    truncated: bool,
+}
+
+impl ConfigMessages {
+    // Reading and final lines can double in size with embedded newlines.
+    // Reserve one more line for the notice and two for a later VM error.
+    fn budget(level: Level) -> usize {
+        OUTPUT_KEPT - (if level == Level::Err { 5 } else { 7 }) * LINE_SIZE
+    }
+
+    pub(crate) fn push(&mut self, level: Level, msg: fmt::Arguments<'_>) {
+        // Charge for an empty message too. Each embedded newline may need
+        // another continuation prefix. Keep space for the code and level.
+        let cost = std::mem::size_of::<(Level, String)>();
+        let room = Self::budget(level).saturating_sub(self.used + cost) / 2;
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        let (text, cut) = config_text(msg, room.min(LINE_SIZE - 16));
+        self.used += cost + 2 * text.len();
+        self.truncated |= cut;
+        self.items.push((level, text));
+    }
+
+    pub(crate) fn finish(&self, cli: Option<&Cli>) {
+        let send = |level: Level, msg: &str| match cli {
+            Some(cli) => cli.msg(-1000, format_args!("<{}> {msg}", level.name())),
+            None => crate::log::diagnostic(level, format_args!("{msg}")),
+        };
+        for (level, text) in &self.items {
+            send(*level, text);
+        }
+        if self.truncated {
+            send(Level::Warn, "Configuration diagnostics truncated");
+        }
+    }
+}
+
+/// Bound formatting itself, including paths and values supplied by the config.
+fn config_text(msg: fmt::Arguments<'_>, limit: usize) -> (String, bool) {
+    struct Line(String, usize);
+    impl fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let part = line_prefix(s, self.1 - self.0.len());
+            self.0.push_str(part);
+            if part.len() == s.len() {
+                Ok(())
+            } else {
+                Err(fmt::Error)
+            }
+        }
+    }
+    let mut line = Line(String::new(), limit);
+    let cut = fmt::write(&mut line, msg).is_err();
+    (line.0, cut)
+}
 
 /// Received commands.
 #[derive(Default)]
@@ -124,6 +190,17 @@ impl Cli {
             let _ = fmt::Write::write_fmt(out, text);
             true
         });
+    }
+    /// Keep the original reply code even for a long path or parser error.
+    pub(crate) fn config_msg(&self, code: i32, msg: fmt::Arguments<'_>) {
+        const CUT: &str = " [truncated]";
+        const TEXT_LIMIT: usize = LINE_SIZE - 7;
+        let (mut text, cut) = config_text(msg, TEXT_LIMIT);
+        if cut {
+            text.truncate(line_prefix(&text, TEXT_LIMIT - CUT.len()).len());
+            text.push_str(CUT);
+        }
+        self.msg(code, format_args!("{text}"));
     }
     /// The same for a text which is appended to the output by a function. Nothing is
     /// printed when it returns `false`.
@@ -260,16 +337,21 @@ impl Cli {
     }
 }
 
+fn line_prefix(line: &str, max: usize) -> &str {
+    let mut end = line.len().min(max);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 /// Parts of a line which fit to the limit together with the mark and the end.
 fn short_lines(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
     std::iter::from_fn(move || {
         let line = rest?;
-        let mut end = line.len().min(LINE_SIZE - 2);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (part, next) = line.split_at(end);
+        let part = line_prefix(line, LINE_SIZE - 2);
+        let next = &line[part.len()..];
         rest = (!next.is_empty()).then_some(next);
         Some(part)
     })

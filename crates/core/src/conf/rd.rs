@@ -76,6 +76,11 @@ impl Core {
     /// Check all old and new owners before giving out any new automatic numbers.
     /// Saved configurations already have numbers, which must be checked on undo.
     pub(crate) fn prepare_rds(&self, new: &Config) -> Result<(), String> {
+        // Publication logs the final choice in global_commit.
+        self.prepare_rds_with(new, &|_, _| {})
+    }
+
+    pub(super) fn prepare_rds_with(&self, new: &Config, report: super::Report<'_>) -> Result<(), String> {
         if new.rds.is_empty() {
             return Ok(());
         }
@@ -117,7 +122,7 @@ impl Core {
         }
         // Preview the ID without pinning a default in the candidate. A later
         // commit may inherit a different ID or see a different set of links.
-        let id = std::cell::LazyCell::new(|| self.config_router_id(new, current));
+        let id = std::cell::LazyCell::new(|| self.config_router_id(new, current, report));
         for cf in &new.protos {
             let Some(r) = new.reservation(cf).filter(|r| r.value.get().is_zero()) else { continue };
             let router_id = if cf.router_id == 0 { *id } else { cf.router_id };

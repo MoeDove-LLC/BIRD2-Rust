@@ -158,12 +158,20 @@ impl SetTemplate {
         SetTemplate { ty, known, later, count, last: RefCell::default() }
     }
 
-    pub fn build(&self, values: &[Val]) -> Result<Val, String> {
+    pub fn cached(&self, values: &[Val]) -> Result<Val, String> {
         if let Some((last, set)) = &*self.last.borrow() {
             if last.iter().zip(values).all(|(a, b)| a.same(b)) {
                 return Ok(set.clone());
             }
         }
+        let set = self.build(values)?;
+        self.last.replace(Some((values.into(), set.clone())));
+        Ok(set)
+    }
+
+    /// A command's file name can call functions of the active configuration.
+    /// Evaluating it must leave their cached arguments and results alone.
+    pub fn build(&self, values: &[Val]) -> Result<Val, String> {
         let mut items = self.known.clone();
         let mut add = |from: Val, to: Val| {
             let convert = |v: Val| v.convert(self.ty).unwrap_or(v);
@@ -177,9 +185,7 @@ impl SetTemplate {
         for i in &self.later {
             i.each(values, &mut add)?;
         }
-        let set = Val::Set(Intervals::build(items, true));
-        self.last.replace(Some((values.into(), set.clone())));
-        Ok(set)
+        Ok(Val::Set(Intervals::build(items, true)))
     }
 
     pub fn same(&self, o: &SetTemplate) -> bool {

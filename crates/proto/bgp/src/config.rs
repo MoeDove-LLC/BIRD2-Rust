@@ -899,7 +899,7 @@ impl BgpConfig {
             return p.err("Local role cannot be set on IBGP sessions");
         }
         if self.is_interior() && self.local_role.is_some() {
-            log_warn!("BGP roles are not recommended to be used within AS confederations");
+            p.warn_plain("BGP roles are not recommended to be used within AS confederations");
         }
         let has_enhanced = self.enable_refresh && self.enable_enhanced_refresh;
         let useless = [
@@ -961,7 +961,7 @@ impl BgpConfig {
             return p.err("Keepalive time must be at most hold time");
         }
         if self.keepalive_time > self.hold_time / 2 {
-            log_warn!("Keepalive time should be at most 1/2 of hold time");
+            p.warn_plain("Keepalive time should be at most 1/2 of hold time");
         }
         if matches!(self.send_hold_time, SendHold::Time(t) if t != 0 && t < self.hold_time) {
             return p.err("Send hold time must be zero or at least hold time");

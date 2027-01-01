@@ -813,6 +813,32 @@ fn defined_lists() {
     assert_eq!(log[0].1, "TRUE(clist )");
 }
 
+#[test]
+fn candidate_filename_leaves_active_set_cache_alone() {
+    use crate::conf::lexer::Lexer;
+    let mut core = with(
+        r#"function numbers(int x) -> int set { return [(x)]; }
+           function candidate_path() -> string { print "candidate-filename"; return format(numbers(2)); }"#,
+    );
+    let active = core.config.clone().unwrap();
+    let cf = Config::new("", core.now(), active.root_scope.child(None, false));
+    let mut p = Parser::new(&mut core, cf, Lexer::new("", b"numbers(1)"[..].into(), true)).unwrap();
+    let line = p.term_line().unwrap().0;
+    let cached = |core: &Core| match core.f_eval(&line).unwrap() {
+        Val::Set(Some(v)) => v,
+        _ => panic!(),
+    };
+    let before = cached(&core);
+    let ring = crate::log::EchoRing::new(!0, 65536, core.waker());
+    let (reply, log) = log_capture(|| core.cli_run("configure check (candidate_path()) garbage"));
+    assert!(reply.contains("<INFO> candidate-filename") && reply.contains("9001 "), "{reply}");
+    assert!(log.is_empty());
+    assert!(!std::iter::from_fn(|| ring.pop()).any(|s| s == "candidate-filename"));
+    assert!(Rc::ptr_eq(&before, &cached(&core)));
+    assert_eq!(core.cli_run("eval 2 ~ numbers(2)"), "0023 TRUE\n");
+    assert!(!Rc::ptr_eq(&before, &cached(&core)));
+}
+
 /// Items of sets may have variables: the set has the values which they have when the code
 /// runs. The original takes numbers left on its stack instead.
 #[test]

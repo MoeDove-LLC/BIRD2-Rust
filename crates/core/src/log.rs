@@ -265,17 +265,27 @@ thread_local! {
 /// Log one message to all targets accepting its class.
 pub fn log_msg(level: Level, args: fmt::Arguments<'_>) {
     let msg = args.to_string();
+    write_targets(level, &msg);
+    echo(level, &msg);
+}
+
+/// Startup and file readers report diagnostics to their usual destinations,
+/// without broadcasting a candidate's messages to running sessions.
+pub(crate) fn diagnostic(level: Level, args: fmt::Arguments<'_>) {
+    write_targets(level, &args.to_string());
+}
+
+fn write_targets(level: Level, msg: &str) {
     let captured = CAPTURE.with_borrow_mut(|c| match c {
         Some(list) => {
-            list.push((level, msg.clone()));
+            list.push((level, msg.to_owned()));
             true
         }
         None => false,
     });
     if !captured {
-        lock(&LOGGER).write(level, &msg);
+        lock(&LOGGER).write(level, msg);
     }
-    echo(level, &msg);
 }
 
 /// Run a function and return messages it logged in this thread. They do not

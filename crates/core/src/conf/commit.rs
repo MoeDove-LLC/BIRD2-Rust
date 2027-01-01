@@ -44,9 +44,20 @@ enum Change {
     Undo(Reconfig),
 }
 
+/// A parsed write must still refer to the same publication and queue slot.
+/// The instance is stable even before the first configuration is published.
+pub(crate) struct ConfigTarget {
+    instance: Weak<()>,
+    generation: u64,
+    queue_serial: u64,
+    queued: bool,
+    undo_failed: bool,
+}
+
 /// Progress of reconfiguration.
 #[derive(Default)]
 pub struct ConfState {
+    instance: Rc<()>,
     /// Previous configuration, active until the reconfiguration is finished.
     pub old: Option<Rc<Config>>,
     /// Monotonic within this daemon, including when the same Config is reinstated.
@@ -56,6 +67,8 @@ pub struct ConfState {
     /// A failed rollback still needs attention until a configuration is published.
     undo_failed: bool,
     queued: Option<Change>,
+    /// Retain the last number even if a candidate is cancelled before publication.
+    queue_serial: u64,
     /// Shutdown was requested, no changes are accepted.
     pub shutting_down: bool,
     /// Reconfiguration is running.
@@ -72,6 +85,13 @@ pub struct ConfState {
     is_large: bool,
     /// Prepared for the parser when it is used for the first time.
     pub(super) attr_names: Option<Rc<AttrNames>>,
+}
+
+impl ConfState {
+    fn enqueue(&mut self, change: Change) {
+        self.queue_serial += 1;
+        self.queued = Some(change);
+    }
 }
 
 /// Called with the new and the previous configuration.
@@ -91,6 +111,36 @@ impl Core {
     /// Identity of the active publication. Reading or queueing a candidate does not publish it.
     pub fn config_generation(&self) -> u64 {
         self.conf.generation
+    }
+
+    /// Identity of the change waiting for retirement, local to this daemon.
+    pub fn config_queue_id(&self) -> Option<u64> {
+        self.conf.queued.as_ref().map(|_| self.conf.queue_serial)
+    }
+
+    pub(crate) fn config_target(&self) -> ConfigTarget {
+        ConfigTarget {
+            instance: Rc::downgrade(&self.conf.instance),
+            generation: self.conf.generation,
+            queue_serial: self.conf.queue_serial,
+            queued: self.conf.queued.is_some(),
+            undo_failed: self.conf.undo_failed,
+        }
+    }
+
+    pub(crate) fn config_reject_stale(&mut self, target: ConfigTarget) -> bool {
+        let current = self.config_target();
+        if current.generation == target.generation
+            && current.instance.ptr_eq(&target.instance)
+            && current.queue_serial == target.queue_serial
+            && current.queued == target.queued
+            && current.undo_failed == target.undo_failed
+        {
+            return false;
+        }
+        // Even an obsolete command must give a due timeout priority.
+        self.config_expire_at(Btime::now_mono());
+        true
     }
 
     /// Whether a new submission must wait, even before evaluating its file name.
@@ -138,7 +188,7 @@ impl Core {
         }
         // The running configuration may have changed since this one was parsed.
         if let Err(msg) = self.prepare_config(&cf, ty) {
-            log_err!("{msg}");
+            crate::log::diagnostic(crate::log::Level::Err, format_args!("{msg}"));
             return Err(msg);
         }
         self.conf.undo_session = Weak::new();
@@ -153,7 +203,7 @@ impl Core {
             } else {
                 log_info!("Queueing new configuration");
             }
-            self.conf.queued = Some(change);
+            self.conf.enqueue(change);
             return Ok(CommitResult::Queued);
         }
         Ok(self.commit_result(change))
@@ -241,15 +291,22 @@ impl Core {
             }
             *new.hostname.borrow_mut() = name;
         }
-        new.router_id.set(self.config_router_id(new, old.map(Rc::as_ref)));
+        new.router_id.set(self.config_router_id(new, old.map(Rc::as_ref), &crate::log::log_msg));
     }
 
-    pub(super) fn config_router_id(&self, new: &Config, old: Option<&Config>) -> u32 {
+    pub(super) fn config_router_id(
+        &self,
+        new: &Config,
+        old: Option<&Config>,
+        report: super::Report<'_>,
+    ) -> u32 {
         let Some(old) = old.filter(|_| new.router_id.get() == 0) else { return new.router_id.get() };
         let old_id = old.router_id.get();
         if let Some(patt) = &new.router_id_from {
-            match self.if_choose_router_id(Some(patt), old_id) {
-                0 => log_warn!("Cannot determine router ID, using old one"),
+            match self.choose_router_id(Some(patt), old_id, report) {
+                0 => {
+                    report(crate::log::Level::Warn, format_args!("Cannot determine router ID, using old one"))
+                }
                 id => return id,
             }
         }
@@ -351,7 +408,7 @@ impl Core {
         self.conf.undo = None;
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
-            self.conf.queued = Some(Change::Undo(ty));
+            self.conf.enqueue(Change::Undo(ty));
             return Ok(CommitResult::Queued);
         }
         Ok(self.commit_result(Change::Undo(ty)))
@@ -400,7 +457,7 @@ impl Core {
         self.config_timer_stop();
         let shutdown = Change::New(Rc::new(cf), Reconfig::Hard, Btime::ZERO);
         if self.conf.configuring {
-            self.conf.queued = Some(shutdown);
+            self.conf.enqueue(shutdown);
             return None;
         }
         Some(move |core: &mut Core| {

@@ -5,7 +5,7 @@ use crate::options::Options;
 use bird_core::conf::{Config, ConfigFiles};
 use bird_core::lib::text;
 use bird_core::log::LogTarget;
-use bird_core::sys::proc::{check_access, Access};
+use bird_core::sys::proc::{check_access, check_output, Access};
 use bird_core::sys::unix;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -46,21 +46,10 @@ fn check(path: &Path, access: Access) -> Result<Entry, String> {
         if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_socket()) {
             return Err(format!("Refusing to replace {path:?} with a control socket"));
         }
-    } else {
-        match fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => return Err(err(io::Error::from(io::ErrorKind::IsADirectory))),
-            Ok(meta) if meta.file_type().is_socket() => {
-                return Err(format!("Cannot open socket {path:?} for output"));
-            }
-            Ok(meta) => {
-                check_access(path, access).map_err(err)?;
-                return Ok(Entry::File(meta.dev(), meta.ino()));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => (),
-            Err(e) => return Err(err(e)),
-        }
+        check_access(dir, Access::CreateEntry).map_err(err)?;
+    } else if let Some(meta) = check_output(path, access).map_err(err)? {
+        return Ok(Entry::File(meta.dev(), meta.ino()));
     }
-    check_access(dir, Access::CreateEntry).map_err(err)?;
     Ok(entry)
 }
 

@@ -6,11 +6,12 @@ use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Line, Ty, Val};
 use crate::aspath::Origin;
 use crate::attrs::Adata;
+use crate::conf::Report;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
 use crate::sets::SetItem;
 use crate::table::{Rte, TableConfig};
-use crate::{aspath, log_info, Core};
+use crate::{aspath, Core};
 use bird_lib::{NetAddr, NetType};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -63,6 +64,24 @@ pub(super) enum RouteArg<'a, 'r> {
     Shared(&'a mut Cow<'r, Rte>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EvalMode<'a> {
+    Runtime,
+    Silent,
+    Config(Report<'a>),
+}
+
+impl EvalMode<'_> {
+    fn report(self, level: Level, msg: std::fmt::Arguments<'_>) {
+        match self {
+            EvalMode::Config(report) => report(level, msg),
+            EvalMode::Silent => {}
+            EvalMode::Runtime if level == Level::Err => log_error(msg),
+            EvalMode::Runtime => crate::log::log_msg(level, msg),
+        }
+    }
+}
+
 /// State of evaluation (`struct filter_state`).
 struct Run<'a, 'r> {
     core: &'a Core,
@@ -70,7 +89,7 @@ struct Run<'a, 'r> {
     args: &'a [Val],
     /// Text printed and not logged yet.
     out: String,
-    silent: bool,
+    mode: EvalMode<'a>,
     /// First effective origin used by an implicit check in this export.
     checked_origin: Option<u32>,
     /// Attributes which were set to an undefined list by this run
@@ -127,10 +146,10 @@ pub(super) fn run(
     line: &Line,
     rte: Option<(&NetAddr, RouteArg)>,
     args: &[Val],
-    silent: bool,
+    mode: EvalMode<'_>,
 ) -> Result<Val, FilterResult> {
     let mut r =
-        Run { core, rte, args, out: String::new(), silent, checked_origin: None, undefined: SmallVec::new() };
+        Run { core, rte, args, out: String::new(), mode, checked_origin: None, undefined: SmallVec::new() };
     let mut slots = Slots { list: SLOTS.take(), end: 0 };
     slots.reserve((line.0.slots as usize).max(args.len()));
     slots.list[..args.len()].clone_from_slice(args);
@@ -158,9 +177,7 @@ pub(super) fn run(
                         .get(core.rt.export_to.get())
                         .is_some_and(|ch| core.protos[ch.proto].class.id == ProtoClassId::Bgp)
                 {
-                    if !silent {
-                        log_error(format_args!("filters, line {at}: cannot change or remove OTC"));
-                    }
+                    mode.report(Level::Err, format_args!("filters, line {at}: cannot change or remove OTC"));
                     return Err(FilterResult::Reject);
                 }
             }
@@ -168,9 +185,7 @@ pub(super) fn run(
         }
         Err(Stop::Result(res)) => Err(res),
         Err(Stop::Error(msg)) => {
-            if !silent {
-                log_error(format_args!("filters, line {at}: {msg}"));
-            }
+            mode.report(Level::Err, format_args!("filters, line {at}: {msg}"));
             Err(FilterResult::Error)
         }
     }
@@ -206,9 +221,7 @@ fn item<T: SetItem>(list: &Adata, i: usize) -> Option<T> {
 
 impl<'a> Run<'a, '_> {
     fn flush(&mut self) {
-        if !self.silent {
-            log_info!("{}", self.out);
-        }
+        self.mode.report(Level::Info, format_args!("{}", self.out));
         self.out.clear();
     }
 
@@ -355,7 +368,11 @@ impl<'a> Run<'a, '_> {
                 }
                 Op::Set(s) => {
                     let at = inst.to as usize;
-                    let v = s.build(&own[at..at + s.count as usize])?;
+                    let values = &own[at..at + s.count as usize];
+                    let v = match self.mode {
+                        EvalMode::Config(_) => s.build(values)?,
+                        _ => s.cached(values)?,
+                    };
                     put(&mut slot!(inst.to), v);
                 }
                 Op::Format => {
@@ -437,7 +454,7 @@ impl<'a> Run<'a, '_> {
 
                 Op::Print => {
                     let v = arg!(inst.arg, attr);
-                    if !self.silent {
+                    if !matches!(self.mode, EvalMode::Silent) {
                         self.out += &self.core.format_val(v);
                     }
                 }
@@ -633,5 +650,64 @@ impl<'a> Run<'a, '_> {
         let wanted = if n.net_type() == NetType::Ip4 { NetType::Roa4 } else { NetType::Roa6 };
         // Unknown when the table is for another family
         Ok(if table.addr_type == wanted { t.roa_check(n, asn) as u32 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::{log_capture, EchoRing};
+    use crate::testutil::{temp_dir, DUMMY};
+
+    #[test]
+    fn candidate_diagnostics_leave_runtime_errors_alone() {
+        let mut core = Core::new(vec![&DUMMY]);
+        let bad = "function candidate_failure() -> int { return 1 + candidate_failure(); }";
+        let running = format!("{bad} protocol dummy {{}}");
+        core.config = Some(Rc::new(core.config_parse_str("active", &running).unwrap()));
+        let ring = EchoRing::new(Level::Err.mask(), 65536, core.waker());
+        let path = temp_dir("candidate-error").join("bird.conf");
+        let invalid = format!("{bad} define bad_result = candidate_failure(); protocol dummy {{}}");
+        std::fs::write(&path, &invalid).unwrap();
+        core.params.config_name = path;
+        let error = "filters, line 1: Recursion too deep in function candidate_failure";
+
+        reset_error_limit();
+        // A shared borrow catches any attempt to charge the bucket, regardless of
+        // test speed or the time since the preceding error.
+        ERROR_LIMIT.with_borrow(|_| {
+            for (command, code) in [
+                ("configure check", "8002 "),
+                ("configure", "8002 "),
+                ("configure check (candidate_failure())", "9001 "),
+                ("configure soft timeout (candidate_failure())", "9001 "),
+            ] {
+                let (reply, log) = log_capture(|| core.cli_run(command));
+                assert!(reply.contains(&format!("<ERR> {error}")), "{reply}");
+                assert!(reply.contains(code) && reply.contains("Runtime error while evaluating expression"));
+                assert!(!reply.contains("see log for details"));
+                assert!(log.is_empty(), "{log:?}");
+            }
+            let (parsed, log) = log_capture(|| core.config_parse_str("invalid", &invalid));
+            assert_eq!(
+                parsed.unwrap_err().msg,
+                "Runtime error while evaluating expression; see log for details"
+            );
+            assert_eq!(log, [(Level::Err, error.to_owned())]);
+            let (parsed, _) =
+                log_capture(|| core.config_parse_str("t.conf", "define a = net;\nprotocol dummy {}"));
+            assert_eq!(
+                parsed.unwrap_err().to_string(),
+                "t.conf:1:12 Runtime error while evaluating expression; see log for details"
+            );
+            let (_, log) = log_capture(|| core.async_config());
+            assert!(log.iter().any(|(_, s)| s == error));
+            assert!(log.iter().any(|(_, s)| s.contains("Runtime error while evaluating expression")));
+        });
+        assert!(!std::iter::from_fn(|| ring.pop()).any(|s| s == error || s.contains("candidate-error")));
+        let (reply, log) = log_capture(|| core.cli_run("eval candidate_failure()"));
+        assert_eq!(reply, "8008 runtime error\n");
+        assert_eq!(log, [(Level::Err, error.to_string())]);
+        assert!(std::iter::from_fn(|| ring.pop()).any(|s| s == error));
     }
 }

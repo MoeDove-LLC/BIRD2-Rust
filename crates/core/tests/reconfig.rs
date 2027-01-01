@@ -11,6 +11,7 @@ use std::fs;
 const LIMIT: Btime = Btime::secs(60);
 const PLAIN: &str = "protocol dummy d {}";
 const EXTRA: &str = "ipv4 table spare; protocol dummy d {}";
+const CHANGED: &str = "8010 Configuration state changed\n";
 
 // An in-place change can become inadmissible while another table retires.
 static PROBE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Probe { id, reject: false }), ..DUMMY };
@@ -51,6 +52,100 @@ fn blocked(timeout: Btime) -> (Lab, TableId) {
     assert_eq!(commit(&mut lab, PLAIN, Soft, timeout), Progress);
     lab.settle();
     (lab, t)
+}
+
+// The normal CLI calls the action immediately. Other callers can hold it.
+fn parsed(lab: &mut Lab, line: &str) -> impl FnOnce(&mut Lab) -> String {
+    let cli = Cli::detached();
+    let action = lab.run(|core| core.cli_parse(&cli, line).unwrap());
+    move |lab| {
+        lab.run(|core| action(core, &cli));
+        cli.take_output()
+    }
+}
+
+#[test]
+fn delayed_writes_do_not_follow_another_publication() {
+    let mut lab = Lab::new(&[&PROBE]);
+    assert_eq!(lab.configure(PLAIN), Done);
+    let original = lab.core.config.clone().unwrap();
+    let apply = parsed(&mut lab, "configure soft");
+    assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Done);
+    let confirm = parsed(&mut lab, "configure confirm");
+    let undo = parsed(&mut lab, "configure undo");
+    assert_eq!(lab.run(Core::config_undo), Done);
+    assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &original));
+    assert_eq!(apply(&mut lab), CHANGED);
+
+    assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Done);
+    assert_eq!(confirm(&mut lab), CHANGED);
+    assert_eq!(undo(&mut lab), CHANGED);
+    assert_eq!(lab.core.config_generation(), 4);
+    assert_eq!(lab.run(Core::config_confirm), Confirm);
+    assert_eq!(lab.run(Core::config_undo), Done);
+}
+
+#[test]
+fn delayed_writes_expire_with_their_core() {
+    let early = parsed(&mut Lab::new(&[&PROBE]), "configure undo");
+    assert_eq!(early(&mut Lab::new(&[&PROBE])), CHANGED);
+
+    let mut lab = Lab::new(&[&PROBE]);
+    assert_eq!(lab.configure(PLAIN), Done);
+    let retired = Rc::downgrade(lab.core.config.as_ref().unwrap());
+    let apply = parsed(&mut lab, "configure");
+    drop(lab);
+    assert!(retired.upgrade().is_none());
+
+    let mut lab = Lab::new(&[&PROBE]);
+    assert_eq!(lab.configure(PLAIN), Done);
+    assert_eq!(apply(&mut lab), CHANGED);
+}
+
+#[test]
+fn delayed_writes_do_not_follow_a_replaced_or_cancelled_candidate() {
+    let (mut lab, t) = blocked(Btime::ZERO);
+    let before = parsed(&mut lab, "configure undo");
+    assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Queued);
+    let first = lab.core.config_queue_id().unwrap();
+    let cancel = parsed(&mut lab, "configure undo");
+    let replace = parsed(&mut lab, "configure timeout");
+    assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Queued);
+    let second = lab.core.config_queue_id().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(cancel(&mut lab), CHANGED);
+    assert_eq!(replace(&mut lab), CHANGED);
+    assert_eq!(lab.core.config_queue_id(), Some(second));
+    let cancelled = parsed(&mut lab, "configure undo");
+    assert_eq!(lab.run(Core::config_undo), Unqueued);
+    assert_eq!(lab.core.config_queue_id(), None);
+    assert_eq!(cancelled(&mut lab), CHANGED);
+    assert_eq!(before(&mut lab), CHANGED);
+    assert_eq!(lab.core.config_status(), (Progress, None));
+    lab.core.rt_unlock_table(t);
+    lab.settle();
+    assert_eq!(lab.core.config_generation(), 2);
+    assert_eq!(lab.run(Core::config_undo), Done);
+}
+
+#[test]
+fn delayed_writes_check_access_then_expire_due_undo() {
+    for stale in [false, true] {
+        let mut lab = Lab::new(&[&PROBE]);
+        assert_eq!(lab.configure(PLAIN), Done);
+        let cli = Cli::detached();
+        let restricted = lab.run(|core| core.cli_parse(&cli, "configure undo").unwrap());
+        let earlier = parsed(&mut lab, "configure confirm");
+        assert_eq!(commit(&mut lab, PLAIN, Hard, LIMIT), Done);
+        let confirm = if stale { earlier } else { parsed(&mut lab, "configure confirm") };
+        cli.restricted.set(true);
+        Lab::skip_time(LIMIT + Btime::secs(1));
+        lab.run(|core| restricted(core, &cli));
+        assert_eq!(cli.take_output(), "8007 Access denied\n");
+        assert_eq!(lab.core.config_status(), (Done, Some(Btime::ZERO)));
+        assert_eq!(confirm(&mut lab), if stale { CHANGED } else { "0019 Nothing to do\n" });
+        assert_eq!(lab.core.config_generation(), 3);
+    }
 }
 
 #[test]
@@ -138,14 +233,17 @@ fn blocked_undo_cannot_be_replaced() {
             lab.advance(LIMIT + Btime::secs(1));
         }
         assert_eq!(lab.core.config_status(), (Queued, None));
+        let undo = lab.core.config_queue_id().unwrap();
         lab.log();
         lab.run(Core::async_config);
         assert_eq!(lab.log(), ["SIGHUP ignored for configuration generation 2: Configuration undo pending"]);
         assert_eq!(commit(&mut lab, PLAIN, Soft, LIMIT), Rejected);
         assert_eq!(lab.run(Core::config_undo), Nothing);
         assert_eq!(lab.run(Core::config_confirm), Nothing);
+        assert_eq!(lab.core.config_queue_id(), Some(undo));
         lab.core.rt_unlock_table(t);
         lab.settle();
+        assert_eq!(lab.core.config_queue_id(), None);
         assert_eq!(lab.core.config_generation(), 3);
         assert!(Rc::ptr_eq(lab.core.config.as_ref().unwrap(), &old));
         assert_eq!(lab.core.config_status(), (Done, None));
@@ -186,6 +284,7 @@ fn rejected_undo_stops_the_timer_and_allows_retry() {
         for manual in [false, true] {
             let (mut lab, t) = blocked(LIMIT);
             let old = lab.core.conf.old.clone().unwrap();
+            let undo = parsed(&mut lab, "configure undo");
             if !queued {
                 lab.core.rt_unlock_table(t);
                 lab.settle();
@@ -204,6 +303,7 @@ fn rejected_undo_stops_the_timer_and_allows_retry() {
             assert_eq!(lab.core.config_status(), (Rejected, None));
             assert_eq!(lab.run(Core::config_confirm), Nothing);
             refuse_soft(&mut lab, false);
+            assert_eq!(undo(&mut lab), CHANGED);
             lab.advance(LIMIT + Btime::secs(1));
             assert_eq!(lab.core.config_generation(), 2);
             assert_eq!(lab.run(Core::config_undo), Done);

@@ -169,6 +169,51 @@ fn log_targets() {
 }
 
 #[test]
+fn check_output_paths() {
+    let dir = Dir::new();
+    let mut core = core();
+    let conf = dir.0.join("main.conf");
+    let part = dir.0.join("part.conf");
+    let ring = dir.0.join("ring");
+    let first = dir.file("first.mrt");
+    let last = dir.file("last.mrt");
+    std::fs::write(&conf, "include \"part.conf\";\nprotocol dummy { disabled; }").unwrap();
+    std::fs::write(&ring, "keep").unwrap();
+    core.params.config_name = conf.clone();
+
+    for path in [dir.file(""), dir.file("missing/log"), dir.file("ring/child")] {
+        for output in [
+            format!(r#"log "{path}" all;"#),
+            format!(r#"log fixed "{path}" 16384 all;"#),
+            format!(r#"mrtdump "{path}"; mrtdump "{last}";"#),
+        ] {
+            std::fs::write(&part, format!("\n{output}")).unwrap();
+            let reply = core.cli_run("configure check");
+            let err = core.config_parse_file(&conf).unwrap_err();
+            assert!(reply.contains(&format!("8002 {err}")), "{reply} {err}");
+            assert_eq!(err.file, dir.file("part.conf"));
+            assert_eq!(err.line, 2);
+            assert!(err.msg.contains(&path), "{err}");
+            assert!(!Path::new(&last).exists());
+        }
+    }
+
+    let outputs =
+        format!(r#"log fixed "{}" 16384 all; mrtdump "{first}"; mrtdump "{last}";"#, ring.display());
+    std::fs::write(&part, &outputs).unwrap();
+    assert!(core.cli_run("configure check").contains("0020 Configuration OK"));
+    let (cf, files) = core.config_parse_sources(&conf).unwrap();
+    assert_eq!(files.earlier_mrtdumps, [first.as_str()]);
+    assert_eq!(cf.mrtdump_file.as_ref(), Some(&last));
+    assert_eq!(std::fs::read(&ring).unwrap(), b"keep");
+    assert!(!Path::new(&first).exists() && !Path::new(&last).exists());
+    // A normal load still checks all declarations, including the superseded one.
+    let cf = core.config_read_file(&conf).unwrap();
+    assert_eq!(cf.mrtdump_file.as_ref(), Some(&last));
+    assert!(Path::new(&first).is_file() && Path::new(&last).is_file());
+}
+
+#[test]
 fn literals() {
     let cf = parse_with_proto(
         "define i = 0x1F; define t = \"a\\b\"; define q = 1.2.3.4; define b = 01:23:45:67:89:ab:cd:ef:01:02:03:04:05:06:07:08;
@@ -438,13 +483,66 @@ fn other_encodings() {
     let text = b"define a = \"\xe9\xff\"; define same = \"\xe9\xff\" = a && \"\xe9\xff\" ~ \"?\xff\" && !(\"\xe8\xff\" ~ a);
         protocol opts { password \"k\xedl\"; interface \"\xe9*\"; }";
     let lexer = Lexer::new("t.conf", text[..].into(), false);
-    let (cf, _) = core().config_parse_text("t.conf", lexer).unwrap();
+    let (cf, _) = core().config_parse_text("t.conf", lexer, ReadMode::Load, None).unwrap();
     let Val::String(a) = constant(&cf, "a") else { panic!() };
     assert_eq!(*bird_lib::text::encode(&a), *b"\xe9\xff");
     assert!(matches!(constant(&cf, "same"), Val::Bool(true)));
     let o = cf.protos[0].spec::<Options>();
     assert_eq!(*o.passwords[0].key, *b"k\xedl");
     assert_eq!(bird_lib::text::encode(o.ifaces[0].0[0].pattern.as_deref().unwrap())[..], *b"\xe9*");
+}
+
+#[test]
+fn candidate_router_id_diagnostics() {
+    use crate::iface::{IfFlags, Ifa};
+    use crate::log::log_capture;
+    static AUTO: ProtoClass = ProtoClass {
+        postconfig: |p, cf| {
+            p.cf.reserve_rd(cf, None);
+            Ok(())
+        },
+        ..crate::testutil::DUMMY_CLASS
+    };
+    let mut core = Core::new(vec![&AUTO]);
+    let active = Rc::new(Config::new("active", core.now(), Scope::root()));
+    active.router_id.set(7);
+    core.config = Some(active.clone());
+    let dir = Dir::new();
+    core.params.config_name = dir.0.join("bird.conf");
+    std::fs::write(
+        &core.params.config_name,
+        r#"router id from "candidate0";
+           function constant_value() -> int { print "candidate-constant"; return 9; }
+           define status = constant_value();
+           protocol dummy { disabled; }"#,
+    )
+    .unwrap();
+    let check = |core: &mut Core, message: &str| {
+        let (reply, log) = log_capture(|| core.cli_run("configure check"));
+        assert!(reply.contains(message) && reply.ends_with("0020 Configuration OK\n"), "{reply}");
+        assert!(reply.contains("<INFO> candidate-constant"), "{reply}");
+        assert!(reply.contains("Symbol 'status' overrides existing keyword"), "{reply}");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(active.router_id.get(), 7);
+        let path = core.params.config_name.clone();
+        let (load, log) = log_capture(|| core.config_parse_file(&path));
+        load.unwrap();
+        assert!(!log.iter().any(|(_, text)| text.contains("router ID")), "{log:?}");
+    };
+    check(&mut core, "<WARN> Cannot determine router ID, using old one");
+    let iface = core.if_get_by_name("candidate0");
+    iface.flags.set(IfFlags::ADMIN_UP);
+    let ip = IpAddr::parse("192.0.2.1").unwrap();
+    iface.addrs.borrow_mut().push(Rc::new(Ifa {
+        iface: Rc::downgrade(&iface),
+        prefix: NetAddr::host(ip),
+        ip,
+        brd: IpAddr::NONE,
+        opposite: IpAddr::NONE,
+        scope: bird_lib::Scope::Universe,
+        flags: Cell::default(),
+    }));
+    check(&mut core, "<INFO> Chosen router ID 192.0.2.1 according to interface candidate0");
 }
 
 /// Included files are found next to the configuration in any directory.

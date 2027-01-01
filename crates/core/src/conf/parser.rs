@@ -25,6 +25,7 @@ use super::{CfError, CfResult, Config, ProtoConfig};
 use crate::filter::block::Block;
 use crate::filter::{AttrDef, Line, Ty, Val};
 use crate::iface::Iface;
+use crate::log::Level;
 use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::{MS, S, US};
@@ -46,6 +47,9 @@ pub struct Parser<'a> {
     table_orders: Vec<TableOrder>,
     pub(super) labelled: Vec<super::igp::Labelled>,
     pub(super) vpn_imports: Vec<(Rc<str>, Rc<TableConfig>)>,
+    pub(super) read_mode: super::ReadMode,
+    /// Held by the configuration command until its outcome is known.
+    pub(crate) report: Option<crate::cli::ConfigReport>,
     pub(super) earlier_mrtdumps: Vec<String>,
     /// What has to be checked when everything is known, with the place for its messages.
     end_checks: Vec<(Pos, EndCheck)>,
@@ -100,6 +104,8 @@ impl<'a> Parser<'a> {
             table_orders: vec![],
             labelled: vec![],
             vpn_imports: vec![],
+            read_mode: super::ReadMode::ParseOnly,
+            report: None,
             earlier_mrtdumps: vec![],
             end_checks: vec![],
             lex,
@@ -223,15 +229,28 @@ impl<'a> Parser<'a> {
             p => *p = Some(Partial { len, expecting: smallvec![next] }),
         }
     }
-    /// Log a warning about the last consumed token (`cf_warn`).
+    /// Report a warning about the last consumed token (`cf_warn`).
     #[cold]
     #[inline(never)]
     pub fn warn(&self, msg: impl std::fmt::Display) {
         let e = self.error("");
         if e.file.is_empty() {
-            crate::log_warn!("{msg}");
+            self.warn_plain(msg);
         } else {
-            crate::log_warn!("{}:{}:{}: {msg}", e.file, e.line, e.col);
+            self.warn_plain(format_args!("{}:{}:{}: {msg}", e.file, e.line, e.col));
+        }
+    }
+
+    /// A warning about the configuration as a whole, without a token position.
+    pub fn warn_plain(&self, msg: impl std::fmt::Display) {
+        self.diagnose(Level::Warn, format_args!("{msg}"));
+    }
+
+    pub(crate) fn diagnose(&self, level: Level, msg: std::fmt::Arguments<'_>) {
+        match &self.report {
+            Some(report) => report.borrow_mut().push(level, msg),
+            None if self.lex.cli => crate::log::log_msg(level, msg),
+            None => crate::log::diagnostic(level, msg),
         }
     }
 
@@ -409,10 +428,7 @@ impl<'a> Parser<'a> {
     /// Evaluate a term which cannot depend on a route (`cf_eval`).
     pub fn const_term(&mut self) -> CfResult<Val> {
         let (line, _) = self.term_line()?;
-        match self.core.f_eval(&line) {
-            Ok(v) => Ok(v),
-            Err(_) => self.err("Runtime error while evaluating expression; see log for details"),
-        }
+        self.eval_constant(&line)
     }
     /// Value of the current literal selected by `f`, or of an expression with
     /// the result accepted by `g`.

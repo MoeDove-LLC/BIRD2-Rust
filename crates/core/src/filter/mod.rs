@@ -30,7 +30,7 @@ use crate::table::Rte;
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
-use interp::RouteArg;
+use interp::{EvalMode, RouteArg};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -316,7 +316,8 @@ impl Core {
         self.f_run_route(f, (n, RouteArg::Own(r)), args, silent)
     }
     fn f_run_route(&self, f: &Filter, r: (&NetAddr, RouteArg), args: &[Val], silent: bool) -> FilterResult {
-        match interp::run(self, &f.root, Some(r), args, silent) {
+        let mode = if silent { EvalMode::Silent } else { EvalMode::Runtime };
+        match interp::run(self, &f.root, Some(r), args, mode) {
             Err(res) => res,
             Ok(_) => {
                 if !silent {
@@ -337,7 +338,7 @@ impl Core {
         r: Option<(&NetAddr, &mut Rte)>,
         args: &[Val],
     ) -> Result<Val, FilterResult> {
-        interp::run(self, l, r.map(|(n, r)| (n, RouteArg::Own(r))), args, false)
+        interp::run(self, l, r.map(|(n, r)| (n, RouteArg::Own(r))), args, EvalMode::Runtime)
     }
 
     /// Evaluate a constant expression (`f_eval`).

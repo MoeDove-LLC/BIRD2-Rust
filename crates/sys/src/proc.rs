@@ -5,6 +5,7 @@ use crate::check;
 use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 /// Name of a failed system call with its error, printed as `setgid: %m`.
@@ -40,6 +41,29 @@ pub fn check_access(path: &Path, access: Access) -> io::Result<()> {
     };
     // SAFETY: path is a live, nul-terminated string.
     check(unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) }).map(drop)
+}
+
+/// Check an output without opening it. For an existing file the caller may
+/// also need its identity to check for aliases of a configuration input.
+pub fn check_output(path: &Path, access: Access) -> io::Result<Option<std::fs::Metadata>> {
+    match path.metadata() {
+        Ok(m) if m.is_dir() => Err(io::Error::from_raw_os_error(libc::EISDIR)),
+        Ok(m) if m.file_type().is_socket() => Err(io::Error::from_raw_os_error(libc::ENXIO)),
+        Ok(m) => {
+            check_access(path, access)?;
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            let bytes = path.as_os_str().as_bytes();
+            if path.file_name().is_none() || bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+                return Err(e);
+            }
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            check_access(dir, Access::CreateEntry)?;
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Disable transparent huge pages (`resource_sys_init`). Call it before memory is allocated.

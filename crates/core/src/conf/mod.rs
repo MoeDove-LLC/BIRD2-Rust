@@ -31,9 +31,9 @@ pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
 pub use tcpauth::{TcpAuth, TcpAuthOptions};
 
 use crate::channel::ChannelConfig;
-use crate::cli::{CliAction, CliRef};
+use crate::cli::{CliAction, CliRef, ConfigReport};
 use crate::iface::{Iface, IfacePatt};
-use crate::log::LogConfig;
+use crate::log::{Level, LogConfig};
 use crate::proto::{ProtoClass, ProtoId};
 use crate::table::TableConfig;
 use crate::Core;
@@ -58,6 +58,9 @@ pub struct CfError {
     pub col: u32,
 }
 pub type CfResult<T = ()> = Result<T, Box<CfError>>;
+
+/// Warnings, prints and expression errors belong to the current read.
+pub(crate) type Report<'a> = &'a dyn Fn(Level, fmt::Arguments<'_>);
 
 impl fmt::Display for CfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -305,6 +308,19 @@ pub enum ReadError {
     Parse(Box<CfError>),
 }
 
+/// What to do with output declarations during this read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    /// Normal startup and reload still open each file to detect failures.
+    Load,
+    /// Online configuration check, with the daemon's credentials.
+    Check,
+    /// Plain -p only checks the syntax and values of these options.
+    ParseOnly,
+    /// Startup preflight checks the complete list separately.
+    Preflight,
+}
+
 /// Files encountered while parsing a configuration.
 pub struct ConfigFiles {
     /// Source files in read order, including the expansion of wildcards.
@@ -325,16 +341,16 @@ impl ConfigFiles {
 impl Core {
     /// Parse a configuration file with all includes.
     pub fn config_parse_file(&mut self, name: &Path) -> CfResult<Config> {
-        self.parse_sources(name, false).map(|(cf, _)| cf)
+        self.parse_sources(name, ReadMode::Load).map(|(cf, _)| cf)
     }
 
     /// Also return the file names needed for startup checks.
     pub fn config_parse_sources(&mut self, name: &Path) -> CfResult<(Config, ConfigFiles)> {
-        self.parse_sources(name, true)
+        self.parse_sources(name, ReadMode::Preflight)
     }
 
-    fn parse_sources(&mut self, name: &Path, preflight: bool) -> CfResult<(Config, ConfigFiles)> {
-        self.read_sources(name, preflight).map_err(|e| match e {
+    fn parse_sources(&mut self, name: &Path, mode: ReadMode) -> CfResult<(Config, ConfigFiles)> {
+        self.read_sources(name, mode, None).map_err(|e| match e {
             ReadError::Parse(e) => e,
             ReadError::Open(e) => Box::new(CfError {
                 msg: format!(
@@ -351,27 +367,47 @@ impl Core {
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
-        self.read_sources(name, false).map(|(cf, _)| cf)
+        self.read_sources(name, ReadMode::Load, None).map(|(cf, _)| cf)
     }
 
-    fn read_sources(&mut self, name: &Path, preflight: bool) -> Result<(Config, ConfigFiles), ReadError> {
+    pub(crate) fn read_sources(
+        &mut self,
+        name: &Path,
+        mode: ReadMode,
+        report: Option<ConfigReport>,
+    ) -> Result<(Config, ConfigFiles), ReadError> {
         let (text, rest) = lexer::Source::open(name).map_err(ReadError::Open)?;
         let name = bird_lib::text::decode(name.as_os_str().as_bytes());
         let mut lex = Lexer::of_source(&name, text, rest, false);
-        lex.patterns = preflight.then(Default::default);
-        self.config_parse_text(&name, lex).map_err(ReadError::Parse)
+        lex.patterns = (mode == ReadMode::Preflight).then(Default::default);
+        self.config_parse_text(&name, lex, mode, report).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        self.config_parse_text(name, Lexer::new(name, text.as_bytes().into(), false)).map(|(cf, _)| cf)
+        let lex = Lexer::new(name, text.as_bytes().into(), false);
+        self.config_parse_text(name, lex, ReadMode::Load, None).map(|(cf, _)| cf)
     }
-    fn config_parse_text(&mut self, name: &str, text: Lexer) -> CfResult<(Config, ConfigFiles)> {
+    fn config_parse_text(
+        &mut self,
+        name: &str,
+        text: Lexer,
+        mode: ReadMode,
+        report: Option<ConfigReport>,
+    ) -> CfResult<(Config, ConfigFiles)> {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
         let mut p = Parser::new(self, cf, text)?;
+        p.report = report;
+        p.read_mode =
+            if mode == ReadMode::Load && p.core.params.parse_only { ReadMode::ParseOnly } else { mode };
         grammar::parse_config(&mut p)?;
-        if let Err(msg) = p.core.prepare_rds(&p.cf) {
+        let rds = if p.read_mode == ReadMode::Load {
+            p.core.prepare_rds(&p.cf)
+        } else {
+            p.core.prepare_rds_with(&p.cf, &|level, msg| p.diagnose(level, msg))
+        };
+        if let Err(msg) = rds {
             return p.err(msg);
         }
         p.cf.text_size = p.lex.size;
@@ -391,6 +427,12 @@ impl Core {
         };
         let cf = Config::new("", self.now(), scope);
         let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line)[..].into(), true))?;
-        p.command(cli)
+        let result = p.command(cli);
+        if result.is_err() {
+            if let Some(report) = p.report {
+                report.borrow().finish(Some(cli));
+            }
+        }
+        result
     }
 }

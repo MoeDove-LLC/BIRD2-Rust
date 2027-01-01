@@ -5,9 +5,9 @@
 mod usage;
 
 use crate::channel::ChannelId;
-use crate::cli::{CliAction, CliCommand, CliRef, CORE_COMMANDS};
+use crate::cli::{CliAction, CliCommand, CliRef, ConfigReport, CORE_COMMANDS};
 use crate::conf::symbols::{hash_of, Name};
-use crate::conf::{CfResult, CommitResult, Parser, ReadError, Reconfig, SymClass, SymRef, Tok};
+use crate::conf::{CfResult, CommitResult, Parser, ReadError, ReadMode, Reconfig, SymClass, SymRef, Tok};
 use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
 use crate::proto::{ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
@@ -89,8 +89,8 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     "configure soft", "[\"<file>\"] [timeout [<sec>]]",
         "Reload configuration and ignore changes in filters", |p| configure(p, Reconfig::Soft);
     "configure confirm", "", "Confirm last configuration change - deactivate undo timeout",
-        |_| Ok(Box::new(Core::cmd_reconfig_confirm));
-    "configure undo", "", "Undo last configuration change", |_| Ok(Box::new(Core::cmd_reconfig_undo));
+        |p| config_write(p, false, Core::cmd_reconfig_confirm);
+    "configure undo", "", "Undo last configuration change", |p| config_write(p, false, Core::cmd_reconfig_undo);
     "configure status", "", "Show configuration status", |_| Ok(Box::new(Core::cmd_reconfig_status));
     "configure check", "[\"<file>\"]", "Parse configuration and check its validity", configure_check;
     "down", "", "Shut the daemon down", |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, false)));
@@ -144,7 +144,7 @@ impl Parser<'_> {
         };
         let Some((len, command)) = best else { return self.skip_command() };
         // File names and timeouts can evaluate filter expressions while parsing.
-        // Reject before parsing either argument. Only the action emits a reply.
+        // Reject before parsing either argument.
         let submit = matches!(command.path, "configure" | "configure soft");
         if (submit || command.path == "configure check") && cli.restricted.get() {
             return Ok(Box::new(|_, cli| {
@@ -538,20 +538,45 @@ fn config_name(p: &mut Parser<'_>) -> CfResult<Option<PathBuf>> {
     let given = matches!(p.peek(), Tok::Text(_)) || p.at_conf_expr();
     Ok(if given { Some(text::path(&p.text()?)) } else { None })
 }
+
+/// The CLI normally runs the action immediately, but cli_parse also permits
+/// the caller to hold it across another command or a timer expiry.
+fn config_write(
+    p: &Parser<'_>,
+    submit: bool,
+    write: impl FnOnce(&mut Core, &CliRef) + 'static,
+) -> CfResult<CliAction> {
+    let target = p.core.config_target();
+    Ok(Box::new(move |core, cli| {
+        let refused = if submit { core.reject_reconfig(cli) } else { cli.access_restricted() };
+        if refused {
+            return;
+        }
+        if core.config_reject_stale(target) {
+            return cli_msg!(cli, 8010, "Configuration state changed");
+        }
+        write(core, cli);
+    }))
+}
+
 fn configure(p: &mut Parser<'_>, ty: Reconfig) -> CfResult<CliAction> {
+    let report = p.report.get_or_insert_default().clone();
     let name = if p.bare_ident(0) == Some("timeout") { None } else { config_name(p)? };
     let mut timeout = 0;
     if p.bare_ident(0) == Some("timeout") {
         p.advance()?;
         timeout = if p.at_expr() { p.expr()? } else { DEFAULT_CONFIGURE_TIMEOUT };
     }
-    Ok(Box::new(move |core, cli| core.cmd_reconfig(cli, name, ty, timeout)))
+    config_write(p, true, move |core, cli| core.cmd_reconfig(cli, name, ty, timeout, report))
 }
 fn configure_check(p: &mut Parser<'_>) -> CfResult<CliAction> {
+    let report = p.report.get_or_insert_default().clone();
     let name = config_name(p)?;
     Ok(Box::new(move |core, cli| {
-        let cf = if cli.access_restricted() { None } else { core.cmd_read_config(cli, name) };
-        if let Some(cf) = cf {
+        if cli.access_restricted() {
+            return;
+        }
+        if let Some(cf) = core.cmd_read_config(cli, name, ReadMode::Check, &report) {
             cli_msg!(cli, 20, "Configuration OK");
             if cf.is_large() {
                 core.trim_after_configuration();
@@ -626,15 +651,25 @@ impl Core {
 
     /// Read a configuration, the default file if `name` is `None`; errors are
     /// reported to the session.
-    fn cmd_read_config(&mut self, cli: &CliRef, name: Option<PathBuf>) -> Option<crate::conf::Config> {
+    fn cmd_read_config(
+        &mut self,
+        cli: &CliRef,
+        name: Option<PathBuf>,
+        mode: ReadMode,
+        report: &ConfigReport,
+    ) -> Option<crate::conf::Config> {
         let name = name.unwrap_or_else(|| self.params.config_name.clone());
         let shown = text::decode(name.as_os_str().as_bytes());
-        cli_msg!(cli, -2, "Reading configuration from {shown}");
-        match self.config_read_file(&name) {
-            Ok(cf) => return Some(cf),
-            Err(ReadError::Parse(e)) => cli_msg!(cli, 8002, "{e}"),
+        cli.config_msg(-2, format_args!("Reading configuration from {shown}"));
+        let result = self.read_sources(&name, mode, Some(report.clone()));
+        if mode == ReadMode::Check || result.is_err() {
+            report.borrow().finish(Some(cli));
+        }
+        match result {
+            Ok((cf, _)) => return Some(cf),
+            Err(ReadError::Parse(e)) => cli.config_msg(8002, format_args!("{e}")),
             Err(ReadError::Open(e)) => {
-                cli_msg!(cli, 8002, "{shown}: {}", crate::conf::errno_text(&e))
+                cli.config_msg(8002, format_args!("{shown}: {}", crate::conf::errno_text(&e)))
             }
         }
         None
@@ -654,14 +689,20 @@ impl Core {
         }
         false
     }
-    fn cmd_reconfig(&mut self, cli: &CliRef, name: Option<PathBuf>, ty: Reconfig, timeout: u32) {
-        if self.reject_reconfig(cli) {
-            return;
-        }
-        let Some(cf) = self.cmd_read_config(cli, name) else { return };
-        let r = match self.try_config_commit(cf, ty, Btime::secs(timeout as i64)) {
+    fn cmd_reconfig(
+        &mut self,
+        cli: &CliRef,
+        name: Option<PathBuf>,
+        ty: Reconfig,
+        timeout: u32,
+        report: ConfigReport,
+    ) {
+        let Some(cf) = self.cmd_read_config(cli, name, ReadMode::Load, &report) else { return };
+        let result = self.try_config_commit(cf, ty, Btime::secs(timeout as i64));
+        report.borrow().finish(result.is_err().then_some(cli.as_ref()));
+        let r = match result {
             Ok(r) => r,
-            Err(msg) => return cli_msg!(cli, 8002, "{msg}"),
+            Err(msg) => return cli.config_msg(8002, format_args!("{msg}")),
         };
         if r != CommitResult::Shutdown && timeout > 0 {
             self.conf.undo_session = Rc::downgrade(cli);
@@ -672,17 +713,13 @@ impl Core {
         reconfig_msg(cli, r);
     }
     fn cmd_reconfig_confirm(&mut self, cli: &CliRef) {
-        if !cli.access_restricted() {
-            reconfig_msg(cli, self.config_confirm());
-        }
+        reconfig_msg(cli, self.config_confirm());
     }
     fn cmd_reconfig_undo(&mut self, cli: &CliRef) {
-        if !cli.access_restricted() {
-            cli_msg!(cli, -21, "Undo requested");
-            match self.try_config_undo() {
-                Ok(r) => reconfig_msg(cli, r),
-                Err(msg) => cli_msg!(cli, 8002, "{msg}"),
-            }
+        cli_msg!(cli, -21, "Undo requested");
+        match self.try_config_undo() {
+            Ok(r) => reconfig_msg(cli, r),
+            Err(msg) => cli_msg!(cli, 8002, "{msg}"),
         }
     }
     fn cmd_reconfig_status(&mut self, cli: &CliRef) {

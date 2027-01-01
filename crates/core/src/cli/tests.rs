@@ -192,15 +192,17 @@ fn configured(case: &str) -> (Core, String, String) {
     (core, default, other)
 }
 
+fn checked(reply: &str, file: &str) {
+    assert!(reply.starts_with(&format!("0002-Reading configuration from {file}\n")), "{reply}");
+    assert!(reply.ends_with("0020 Configuration OK\n"), "{reply}");
+}
+
 #[test]
 fn configure_actions_with_matching_constants() {
     let (mut core, default, other) = configured("actions");
     let original = core.config.clone().unwrap();
     assert_eq!(core.cli_run("configure status"), "0003-Daemon is up and running\n0000 \n");
-    assert_eq!(
-        core.cli_run("configure check"),
-        format!("0002-Reading configuration from {default}\n0020 Configuration OK\n")
-    );
+    checked(&core.cli_run("configure check"), &default);
     assert_eq!(core.cli_run("configure confirm"), "0019 Nothing to do\n");
     assert_eq!(core.cli_run("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
     for verb in ["status", "confirm", "undo", "check"] {
@@ -303,10 +305,7 @@ fn configure_protects_confirmation_and_queued_undo() {
             assert_eq!(reply, format!("8010 Configuration {reason}\n"), "{line}");
             assert!(log.is_empty(), "{line}: {log:?}");
         }
-        assert_eq!(
-            core.cli_run("configure check (status)"),
-            format!("0002-Reading configuration from {other}\n0020 Configuration OK\n")
-        );
+        checked(&core.cli_run("configure check (status)"), &other);
         assert_eq!(core.config_generation(), 2);
         assert!(Rc::ptr_eq(core.conf.old.as_ref().unwrap(), &original));
     };
@@ -326,6 +325,85 @@ fn configure_protects_confirmation_and_queued_undo() {
     core.run_once(Btime::ZERO);
     assert_eq!(core.config_generation(), 3);
     assert!(Rc::ptr_eq(core.config.as_ref().unwrap(), &original));
+}
+
+#[test]
+fn candidate_messages_follow_the_request() {
+    let (mut core, _, other) = configured("diagnostics");
+    let cli = Cli::detached();
+    std::fs::write(
+        &other,
+        r#"function marker() -> int { print "reading file"; return 9; }
+        define status = marker(); wrong;"#,
+    )
+    .unwrap();
+    for command in ["configure", "configure soft", "configure check"] {
+        let line = format!("{command} (filename())");
+        let bad = format!("{line} garbage");
+        let (e, log) = log_capture(|| core.cli_parse(&cli, &bad).err().unwrap());
+        cli_msg!(cli, 9001, "{}", e.msg);
+        let reply = cli.take_output();
+        assert_eq!(reply, format!("1000-<INFO> evaluated name\n9001 {}\n", e.msg));
+        assert!(log.is_empty());
+        assert_eq!(core.cli_run(&bad), reply);
+        let (reply, log) = log_capture(|| core.cli_run(&line));
+        assert!(log.is_empty(), "{log:?}");
+        assert!(reply.contains("evaluated name") && reply.contains("reading file"), "{reply}");
+        assert!(reply.contains("Symbol 'status' overrides existing keyword"), "{reply}");
+        assert!(reply.lines().last().unwrap().starts_with("8002 "), "{reply}");
+    }
+}
+
+#[test]
+fn candidate_early_exit_reports_to_the_caller() {
+    let mut core = Core::new(vec![&IDLE]);
+    let functions = r#"function stopped() -> int { error "stop"; return 1; }
+                       function quiet() -> int { reject; return 1; }"#;
+    let active = format!("{functions} protocol dummy {{}}");
+    core.config = Some(Rc::new(core.config_parse_str("active", &active).unwrap()));
+    let invalid = format!("{functions} define bad_result = stopped();");
+    core.params.config_name = crate::testutil::temp_dir("early-exit").join("bird.conf");
+    std::fs::write(&core.params.config_name, &invalid).unwrap();
+
+    let reason = "Runtime error while evaluating expression";
+    let (parsed, log) = log_capture(|| core.config_parse_str("direct", &invalid));
+    assert_eq!(parsed.unwrap_err().msg, format!("{reason}; see log for details"));
+    assert_eq!(log, [(Level::Info, "stop".to_owned())]);
+    for (command, code, message) in [
+        ("configure check", "8002 ", true),
+        ("configure (stopped())", "9001 ", true),
+        ("configure timeout (quiet())", "9001 ", false),
+    ] {
+        let (reply, log) = log_capture(|| core.cli_run(command));
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(reply.contains("1000-<INFO> stop\n"), message, "{reply}");
+        assert_eq!(reply.lines().filter(|s| s.as_bytes().get(4) == Some(&b' ')).count(), 1);
+        assert!(reply.lines().last().unwrap().starts_with(code), "{reply}");
+        assert!(reply.ends_with(&format!("{reason}\n")), "{reply}");
+    }
+}
+
+#[test]
+fn candidate_messages_fit_the_reply() {
+    let (mut core, default, _) = configured("diagnostic-limits");
+    let text = "𐐷界".repeat(700);
+    let prints = format!(r#"print "{text}";"#).repeat(24);
+    let start = format!("function marker() -> int {{ {prints} return 9; }} define status = marker();");
+    std::fs::write(&default, format!("{start} protocol dummy {{ disabled; }}")).unwrap();
+    let reply = core.cli_run("configure check");
+    checked(&reply, &default);
+    assert!(reply.len() <= OUTPUT_KEPT && reply.contains("𐐷界"));
+    assert_eq!(reply.matches("Configuration diagnostics truncated").count(), 1);
+    assert!(reply.lines().all(|line| line.len() < LINE_SIZE - 1 && !line.starts_with("8000")));
+    assert_eq!(reply.lines().filter(|s| s.as_bytes().get(4) == Some(&b' ')).count(), 1);
+    std::fs::write(&default, format!("{start} define a = net;")).unwrap();
+    let error = core.cli_run("configure");
+    assert!(error.contains("No route to access") && error.contains("8002 "));
+    assert!(!error.contains("see log for details") && error.len() <= OUTPUT_KEPT);
+    core.params.config_name = format!("{default}/{text}").into();
+    let error = core.cli_run("configure check");
+    assert!(error.starts_with("0002-") && error.lines().last().unwrap().starts_with("8002 "));
+    assert_eq!(error.matches("[truncated]").count(), 2);
 }
 
 /// A client which does not read must not stop a reconfiguration, but only when it reads

@@ -135,6 +135,54 @@ impl Client {
 }
 
 #[test]
+fn configure_check_does_not_change_includes() {
+    use bird_core::proto::ProtoClass;
+
+    static DEVICE: ProtoClass = ProtoClass { start_keywords: &["device"], ..bird_testkit::DUMMY };
+    let d = Daemon::new("check-includes");
+    std::fs::set_permissions(&d.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut core = bird_core::Core::new(vec![&DEVICE]);
+    let candidate = d.dir.join("candidate");
+    core.params.config_name = candidate.clone();
+    let missing = d.dir.join("missing.part");
+    let last = d.dir.join("last.part");
+    let include = r#"include "missing.part";"#;
+    let proto = "protocol device { disabled; }";
+    let check = |core: &mut bird_core::Core, contents: &str, expected: &str| {
+        std::fs::write(&candidate, contents).unwrap();
+        let reply = core.cli_run("configure check");
+        assert!(reply.contains(expected), "{contents}: {reply}");
+        assert_eq!(core.config_generation(), 0);
+        assert!(!missing.exists() && !last.exists(), "{contents}");
+    };
+
+    // A rejected check of another candidate must not repair this missing include.
+    d.configure(&format!("{include}\n{proto}"));
+    let missing_input = || {
+        let (ok, err) = d.run(&["-p"]);
+        assert!(!ok && err.contains("Unable to open included file"), "{err}");
+    };
+    missing_input();
+    let name = missing.display();
+    for output in [
+        format!(r#"log "{name}" all;"#),
+        format!(r#"log fixed "{name}" 16384 all;"#),
+        format!(r#"mrtdump "{name}"; mrtdump "{}";"#, last.display()),
+    ] {
+        check(&mut core, &format!("{output}\nwrong;"), "8002 ");
+        missing_input();
+        for content in [format!("{output}\n{include}"), format!("{include}\n{output}")] {
+            check(&mut core, &format!("{content}\n{proto}"), "Unable to open included file");
+        }
+        let valid = format!("{output}\ninclude \"*.part\";\n{proto}");
+        check(&mut core, &valid, "0020 Configuration OK");
+        assert!(d.run(&["-p", "-c", "candidate"]).0);
+        assert!(!last.exists());
+        missing_input();
+    }
+}
+
+#[test]
 fn check_start() {
     let d = Daemon::new("check-start");
     d.configure("router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n");

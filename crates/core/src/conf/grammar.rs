@@ -2,7 +2,7 @@
 //! `sysdep/unix/config.Y`).
 
 use super::lexer::{errno_text, Tok};
-use super::{CfResult, CliConfig, Parser, ProtoConfig, SymClass, SymRef};
+use super::{CfResult, CliConfig, Parser, ProtoConfig, ReadMode, SymClass, SymRef};
 use crate::channel::ChannelConfig;
 use crate::filter::Val;
 use crate::log::{Level, LogConfig, LogTarget};
@@ -12,6 +12,7 @@ use crate::table::{TableConfig, TableId, TableOpts};
 use bird_lib::time::TimeFormat;
 use bird_lib::time::{MS, S};
 use bird_lib::{Btime, IpAddr, NetMask, NetType};
+use bird_sys::proc::{check_output, Access};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -256,7 +257,7 @@ impl Parser<'_> {
             let name = self.text()?.to_string();
             let limit = self.expr()?;
             let limit = self.log_limit(limit)?;
-            self.check_append(&name, "log file")?;
+            self.check_append(&name, "log file", Access::ReadWrite)?;
             return Ok(LogTarget::FixedSize { name, limit });
         }
         let name = self.text()?.to_string();
@@ -266,7 +267,7 @@ impl Parser<'_> {
             backup = self.text()?.to_string();
             limit = self.log_limit(size)?;
         }
-        self.check_append(&name, "log file")?;
+        self.check_append(&name, "log file", Access::Write)?;
         Ok(LogTarget::File { name, limit, backup })
     }
     fn log_limit(&self, limit: u32) -> CfResult<u64> {
@@ -282,16 +283,18 @@ impl Parser<'_> {
         }
         self.flag_mask(LOG_CLASSES)
     }
-    /// Create the file if it does not exist and check that it is writable. It is
-    /// opened again when the configuration is used.
-    fn check_append(&self, name: &str, what: &str) -> CfResult {
-        if self.core.params.parse_only {
-            return Ok(());
-        }
-        match std::fs::OpenOptions::new().append(true).create(true).open(bird_lib::text::path(name)) {
-            Ok(_) => Ok(()),
-            Err(e) => self.err(format!("Unable to open {what} '{name}': {}", errno_text(&e))),
-        }
+    /// Check every declaration, including an MRT file superseded later.
+    fn check_append(&self, name: &str, what: &str, access: Access) -> CfResult {
+        let result = match self.read_mode {
+            ReadMode::ParseOnly | ReadMode::Preflight => return Ok(()),
+            ReadMode::Check => check_output(&bird_lib::text::path(name), access).map(drop),
+            ReadMode::Load => std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(bird_lib::text::path(name))
+                .map(drop),
+        };
+        result.map_err(|e| self.error(format!("Unable to open {what} '{name}': {}", errno_text(&e))))
     }
 
     fn mrtdump(&mut self) -> CfResult {
@@ -299,11 +302,9 @@ impl Parser<'_> {
             self.cf.proto_default_mrtdump = self.mrtdump_mask()?;
         } else {
             let name = self.text()?;
-            self.check_append(&name, "MRTDump file")?;
+            self.check_append(&name, "MRTDump file", Access::Write)?;
             if let Some(previous) = self.cf.mrtdump_file.replace(name.to_string()) {
-                if self.core.params.parse_only {
-                    self.earlier_mrtdumps.push(previous);
-                }
+                self.earlier_mrtdumps.push(previous);
             }
         }
         Ok(())

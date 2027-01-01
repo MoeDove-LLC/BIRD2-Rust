@@ -36,7 +36,7 @@ impl Core {
             Ok(cf) => {
                 self.config_commit(cf, Reconfig::Hard, Btime::ZERO);
             }
-            Err(e) => crate::log_err!("{e}"),
+            Err(e) => crate::log::diagnostic(Level::Err, format_args!("{e}")),
         }
     }
 
