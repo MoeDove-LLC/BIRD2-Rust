@@ -41,6 +41,9 @@ const LATE: Btime = Btime::millis(100);
 const FIRST_DATA: Btime = Btime::millis(10);
 /// How often connections are looked at.
 const CHECK_TIME: Btime = Btime::secs(5);
+/// How long we wait for the recovery of the IGP. Its neighbors are back after one Hello of theirs, which comes every 10 s by
+/// default. Ours have forgotten our labels, so there are no paths through this router meanwhile.
+const PATIENCE: Btime = Btime::secs(15);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 
@@ -306,7 +309,7 @@ impl Ldp {
         self.tables.warn_without_kernel(core);
         self.tables.begin(core);
         core.path_follow_labels(self.channels, ProtoClassId::Sr);
-        self.recovery = PathRecovery::begin(core, self.channels);
+        self.recovery = PathRecovery::begin(core, self.channels, Some(PATIENCE));
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
         self.update_addresses(core);
         self.open_sockets(core);

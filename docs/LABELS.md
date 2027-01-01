@@ -278,7 +278,8 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
   not be tried again after the recovery.
 - `ldp` and `sr` do not follow routes of the IGP before that one has recovered (`PathRecovery`): some neighbors are missing, so
   entries made from them would lead to others who send the packets back, while those of the previous daemon are right (RFC 3623
-  2.1). `ldp` has its sessions already, so paths are there at once then. The recovery of the daemon ends a second later:
+  2.1). `ldp` has its sessions already, so paths are there at once then. But its neighbors have forgotten our labels, and OSPF may wait
+  for a neighbor which does not come back, so `ldp` waits for 15 s at most. The recovery of the daemon ends a second later:
   services look for their paths meanwhile, and protocol `kernel` would remove their routes. `rsvp` does not wait, as Path finds no
   way in circles.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds

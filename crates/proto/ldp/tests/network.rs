@@ -1008,6 +1008,16 @@ fn slow_neighbor_in_a_recovery() {
     net.run(secs(5));
     wait_for_all(&mut net, &nodes);
     check_all(&mut net, &nodes);
+
+    // It does not come back at all. OSPF waits for it, but we do not do so for ever: others have no labels of ours.
+    net.restart_gracefully(1);
+    net.set_quality(links[1], Quality { loss: 100, delay: 10..11 });
+    net.run(secs(12));
+    assert!(recovers(&mut net) && paths(&net).is_empty());
+    net.run(secs(5));
+    assert!(recovers(&mut net));
+    assert!(paths(&net).contains(&"192.0.2.1/32 unicast 10.0.0.1%l0 [l]".to_string()), "{:?}", paths(&net));
+    assert!(paths(&net).len() == 3 && has_path(&net, 0, 1));
 }
 
 /// Nothing is left of a protocol which is disabled, and its labels are the last ones to be used again.

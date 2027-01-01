@@ -21,6 +21,8 @@ const SERVICES: Btime = Btime::secs(1);
 #[derive(Default)]
 pub struct PathRecovery {
     phase: Phase,
+    /// The protocol does not wait longer for the IGP.
+    limit: Btime,
     /// Networks whose routes have changed before the IGP has recovered
     held: BTreeSet<NetAddr>,
 }
@@ -43,13 +45,18 @@ pub enum RecoveryStep {
 }
 
 impl PathRecovery {
-    /// To be called when the protocol begins.
-    pub fn begin(core: &mut Core, channels: PathChannels) -> PathRecovery {
+    /// To be called when the protocol begins. When a neighbor does not come back, the IGP waits for it, maybe for minutes.
+    /// `patience` is for a protocol whose old entries are of no use for others, so that everybody waits for the new ones.
+    pub fn begin(core: &mut Core, channels: PathChannels, patience: Option<Btime>) -> PathRecovery {
         let has_restarted = core.protos[core.channels[channels.paths].proto].gr_recovery;
         if has_restarted {
             core.channel_graceful_restart_lock(channels.paths);
         }
-        PathRecovery { phase: if has_restarted { Phase::Igp } else { Phase::Over }, held: BTreeSet::new() }
+        PathRecovery {
+            phase: if has_restarted { Phase::Igp } else { Phase::Over },
+            limit: patience.map_or(Btime::INFINITY, |p| core.now() + p),
+            held: BTreeSet::new(),
+        }
     }
     pub fn is_over(&self) -> bool {
         self.phase == Phase::Over
@@ -72,7 +79,7 @@ impl PathRecovery {
     }
     pub fn proceed(&mut self, core: &mut Core, channels: PathChannels) -> RecoveryStep {
         match self.phase {
-            Phase::Igp if !core.igp_recovers(channels.igp) => {
+            Phase::Igp if !core.igp_recovers(channels.igp) || self.limit <= core.now() => {
                 self.phase = Phase::Services { end: core.now() + SERVICES };
                 RecoveryStep::Routes(std::mem::take(&mut self.held))
             }

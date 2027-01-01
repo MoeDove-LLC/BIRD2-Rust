@@ -429,6 +429,8 @@ def test_random(lab):
         # The recovery can wait for itself when a neighbor in BGP restarts as well and needs a new route for that.
         far = "".join(f"neighbor {LOOPBACK.format(j)} {{ ttl security off; }};" for j in range(1, 8) if j != i)
         net.state[i].update(rsvp=i != 8, wait="graceful restart wait 12;", ldp_options=far if os.environ.get("WIDE") else "")
+    # Otherwise labels of r8 get another meaning at once, see `test_new_meaning`.
+    net.state[8]["indirect"] = True
     net.start_all()
     net.wait_for_all(60)
     time.sleep(8)

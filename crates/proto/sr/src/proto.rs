@@ -262,7 +262,7 @@ impl Sr {
         }
         self.ranges.update_dynamic(core);
         let options = self.options(core, self.conf());
-        let recovery = PathRecovery::begin(core, self.channels);
+        let recovery = PathRecovery::begin(core, self.channels, None);
         if !recovery.is_over() {
             // Neighbors still use our labels, which the kernel has from the previous daemon. When the recovery of
             // the IGP ends, it withdraws what nobody wants.
