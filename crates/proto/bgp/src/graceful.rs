@@ -318,7 +318,9 @@ impl BgpProto {
             return;
         }
         let c = &mut self.channels[i];
-        if c.gr_active != GrActive::None || !matches!(c.afi, Afi::IPV4 | Afi::IPV6) {
+        // Gateway tracking selects unicast paths. A receive limit can
+        // leave gaps in the import table of any negotiated family.
+        if c.gr_active != GrActive::None {
             return;
         }
         if c.load_state != FeedState::None {

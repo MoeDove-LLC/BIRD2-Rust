@@ -594,18 +594,29 @@ fn routes_refused_by_a_limit() {
 }
 
 #[test]
-fn changing_block_to_warn_retries_missing_routes() {
+fn relaxing_a_limit_retries_missing_routes() {
+    use bird_core::conf::Reconfig;
+
     for direction in ["receive", "import"] {
-        let config = |action| {
+        let config = |limit| {
             format!(
-                "protocol static s {{ ipv4 {{ {direction} limit 1 action {action}; }};
+                "protocol static s {{ ipv4 {{ {direction} limit {limit}; }};
                      route 10.1.0.0/16 blackhole; route 10.2.0.0/16 unreachable; }}"
             )
         };
-        let mut l = Lab::new(&[&STATIC]);
-        l.configure(&config("block"));
-        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]"]);
-        l.configure(&config("warn"));
-        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]", "10.2.0.0/16 unreachable [s]"]);
+        let expected = ["10.1.0.0/16 blackhole [s]", "10.2.0.0/16 unreachable [s]"];
+        for limit in ["1 action warn", "off", "2 action block"] {
+            let mut l = lab(&config("1 action block"));
+            assert_eq!(l.routes("master4"), expected[..1]);
+            l.configure(&config(limit));
+            assert_eq!(l.routes("master4"), expected, "{direction} {limit}");
+        }
+
+        let mut l = lab(&config("1 action block"));
+        l.commit(&config("off"), Reconfig::Soft);
+        l.settle();
+        assert_eq!(l.routes("master4"), expected[..1]);
+        l.command("reload in s");
+        assert_eq!(l.routes("master4"), expected);
     }
 }

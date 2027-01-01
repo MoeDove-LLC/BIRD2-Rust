@@ -325,22 +325,44 @@ fn reload_when_an_empty_list_becomes_defined() {
 
 #[test]
 fn limits() {
-    for (from, to, direction) in [("t1", "t2", "export"), ("t2", "t1", "import")] {
-        let pipe = |limit: &str| {
+    use bird_core::conf::Reconfig;
+
+    let directions = [("t1", "t2", "export", "import"), ("t2", "t1", "import", "export")];
+    for (from, to, direction, reverse) in directions {
+        let pipe = |limit: &str, back: &str| {
             format!(
-                "protocol pipe p {{ table {from}; peer table {to}; import all; export all;
+                "protocol pipe p {{ table {from}; peer table {to}; {direction} all; {reverse} {back};
                     {direction} limit {limit}; }}"
             )
         };
+        let blocked = "1 action block";
+        let expected =
+            ["10.1.0.0/16 blackhole [s1]", "10.2.0.0/16 unreachable [s1]", "10.3.0.0/16 blackhole [s2]"];
         for limit in ["1 action warn", "off", "2 action block"] {
-            let mut l = lab(&pipe("1 action block"));
+            let mut l = lab(&pipe(blocked, "all"));
+            assert_eq!(l.routes("t1"), expected);
             assert_eq!(l.routes("t2").len(), 2);
             assert!(l.cli("show protocols all p").contains("1 [HIT]"));
-            let expected = l.routes("t1");
-            configure(&mut l, &pipe(limit));
+            // A replay in the other direction would now withdraw the route of s2.
+            l.commit(&format!("{STATICS} {}", pipe(blocked, "none")), Reconfig::Soft);
+            l.settle();
+            configure(&mut l, &pipe(limit, "none"));
             assert_eq!(l.routes("t2"), expected, "{direction} {limit}");
             assert_eq!(l.routes("t1"), expected);
+            l.command("reload p");
+            assert_eq!(l.routes("t1"), expected[..2]);
         }
+
+        let mut l = lab(&pipe(blocked, "all"));
+        let limited = l.routes("t2");
+        let text = pipe("off", "all");
+        l.commit(&format!("{STATICS} {text}"), Reconfig::Soft);
+        l.settle();
+        assert_eq!(l.routes("t2"), limited);
+        configure(&mut l, &text);
+        assert_eq!(l.routes("t2"), limited);
+        l.command("reload p");
+        assert_eq!(l.routes("t2"), expected);
     }
 }
 
@@ -596,7 +618,7 @@ fn next_hops_of_filters() {
 fn replace_an_authorized_prefix() {
     let (a, b) = ("198.51.100.0/24", "203.0.113.0/24");
     let check = "where roa_check(auth, net, 65001) = ROA_VALID";
-    for import in [true, false] {
+    for (import, first, second) in [(true, a, b), (true, b, a), (false, a, b), (false, b, a)] {
         let (inbound, outbound, limited) = if import {
             (format!("{check}; import limit 1 action disable"), "all".into(), "s")
         } else {
@@ -608,7 +630,7 @@ fn replace_an_authorized_prefix() {
                 "roa4 table auth {{ min settle time 1 ms; max settle time 2 ms; }}
                  protocol static vrps {{ roa4 {{ table auth; }}; {roas} }}
                  protocol static s {{ ipv4 {{ import {inbound}; }};
-                     route {b} blackhole; route {a} blackhole;
+                     route {first} blackhole; route {second} blackhole;
                  }}
                  ipv4 table sink;
                  protocol pipe p {{ table master4; peer table sink; import none; export {outbound}; }}"
@@ -621,6 +643,11 @@ fn replace_an_authorized_prefix() {
             l.settle();
             assert_eq!(l.state(limited), "up");
             assert_eq!(l.routes("sink"), [format!("{prefix} blackhole [s]")], "{limited}");
+            if import {
+                assert_eq!(l.routes("master4"), l.routes("sink"));
+            } else {
+                assert_eq!(l.routes("master4").len(), 2);
+            }
         }
         l.configure(&config(&[a, b]));
         Lab::skip_time(Btime::secs(1));

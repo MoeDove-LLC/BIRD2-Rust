@@ -255,6 +255,10 @@ impl Proto for Fake {
         self.note_channel(core, ch, "reload");
         self.announce(core);
     }
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        self.note_channel(core, ch, "refill");
+        self.announce(core);
+    }
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {
         self.note_channel(core, ch, if initial { "feed" } else { "refeed" });
     }

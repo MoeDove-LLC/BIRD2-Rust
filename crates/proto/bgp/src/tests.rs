@@ -107,6 +107,9 @@ impl Proto for Offline {
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         self.0.reload_routes(core, ch)
     }
+    fn refill_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        self.0.refill_routes(core, ch)
+    }
     fn channel_reconfigure(
         &mut self,
         core: &mut Core,

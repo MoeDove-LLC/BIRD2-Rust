@@ -304,6 +304,157 @@ fn import_limit_block() {
     assert_eq!(hits(&mut l), ["Protocol f1 hits route import limit (2), action: block"]);
 }
 
+/// Attach the input table before the slow-starting fake announces its routes.
+fn retained_input(text: &str) -> Lab {
+    static RETAINED: ProtoClass = ProtoClass { id: ProtoClassId::Bgp, ..FAKE };
+    let mut l = Lab::new(&[&RETAINED]);
+    l.configure(text);
+    let ch = l.proto("f1").channels[0];
+    l.run(|core| core.channel_setup_in_table(ch));
+    finish(&mut l, "f1");
+    hooks();
+    l
+}
+
+fn retained_config(options: &str, routes: u32) -> String {
+    format!("protocol fake f1 {{ slow start; ipv4 {{ {options}; }}; routes {routes}; }}")
+}
+
+#[test]
+fn receive_limit_relaxation_after_soft_changes() {
+    let config = |limit| retained_config(&format!("receive limit {limit}"), 2);
+    for (soft, warn) in [(false, "1 action warn"), (true, "3 action warn")] {
+        for limit in [warn, "off", "4 action block"] {
+            let mut l = retained_input(&config("1 action block"));
+            assert_eq!(l.channel("f1").input_state, InputState::Limited);
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+            if soft {
+                for next in ["2 action block", "3 action block"] {
+                    l.commit(&config(next), Reconfig::Soft);
+                    l.settle();
+                    assert_eq!(hooks(), ["f1: reconfigure"]);
+                    assert_eq!(l.routes("master4").len(), 1);
+                }
+                l.configure(&config("3 action block"));
+                assert_eq!(hooks(), ["f1: reconfigure"]);
+            }
+            l.configure(&config(limit));
+            assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 refill"], "{soft} {limit}");
+            assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]", "10.1.0.0/16 blackhole [f1]"]);
+            assert_eq!(l.channel("f1").input_state, InputState::Limited);
+            l.configure(&config(limit));
+            assert_eq!(hooks(), ["f1: reconfigure"]);
+        }
+    }
+}
+
+#[test]
+fn receive_limit_refill_preserves_a_soft_import_change() {
+    let mut l = retained_input(&retained_config("receive limit 1 action block", 2));
+    l.commit(&retained_config("receive limit 2 action block; import none", 2), Reconfig::Soft);
+    l.settle();
+    l.configure(&retained_config("receive limit off; import none", 2));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: reconfigure", "f1: ipv4 refill"]);
+    assert_eq!(l.core.tables[l.channel("f1").in_table.unwrap()].rt_count, 2);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+}
+
+#[test]
+fn receive_limit_retry_preserves_a_soft_import_change() {
+    for complete in [false, true] {
+        let mut l = retained_input(&retained_config("receive limit 2 action block", 3));
+        let policy = retained_config("receive limit 2 action block; import none", 3);
+        l.commit(&policy, Reconfig::Soft);
+        l.settle();
+        let pid = l.proto("f1").id;
+        l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+        let ch = l.proto("f1").channels[0];
+        if complete {
+            // A completed feed can leave an earlier refusal on the limit.
+            let mark = l.core.channel_begin_refresh(ch, None);
+            l.core.channel_complete_refresh(ch, mark);
+        }
+        l.configure(&policy);
+        assert_eq!(hooks_with("refill").len(), usize::from(!complete));
+        let input = l.core.channels[ch].in_table.unwrap();
+        assert_eq!(l.core.tables[input].rt_count, if complete { 1 } else { 2 });
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [f1]"]);
+    }
+}
+
+#[test]
+fn receive_limit_relaxation_during_an_import_change() {
+    for refilling in [false, true] {
+        let mut l = retained_input(&retained_config("receive limit 1 action block", 2));
+        let ch = l.proto("f1").channels[0];
+        if refilling {
+            l.core.channel_begin_refresh(ch, None);
+        }
+        l.configure(&retained_config("receive limit off; import where net = 10.1.0.0/16", 2));
+        assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 refill"]);
+        assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [f1]"]);
+        assert!(l.channel("f1").input_state.has_gap());
+    }
+}
+
+#[test]
+fn receive_limit_retry_needs_a_gap_and_a_free_place() {
+    let config = |limit, routes| retained_config(&format!("receive limit {limit} action block"), routes);
+    let mut l = retained_input(&config(1, 1));
+    l.configure(&config(2, 1));
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+
+    let mut l = retained_input(&config(2, 3));
+    l.configure(&config(1, 3));
+    l.configure(&config(2, 3));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: reconfigure"]);
+    assert_eq!(l.routes("master4").len(), 2);
+    let pid = l.proto("f1").id;
+    l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+    // An actual refusal and a newly vacant place allow an ordinary same-config retry.
+    l.configure(&config(2, 3));
+    assert_eq!(hooks_with("refill"), ["f1: ipv4 refill"]);
+    assert_eq!(l.routes("master4").len(), 2);
+}
+
+#[test]
+fn import_limit_retry_uses_the_complete_input_table() {
+    let config = |limit| retained_config(&format!("import limit {limit} action block"), 2);
+    let mut l = retained_input(&config(1));
+    assert_eq!(l.channel("f1").input_state, InputState::Complete);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+    l.configure(&config(2));
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]", "10.1.0.0/16 blackhole [f1]"]);
+}
+
+#[test]
+fn receive_limit_gap_does_not_turn_revalidation_into_a_refill() {
+    for routes in [1, 2] {
+        let mut l = retained_input(&format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake vrps {{ roa4 {{ table r; }}; }}
+             protocol fake f1 {{ slow start; ipv4 {{
+                 receive limit 1 action block;
+                 import where roa_check(r, net, 1) = ROA_VALID;
+             }}; routes {routes}; }}"
+        ));
+        let pid = l.proto("f1").id;
+        let ch = l.proto("f1").channels[0];
+        let input = l.channel("f1").in_table.unwrap();
+        assert_eq!(l.core.tables[input].rt_count, 1);
+        change_roa(&mut l, "vrps", true);
+        assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+        l.run(|core| core.rte_update_main(pid, &NetAddr::ip4(Ip4(0x0a00_0000), 16), None));
+        assert_eq!(l.core.channel_lacks_routes(ch), routes == 2);
+        change_roa(&mut l, "vrps", false);
+        assert!(hooks().is_empty());
+        assert!(l.routes("master4").is_empty());
+        assert_eq!(l.core.tables[input].rt_count, 0);
+        assert_eq!(l.core.channel_lacks_routes(ch), routes == 2);
+    }
+}
+
 #[test]
 fn import_limit_disable() {
     let mut l = lab(&limited("import limit 3 action disable", 5));

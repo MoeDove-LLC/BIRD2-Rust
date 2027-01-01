@@ -46,6 +46,42 @@ fn replacement_rechecks_all_imported_gateways() {
     assert_eq!(w.lab.routes("master4"), accepted);
 }
 
+/// A refusal can occur after the begin marker. A new import filter takes
+/// effect locally even while the request for missing input must wait.
+#[test]
+fn receive_limit_relaxation_during_refresh() {
+    use crate::proto::{ChanPending, ConnState, Side};
+    let config = |limit, filter| {
+        format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+             ipv4 multicast {{ import table; receive limit {limit}; import {filter}; export none; }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[], &config("1 action block", "all"));
+    w.with("b1", |p, core| {
+        p.route_refresh = true;
+        p.conns[Side::Out].state = ConnState::Established;
+        p.refresh_begin(core, 0);
+        let ch = p.channels[0].id;
+        let src = core.rt_get_source(p.id, RteSrc::bgp_source_key(1, 2, None));
+        let a = core.rta_intern(Rta::new(Rts::Bgp, Scope::Universe, Rtd::Blackhole));
+        for ip in [0x0a00_0001, 0x0a00_0002] {
+            core.rte_update(ch, &NetAddr::host(Ip4(ip).into()), Some(Rte::new(a.clone(), &src)), &src);
+        }
+        assert_eq!(core.channels[ch].input_state, InputState::Limited);
+    });
+    assert_eq!(w.lab.table("master4").rt_count, 1);
+    w.lab.configure(&config("off", "none"));
+    assert_eq!(w.lab.table("master4").rt_count, 0);
+    w.with("b1", |p, core| {
+        let requests = ChanPending::ROUTE_REFRESH | ChanPending::REFILL;
+        assert!(!p.channels[0].pending.intersects(requests));
+        p.refresh_end(core, 0);
+        let pending = p.channels[0].pending & requests;
+        assert!(!pending.is_empty() && p.take_refresh_request(core, 0, pending));
+    });
+}
+
 /// Attribute with networks of another family.
 fn reach(af: &str, next_hop: &str, nets: &str) -> String {
     let (nh, nets) = (hex(next_hop), hex(nets));

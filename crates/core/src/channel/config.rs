@@ -254,23 +254,29 @@ impl Core {
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();
+        let mut refill = false;
         for (dir, count) in counts {
-            let new = match dir {
+            match dir {
                 LimitDir::Rx => {
-                    // Local replay does not replace missing input from the peer.
-                    if !c.rx_limit.config.admits(count) && c.input_state == InputState::Limited {
+                    let old = c.rx_limit.config;
+                    if !old.admits(count) && c.input_state == InputState::Limited {
                         c.rx_limit.has_refused = true;
                     }
-                    &cf.rx_limit
+                    let retry = c.rx_limit.reconfigure(&cf.rx_limit, count);
+                    if c.state == ChState::Up
+                        && c.in_table.is_some()
+                        && self.protos[c.proto].class.id == ProtoClassId::Bgp
+                    {
+                        // Request missing paths without replaying an earlier soft filter change.
+                        // A further relaxation can help even if a soft change consumed the retry.
+                        let relaxed = old.tighter_than(cf.rx_limit) && cf.rx_limit.admits(count);
+                        refill = !self.pstate.soft_reconfig && c.input_state.has_gap() && (retry || relaxed);
+                    } else {
+                        import_changed |= retry && c.reloadable;
+                    }
                 }
-                LimitDir::In => &cf.in_limit,
-                LimitDir::Out => &cf.out_limit,
-            };
-            if c.limit_mut(dir).reconfigure(new, count) {
-                match dir {
-                    LimitDir::Out => export_changed = true,
-                    _ => import_changed |= c.reloadable,
-                }
+                LimitDir::In => import_changed |= c.in_limit.reconfigure(&cf.in_limit, count) && c.reloadable,
+                LimitDir::Out => export_changed |= c.out_limit.reconfigure(&cf.out_limit, count),
             }
         }
         c.merge_limit = cf.merge_limit;
@@ -296,7 +302,7 @@ impl Core {
             } else {
                 (false, false)
             };
-            if !self.channel_apply_changes(ch, import_changed, up && export_changed, validation) {
+            if !self.channel_apply_changes(ch, import_changed, up && export_changed, refill, validation) {
                 return false;
             }
         }
@@ -314,6 +320,7 @@ impl Core {
         ch: ChannelId,
         import: bool,
         export: bool,
+        mut refill: bool,
         (revalidate, refeed): (bool, bool),
     ) -> bool {
         let c = &self.channels[ch];
@@ -334,10 +341,18 @@ impl Core {
         if export {
             log_info!("Reloading channel {proto}.{} for export", c.name);
         }
-        if import {
+        if import && c.can_replay() {
+            // Apply local policy now. Only the protocol knows whether a feed
+            // is still running after another refusal changed the input state.
+            refill |= c.input_state.has_gap();
+            self.channel_schedule_reload(ch);
+        } else if import {
             self.channel_request_reload(ch);
         } else if revalidate {
             self.channel_roa_reload(ch);
+        }
+        if refill {
+            self.channel_request_refill(ch);
         }
         if export || refeed {
             self.channel_request_feeding(ch);
