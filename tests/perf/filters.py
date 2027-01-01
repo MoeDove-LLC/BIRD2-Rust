@@ -19,6 +19,8 @@ from benchmark import Lab, common_arguments, count, counts, enter_namespace, par
 from netlab import check
 from phases import plan
 
+CONFIG_PHASE = "configuration"
+
 TESTS = {
     "true": "true",
     "prefix sets": "is_martian() || net ~ CUSTOMERS || net ~ PEERS",
@@ -195,11 +197,9 @@ def run(args, impl, config, tests, expected, *, workload):
         start = time.monotonic()
         n.start(impl, config)
         print(f"{workload}, {impl}: {args.routes} routes", flush=True)
-        m = Meter(lab, n)
-        # Hardware counters were attached after startup. Omit them for this phase.
-        m.t, m.cpu, m.events = start, 0, []
+        m = Meter(lab, n, started=start)
         lab.wait(lambda: n.show("show status").count("Daemon is up"), 100, "the configuration")
-        m.report("configuration (time only)")
+        m.report(CONFIG_PHASE)
         n.cli("enable s")
         lab.wait(lambda: count(n, table="t1") == args.routes, 100, "routes")
         for name, condition in tests.items():
@@ -233,7 +233,7 @@ def run(args, impl, config, tests, expected, *, workload):
 
 def filter_plan(args, names):
     selected = [name for name in names if not args.names or name in args.names]
-    return plan("configuration (time only)", *selected)
+    return plan(CONFIG_PHASE, *selected)
 
 
 def main():

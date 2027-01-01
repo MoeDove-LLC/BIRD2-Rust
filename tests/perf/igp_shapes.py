@@ -24,7 +24,7 @@ import meter
 import ospf_area
 from benchmark import count as route_count
 from ospf_area import TESTED, V2, Speaker
-from phases import check, parse_arguments, plan, run_loads, start_measured
+from phases import check, parse_arguments, phase_sample, plan, run_loads, start_measured
 
 HEAD = "router id 10.255.0.1; protocol device { scan time 3600; }\n"
 
@@ -53,15 +53,6 @@ class Links:
             os.system(f"ip link del l{i} 2> /dev/null")
 
 
-class Reader:
-    """Flow control for speakers"""
-
-    def __init__(self, pid):
-        self.pid = pid
-
-    wait_for_reader = meter.Meter.wait_for_reader
-
-
 def count(node, proto):
     return route_count(node, f"protocol {proto}")
 
@@ -71,7 +62,7 @@ def settle(m, quiet, deadline=None):
     second."""
     end = m.node.lab.phase_deadline = m.t + 300 if deadline is None else deadline
     m.last_activity = meter.wait_quiet(m, (time.monotonic(), m.cpu_time()), quiet, 0.02, end)
-    m.end = m.cpu_time(), m.read()
+    m.end = phase_sample(m)
     check(time.monotonic() < end, "the daemon is still busy")
 
 
@@ -135,7 +126,7 @@ class Speakers:
         index = lambda i: int(node.ip("-o", "link", "show", f"l{i}").split(":")[0])
         self.list = [Speaker(fmt, i, index(i)) for i, fmt in enumerate(formats)]
         for s in self.list:
-            s.meter = Reader(m.pid)
+            s.meter = m
 
     def __enter__(self):
         return self.list
@@ -375,7 +366,7 @@ class Neighbor:
     """One of many neighbors on the link l0"""
 
     def __init__(self, fmt, number, m):
-        self.fmt, self.number, self.reader = fmt, number, Reader(m.pid)
+        self.fmt, self.number, self.reader = fmt, number, m
         self.sk = socket.socket(socket.AF_INET6 if fmt.ng else socket.AF_INET, socket.SOCK_DGRAM)
         self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         index = socket.if_nametoindex("l0")

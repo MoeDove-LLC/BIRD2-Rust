@@ -16,7 +16,7 @@ import time
 
 from meter import Meter, check, enter_namespace
 from benchmark import Lab, positive
-from phases import memory_of, process_cpu
+from phases import memory_sample, process_cpu
 from scenarios import _ldp_speaker as ldp
 from scenarios import others
 from scenarios._raw import inside
@@ -139,8 +139,10 @@ class LdpdMeter(Meter):
     def cpu_time(self):
         return sum(process_cpu(pid) for pid in self.pids)
 
-    def memory(self, peak=False):
-        return sum(memory_of(pid, peak) for pid in self.pids)
+    def memory(self):
+        # Individual peaks may occur at different times.
+        current, peaks = zip(*(memory_sample(pid) for pid in self.pids))
+        return sum(current), sum(peaks)
 
 
 class Ldpd:

@@ -20,7 +20,7 @@ import time
 from contextlib import contextmanager
 
 from benchmark import Lab, common_arguments, drain, enter_namespace, implementations, parse_loads, positive
-from netlab import Failure, check
+from netlab import Failure, check, check_deadline
 
 LIBC = ctypes.CDLL(None, use_errno=True)
 PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241}.get(os.uname().machine)
@@ -89,11 +89,6 @@ def memory_sample(pid):
     return now, max(now, sizes["VmHWM"])
 
 
-def memory_of(pid, peak=False):
-    current, high = memory_sample(pid)
-    return high if peak else current
-
-
 class Process:
     """Shared process observations. Each load decides when a phase is over."""
 
@@ -108,8 +103,32 @@ class Process:
     def cpu_time(self):
         return process_cpu(self.pid)
 
-    def memory(self, peak=False):
-        return memory_of(self.pid, peak)
+    def memory(self):
+        return memory_sample(self.pid)
+
+    def reset_memory_peak(self):
+        with open(f"/proc/{self.pid}/clear_refs", "w") as f:
+            f.write("5")
+
+    def wait_for_reader(self, limit=100_000):
+        """Wait for the daemon to drain its queues. Call at least once per 100 kB."""
+        end, timeout = self.node.lab.phase_deadline, "timeout waiting for the reader"
+        while True:
+            check_deadline(end, timeout)
+            queued = 0
+            for name in ["udp", "udp6", "raw", "raw6"]:
+                with open(f"/proc/{self.pid}/net/{name}") as f:
+                    next(f)
+                    queued += sum(int(line.split()[4].split(":")[1], 16) for line in f)
+            left = check_deadline(end, timeout)
+            if queued < limit:
+                return
+            time.sleep(min(0.0005, left))
+
+
+def phase_sample(meter):
+    """Read CPU, counters and memory together before checking the phase's result."""
+    return meter.cpu_time() - meter.cpu, meter.read(), meter.memory()
 
 
 class Meter(Process):
@@ -132,8 +151,7 @@ class Meter(Process):
     def restart(self, *, on_exec=False, deadline=None):
         if not Meter.is_profiled:
             Meter.is_profiled = self.node.lab.profile(self.pid, len(self.results) + 1)
-        with open(f"/proc/{self.pid}/clear_refs", "w") as f:
-            f.write("5")  # The peak of memory starts again.
+        self.reset_memory_peak()
         self.end = None
         self.cpu = self.cpu_time()
         # Counters armed for exec are still disabled while the shell waits.
@@ -148,15 +166,14 @@ class Meter(Process):
         cpu = self.cpu_time()
         self.last_activity = now = time.monotonic()
         while now - self.last_activity < quiet:
-            check(now < end, "the daemon is still busy")
-            time.sleep(0.02)
+            time.sleep(min(0.02, check_deadline(end, "the daemon is still busy")))
             new, now = self.cpu_time(), time.monotonic()
             # Timers and the like need less.
             if new - cpu > 0.0005 or self.is_blocked():
                 self.last_activity = now
             cpu = new
-        self.end = self.cpu_time(), self.read()
-        check(time.monotonic() < end, "the daemon is still busy")
+        self.end = phase_sample(self)
+        check_deadline(end, "the daemon is still busy")
 
     @contextmanager
     def command_window(self, quiet, until_reply):
@@ -180,26 +197,26 @@ class Meter(Process):
         if restart:
             self.restart(deadline=end)
         while self.cpu_time() - cpu < 0.003:
-            check(time.monotonic() < end, "the daemon does nothing")
-            time.sleep(0.002)
+            time.sleep(min(0.002, check_deadline(end, "the daemon does nothing")))
             if self.cpu_time() - cpu < 0.003 and time.monotonic() - begin > 0.1:
+                check_deadline(end, "the daemon does nothing")
                 cpu, begin = self.cpu_time(), time.monotonic()
                 if restart:
                     self.restart(deadline=end)
-        check(time.monotonic() < end, "the daemon does nothing")
+        check_deadline(end, "the daemon does nothing")
 
     def report(self, what, *, delivered=None):
         """End of a phase: the time until the last activity seen by `wait_idle`, or until
         now. Times are in milliseconds."""
         wall = (self.last_activity if self.end is not None else time.monotonic()) - self.t
-        cpu, counts = self.end or (self.cpu_time(), self.read())
-        values = {"time": wall * 1000, "cpu": (cpu - self.cpu) * 1000}
+        cpu, counts, memory = self.end or phase_sample(self)
+        values = {"time": wall * 1000, "cpu": cpu * 1000}
         if delivered is not None and delivered >= self.t:
             values["delivery ms"] = (delivered - self.t) * 1000
         events = counter_delta(self.counts, counts)
         if events:
             values |= {"Minstr": events[0] / 1e6, "Mcycles": events[1] / 1e6}
-        values["MB"], values["peak"] = memory_sample(self.pid)
+        values["MB"], values["peak"] = memory
         if self.end is not None:  # Idle loads can request an arbitrary sleep without polling.
             check(time.monotonic() < self.node.lab.phase_deadline, f"timeout measuring {what}")
         self.node.lab.stop_profiler()
@@ -227,8 +244,8 @@ def start_measured(node, impl, config, *opts):
     while not os.path.exists(node.path("ctl")):
         if node.proc.poll() is not None:
             raise Failure(f"{node.name} ({impl}) exited at start:\n" + open(node.path("stderr")).read()[-2000:])
-        check(time.monotonic() < node.lab.phase_deadline, f"timeout starting {node.name}")
-        time.sleep(0.005)
+        time.sleep(min(0.005, check_deadline(node.lab.phase_deadline, f"timeout starting {node.name}")))
+    check_deadline(node.lab.phase_deadline, f"timeout starting {node.name}")
     node.note_started(impl)
     return meter
 
@@ -247,30 +264,42 @@ def measure_program(node, impl, what, *command):
     if impl == "ref" and node.lab.ref_libs:
         env["LD_LIBRARY_PATH"] = node.lab.ref_libs
     start = "import os, sys; sys.stdin.read(1); os.execv(sys.argv[1], sys.argv[1:])"
+    end, timeout = node.lab.phase_deadline, f"timeout measuring {what}"
+    check_deadline(end, timeout)
     p = subprocess.Popen([sys.executable, "-c", start, *command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env)
-    fds = counters(node.lab, p.pid, True)
-    begin = time.monotonic()
-    p.stdin.write(b"\n")
-    p.stdin.close()
     started, pid, memory, peak = False, 0, None, 0
-    while not pid:
-        # Ignore the Python launcher. wait4's high water mark includes it.
-        try:
-            started = started or os.path.samefile(f"/proc/{p.pid}/exe", command[0])
-            if started:
-                memory, high = memory_sample(p.pid)
-                peak = max(peak, high)
-        except (OSError, KeyError):
-            pass
-        time.sleep(0.001)
-        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
-    p.returncode = os.waitstatus_to_exitcode(status)
+    try:
+        fds = counters(node.lab, p.pid, True)
+        check_deadline(end, timeout)
+        begin = time.monotonic()
+        p.stdin.write(b"\n")
+        p.stdin.close()
+        while not pid:
+            # Ignore the Python launcher. wait4's high water mark includes it.
+            try:
+                started = started or os.path.samefile(f"/proc/{p.pid}/exe", command[0])
+                if started:
+                    memory, high = memory_sample(p.pid)
+                    peak = max(peak, high)
+            except (OSError, KeyError):
+                pass
+            time.sleep(min(0.001, check_deadline(end, timeout)))
+            pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+            check_deadline(end, timeout)
+    finally:
+        if pid:
+            p.returncode = os.waitstatus_to_exitcode(status)
+        else:
+            p.kill()
+            p.wait()
+            p.stdin.close()
     check(p.returncode == 0, f"{what} has failed")
     values = {"time": (time.monotonic() - begin) * 1000, "cpu": (usage.ru_utime + usage.ru_stime) * 1000}
     if fds:
         values |= dict(zip(("Minstr", "Mcycles"), (v / 1e6 for v in read_counters(fds))))
     if memory is not None:
         values |= {"MB": memory, "peak": peak}
+    check_deadline(end, timeout)
     return Finished(what, values)
 
 
@@ -353,6 +382,7 @@ def run_series(args, loads, measure):
 
     if not loads or not all(loads.values()):
         raise ValueError("empty load plan")
+    programs = implementations(args)
     record("x", loads=loads, profiling=profiling)
     for name, phases in loads.items():
         expected = {(node, phase) for node, phase, _ in phases}
@@ -362,12 +392,20 @@ def run_series(args, loads, measure):
             if args.repeat > 1:
                 print(f"{name}, round {number}:", flush=True)
             results = {}
-            for impl in implementations(args):
+            for impl in programs:
                 rows = measure(name, impl)
                 record("a", load=name, round=number, impl=impl, rows=rows)
                 samples = {(node, phase): values for node, phase, values in rows}
                 if samples.keys() != expected or len(samples) != len(rows):
                     raise ValueError(f"{name}, round {number}, {impl}: duplicate or unmatched phases {expected ^ samples.keys()}")
+                for node, phase, delivery in phases:
+                    if not delivery:
+                        continue
+                    values = samples[node, phase]
+                    field = "delivery ms" if "time" in values else "delivery s"
+                    delay = values.get(field)
+                    if type(delay) not in (int, float) or not 0 <= delay < float("inf"):
+                        raise ValueError(f"{name}, round {number}, {impl}, {node}, {phase}: missing or invalid {field}")
                 results[impl] = samples
             if profiling:
                 print(f"{name}: profiling requested, no comparison")

@@ -14,7 +14,7 @@ from collections import deque
 from bgp_table import Meter as BaseMeter
 from bgp_table import compare
 from benchmark import Lab, common_arguments, enter_namespace
-from netlab import Failure, check
+from netlab import check, check_deadline
 
 __all__ = ["Meter", "check", "common_arguments", "main"]
 
@@ -24,14 +24,14 @@ def wait_quiet(m, start, quiet, share, deadline, condition=None):
     samples = deque([start])
     busy = start[0]
     ready = time.monotonic() if condition is None else None
-    while time.monotonic() < deadline:
-        time.sleep(0.02)
+    timeout = "timeout waiting for the daemon to settle"
+    while True:
+        time.sleep(min(0.02, check_deadline(deadline, timeout)))
         now, cpu = time.monotonic(), m.cpu_time()
         check(m.node.proc.poll() is None, f"the daemon has died: {m.node.proc.returncode}")
+        check_deadline(deadline, timeout)
         if ready is None and condition():
             ready = time.monotonic()
-        if time.monotonic() >= deadline:
-            break
         before, old_cpu = samples[-1]
         if cpu - old_cpu > 0.2 * (now - before):
             busy = now
@@ -39,8 +39,8 @@ def wait_quiet(m, start, quiet, share, deadline, condition=None):
         while len(samples) > 1 and samples[1][0] <= now - quiet:
             samples.popleft()
         if ready is not None and now >= ready + quiet and cpu - samples[0][1] < share * quiet:
+            check_deadline(deadline, timeout)
             return busy
-    raise Failure("timeout waiting for the daemon to settle")
 
 
 class Meter(BaseMeter):
@@ -48,19 +48,6 @@ class Meter(BaseMeter):
 
     def begin(self):
         self.restart()
-
-    def wait_for_reader(self, limit=100_000):
-        """Flow control for packets which would be lost: wait until the daemon has read
-        most of what is in its sockets. Must be called at least once in 100 kB."""
-        while True:
-            queued = 0
-            for name in ["udp", "udp6", "raw", "raw6"]:
-                with open(f"/proc/{self.pid}/net/{name}") as f:
-                    next(f)
-                    queued += sum(int(line.split()[4].split(":")[1], 16) for line in f)
-            if queued < limit:
-                return
-            time.sleep(0.0005)
 
     def settle(self, condition=None, quiet=1.5, share=0.05, timeout=600):
         """Wait for a condition and then until the daemon uses little time of the

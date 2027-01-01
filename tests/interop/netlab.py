@@ -37,6 +37,17 @@ class Failure(Exception):
     """A check of a scenario did not hold."""
 
 
+class DeadlineExceeded(Failure):
+    """An expired observation cannot be retried as a startup delay."""
+
+
+def check_deadline(deadline, message):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise DeadlineExceeded(message)
+    return left
+
+
 def protocol_action(cmd):
     """One named protocol, excluding patterns and commands for all protocols."""
     action, _, name = cmd.rpartition(" ")
@@ -81,10 +92,7 @@ class ControlSocket(socket.socket):
     """Bound the whole reply even if the server keeps sending partial lines."""
 
     def recv_into(self, *args):
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("control reply timed out")
-        self.settimeout(min(20, remaining))
+        self.settimeout(min(20, check_deadline(self.deadline, "control reply timed out")))
         return super().recv_into(*args)
 
 
@@ -199,16 +207,14 @@ class Node:
         """Consume each reply before sending the next command."""
         with ControlSocket(socket.AF_UNIX) as s:
             def arm(seconds):
-                now = time.monotonic()
-                s.deadline = min(now + seconds, self.lab.phase_deadline)
-                check(now < s.deadline, "control command timed out")
-                s.settimeout(min(20, s.deadline - now))
+                s.deadline = min(time.monotonic() + seconds, self.lab.phase_deadline)
+                s.settimeout(min(20, check_deadline(s.deadline, "control command timed out")))
 
             arm(20)
             s.connect(self.path("ctl"))
             with s.makefile("r", newline="\n") as f:
                 greeting = self._reply(f)
-                check(time.monotonic() < s.deadline, "control greeting timed out")
+                check_deadline(s.deadline, "control greeting timed out")
                 check(len(greeting) == 1 and greeting[0][0] == 1, f"unexpected control greeting: {greeting!r}")
                 replies = []
                 for c in cmds:
@@ -217,7 +223,7 @@ class Node:
                     reply = read(c, f)
                     if reply is not None:
                         replies.append(reply)
-                    check(time.monotonic() < s.deadline, f"{c}: control reply timed out")
+                    check_deadline(s.deadline, f"{c}: control reply timed out")
                 return replies
 
     @staticmethod
@@ -348,21 +354,27 @@ class Lab:
         return ia, ib
 
     def wait(self, cond, timeout, what):
-        """Wait until a condition holds; exceptions count as not yet."""
-        end = min(time.monotonic() + timeout, self.phase_deadline)
+        """Allow transient startup failures and bound commands inside the condition."""
+        phase = self.phase_deadline
+        end = min(time.monotonic() + timeout, phase)
         err = None
         while time.monotonic() < end:
             try:
-                r = cond()
-                err = None
+                self.phase_deadline = end
+                r, err = cond(), None
+            except (DeadlineExceeded, TimeoutError):
+                raise
             except (Failure, OSError) as e:
                 r, err = None, e
-            if time.monotonic() >= end:
+            finally:
+                self.phase_deadline = phase
+            left = end - time.monotonic()
+            if left <= 0:
                 break
             if r:
                 return r
-            time.sleep(0.1)
-        raise Failure(f"timeout waiting for {what}" + (f" ({err})" if err else ""))
+            time.sleep(min(0.1, left))
+        raise DeadlineExceeded(f"timeout waiting for {what}" + (f" ({err})" if err else ""))
 
     def wait_up(self, node, proto, info="", timeout=30):
         def up():

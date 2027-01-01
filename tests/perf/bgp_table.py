@@ -29,7 +29,7 @@ from pathlib import Path
 
 from benchmark import Lab, common_arguments, count, enter_namespace, positive
 from netlab import check  # noqa: E402
-from phases import Process, counter_delta, plan, process_cpu, run_series, show
+from phases import Process, counter_delta, phase_sample, plan, process_cpu, run_series, show
 
 
 def networks(count, ipv6=False):
@@ -195,17 +195,16 @@ class Meter(Process):
     # One program in one round. Keep the values measured together in the same row.
     results = {}
 
-    def __init__(self, lab, node):
+    def __init__(self, lab, node, *, started=None):
         self.lab, self.impl = lab, node.impl
         super().__init__(node)
         self.phase = 1
-        self.restart()
+        self.restart(started=started)
 
     def report(self, what, until=None, *, verify=None, delivered=None, **more):
         """Sample before validation. Delivery and the end of work are separate times."""
         end = time.monotonic() if until is None else until
-        cpu, events = self.cpu_time() - self.cpu, self.read()
-        now, peak = self.memory(), self.memory(peak=True)
+        cpu, events, (now, peak) = phase_sample(self)
         check(time.monotonic() < self.lab.phase_deadline, f"timeout measuring {what}")
         self.lab.stop_profiler()
         if verify:
@@ -226,7 +225,7 @@ class Meter(Process):
     def note_later_memory(self, what, seconds=1.5):
         """Memory some time after the end of a phase, when unused one has been returned"""
         time.sleep(seconds)
-        now = self.memory()
+        now, _ = self.memory()
         print(f"    {now:.0f} MB after {seconds} s", flush=True)
         node, phase, values = self.results[self.impl][-1]
         check((node, phase) == (self.node.name, what), "wrong phase for delayed memory measurement")
@@ -238,14 +237,16 @@ class Meter(Process):
         time.sleep(1)
         return self.cpu_time() - before < 0.05
 
-    def restart(self):
-        """The phase begins now."""
+    def restart(self, *, started=None):
+        """Start a phase now or include the daemon's startup in the first phase."""
         self.lab.profile(self.pid, self.phase)
-        with open(f"/proc/{self.pid}/clear_refs", "w") as f:
-            # Forget the peak of memory.
-            f.write("5")
-        self.events = self.read()
-        self.t, self.cpu = time.monotonic(), self.cpu_time()
+        if started is None:
+            self.reset_memory_peak()
+            self.events = self.read()
+            self.t, self.cpu = time.monotonic(), self.cpu_time()
+        else:
+            # Keep the startup peak. Hardware counters were attached too late.
+            self.t, self.cpu, self.events = started, 0, []
         self.lab.phase_deadline = self.t + 600
 
 

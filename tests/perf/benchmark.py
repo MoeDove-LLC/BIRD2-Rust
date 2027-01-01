@@ -59,7 +59,10 @@ def parse_loads(parser, names, *, dest="names"):
 
 def implementations(args):
     only = getattr(args, "only", None)
-    return [name for name in ("ref", "new") if getattr(args, name) and only in (None, name)]
+    selected = [name for name in ("ref", "new") if getattr(args, name) and only in (None, name)]
+    if len(selected) == 2 and netlab.same_binary(args.new, args.ref):
+        raise ValueError("comparison requires distinct candidate and reference binaries")
+    return selected
 
 
 def enter_namespace():
