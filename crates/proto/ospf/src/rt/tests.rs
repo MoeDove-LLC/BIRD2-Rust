@@ -67,6 +67,38 @@ fn links_in_one_direction() {
     assert_eq!(n.route("10.3.0.0/16"), "Intra 12 via 10.1.1.2%eth1");
 }
 
+/// After our restart, external routes wait for an area where nobody has come back yet, as a better boundary router may be there. Who is
+/// silent for the dead interval has gone, so this ends long before the recovery.
+#[test]
+fn recovery_with_an_empty_area() {
+    let mut n = with_neighbor(
+        r#"graceful restart; area 0 { interface "eth1" { type ptp; }; }; area 1 { interface "eth2"; };"#,
+    );
+    n.iface(2, Dr);
+    n.rt_lsa(0, r(2), OPT_RT_E, &[ptp(r(1), "10.1.1.2", 10), stub("10.2.0.0/16", 5)]);
+    n.ext(r(2), ext2("172.16.0.0/16", 7));
+    n.converge();
+    let routes = |n: &mut TestNet| ["10.2.0.0/16", "172.16.0.0/16"].map(|net| n.route(net) != "none");
+    assert_eq!(routes(&mut n), [true; 2]);
+    n.with(|p, _| {
+        // One neighbor has sent our old router-LSA, and nobody the other one.
+        p.neighbors.ids().iter().for_each(|x| p.neighbors[*x].got_my_rt_lsa = true);
+        p.areas[p.area_list[1]].rt_lsa = None;
+    });
+    for (seconds, has_external) in [(1, false), (39, false), (41, true)] {
+        n.with(|p, core| {
+            (p.gr_recovery, p.gr_timeout) = (true, core.now() + Btime::secs(i64::from(p.gr_time) - seconds));
+            p.update_gr_recovery(core);
+            assert!(p.gr_recovery, "the recovery is over");
+            let is_due = std::mem::take(&mut p.calcrt) != proto::CalcRt::No;
+            assert_eq!(is_due, has_external);
+            p.rt_spf(core);
+        });
+        n.lab.settle();
+        assert_eq!(routes(&mut n), [true, has_external], "{seconds}");
+    }
+}
+
 #[test]
 fn unreachable_metrics() {
     let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));

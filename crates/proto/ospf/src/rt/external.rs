@@ -35,8 +35,8 @@ impl OspfProto {
     /// `ospf_ext_spf`
     pub(super) fn calc_externals(&mut self, core: &Core, externals: &[LsaId]) {
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for ext routes");
-        // Its boundary routers are not known, and they may be better.
-        if self.area_list.iter().any(|oa| self.is_awaited(*oa)) {
+        // Boundary routers of an area which is not there yet may be better.
+        if self.awaits_areas(core.now()) {
             return;
         }
         // There are no external LSAs in stub areas and NSSAs, but some may be left when a border

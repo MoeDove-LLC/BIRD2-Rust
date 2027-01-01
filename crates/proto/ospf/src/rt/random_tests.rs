@@ -1014,6 +1014,7 @@ fn verify_recovery(n: &mut TestNet, m: &Model, rnd: &mut Random, what: &str) -> 
         // A change of the options has started it, and it would end the recovery.
         core.timer_stop(p.disp_timer);
         (p.gr_recovery, p.gr_mode) = (true, GrMode::Able);
+        p.gr_timeout = core.now() + Btime::secs(p.gr_time.into());
         // Neighbors have sent us our own LSAs.
         let own: Vec<_> = p.lsdb.iter().filter(|(_, e)| e.lsa.rt == p.router_id).map(|(id, _)| id).collect();
         for id in own {

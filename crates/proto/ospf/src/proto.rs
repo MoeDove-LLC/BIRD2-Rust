@@ -76,6 +76,8 @@ pub struct OspfProto {
     pub gr_recovery: bool,
     pub gr_cleanup: bool,
     pub gr_timeout: Btime,
+    /// See [`OspfProto::awaits_areas`].
+    pub gr_awaits_areas: bool,
     /// We are about to restart gracefully or with another router ID.
     pub goodbye: Option<Goodbye>,
     /// The last cryptographic sequence number of OSPFv2, shared by interfaces.
@@ -162,6 +164,7 @@ impl OspfProto {
             gr_recovery: false,
             gr_cleanup: false,
             gr_timeout: Btime::ZERO,
+            gr_awaits_areas: false,
             goodbye: None,
             last_csn: 0,
             csn64: 0,

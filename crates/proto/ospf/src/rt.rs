@@ -393,7 +393,7 @@ impl OspfProto {
             }
         }
         if self.gr_recovery {
-            self.leave_out_detours(&input.summaries);
+            self.leave_out_detours(core.now(), &input.summaries);
         }
         if self.is_abr() {
             self.update_border_networks(core);

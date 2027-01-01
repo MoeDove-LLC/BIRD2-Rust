@@ -89,6 +89,11 @@ impl OspfProto {
             log_info!("{}: Graceful restart ended - grace period expired", self.name);
             return self.stop_gr_recovery(core);
         }
+        // Routes may be there when an area is given up.
+        let awaits_areas = self.awaits_areas(core.now());
+        if std::mem::replace(&mut self.gr_awaits_areas, awaits_areas) && !awaits_areas {
+            self.schedule_rtcalc(core);
+        }
         let mut is_complete = true;
         for oa in &self.area_list {
             match self.area_recovered(*oa) {

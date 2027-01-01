@@ -89,7 +89,7 @@ impl OspfProto {
 
     /// After our restart, neighbors in some areas may be back before others. What this router has announced to an area
     /// before, it has not reached through that area, so such a path is not the right one (RFC 3623 2.1).
-    pub(super) fn leave_out_detours(&mut self, summaries: &[LsaId]) {
+    pub(super) fn leave_out_detours(&mut self, now: Btime, summaries: &[LsaId]) {
         for oa in self.area_list.clone() {
             let domain = self.areas[oa].id;
             for id in summaries.iter().filter(|id| self.lsdb[**id].lsa.rt == self.router_id) {
@@ -106,7 +106,7 @@ impl OspfProto {
             }
         }
         // Just the range of such a network was announced.
-        let awaited: Vec<_> = self.area_list.iter().copied().filter(|oa| self.is_awaited(*oa)).collect();
+        let awaited: Vec<_> = self.area_list.iter().copied().filter(|oa| self.is_awaited(now, *oa)).collect();
         for r in self.rt.routes.iter_mut().filter(|_| !awaited.is_empty()) {
             let is_inside = |oa: AreaId| self.areas[oa].rt.nets.route(&r.net).is_some();
             let is_detour =

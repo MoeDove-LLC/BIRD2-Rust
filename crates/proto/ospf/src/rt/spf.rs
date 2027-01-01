@@ -177,10 +177,16 @@ impl OspfProto {
         let mut ifaces = self.iface_list.iter().filter(|i| self.ifaces[**i].oa == oa);
         ifaces.any(|i| self.neighbors_of(*i).any(|n| n.state == NeighState::Full))
     }
-    /// Nobody is back yet in an area where there may be neighbors.
-    pub(super) fn is_awaited(&self, oa: AreaId) -> bool {
+    /// Nobody is back yet in an area where there may be neighbors. Who is not there after the dead interval has gone.
+    pub(super) fn is_awaited(&self, now: Btime, oa: AreaId) -> bool {
+        let start = self.gr_timeout - Btime::secs(self.gr_time.into());
+        let may_come = |i: &OspfIface| now - start < Btime::secs(i.deadint.into());
         let is_open = |i: &OspfIface| i.oa == oa && i.state > IfaceState::Loop && !i.stub;
-        self.gr_recovery && !self.has_database(oa) && self.ifaces.iter().any(|(_, i)| is_open(i))
+        let mut ifaces = self.ifaces.iter().filter(|(_, i)| is_open(i) && may_come(i));
+        self.gr_recovery && ifaces.next().is_some() && !self.has_database(oa)
+    }
+    pub fn awaits_areas(&self, now: Btime) -> bool {
+        self.area_list.iter().any(|oa| self.is_awaited(now, *oa))
     }
 
     /// Add a route to a network unless there is a better one (`ri_install_net`). The

@@ -705,7 +705,7 @@ protocol ospf v2 {
   - Now: The E-bit is set outside of stub areas and NSSAs. With `traffic engineering`, the LSA also tells this capability.
 - **Routes during the own graceful restart** (RFC 3623 2.1)
   - Before: After a start with `-R`, OSPF made routes around neighbors on point-to-point links which were not back yet. Other routers still count on the link states from before the restart, so packets on these ways could go in circles. Protocol `kernel` with `graceful restart` waits for the end of the recovery, but protocols `ldp` and `sr` and a kernel without old routes do not.
-  - Now: Until the recovery is over, a route is in the table only if it is as before the restart, maybe with fewer next hops. Networks behind a neighbor which is not back yet have no route, also when there is another way, until it comes or the grace period (`graceful restart time`) ends. An area border router leaves out routes through an area when it has announced the network there before.
+  - Now: Until the recovery is over, a route is in the table only if it is as before the restart, maybe with fewer next hops. Networks behind a neighbor which is not back yet have no route, also when there is another way, until it comes or the grace period (`graceful restart time`) ends. An area border router leaves out routes through an area when it has announced the network there before, and external routes as long as nobody is back in an area with interfaces of its own, for the dead interval at most.
 
 ## Protocol ospf: configuration, interfaces and neighbors
 
