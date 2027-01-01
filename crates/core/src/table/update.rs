@@ -1427,13 +1427,23 @@ impl Core {
         old: Option<&Rte>,
         refeed: bool,
     ) -> bool {
+        self.store_export(ch, n, new.cloned(), old, refeed)
+    }
+
+    pub(super) fn store_export(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        old: Option<&Rte>,
+        refeed: bool,
+    ) -> bool {
         let c = &self.channels[ch];
         let any = c.ra_mode.for_net(n) == RaMode::Any;
         let Some(t) = c.out_table else { return true };
-        let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
+        let Some(src) = new.as_ref().or(old).map(|r| r.src.clone()) else { return false };
         let (slot, pos) = self.probe_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
-        let new = new.map(|r| {
-            let mut r = r.clone();
+        let new = new.map(|mut r| {
             r.attrs = self.rta_lookup(r.attrs);
             (r.sender, r.flags) = (ch.into(), RteFlags::empty());
             r

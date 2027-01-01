@@ -505,28 +505,346 @@ fn complete_attrs<'a>(rta: &'a Rta, format: &UpdateFormat) -> Cow<'a, EaList> {
     attrs
 }
 
-#[test]
-fn observed_ipv4_next_hop_format() {
-    let base = update_format(Afi::IPV4, false, false).unwrap();
-    let net = NetAddr::from_ipa(IpAddr::parse("192.0.2.0").unwrap(), 24);
-    let address = IpAddr::parse("198.51.100.1").unwrap();
-    let mapped = NextHop::decode(&address.octets(), false).unwrap();
-    let mut route = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
-    set_data(&mut route.eattrs, BA_NEXT_HOP, 0, mapped.to_attr());
-    let attrs = complete_attrs(&route, &base);
-    for source in [Source::Best, Source::Candidates, Source::Received] {
-        let format = source.route_format(base, Some(&attrs));
-        let mut body = vec![];
-        assert!(format.write_route(&mut body, &net, 0, Some(&attrs)));
-        assert_eq!(body[5], BA_MP_REACH_NLRI);
-        assert_eq!(body[11], 16);
-        assert_eq!(&body[12..28], &address.octets());
-        assert!(!source.route_format(base, None).mp);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_core::conf::{CommitResult, Reconfig};
+    use bird_proto_bgp::proto::{Side, HEADER_LENGTH};
+
+    fn ip(text: &str) -> IpAddr {
+        IpAddr::parse(text).unwrap()
     }
-    assert!(!Source::Exported.route_format(base, Some(&attrs)).mp);
-    drop(attrs);
-    set_data(&mut route.eattrs, BA_NEXT_HOP, 0, NextHop::new(address).to_attr());
-    assert!(!Source::Best.route_format(base, Some(&route.eattrs)).mp);
-    let negotiated = update_format(Afi::IPV4, true, false).unwrap();
-    assert!(Source::Received.route_format(negotiated, Some(&route.eattrs)).mp);
+
+    fn check_next_hop(body: &[u8], global: IpAddr, link: Option<IpAddr>) {
+        assert_eq!(body[5], BA_MP_REACH_NLRI);
+        assert_eq!(body[11], if link.is_some() { 32 } else { 16 });
+        assert_eq!(&body[12..28], &global.octets());
+        if let Some(a) = link {
+            assert_eq!(&body[28..44], &a.octets());
+        }
+    }
+
+    #[test]
+    fn observed_ipv4_next_hop_format() {
+        let base = update_format(Afi::IPV4, false, false).unwrap();
+        let net = NetAddr::from_ipa(ip("192.0.2.0"), 24);
+        let address = ip("198.51.100.1");
+        let mapped = NextHop::decode(&address.octets(), false).unwrap();
+        let mut route = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+        set_data(&mut route.eattrs, BA_NEXT_HOP, 0, mapped.to_attr());
+        let attrs = complete_attrs(&route, &base);
+        for source in [Source::Best, Source::Candidates, Source::Received] {
+            let format = source.route_format(base, Some(&attrs));
+            let mut body = vec![];
+            assert!(format.write_route(&mut body, &net, 0, Some(&attrs)));
+            check_next_hop(&body, address, None);
+            assert!(!source.route_format(base, None).mp);
+        }
+        assert!(!Source::Exported.route_format(base, Some(&attrs)).mp);
+        drop(attrs);
+        set_data(&mut route.eattrs, BA_NEXT_HOP, 0, NextHop::new(address).to_attr());
+        assert!(!Source::Best.route_format(base, Some(&route.eattrs)).mp);
+        let negotiated = update_format(Afi::IPV4, true, false).unwrap();
+        assert!(Source::Received.route_format(negotiated, Some(&route.eattrs)).mp);
+    }
+
+    fn address(ip: IpAddr, len: u8) -> IfaUpdate {
+        let mut prefix = NetAddr::from_ipa(ip, len);
+        prefix.normalize();
+        let mut flags = IfFlags::empty();
+        flags.set(IfFlags::IA_HOST, NetAddr::host(ip) == prefix);
+        let scope = ip.host_scope().unwrap();
+        IfaUpdate { prefix, ip, brd: IpAddr::NONE, opposite: IpAddr::NONE, scope, flags }
+    }
+
+    fn networks() -> [NetAddr; 2] {
+        ["2001:db8:9::", "2001:db8:10::"].map(|n| NetAddr::from_ipa(ip(n), 64))
+    }
+
+    struct ExportFixture {
+        core: Core,
+        key: ChannelId,
+        from: ChannelId,
+        raw: Rte,
+        lan: Rc<Iface>,
+        router: IpAddr,
+        link: IpAddr,
+        chosen: IpAddr,
+    }
+
+    impl ExportFixture {
+        fn new() -> Self {
+            // Only the local channels and message buffer are used. No session or event loop.
+            let mut core = Core::new(vec![&bird_proto_bgp::BGP, &crate::BMP]);
+            let text = r#"router id 192.0.2.1;
+                protocol bgp bgp2 {
+                  disabled; local 2001:db8:2::1 as 65000; neighbor 2001:db8:2::2 as 65002;
+                  direct; ipv6 multicast { import all; export none; };
+                }
+                protocol bgp bgp1 {
+                  disabled; local 2001:db8:1::1 as 65000; neighbor 2001:db8:1::2 as 65001;
+                  direct; interface "lan"; onlink; ipv6 multicast {
+                    import none; export table; aigp;
+                    export filter {
+                      if preference >= 150 then bgp_next_hop = bgp_next_hop;
+                      if preference != 100 then preference = 100;
+                      accept;
+                    };
+                  };
+                }
+                protocol bmp watch {
+                  disabled; station address ip 192.0.2.2 port 11019;
+                  monitoring rib out post_policy;
+                }"#;
+            let cf = core.config_parse_str("test.conf", text).unwrap();
+            assert!(cf.protos.iter().all(|p| p.disabled));
+            assert_eq!(core.config_commit(cf, Reconfig::Hard, Btime::ZERO), CommitResult::Done);
+            let dst = core.find_proto("bgp1").unwrap();
+            let key = core.protos[dst].channels[0];
+            let bgp = core.proto_ref::<BgpProto>(dst).unwrap();
+            let (router, remote) = (bgp.local_ip, bgp.remote_ip);
+            let link = ip("fe80::1");
+            let lan = core.if_update(IfaceUpdate {
+                name: "lan".into(),
+                index: 1,
+                flags: IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST,
+                mtu: 1500,
+                master_index: 0,
+                lladdr: MacAddr::default(),
+                attrs: None,
+            });
+            // Keep both local addresses up while a separate subnet comes and goes.
+            core.ifa_update(&lan, address(router, 128));
+            core.ifa_update(&lan, address(link, 64));
+            core.if_end_partial_update(&lan);
+            core.run_deferred();
+            let flags = NeighFlags::STICKY | NeighFlags::ONLINK;
+            let neighbor = core.neigh_find(dst, remote, Some(&lan), flags).unwrap();
+            core.protos[dst].state = PState::Up;
+            core.with_proto(dst, |bgp: &mut BgpProto, _| {
+                bgp.neigh = Some(neighbor);
+                // Select the message size limit for exported_attrs().
+                bgp.conn = Some(Side::Out);
+                let c = &mut bgp.channels[0];
+                c.active = true;
+                c.next_hop_addr = router;
+                c.link_addr = link;
+            })
+            .unwrap();
+            core.channels[key].ra_mode = RaMode::Optimal;
+            core.channel_open(key);
+            core.channel_setup_out_table(key);
+            core.channels[key].export_state = ExportState::Ready;
+            let input = core.find_proto("bgp2").unwrap();
+            core.rt_publish_info(input, core.proto_ref::<BgpProto>(input).unwrap().info.clone());
+            let from = core.protos[input].channels[0];
+            core.channel_disable_export(from);
+            core.channel_open(from);
+            let foreign = core.rt_get_source(input, 0);
+            let chosen = ip("2001:db8:1::7");
+            let mut raw = Rte::new(Rta::new(Rts::Bgp, Scope::Universe, Rtd::Blackhole), &foreign);
+            set_data(&mut raw.attrs_mut().eattrs, BA_NEXT_HOP, 0, NextHop::new(chosen).to_attr());
+            set_data(&mut raw.attrs_mut().eattrs, BA_AIGP, 0, aigp_set_metric(&[], 5));
+            raw.attrs_mut().igp_metric = 20;
+            Self { core, key, from, raw, lan, router, link, chosen }
+        }
+
+        fn subnet(&mut self, shared: bool) -> ExportState {
+            let (core, key) = (&mut self.core, self.key);
+            core.channels[key].export_state = ExportState::Ready;
+            let a = address(ip("2001:db8:1::4"), 64);
+            if shared {
+                core.ifa_update(&self.lan, a);
+            } else {
+                core.ifa_delete(&self.lan, &a.prefix, a.ip);
+            }
+            core.if_end_partial_update(&self.lan);
+            core.run_deferred();
+            let bgp = core.proto_ref::<BgpProto>(core.channels[key].proto).unwrap();
+            assert!(bgp.neigh.as_ref().unwrap().is_reachable());
+            core.channels[key].export_state
+        }
+
+        // Change only the input preference to request another local projection.
+        // The filter restores the same visible attributes on every pass.
+        fn export(&mut self, n: &NetAddr, pref: u16, changed: bool) -> Rte {
+            let (core, key) = (&mut self.core, self.key);
+            let mut r = self.raw.clone();
+            r.attrs_mut().pref = pref;
+            let before = core.channels[key].stats.exp_updates_accepted;
+            core.rte_update(self.from, n, Some(r), &self.raw.src);
+            core.run_deferred();
+            assert_eq!(core.channels[key].stats.exp_updates_accepted - before, u32::from(changed));
+            let table = core.channels[key].out_table.unwrap();
+            core.tables[table].fib.find(n).unwrap().best().unwrap().clone()
+        }
+
+        fn monitor(&mut self) -> (ProtoId, ChannelId) {
+            let (core, key) = (&mut self.core, self.key);
+            let dst = core.channels[key].proto;
+            let bgp = core.proto_ref::<BgpProto>(dst).unwrap();
+            let channel = &bgp.channels[0];
+            let (address, asn) = (bgp.remote_ip, bgp.remote_as);
+            let id = PeerId { ty: PEER_GLOBAL, distinguisher: 0, address, asn, id: 0 };
+            let format = update_format(channel.afi, channel.ext_next_hop, channel.add_path_tx).unwrap();
+            let stream = Stream {
+                header: RouteHeader::new(&id, FLAG_OUT | FLAG_POST_POLICY),
+                format,
+                sync: Sync::Waiting,
+                name: core.channels[key].name.clone(),
+                proto: dst,
+            };
+            let watch = core.find_proto("watch").unwrap();
+            let table = core.channels[key].out_table.unwrap();
+            let ch = core
+                .with_proto(watch, |bmp: &mut Bmp, core| {
+                    let ch = bmp.add_stream(core, Source::Exported, table, RaMode::Any, key, stream);
+                    bmp.feed_begin(core, ch, false);
+                    ch
+                })
+                .unwrap();
+            (watch, ch)
+        }
+
+        fn finish_feed(&mut self, watch: ProtoId, ch: ChannelId) {
+            self.core
+                .with_proto(watch, |bmp: &mut Bmp, core| {
+                    bmp.feed_end(core, ch);
+                    assert_eq!(bmp.monitors[&ch].streams[&self.key].sync, Sync::Done);
+                })
+                .unwrap();
+            self.core.channels[ch].export_state = ExportState::Ready;
+        }
+    }
+
+    #[test]
+    fn monitored_exports_during_a_pending_refeed() {
+        // BMP common header, per-peer header and BGP header.
+        const BODY: usize = 6 + 42 + HEADER_LENGTH;
+        let mut f = ExportFixture::new();
+        let [net, other] = networks();
+        assert_eq!(f.subnet(true), ExportState::Feeding);
+        let r = f.export(&net, 100, true);
+        let filtered = f.export(&other, 150, true);
+        let (watch, ch) = f.monitor();
+        let initial = |core: &mut Core, n: &NetAddr, r: &Rte, global, link| {
+            core.with_proto(watch, |bmp: &mut Bmp, core| {
+                bmp.rt_notify(core, ch, n, Some(r), None);
+                check_next_hop(&bmp.message[BODY..], global, link);
+            })
+            .unwrap();
+        };
+        // Between two initial notifications, change the interface. Until the
+        // BGP feed runs, the second record still describes the previous export.
+        initial(&mut f.core, &other, &filtered, f.chosen, None);
+        assert_eq!(f.subnet(false), ExportState::Feeding);
+        initial(&mut f.core, &net, &r, f.router, Some(f.link));
+        f.export(&net, 101, true);
+        let bmp = f.core.proto_ref::<Bmp>(watch).unwrap();
+        check_next_hop(&bmp.message[BODY..], f.router, None);
+        f.finish_feed(watch, ch);
+        for shared in [true, false, true] {
+            // Repeat each interface update with a new input version.
+            for (pref, explicit_pref, changed) in [(100, 151, true), (101, 150, false)] {
+                let expected = if changed { ExportState::Feeding } else { ExportState::Ready };
+                assert_eq!(f.subnet(shared), expected);
+                assert_eq!(f.core.channels[ch].export_state, ExportState::Ready);
+                let before = f.core.channels[ch].stats.exp_updates_accepted;
+                f.export(&net, pref, changed);
+                assert!(f.export(&other, explicit_pref, false).is_same_version(&filtered));
+                assert_eq!(f.core.channels[ch].stats.exp_updates_accepted - before, u32::from(changed));
+                if changed {
+                    let bmp = f.core.proto_ref::<Bmp>(watch).unwrap();
+                    check_next_hop(&bmp.message[BODY..], f.router, shared.then_some(f.link));
+                }
+            }
+        }
+        f.core.rte_update(f.from, &net, None, &f.raw.src);
+        f.core.run_deferred();
+        f.core
+            .with_proto(watch, |bmp: &mut Bmp, core| {
+                assert_eq!(bmp.message[BODY + 5], BA_MP_UNREACH_NLRI);
+                bmp.remove_stream(core, ch, f.key);
+            })
+            .unwrap();
+        assert_eq!(f.subnet(false), ExportState::Feeding);
+        assert!(f.core.channels.get(ch).is_none());
+    }
+
+    #[test]
+    fn exported_next_hop_policy() {
+        let mut f = ExportFixture::new();
+        let [net, other] = networks();
+        let key = f.key;
+        let dst = f.core.channels[key].proto;
+        let (watch, ch) = f.monitor();
+        // Rewriting the same address changes the selection even though the
+        // filter's visible result is identical once the table clears fresh.
+        let r = f.export(&net, 100, true);
+        let unfiltered = f.export(&other, 100, true);
+        assert!(Rc::ptr_eq(&r.attrs, &unfiltered.attrs));
+        let filtered = f.export(&other, 150, true);
+        assert!(f.export(&other, 100, true).is_same_version(&unfiltered));
+        assert!(f.export(&other, 150, true).is_same_version(&filtered));
+        let shown = f.core.cli_run("show route export table bgp1.ipv6_mc all");
+        assert_eq!(shown.matches(&format!("BGP.next_hop: {}", f.chosen)).count(), 2, "{shown}");
+        assert!(!shown.contains(&f.router.to_string()), "{shown}");
+        // Compare the two records with the actual in-memory BGP queue.
+        f.core
+            .with_proto(dst, |bgp: &mut BgpProto, core| {
+                let mut expected: HashMap<_, _> = [(&net, (&r, 25)), (&other, (&filtered, 5))].into();
+                while let Some(bucket) = bgp.channels[0].tx.select() {
+                    let (n, path) = bgp.channels[0].tx.peek(bucket).unwrap();
+                    assert_eq!(path, 0);
+                    let (record, metric) = expected.remove(&n).unwrap();
+                    let observed = bgp.exported_attrs(core, key, &n, record).unwrap();
+                    let q = &mut bgp.channels[0].tx;
+                    let queued = q.take_attrs(bucket);
+                    assert_eq!(aigp_metric(queued.get_data(EA_AIGP).unwrap()), Some(metric));
+                    assert_eq!(observed, queued);
+                    q.return_attrs(bucket, queued);
+                    q.pop(bucket);
+                }
+                assert!(expected.is_empty());
+            })
+            .unwrap();
+
+        f.finish_feed(watch, ch);
+        // Reconfigure the option without running the feed. An old record must
+        // keep its original metric or absence until replaced in the table.
+        let enable = |core: &mut Core, enabled| {
+            core.with_proto(dst, |bgp: &mut BgpProto, _| {
+                Rc::make_mut(&mut bgp.channels[0].conf).aigp = enabled;
+            })
+            .unwrap();
+        };
+        let metric = |core: &Core, n: &NetAddr, r: &Rte| {
+            let p = core.proto_ref::<BgpProto>(dst).unwrap();
+            let a = p.exported_attrs(core, key, n, r).unwrap();
+            a.get_data(EA_AIGP).and_then(|d| aigp_metric(d))
+        };
+        enable(&mut f.core, false);
+        assert_eq!(metric(&f.core, &other, &filtered), Some(5));
+        let before = f.core.channels[ch].stats.exp_updates_accepted;
+        let removed = f.export(&other, 151, true);
+        assert_eq!(f.core.channels[ch].stats.exp_updates_accepted - before, 1);
+        let off = f.export(&net, 101, true);
+        enable(&mut f.core, true);
+        assert_eq!(metric(&f.core, &other, &removed), None);
+        assert_eq!(metric(&f.core, &net, &off), None);
+        let on = f.export(&net, 100, true);
+        assert_eq!(metric(&f.core, &net, &on), Some(25));
+        assert!(f.export(&other, 150, true).is_same_version(&filtered));
+
+        // With equal output addresses, only a change to the metric merits a new
+        // version. Without AIGP the same assignment must remain a no-op.
+        set_data(&mut f.raw.attrs_mut().eattrs, BA_NEXT_HOP, 0, NextHop::new(f.router).to_attr());
+        for has_metric in [true, false] {
+            if !has_metric {
+                f.raw.attrs_mut().eattrs.remove(EA_AIGP);
+            }
+            f.export(&net, 100, true);
+            f.export(&net, 150, has_metric);
+        }
+    }
 }

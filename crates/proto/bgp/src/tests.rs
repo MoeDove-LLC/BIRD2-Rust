@@ -101,6 +101,9 @@ impl Proto for Offline {
     fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
         self.0.postexport(core, ch, n, r, silent)
     }
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        self.0.export_table_attr(ch, r)
+    }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         self.0.reload_routes(core, ch)
     }

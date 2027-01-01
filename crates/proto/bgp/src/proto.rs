@@ -829,6 +829,10 @@ impl Proto for BgpProto {
         self.prepare_export(core, i, n, r, silent)
     }
 
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        self.sent_next_hop(self.channel_by_id(ch)?, r)
+    }
+
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         match self.channel_by_id(ch) {
             Some(i) => self.reload_channel(core, i),

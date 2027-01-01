@@ -312,6 +312,11 @@ pub trait Proto: Any {
     fn postexport(&mut self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte, silent: bool) -> bool {
         true
     }
+    /// A private attribute of the prepared candidate for the export table.
+    /// Called only after the export limit has accepted the route.
+    fn export_table_attr(&self, ch: ChannelId, r: &Rte) -> Option<Eattr> {
+        None
+    }
     /// Paired channel importing these exports in a local table. A complete
     /// feed can release places under the import limit of this channel.
     fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {

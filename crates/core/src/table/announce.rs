@@ -1004,8 +1004,17 @@ impl Core {
                 return;
             }
         }
-        if has_table && !self.rte_update_out(ch, to.net, new, old, to.refeed) {
-            return;
+        if has_table {
+            let record = new.map(|r| {
+                let mut copy = r.clone();
+                if let Some(attr) = to.inst.export_table_attr(ch, r) {
+                    copy.attrs_mut().eattrs.set(attr);
+                }
+                copy
+            });
+            if !self.store_export(ch, to.net, record, old, to.refeed) {
+                return;
+            }
         }
 
         let c = &mut self.channels[ch];

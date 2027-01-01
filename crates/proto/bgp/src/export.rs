@@ -9,7 +9,7 @@ use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
 use crate::write::UpdateFormat;
 use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
-use bird_core::attrs::EA_OTC_MEMBERS;
+use bird_core::attrs::{EA_BGP_SENT_NEXT_HOP, EA_OTC_MEMBERS};
 use bird_core::prelude::*;
 use bird_core::sets;
 use std::any::Any;
@@ -138,6 +138,40 @@ impl Origins {
 pub(crate) enum Prepared {
     Cached(BucketId),
     New(EaList, Option<Source>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportMode {
+    Check,
+    Prepare,
+    Monitor,
+}
+
+/// Each of AIGP and Prefix-SID has two bits in the private next-hop attribute.
+/// No record is needed for an unchanged value, including an absent one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrChange {
+    Keep = 0,
+    Rewrite = 1,
+    Remove = 2,
+}
+
+impl AttrChange {
+    fn select(enabled: bool, rewrite: bool) -> Self {
+        match (enabled, rewrite) {
+            (false, _) => Self::Remove,
+            (true, true) => Self::Rewrite,
+            (true, false) => Self::Keep,
+        }
+    }
+
+    fn recorded(bits: u8) -> Self {
+        match bits & 3 {
+            1 => Self::Rewrite,
+            2 => Self::Remove,
+            _ => Self::Keep,
+        }
+    }
 }
 
 /// Only these protocols prove local origination. VPN conversion or
@@ -320,7 +354,7 @@ impl BgpProto {
         silent: bool,
     ) -> bool {
         if silent {
-            return self.export_attrs(core, channel, n, r, false).is_ok();
+            return self.export_attrs(core, channel, n, r, ExportMode::Check).is_ok();
         }
         self.prepared = None;
         let c = &mut self.channels[channel];
@@ -339,7 +373,7 @@ impl BgpProto {
         {
             let known = self.channels[channel].tx.attrs_of(bucket);
             debug_assert_eq!(
-                self.export_attrs(core, channel, n, r, false).as_ref(),
+                self.export_attrs(core, channel, n, r, ExportMode::Check).as_ref(),
                 Ok(known),
                 "{}: exported attributes depend on something else",
                 self.info.name
@@ -347,7 +381,7 @@ impl BgpProto {
             self.prepared = Some(Prepared::Cached(bucket));
             return true;
         }
-        match self.export_attrs(core, channel, n, r, true) {
+        match self.export_attrs(core, channel, n, r, ExportMode::Prepare) {
             Ok(attrs) => {
                 // A reduced projection must not become the template for
                 // other prefixes. It can still share an output bucket.
@@ -365,6 +399,29 @@ impl BgpProto {
         }
     }
 
+    /// The visible NEXT_HOP in the export table is still the filter's value.
+    /// Record only effective changes. A fresh assignment of the same address
+    /// may change AIGP or Prefix-SID, or have no effect at all.
+    pub(crate) fn sent_next_hop(&self, channel: usize, r: &Rte) -> Option<Eattr> {
+        let c = &self.channels[channel];
+        if !c.scopes_link_address() {
+            return None;
+        }
+        let attrs = match self.prepared.as_ref()? {
+            Prepared::Cached(id) => c.tx.attrs_of(*id),
+            Prepared::New(attrs, _) => attrs,
+        };
+        let sent = attrs.get_data(EA_NEXT_HOP)?;
+        let change = |id| match attrs.get_data(id) {
+            value if value == r.attrs.eattrs.get_data(id) => AttrChange::Keep as u8,
+            Some(_) => AttrChange::Rewrite as u8,
+            None => AttrChange::Remove as u8,
+        };
+        let flags = change(EA_AIGP) | (change(EA_PREFIX_SID) << 2);
+        (flags != 0 || Some(sent) != r.attrs.eattrs.get_data(EA_NEXT_HOP))
+            .then(|| Eattr::new(EA_BGP_SENT_NEXT_HOP, flags, EaType::IpAddress, sent.clone().into()))
+    }
+
     fn fits(&self, channel: usize, n: &NetAddr, attrs: &EaList) -> bool {
         let Some(conn) = self.established() else { return false };
         UpdateFormat::for_channel(&self.channels[channel], self.as4_session, conn.max_message_length())
@@ -375,7 +432,12 @@ impl BgpProto {
     /// exported routes.
     pub fn exported_attrs(&self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> Result<EaList, String> {
         let channel = self.channel_by_id(ch).ok_or("unknown channel")?;
-        self.export_attrs(core, channel, n, r, false)
+        let mode = if r.sender == ch && core.channels[ch].out_table.is_some() {
+            ExportMode::Monitor
+        } else {
+            ExportMode::Check
+        };
+        self.export_attrs(core, channel, n, r, mode)
     }
 
     /// Attributes of a route for the neighbor (`bgp_update_attrs`). An error means
@@ -386,7 +448,7 @@ impl BgpProto {
         channel: usize,
         n: &NetAddr,
         r: &Rte,
-        track: bool,
+        mode: ExportMode,
     ) -> Result<EaList, String> {
         let (s, c) = (&*self.info, &self.channels[channel]);
         let src = r.src.info_ref();
@@ -405,17 +467,38 @@ impl BgpProto {
         self.export_path(r, src, &mut attrs);
 
         let exported = Exported { to: s, channel: c, src, route: r };
-        let next_hop = exported.update_next_hop(core, &mut attrs)?;
-        if attrs.find(EA_PREFIX_SID).is_some() {
+        // The export table has normalized away the filter's temporary marks,
+        // and the connected subnet or options may have changed since then.
+        let recorded = mode == ExportMode::Monitor && c.scopes_link_address();
+        let (aigp, sid) = if recorded {
+            let record = r.attrs.eattrs.find(EA_BGP_SENT_NEXT_HOP);
+            let sent = record.and_then(|a| a.val.adata()).or_else(|| r.attrs.eattrs.get_data(EA_NEXT_HOP));
+            exported.update_next_hop(core, &mut attrs, sent)?;
+            let flags = record.map_or(0, |a| a.flags);
+            (AttrChange::recorded(flags), AttrChange::recorded(flags >> 2))
+        } else {
+            let next_hop = exported.update_next_hop(core, &mut attrs, None)?;
             let moved = src.is_some() && next_hop != NextHopChoice::Kept;
-            prefix_sid::finish_sent(c.afi, c.conf.prefix_sid, moved, &mut attrs)?;
+            (
+                AttrChange::select(c.conf.aigp, next_hop == NextHopChoice::Local),
+                AttrChange::select(c.conf.prefix_sid, moved),
+            )
+        };
+        if attrs.find(EA_PREFIX_SID).is_some() {
+            prefix_sid::finish_sent(
+                c.afi,
+                sid != AttrChange::Remove,
+                sid == AttrChange::Rewrite,
+                &mut attrs,
+            )?;
         }
 
         if s.is_interior && attrs.find(bgp_ea(BA_LOCAL_PREF)).is_none() {
             set_int(&mut attrs, BA_LOCAL_PREF, 0, s.conf.default_local_pref);
         }
-        if next_hop == NextHopChoice::Local {
-            self.export_aigp(core, channel, n, r, &mut attrs);
+        if aigp == AttrChange::Rewrite {
+            // A recorded addition already passed the origination policy.
+            Self::export_aigp(core, n, r, &mut attrs, recorded || c.conf.aigp_originate);
         }
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
             reflect(s, src.remote_id, src.rr_cluster_id, &mut attrs);
@@ -447,8 +530,8 @@ impl BgpProto {
                 return Err(format!("Too many MPLS labels for the neighbor ({labels})"));
             }
         }
-        normalize_exported(s, &mut attrs, c.conf.aigp, src, learned)?;
-        self.check_export_restrictions(channel, r, &attrs, track)?;
+        normalize_exported(s, &mut attrs, aigp != AttrChange::Remove, src, learned)?;
+        self.check_export_restrictions(channel, r, &attrs, mode == ExportMode::Prepare)?;
         if !self.fits(channel, n, &attrs) {
             // RFC 8654 §4. Only an optional learned AGGREGATOR and its
             // AS4 companion can be omitted here. Keep ATOMIC_AGGREGATE,
@@ -489,11 +572,11 @@ impl BgpProto {
     }
 
     /// Add our metric to the accumulated one or begin with it, RFC 7311 3.4.
-    fn export_aigp(&self, core: &Core, channel: usize, n: &NetAddr, r: &Rte, attrs: &mut EaList) {
+    fn export_aigp(core: &Core, n: &NetAddr, r: &Rte, attrs: &mut EaList, originate: bool) {
         let new = if let Some(metric) = total_aigp(&r.attrs) {
             let old = r.attrs.eattrs.get_data(EA_AIGP).map_or(&[][..], |d| d);
             aigp_set_metric(old, metric)
-        } else if self.channels[channel].conf.aigp_originate && r.attrs.source != Rts::Bgp {
+        } else if originate && r.attrs.source != Rts::Bgp {
             match core.rt_get_igp_metric(n, r) {
                 IGP_METRIC_UNKNOWN.. => return,
                 metric => aigp_set_metric(&[], metric.into()),

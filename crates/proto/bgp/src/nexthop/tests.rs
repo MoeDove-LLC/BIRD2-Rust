@@ -40,7 +40,7 @@ fn selected(
     route: &Rte,
 ) -> Result<(NextHopChoice, NextHop), String> {
     let mut attrs = route.attrs.eattrs.clone();
-    let choice = Exported { to, channel, src: Some(src), route }.update_next_hop(core, &mut attrs)?;
+    let choice = Exported { to, channel, src: Some(src), route }.update_next_hop(core, &mut attrs, None)?;
     Ok((choice, NextHop::from_attr(attrs.get_data(EA_NEXT_HOP).unwrap())))
 }
 

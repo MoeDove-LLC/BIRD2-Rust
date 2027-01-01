@@ -314,6 +314,9 @@ const EA_RECEIVED_OTC: EaCode = ea_code(ProtoClassId::None, 13);
 const EA_OTC_CONFED: EaCode = ea_code(ProtoClassId::None, 14);
 /// Pairs of originating confederation ID and local or observed member AS.
 pub const EA_OTC_MEMBERS: EaCode = ea_code(ProtoClassId::None, 15);
+/// The next hop sent by BGP and its effects on other attributes, kept only
+/// in the private export table when they differ from the filter's result.
+pub const EA_BGP_SENT_NEXT_HOP: EaCode = ea_code(ProtoClassId::None, 16);
 
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
@@ -1354,6 +1357,7 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
                 | EA_RECEIVED_OTC
                 | EA_OTC_CONFED
                 | EA_OTC_MEMBERS
+                | EA_BGP_SENT_NEXT_HOP
                 | EA_RECEIVED_MED
                 | EA_BGP_INPUT
                 | EA_AGG_INPUTS

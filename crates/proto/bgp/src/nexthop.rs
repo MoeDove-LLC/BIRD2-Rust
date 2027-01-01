@@ -343,7 +343,7 @@ fn watch_next_hop_subnet(n: &Neighbor) -> Option<Rc<Ifa>> {
 }
 
 impl BgpChannel {
-    fn scopes_link_address(&self) -> bool {
+    pub(crate) fn scopes_link_address(&self) -> bool {
         self.afi.is_plain_ipv6() || self.afi.is_plain_ipv4() && self.ext_next_hop
     }
 
@@ -466,7 +466,12 @@ impl Exported<'_> {
     /// Choose the next hop and labels sent to the neighbor, or explain
     /// why the route cannot be sent
     /// (`bgp_update_next_hop_ip`).
-    pub fn update_next_hop(&self, core: &Core, attrs: &mut EaList) -> Result<NextHopChoice, String> {
+    pub fn update_next_hop(
+        &self,
+        core: &Core,
+        attrs: &mut EaList,
+        sent: Option<&Adata>,
+    ) -> Result<NextHopChoice, String> {
         let Exported { to, channel: c, route, .. } = *self;
         if c.afi.is_flow() {
             attrs.remove(EA_NEXT_HOP);
@@ -504,6 +509,12 @@ impl Exported<'_> {
             (nh, choice)
         };
 
+        // An observer of a plain IP export uses the already validated next
+        // hop, including its original family and optional second address.
+        if let Some(sent) = sent {
+            set_data(attrs, BA_NEXT_HOP, 0, sent.clone());
+            return Ok(choice);
+        }
         let is_local = choice == NextHopChoice::Local;
         let trim = !nh.link.is_zero() && !self.link_in_scope(nh, is_local);
         if trim {
