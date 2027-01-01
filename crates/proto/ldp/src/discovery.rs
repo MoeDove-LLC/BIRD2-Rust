@@ -125,7 +125,8 @@ impl Discovery {
     pub fn set_sender(&mut self, now: Btime, place: Place, times: Option<HelloTimes>) -> Vec<u32> {
         match times {
             Some(times) => {
-                let wait = Btime::secs(times.hold.clamp(1, LINK_HOLD).into());
+                // Ours, but not longer than usual
+                let wait = negotiate(times.hold, LINK_HOLD, false);
                 let unsure_until = self.senders.get(&place).map_or(Some(now + wait), |s| s.unsure_until);
                 self.senders.insert(place, Sender { times, next: now, unsure_until, is_configured: true });
                 vec![]

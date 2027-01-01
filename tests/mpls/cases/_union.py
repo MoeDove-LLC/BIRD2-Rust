@@ -197,8 +197,8 @@ def kept(test):
                 shutil.copytree(n.dir, os.path.join(keep, n.name), ignore=shutil.ignore_patterns("ctl"))
             raise
 
-    # They are longer than others.
-    run.limit = 600
+    # They are longer than others, and remember every datagram.
+    run.limit, run.memory = 600, "1536M"
     return run
 
 

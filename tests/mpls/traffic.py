@@ -3,6 +3,7 @@
 import array
 import errno
 import fcntl
+import re
 import select
 import socket
 import struct
@@ -136,8 +137,10 @@ def label_routes(node):
 
 
 def refused(node):
-    """Messages about requests which the kernel has refused."""
-    return [line for line in node.log().splitlines() if "Netlink" in line or "<ERR>" in line]
+    """Messages about requests which the kernel has refused. That a link was turned off just when something was to be sent is no
+    mistake."""
+    is_late = re.compile(r"Socket error on \S+: Network is (unreachable|down)$")
+    return [line for line in node.log().splitlines() if "Netlink" in line or "<ERR>" in line and not is_late.search(line)]
 
 
 def send_flows(node, sources, targets):

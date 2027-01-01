@@ -5,7 +5,8 @@
 
 Every case is a function `test_*(lab)` in `cases/` and runs in each kernel which has been built,
 alone in it, as root of networks made by `tests/interop/netlab.py`. The kernel of this computer
-needs no MPLS. A case may take 200 s, or as long as its attribute `limit` says; LIMIT is for all.
+needs no MPLS. A case may take 200 s and 512 MB, or what its attributes `limit` and `memory` say; the
+variables LIMIT and MEM are for all.
 """
 
 import argparse
@@ -68,8 +69,8 @@ def start(name, case, kernel, args):
     command = ["env", *others, sys.executable, __file__, "--inside", "--new", args.new, "--kernel", kernel, name]
     output = tempfile.TemporaryFile("w+", errors="replace")
     # Some cases wait until labels of a previous daemon are gone, a minute after its restart.
-    limit = os.environ.get("LIMIT") or str(getattr(case, "limit", 200))
-    return subprocess.Popen([KERNEL, kernel, *command], stdout=output, stderr=subprocess.STDOUT, env=dict(os.environ, LIMIT=limit)), output
+    needs = {"LIMIT": str(getattr(case, "limit", 200)), "MEM": getattr(case, "memory", "512M")}
+    return subprocess.Popen([KERNEL, kernel, *command], stdout=output, stderr=subprocess.STDOUT, env={**needs, **os.environ}), output
 
 
 def report(name, kernel, output, status):
