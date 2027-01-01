@@ -619,7 +619,8 @@ fn is_stale(net: &Net) -> bool {
 }
 
 /// The neighbor has restarted, and both sides connect to each other at the same time. One connection becomes the session, and the other one comes
-/// a moment later. That is no second restart, after which stale routes would be gone (RFC 4724 4.2), but a collision (RFC 4271 6.8).
+/// a moment later. That is no second restart, after which stale routes would be gone (RFC 4724 4.2), but a collision (RFC 4271 6.8). See
+/// also `tests/network.rs`.
 #[test]
 fn crossing_connections_after_a_restart() {
     let (mut net, p) = restartable("", GR);
@@ -643,6 +644,29 @@ fn crossing_connections_after_a_restart() {
     let _third = net.connect();
     net.wait_state("start");
     assert!(is_stale(&net));
+}
+
+/// The neighbor may see the two connections in another order and give up the one which is a session for us already. It has not restarted
+/// again, so stale routes stay.
+#[test]
+fn session_given_up_for_another_connection() {
+    let (mut net, mut p) = restartable("", GR);
+    for _ in 0..3 {
+        p.send(NOTIFICATION, &[6, 7]);
+        p.expect_close(&mut net.lab);
+        net.lab.settle();
+        assert!(is_stale(&net));
+        p = net.establish(&open_with(GR));
+        p.expect(&mut net.lab, UPDATE);
+    }
+    // Another reason is the end of them.
+    p.send(NOTIFICATION, &[6, 4]);
+    net.wait_route(false);
+
+    // Without graceful restart, nobody keeps routes.
+    let (mut net, mut p) = restartable("", "");
+    p.send(NOTIFICATION, &[6, 7]);
+    net.wait_route(false);
 }
 
 #[test]
@@ -676,6 +700,8 @@ fn graceful_restart() {
 #[test]
 fn new_connection_means_a_restart() {
     let (mut net, _p) = restartable("", GR);
+    // At once, it would be the other one of two connections, see `crossing_connections_after_a_restart`.
+    Lab::skip_time(Btime::secs(2));
     let mut p = net.connect();
     p.handshake(&mut net.lab, &open_with(GR));
     net.wait_state("up");

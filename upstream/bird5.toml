@@ -1335,10 +1335,10 @@ tests = ["recovery_without_old_routes", "recovery_with_old_routes_in_some_tables
 [["BGP: sessions"]]
 title = "Connections of both sides at the same time after a restart"
 rfc = "RFC 4271 6.8, RFC 4724 4.2"
-before = "When a neighbor with graceful restart had come back, and both sides connected to each other at the same moment, the second connection was taken for another restart. The new session was given up, and the old routes were removed before the neighbor had announced them again. When its own session went over these routes, as between two providers with labels, nothing worked until the hold timer expired."
-now = "A connection which comes within a second after the first session of a restarted neighbor is the other one of two, and the session stays."
-files = ["crates/proto/bgp/src/listen.rs"]
-tests = ["crossing_connections_after_a_restart"]
+before = "When a router with graceful restart had come back, and both sides connected to each other at the same moment, one of them could take the second connection for another restart. Or each side gave up another connection, as they had seen them in another order, and the neighbor ended its session because of this notification. In both cases, it removed the old routes before the restarted router had announced them again. When sessions of others went over these routes, as between two providers with labels, nothing worked until the hold timer expired."
+now = "A connection which comes within a second after the beginning of a session is the other one of two, and the session stays. When the neighbor gives up the connection of the session for the other one (Cease, Connection Collision Resolution), stale routes stay as if the connection was lost."
+files = ["crates/proto/bgp/src/listen.rs", "crates/proto/bgp/src/fsm.rs", "crates/proto/bgp/src/graceful.rs"]
+tests = ["crossing_connections_after_a_restart", "session_given_up_for_another_connection", "connections_cross_after_a_restart"]
 
 [["BGP: sessions"]]
 title = "Neighbors hear of the end of the daemon"

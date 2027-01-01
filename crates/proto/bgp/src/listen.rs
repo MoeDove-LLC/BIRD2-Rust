@@ -322,10 +322,10 @@ impl BgpProto {
         let running = matches!(core.protos[self.id].state, PState::Start | PState::Up);
         let is_replaceable = self.conns.inc.state <= crate::proto::ConnState::OpenSent;
         let mut accepted = running && self.start_state >= StartState::Connect && is_replaceable;
-        // RFC 4724 4.2: the neighbor has restarted, and the end of the old connection was not noticed. But when it has just
-        // come back from a restart, both sides have connected at the same time, and this is the other connection (RFC
-        // 4271 6.8). Old routes would be gone with a second restart.
-        let is_crossing = self.is_restarting() && core.now() - self.last_established < CROSSING_TIME;
+        // RFC 4724 4.2: the neighbor has restarted, and the end of the old connection was not noticed. But when the session has
+        // just begun, both sides have connected at the same time, and this is the other connection (RFC 4271 6.8). After a
+        // restart, of the neighbor or of ours, old routes would be gone with another one.
+        let is_crossing = core.now() - self.last_established < CROSSING_TIME;
         if self.conn.is_some() && self.gr_ready && !is_crossing {
             self.store_error(core, None, MiscError::GracefulRestart.into());
             self.restart_session(core, crate::fsm::FSM_TCP_CONFIRMED);

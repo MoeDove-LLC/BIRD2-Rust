@@ -358,13 +358,15 @@ impl BgpProto {
         };
     }
 
-    /// Does this notification mean a graceful restart, RFC 8538?
+    /// Does this notification mean a graceful restart, RFC 8538? One about a collision always does: the neighbor has given up
+    /// this connection for the other one of two, and not its session.
     pub(crate) fn is_notification_graceful(&self, side: Side, code: u8, subcode: u8) -> bool {
         let is_off = match code {
             ERR_CEASE => subcode == CEASE_HARD_RESET || self.conf.disable_after_cease.has_subcode(subcode),
             _ => self.conf.disable_after_error,
         };
-        self.conn == Some(side) && self.gr_ready && self.has_notification_restart(side) && !is_off
+        let is_known = self.has_notification_restart(side) || (code, subcode) == (ERR_CEASE, CEASE_COLLISION);
+        self.conn == Some(side) && self.gr_ready && is_known && !is_off
     }
     pub(crate) fn has_notification_restart(&self, side: Side) -> bool {
         let c = &self.conns[side];

@@ -6,6 +6,7 @@
 
 use crate::af::Afi;
 use crate::caps::GRF_RESTART;
+use crate::error::{CEASE_COLLISION, ERR_CEASE};
 use crate::fsm::{start_exact, Cease};
 use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
@@ -57,9 +58,13 @@ impl BgpProto {
     pub(crate) fn begin_restart(&mut self, core: &mut Core, reason: BgpDownReason) {
         let pending = if self.is_restarting() { " - already pending" } else { "" };
         trace!(core, self.id, D_EVENTS, "Neighbor graceful restart detected{pending}");
+        // The neighbor has given up one of two connections, and has not restarted again.
+        let is_collision = matches!(&reason, BgpDownReason::Received(n)
+            if (n.code, n.subcode) == (ERR_CEASE, CEASE_COLLISION));
         self.end_session(core, reason);
 
-        let is_notification_kept = self.conn.is_some_and(|side| self.has_notification_restart(side));
+        let is_notification_kept =
+            is_collision || self.conn.is_some_and(|side| self.has_notification_restart(side));
         let remote = self.conn.map(|side| &self.conns[side].remote_caps);
         for c in self.channels.iter_mut().filter(|c| c.active) {
             let t = core.channels[c.id].table;
