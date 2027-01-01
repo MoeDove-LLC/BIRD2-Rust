@@ -226,7 +226,7 @@ pub struct TableOpts {
 }
 
 impl TableOpts {
-    fn needs_trie(&self) -> bool {
+    pub(crate) fn needs_trie(&self) -> bool {
         self.trie.unwrap_or(self.trie_needed)
     }
 }
@@ -461,6 +461,8 @@ pub struct Table {
     pub rt_count: u32,
     /// Private table of a protocol, such as an import table.
     pub internal: bool,
+    /// Full clears invalidate readers even while they hold a table lock.
+    pub(crate) clear_seq: u64,
     pub id_map: Hmap,
     /// Identifiers of removed routes, free once nothing is waiting.
     released_ids: Vec<u32>,
@@ -670,6 +672,7 @@ impl Core {
             use_count: 0,
             rt_count: 0,
             internal: opts.internal,
+            clear_seq: 0,
             id_map,
             released_ids: vec![],
             change_seq: 0,

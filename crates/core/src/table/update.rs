@@ -1296,8 +1296,11 @@ impl Core {
         if !self.tables.contains(t) {
             return;
         }
-        if all && self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
-            return;
+        if all {
+            self.tables[t].clear_seq += 1;
+            if self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
+                return;
+            }
         }
         let tab = &self.tables[t];
         let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
