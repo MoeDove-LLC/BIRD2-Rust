@@ -8,7 +8,7 @@ mod messages;
 mod transmit;
 
 use crate::database::{ClassRoute, Database, Route, Way};
-use crate::discovery::{Adjacency, Discovery, HelloTimes, Place};
+use crate::discovery::{Acquaintances, Adjacency, Discovery, HelloTimes, Place};
 use crate::exchange::Exchange;
 use crate::options::{Action, ConnId, Options, Outside, Report, RouteHop};
 use crate::packet::*;
@@ -195,6 +195,8 @@ pub struct Speaker {
     /// Number of our configuration in Hellos, see [`next_sequence`].
     sequence: u32,
     discovery: Discovery,
+    /// A new speaker goes on with those of the one before.
+    pub(crate) acquaintances: Acquaintances,
     /// Ours, in order.
     addresses: Vec<IpAddr>,
     neighbors: Neighbors,
@@ -219,6 +221,7 @@ impl Speaker {
             options,
             sequence: next_sequence(now, 0),
             discovery: Discovery::default(),
+            acquaintances: Acquaintances::default(),
             addresses: vec![],
             neighbors: Neighbors::default(),
             conns: BTreeMap::new(),

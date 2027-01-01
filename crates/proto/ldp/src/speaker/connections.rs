@@ -39,6 +39,7 @@ impl Speaker {
         }
         if let (Place::Link(iface), None) = (place, times) {
             self.leave_link(iface);
+            self.acquaintances.forget(iface);
         }
         // Those which are there still, perhaps after `interface_down`
         for router in self.discovery.at(place).map(|(router, _)| router).collect::<Vec<_>>() {
@@ -120,6 +121,9 @@ impl Speaker {
             self.probe(router);
         }
         if heard.is_new_address {
+            if let Place::Link(iface) = heard.place {
+                self.acquaintances.note(iface, arrival.from, true);
+            }
             let (place, from) = (heard.place, Some(arrival.from));
             self.actions.push_back(Action::Adjacency { place, router, from });
             self.links_changed = true;

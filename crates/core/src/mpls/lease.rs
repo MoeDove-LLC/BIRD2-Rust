@@ -428,9 +428,13 @@ impl Core {
     /// Labels of a range got by [`Core::mpls_range`] which nobody can get now, and the size of the range.
     /// Besides leased ones, these are labels which rest or are left from before a restart.
     pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)> {
+        self.mpls_range_usage_at(ch, range, self.now())
+    }
+    /// The same at a later time if nobody takes or returns any label until then.
+    pub(super) fn mpls_range_usage_at(&self, ch: ChannelId, range: RangeId, at: Btime) -> Option<(u32, u32)> {
         let d = &self.mpls_domains[self.mpls_active_channel(ch)?.domain];
         let r = d.range(range)?;
-        Some((r.label_count + d.leases.unavailable(r, self.now()), r.hi - r.lo))
+        Some((r.label_count + d.leases.unavailable(r, at), r.hi - r.lo))
     }
     /// Are there some of them which will be free after a while?
     pub fn mpls_range_rests(&self, ch: ChannelId, range: RangeId) -> bool {

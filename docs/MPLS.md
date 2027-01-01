@@ -445,9 +445,9 @@ does, too.
 | Change | Packets |
 |---|---|
 | Other metrics in OSPF, times of Hellos, `export`, `import`, new interfaces | None is lost: labels of all neighbors are known already |
-| `restart ldp1`, or an option which ends all sessions | Paths through this router are gone until its neighbors are back: less than 0.2 s, with ldpd of FRR as a neighbor up to 5 s, as that waits for the time of its next Hello. Where there is another way of the same cost, neighbors use it at once |
+| `restart ldp1`, or an option which ends all sessions | Paths through this router are gone until its neighbors are back: less than 0.2 s, with ldpd of FRR as a neighbor up to 5 s, as that waits for the time of its next Hello. The old labels rest for 5 s, so it takes up to 10 s when the range has less than twice as many labels as are used. Where there is another way of the same cost, neighbors use it at once |
 | An interface has no carrier or no address for a moment | Paths are there again as soon as OSPF is |
-| A link comes up, or a router starts | OSPF uses it before the session is up, which takes less than a second. Until then VPNs have no path |
+| A link comes up, or a router starts | OSPF uses it before the session is up, which takes less than a second. Until then VPNs have no path. Over a next router without LDP, the first time takes as long as `hold`, at most 15 s, since its Hello could be missing |
 | A link or a router fails | As long as OSPF needs. A failure without loss of the carrier is found by `bfd` in OSPF and LDP |
 
 ### Restart of the daemon

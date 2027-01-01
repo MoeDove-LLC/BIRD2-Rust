@@ -85,6 +85,29 @@ pub struct Heard {
     pub is_new_address: bool,
 }
 
+/// Next hops by their interface and address, and whether they speak LDP or have done so. Who was silent for a whole hold time is
+/// a router without LDP at once when the link or the protocol comes back. Otherwise paths over it would be interrupted for
+/// that time again.
+#[derive(Default)]
+pub struct Acquaintances(BTreeMap<(u32, IpAddr), bool>);
+
+impl Acquaintances {
+    pub fn note(&mut self, iface: u32, addr: IpAddr, speaks: bool) {
+        if self.0.len() >= MAX_ADJACENCIES {
+            // Nobody is taken for a router without LDP by mistake then.
+            self.0.clear();
+        }
+        *self.0.entry((iface, addr)).or_default() |= speaks;
+    }
+    pub fn is_silent(&self, iface: u32, addr: IpAddr) -> bool {
+        self.0.get(&(iface, addr)) == Some(&false)
+    }
+    /// The interface is not for LDP any more.
+    pub fn forget(&mut self, iface: u32) {
+        self.0.retain(|(i, _), _| *i != iface);
+    }
+}
+
 #[derive(Default)]
 pub struct Discovery {
     senders: BTreeMap<Place, Sender>,

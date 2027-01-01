@@ -2,7 +2,7 @@
 //! what the speaker wants. So many routes or messages which come together are answered together.
 
 use crate::config::{self, LdpConfig};
-use crate::discovery::Place;
+use crate::discovery::{Acquaintances, Place};
 use crate::options::{Action, ConnId, Options, Outside, Report, RouteHop};
 use crate::session::Cause;
 use crate::show;
@@ -56,6 +56,8 @@ pub(crate) struct Ldp {
     obstacle: Option<String>,
     /// A new one at every start.
     pub speaker: Speaker,
+    /// What the last one knew about next hops, while the protocol is not up
+    acquaintances: Acquaintances,
     /// Fires at the next time when the speaker or sockets have something to do.
     timer: TimerId,
     next_event: Btime,
@@ -144,6 +146,7 @@ impl Ldp {
             transport: Ip4::default(),
             obstacle: None,
             speaker: idle_speaker(),
+            acquaintances: Acquaintances::default(),
             timer: TimerId::NONE,
             next_event: Btime::ZERO,
             event: EventId::NONE,
@@ -305,6 +308,7 @@ impl Ldp {
         core.path_follow_labels(self.channels, ProtoClassId::Sr);
         self.recovery = PathRecovery::begin(core, self.channels.paths);
         self.speaker = Speaker::new(core.now(), self.options(core, &self.cf));
+        self.speaker.acquaintances = std::mem::take(&mut self.acquaintances);
         self.update_addresses(core);
         self.open_sockets(core);
         for (a, t) in &self.cf.spec::<LdpConfig>().targets {
@@ -489,6 +493,7 @@ impl Proto for Ldp {
         if core.protos[self.id].state == PState::Up {
             core.many_released(self.speaker.nets().count() * (1 + self.peers.len()));
             let now = core.now();
+            self.acquaintances = std::mem::take(&mut self.speaker.acquaintances);
             self.speaker.shutdown(now);
             let is_end = core.is_ending();
             while let Some(action) = self.speaker.next_action(now, &mut || None) {

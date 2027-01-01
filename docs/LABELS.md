@@ -258,7 +258,7 @@ meaning for the last one. That holds within one daemon: after a restart with `-R
 last daemon were for, so the block should not move at the same time.
 
 The range `dynamic` has 9000 labels. `ldp`, `rsvp` and `indirect` warn when 90 % of their range are
-used (`LabelShortage`).
+used (`LabelShortage`). Labels which will be free within 10 s do not count, such as those of LDP from before its restart.
 
 ### Restart
 
@@ -370,7 +370,8 @@ announces the host.
 A neighbor counts as the next hop only on links where it sends Hellos: it does not switch labels on
 others (RFC 5036 2.5.5). There, and while its session is not up, it is a neighbor without a label. When we have just begun to
 listen on a link, a next hop without a Hello may be a neighbor as well, whose first one was lost. So it counts as one for the
-hold time, at most 15 s: packets of a service without our label could come to another customer.
+hold time, at most 15 s: packets of a service without our label could come to another customer. A next hop which was silent for that
+time once, and has never sent a Hello, is a router without LDP at once when its link or the protocol comes back (`Acquaintances`).
 
 **Data:** classes have numbers. A neighbor has an array of labels by these numbers and bitmaps of what was
 sent, what waits for a release and what has to be sent. Messages are made when the socket can

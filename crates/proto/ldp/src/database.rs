@@ -228,7 +228,7 @@ impl Database {
 
     /// Find the routers behind new gateways, or behind all of them, from the neighbors which have announced their
     /// address. Marks all classes whose gateways have changed.
-    pub fn resolve(&mut self, all: bool, way: impl Fn(&[u32], IpAddr, u32) -> Way) {
+    pub fn resolve(&mut self, all: bool, mut way: impl FnMut(&[u32], IpAddr, u32) -> Way) {
         let Database { gateways, owners, classes, queue, .. } = self;
         let owners = |a: IpAddr| owners.get(&a).map_or(&[][..], |o| o);
         let Some(changed) = gateways.resolve(all, |a, iface| way(owners(a), a, iface)) else { return };

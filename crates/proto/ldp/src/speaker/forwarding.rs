@@ -35,19 +35,24 @@ impl Speaker {
     /// Find the neighbors of next hops: by their addresses (RFC 5036 2.7), and only on links
     /// where they send Hellos, as they do not switch labels on others (2.5.5).
     pub(super) fn resolve_gateways(&mut self) {
-        let Speaker { neighbors, discovery, db, .. } = self;
+        let Speaker { neighbors, discovery, acquaintances, db, .. } = self;
         let has_link = |n: u32, iface: u32| {
             let neighbor = neighbors.get(n);
             neighbor.is_some_and(|neighbor| neighbor.links.contains(&iface))
         };
         let way = |owners: &[u32], addr: IpAddr, iface: u32| {
             let says_hello = || discovery.at(Place::Link(iface)).any(|(_, a)| a.from == addr);
-            match owners.iter().find(|n| has_link(**n, iface)) {
+            let way = match owners.iter().find(|n| has_link(**n, iface)) {
                 Some(n) => Way::Open(*n),
                 None if !owners.is_empty() || says_hello() => Way::Closed,
+                None if acquaintances.is_silent(iface, addr) => Way::Foreign,
                 None if discovery.is_unsure(Place::Link(iface)) => Way::Unknown,
                 None => Way::Foreign,
+            };
+            if way != Way::Unknown && discovery.is_usable(Place::Link(iface)) {
+                acquaintances.note(iface, addr, way != Way::Foreign);
             }
+            way
         };
         db.resolve(std::mem::take(&mut self.links_changed), way);
     }

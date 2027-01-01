@@ -967,6 +967,73 @@ fn shortage_of_labels() {
     assert_eq!(c.net.check_paths("lsp4"), 2);
 }
 
+/// The protocol is started again. Neighbors may not know yet that its labels do not count any more, so these rest for 5 s (RFC 3478 3.3).
+/// A range with twice as many labels is enough for paths at once, and nobody is told to make it longer.
+#[test]
+fn labels_rest_after_a_restart() {
+    for length in [3, 6] {
+        let mut c = Chain::new(4, &usual());
+        let domain = format!("mpls domain labels {{ label range dynamic {{ start 1000; length {length}; }}; }}");
+        let text = usual().replace("mpls domain labels;", &domain);
+        assert_ne!(text, usual());
+        c.configure(1, &text);
+        c.net.run(secs(30));
+        let labels = |c: &Chain| -> Vec<String> {
+            c.routes(1, "mtab").iter().filter_map(|r| r.split(' ').next()).map(String::from).collect()
+        };
+        let before = labels(&c);
+        assert_eq!(before.len(), 3, "{before:?}");
+        c.log(1);
+        c.net.lab_mut(1).command("restart l");
+        for _ in 0..45 {
+            c.net.run(Btime::millis(100));
+            let now = labels(&c);
+            assert!(now.iter().all(|l| !before.contains(l)), "{now:?}, before: {before:?}");
+        }
+        assert_eq!(labels(&c).len(), if length == 3 { 0 } else { 3 });
+        c.net.run(secs(10));
+        assert_eq!(labels(&c).len(), 3);
+        check_all(&mut c.net, &[0, 1, 2, 3]);
+        let has_warned = c.log(1).iter().any(|m| m.contains("labels are used"));
+        assert_eq!(has_warned, length == 3);
+    }
+}
+
+/// A router does not speak LDP, and never did. The one before it takes labels off for it, and does so again as soon as OSPF has found it
+/// after a failure of the link, and after a restart of the protocol. One which has spoken it is waited for.
+#[test]
+fn known_router_without_ldp() {
+    let text = usual().replace("{ hello 1; hold 3; }", "");
+    let mut net = Net::new(1);
+    let nodes: Vec<_> = (0..3).map(|_| net.node(&[LDP, OSPF])).collect();
+    nodes.windows(2).for_each(|w| _ = net.link(w));
+    nodes.iter().for_each(|n| net.configure(*n, if *n == 2 { COMMON } else { &text }));
+    let to = net.addr(2);
+    let works = |net: &Net| has_path(net, 0, 2) && net.walk_path(0, "lsp4", to).is_ok();
+    let took = net.run_until("the first path", secs(60), works);
+    assert!(took > secs(14), "{took}");
+    let fail = |net: &mut Net| {
+        net.cut(1, true);
+        net.run(secs(20));
+        assert!(!works(net));
+        net.cut(1, false);
+    };
+    fail(&mut net);
+    net.run_until("the path after a failure of the link", secs(10), works);
+    net.lab_mut(1).command("restart l");
+    net.run_until("the path after a restart", secs(3), works);
+
+    net.configure(2, &text);
+    net.run(secs(20));
+    net.configure(2, COMMON);
+    net.run(secs(40));
+    assert!(works(&net));
+    fail(&mut net);
+    net.run(secs(12));
+    assert!(net.cli(1, "show route table master4").contains("192.0.2.3/32") && !works(&net));
+    net.run_until("the last path", secs(20), works);
+}
+
 /// Four routers in a ring, whose OSPF restarts gracefully. With a pipe, it has a table of its own.
 fn graceful_ring(has_pipe: bool) -> (Net, Vec<NodeId>) {
     let usual = usual();
