@@ -331,13 +331,15 @@ fn routes_of_other_daemons_are_not_reported() {
         cmd(&format!("ip {family} route add blackhole {n} table {table} proto {protocol}"));
         (n.to_string(), table)
     };
+    let mut mark = 10;
     let mut watch = |tables: &[(Family, u32)], list: &[(&str, u32)]| {
         events.socket.ignore_own_changes(socket().port(), RTPROT_BIRD, tables).unwrap();
         for (n, table) in list {
             change(n, *table, "bird");
         }
-        // A new route in some table of its own, which everybody hears about
-        let last = change("192.0.2.0/24", 7 + list.len() as u32, "static");
+        // A new route of another program, which is always heard
+        mark += 1;
+        let last = change("192.0.2.0/24", mark, "static");
         let mut seen = vec![];
         loop {
             match wait_for(&mut events, |e| matches!(e, Event::Route { .. })) {
@@ -358,6 +360,10 @@ fn routes_of_other_daemons_are_not_reported() {
     // Large numbers look the same.
     let list = [("10.5.0.0/16", 1000), ("10.6.0.0/16", 2000), ("10.7.0.0/16", 253), ("3000:7::/32", 1000)];
     assert_eq!(watch(&[(Family::Ip4, 1000)], &list), [found("10.5.0.0/16", 1000), found("10.6.0.0/16", 2000)]);
+    // As many as can be told apart, and more
+    let many = |n: u32| (1..=n).map(|i| (Family::Ip6, i)).collect::<Vec<_>>();
+    assert_eq!(watch(&many(200), &[("10.8.0.0/16", 254), ("3000:8::/32", 200)]), [found("3000:8::/32", 200)]);
+    assert_eq!(watch(&many(201), &[("10.9.0.0/16", 254)]), [found("10.9.0.0/16", 254)]);
 }
 
 fn own_entries_of_bridges_are_not_reported() {

@@ -87,14 +87,11 @@ impl Core {
     /// End a refresh cycle in both of them.
     pub fn channel_refresh_end(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
-        let kept = std::mem::take(&mut c.in_table_kept);
+        c.in_table_kept = 0;
         let (table, in_table) = (c.table, c.in_table);
         self.rt_refresh_end(table, ch);
         if let Some(t) = in_table {
-            // A neighbor which has not come back after a restart, or without its state, leaves nothing, and that
-            // does not need to be found route by route.
-            let is_all_stale = kept == self.tables[t].rt_count;
-            self.rt_prune_sync(t, is_all_stale);
+            self.rt_prune_sync(t, false);
         }
     }
     /// Pass stale routes to `rte_modify` (`rt_modify_stale`). Those in the import table stay as they

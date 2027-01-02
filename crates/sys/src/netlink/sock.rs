@@ -490,7 +490,7 @@ impl EventSocket {
     /// are left out too, and routes with the given origin (`RTPROT_*`) which the kernel itself has
     /// changed: it removes them with their interface, maybe all of them. When others change routes with this origin, just
     /// those in the given tables are reported, as another daemon may have a lot of them in its own tables. Tables with
-    /// numbers above 255 cannot be told apart here.
+    /// numbers above 255 cannot be told apart here, and when very many are given, all are reported.
     pub fn ignore_own_changes(&self, port: u32, origin: u8, tables: &[(Family, u32)]) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -540,10 +540,13 @@ impl EventSocket {
             tables.iter().map(|(f, number)| u32::from_be_bytes([0, 0, f.code(), octet(*number)])).collect();
         keys.sort_unstable();
         keys.dedup();
-        for key in keys {
-            prog.extend([op(JUMP_EQ, 0, 1, key), op(RETURN, 0, 0, u32::MAX)]);
+        // The kernel limits the memory for it, in older versions to 20 kB for two of them.
+        const MAX_KEYS: usize = 200;
+        let has_all = keys.len() <= MAX_KEYS;
+        for key in keys.iter().filter(|_| has_all) {
+            prog.extend([op(JUMP_EQ, 0, 1, *key), op(RETURN, 0, 0, u32::MAX)]);
         }
-        prog.push(op(RETURN, 0, 0, 0));
+        prog.push(op(RETURN, 0, 0, if has_all { 0 } else { u32::MAX }));
         let prog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_mut_ptr() };
         // It replaces the previous one.
         set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)
