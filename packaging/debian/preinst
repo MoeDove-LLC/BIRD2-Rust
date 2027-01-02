@@ -2,10 +2,19 @@
 set -e
 LIB=/usr/lib/bird2-rust
 
+# Wait for a switch which is in progress, see bird2-rust.
+case "$1" in
+install | upgrade)
+    mkdir -p $LIB
+    exec 9<$LIB
+    flock -n 9 || echo "bird2-rust: waiting for the end of a switch" >&2
+    flock -w 600 9
+    ;;
+esac
+
 # The original is in use until postinst has checked everything. The file `installing` tells it
 # to switch.
 if [ "$1" = install ] || { [ "$1" = upgrade ] && [ ! -L $LIB/current ]; }; then
-    mkdir -p $LIB
     ln -sfn original $LIB/current
     touch $LIB/installing
 fi
@@ -34,3 +43,6 @@ if [ "$1" = upgrade ] && [ "$(readlink $LIB/current)" = new ]; then
     ln -sfn previous $LIB/current.tmp
     mv -T $LIB/current.tmp $LIB/current
 fi
+
+# From now on until postinst, $LIB/new may have programs of two versions.
+case "$1" in install | upgrade) touch $LIB/unpacking ;; esac

@@ -47,6 +47,8 @@ only this version has before. `sudo bird2-rust off --force` skips all checks.
 
 - Install a newer `bird2-rust` in the same way. If it does not work, the one before stays in
   use. After `bird2-rust off`, the original stays in use.
+- One switch runs at a time. Another one, and the installation of a newer `bird2-rust`, wait for
+  its end. When an installation was interrupted, the new programs are not used before it is repeated.
 - Updates of `bird2` go on as usual. They change the original programs, which wait as
   `/usr/sbin/bird*.distrib` (`dpkg-divert`), and restart the service.
 

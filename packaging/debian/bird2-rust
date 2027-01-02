@@ -16,7 +16,8 @@ set -u
 LIB=/usr/lib/bird2-rust
 # Directories in $LIB: `new` has the programs of this package, `original` links to those of
 # bird2, and `previous` keeps ours during an upgrade. `current` is a link to the chosen one,
-# and all programs in $SBIN lead there.
+# and all programs in $SBIN lead there. As long as there is a file `unpacking`, dpkg changes or
+# removes `new`, or was interrupted.
 SBIN=/usr/sbin
 UNIT=bird.service
 CONFIG=/etc/bird/bird.conf
@@ -42,6 +43,14 @@ current() { readlink $LIB/current; }
 
 # In one step, so that all programs are of the same version at any time
 use() { ln -sfn "$1" $LIB/current.tmp && mv -T $LIB/current.tmp $LIB/current; }
+
+# One switch at a time. preinst waits for it too, before dpkg changes the programs.
+lock() {
+    exec 9<$LIB
+    flock -n 9 && return 0
+    say "waiting for the end of another switch"
+    flock -w 600 9 || { err "another switch does not end, nothing has been changed"; return 1; }
+}
 
 has_systemd() { [ -d /run/systemd/system ]; }
 state() { systemctl show -p ActiveState --value $UNIT; }
@@ -296,6 +305,7 @@ on | off)
         err "only root can do this"
         exit 1
     fi
+    lock || exit 1
     ;;
 *)
     sed -n 's/^# \{0,1\}//; 2,13p' "$0"
@@ -307,6 +317,10 @@ esac
 case "$1 $(current)" in
 "on new" | "off original" | status*) status ;;
 on*)
+    if [ -e $LIB/unpacking ]; then
+        err "dpkg has not finished with this package, so its programs may be incomplete; install it again"
+        exit 1
+    fi
     if ! $LIB/original/bird --help 2>&1 | grep -q $CONFIG; then
         err "$SBIN/bird.distrib is not the program of the package bird2"
         exit 1

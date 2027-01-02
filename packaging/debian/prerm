@@ -5,4 +5,5 @@ set -e
 # does not run.
 if [ "$1" = remove ]; then
     bird2-rust off
+    touch /usr/lib/bird2-rust/unpacking
 fi
