@@ -418,6 +418,9 @@ Connections:
 - Collisions of neighbors with the same router ID are resolved by the AS number
   from OPEN; C uses the configured one, which may be missing, and then both
   connections are closed.
+- Connections from a neighbor for which there are two protocols are refused by C when the
+  first of them is disabled; here the enabled one gets them, also of two with the same
+  `neighbor range`.
 - An incoming connection replaces another one whose OPEN has not been received
   yet. C refuses it, so a restarted neighbor may have to wait for 4 minutes.
 - The default of `capabilities` falls back to OPEN without them when the neighbor

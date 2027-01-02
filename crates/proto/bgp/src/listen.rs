@@ -262,7 +262,8 @@ pub(crate) fn scope_text(addr: IpAddr, iface: Option<&Rc<Iface>>) -> String {
 }
 
 /// Instance for an incoming connection (`bgp_find_proto`): the one for the
-/// address, or the dynamic one with the longest range.
+/// address, or the dynamic one with the longest range. A disabled one is used, and so
+/// refuses the neighbor, only when there is no other for the same address or range.
 fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
     // The interface is known only for link-local addresses and for sockets bound
     // to an interface.
@@ -284,9 +285,9 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
             && right_iface
     };
     let candidates = core.protos_iter().filter_map(|p| core.proto_ref::<BgpProto>(p.id)).filter(|p| accepts(p));
-    let rank = |p: &&BgpProto| match &p.conf.remote_range {
-        Some(r) if p.is_dynamic() => (true, u8::MAX - r.pxlen()),
-        _ => (false, 0),
+    let rank = |p: &&BgpProto| {
+        let range = p.conf.remote_range.as_ref().filter(|_| p.is_dynamic());
+        (range.map(|r| u8::MAX - r.pxlen()), core.protos[p.id].disabled)
     };
     candidates.min_by_key(rank).map(|p| p.id)
 }
