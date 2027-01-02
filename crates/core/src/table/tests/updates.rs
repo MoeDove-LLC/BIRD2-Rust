@@ -671,9 +671,9 @@ fn memory_of_import_table() {
     assert_eq!(w.core.tables[it].rt_count, COUNT);
 }
 
-/// After a graceful restart, an import table without confirmed routes is emptied in one step.
+/// An import table without confirmed routes is emptied in one step, as after a restart of the neighbor.
 #[test]
-fn import_table_after_a_restart() {
+fn import_table_without_confirmed_routes() {
     for confirmed in [0, 3] {
         let mut w = World::new();
         let t = w.ip4_table();
@@ -682,7 +682,6 @@ fn import_table_after_a_restart() {
         w.core.channels[a].in_table = Some(it);
         (0..100).for_each(|i| w.update(a, &net(i), 0, 1));
         w.core.channel_refresh_begin(a);
-        w.core.channels[a].in_table_kept = 100;
         (0..confirmed).for_each(|i| w.update(a, &net(i), 0, 1));
         let changes = w.core.tables[it].change_seq;
         w.core.channel_refresh_end(a);

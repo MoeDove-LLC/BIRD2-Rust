@@ -981,11 +981,14 @@ impl Core {
         if !self.tables.contains(t) {
             return;
         }
-        if all && self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
+        let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
+        // A neighbor which does not come back after a restart, or comes without its state, leaves nothing. That does
+        // not have to be done route by route. In other cases, the first confirmed route is found soon.
+        let is_emptied = all || self.tables[t].fib.iter().all(|n| n.routes.iter().all(is_removed));
+        if is_emptied && self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
             return;
         }
         let tab = &self.tables[t];
-        let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
         let mut cursor = super::FibCursor::default();
         let mut nets = vec![];
         while let Some(slot) = tab.fib.next(&mut cursor) {
