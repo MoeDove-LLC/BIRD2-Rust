@@ -1,5 +1,7 @@
 //! Sessions with a neighbor played by the test over real connections.
 
+mod roa_reloads;
+
 use super::{hex, update};
 use crate::attrs::{bgp_ea, BA_LOCAL_PREF};
 use crate::error::describe;
