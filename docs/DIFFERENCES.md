@@ -14,7 +14,8 @@ New options are listed with examples in [OPTIONS.md](OPTIONS.md).
   which have this very character there: `**` matches `*`, but not `eth0`. Here every
   `*` stands for any string and `?` for any character.
 - Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
-  never applied, so they are an hour off in summer; here they are local time.
+  never applied, so they are an hour off in summer; here they are local time. Of the hour
+  which occurs twice in autumn, both use the second one.
 - `%t` of negative times prints two minus signs in C; here one.
 - Flowspec: numeric values of 8 octets are treated as zero by C when printing;
   here they are printed.
