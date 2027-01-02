@@ -10,7 +10,7 @@ mod common;
 
 use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
-use common::{hooks, Lab, FAKE};
+use common::{FAKE, Lab, hooks};
 use std::collections::BTreeSet;
 
 /// xorshift64*, so that failures are repeatable.
@@ -43,8 +43,7 @@ enum Kind {
     Free,
 }
 impl Kind {
-    const ALL: [Kind; 6] =
-        [Kind::Plain, Kind::Inverted, Kind::Function, Kind::Other, Kind::Both, Kind::Free];
+    const ALL: [Kind; 6] = [Kind::Plain, Kind::Inverted, Kind::Function, Kind::Other, Kind::Both, Kind::Free];
 
     fn tables(self, dir: usize) -> Vec<usize> {
         match self {
@@ -83,9 +82,9 @@ struct Conf {
 impl Conf {
     fn random(&self, r: &mut Random) -> Conf {
         let mut c = self.clone();
-        for dir in 0..2 {
+        for filter in &mut c.filters {
             if r.one_of(4) {
-                c.filters[dir] = Kind::ALL[r.below(6) as usize];
+                *filter = Kind::ALL[r.below(6) as usize];
             }
         }
         if r.one_of(2) {
@@ -343,7 +342,9 @@ impl World {
                     assert!(
                         passed + Btime::millis(50) >= interval || self.is_racy,
                         "{}",
-                        text(&format!("{name}: {autos} reloads {passed:?} s after the last one, not {interval:?}"))
+                        text(&format!(
+                            "{name}: {autos} reloads {passed:?} s after the last one, not {interval:?}"
+                        ))
                     );
                 }
                 assert!(autos == 1 || interval == Btime::ZERO || self.is_racy, "{}", text(name));
@@ -360,7 +361,8 @@ impl World {
             if !self.is_up() || self.is_users_task[dir] {
                 continue;
             }
-            let has_settled = now > self.last_change + Btime::secs(self.settle) + Btime::millis(100) || self.settle == 0;
+            let has_settled =
+                now > self.last_change + Btime::secs(self.settle) + Btime::millis(100) || self.settle == 0;
             let is_allowed = self.conf.is_on && self.last_auto[dir].is_none_or(|t| now >= t + interval);
             if !self.is_dirty[dir] || has_settled && is_allowed {
                 let why = if self.is_dirty[dir] { "should have been loaded" } else { "have been loaded" };
@@ -385,12 +387,14 @@ fn random_changes(seed: u64, steps: usize) -> [usize; 3] {
         limit: 50,
         other_type: [false; 2],
     };
-    let mut w = World::new(seed, if seed % 3 == 0 { 5 } else { 0 }, first);
+    let mut w = World::new(seed, if seed.is_multiple_of(3) { 5 } else { 0 }, first);
     for _ in 0..steps {
         let count = if r.one_of(5) { 2 + r.below(2) } else { 1 };
         for i in 0..count {
             match r.below(20) {
-                0..8 => w.change_record(r.below(2) as usize, r.below(NETS as u32) as usize, r.below(2) as usize),
+                0..8 => {
+                    w.change_record(r.below(2) as usize, r.below(NETS as u32) as usize, r.below(2) as usize)
+                }
                 // Otherwise the time of earlier reloads would not be known.
                 8..11 if i == 0 => w.skip([1, 9, 11, 60, 101, 301][r.below(6) as usize]),
                 11..14 => {
@@ -429,9 +433,9 @@ fn random_changes(seed: u64, steps: usize) -> [usize; 3] {
     let found = [0, 1].map(|d| (!w.is_users_task[d]).then(|| w.found(d)));
     w.command("reload f1");
     w.check();
-    for dir in 0..2 {
+    for (dir, before) in found.into_iter().enumerate() {
         assert_eq!(w.found(dir), w.expected(dir), "seed {seed}");
-        assert!(found[dir].as_ref().is_none_or(|f| *f == w.found(dir)), "seed {seed}");
+        assert!(before.is_none_or(|f| f == w.found(dir)), "seed {seed}");
     }
     w.skip(1000);
     w.check();

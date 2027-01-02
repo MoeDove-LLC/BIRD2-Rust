@@ -70,7 +70,8 @@ impl Conf {
                 Kind::Free => "filter { accept; }".into(),
             }
         };
-        let table = |dir: usize| if self.tables[dir] { format!("{} table;", DIRS[dir]) } else { String::new() };
+        let table =
+            |dir: usize| if self.tables[dir] { format!("{} table;", DIRS[dir]) } else { String::new() };
         let interval = match self.interval {
             0 => String::new(),
             n => format!("rpki reload interval {n};"),
@@ -120,6 +121,8 @@ struct World {
     last_auto: [Option<Btime>; 2],
     /// Something has changed since routes have passed the filter.
     is_dirty: [bool; 2],
+    /// A reload from the import table may follow although it is not needed.
+    is_unclear: bool,
     /// A soft reconfiguration has changed the filter, so the user has to load the routes.
     is_users_task: [bool; 2],
     /// Seconds until the end of a restart of the neighbor
@@ -150,6 +153,7 @@ impl World {
             records: Default::default(),
             last_auto: [None; 2],
             is_dirty: [false; 2],
+            is_unclear: false,
             is_users_task: [false; 2],
             time_left: 0,
             steps: vec![format!("seed {seed}")],
@@ -183,6 +187,8 @@ impl World {
         self.known = self.announced.clone();
         self.received.clear();
         (self.owes, self.refreshing) = (false, None);
+        // All routes have come again, but the daemon does not count that as a reload from the import table.
+        self.is_unclear = self.conf.tables[1] && (self.is_dirty[1] || self.is_unclear);
         (self.is_dirty, self.is_users_task) = ([false; 2], [false; 2]);
     }
     /// The connection is lost, and the neighbor keeps its routes.
@@ -284,6 +290,7 @@ impl World {
         self.last_auto = [None; 2];
         self.known.clear();
         (self.is_dirty, self.is_users_task) = ([false; 2], [false; 2]);
+        self.is_unclear = false;
         self.net.lab.log();
     }
     fn command(&mut self, command: &str) {
@@ -332,7 +339,8 @@ impl World {
                     let count = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]) as usize;
                     let withdrawn = 2 + count(0);
                     let nets = withdrawn + 2 + count(withdrawn);
-                    let list = |b: &[u8]| b.chunks(3).map(|n| (n[0], u32::from(n[2]) - 100)).collect::<Vec<_>>();
+                    let list =
+                        |b: &[u8]| b.chunks(3).map(|n| (n[0], u32::from(n[2]) - 100)).collect::<Vec<_>>();
                     for (len, i) in list(&body[2..withdrawn]) {
                         assert_eq!(len, 16);
                         self.received.remove(&i);
@@ -387,10 +395,17 @@ impl World {
             let loads = count(["b1.ipv4: Feeding requested", "b1.ipv4: Reload requested"][dir]);
             self.counts[dir] += autos;
             if autos != 0 {
-                let is_kept = dir == 1 && self.conf.tables[1];
-                assert!(self.conf.is_followed(dir), "{}", self.text(&format!("{name}: not allowed {log:#?}")));
-                // All routes come again after a restart of the neighbor, and the reload follows nevertheless.
-                assert!(self.is_dirty[dir] || is_kept, "{}", self.text(&format!("{name}: needless {log:#?}")));
+                let is_unclear = dir == 1 && self.is_unclear;
+                assert!(
+                    self.conf.is_followed(dir),
+                    "{}",
+                    self.text(&format!("{name}: not allowed {log:#?}"))
+                );
+                assert!(
+                    self.is_dirty[dir] || is_unclear,
+                    "{}",
+                    self.text(&format!("{name}: needless {log:#?}"))
+                );
                 if let Some(last) = self.last_auto[dir] {
                     let passed = now - last;
                     let text = format!("{name}: reload {passed:?} s after the last one {log:#?}");
@@ -401,6 +416,7 @@ impl World {
             }
             if loads != 0 {
                 (self.is_dirty[dir], self.is_users_task[dir]) = (false, false);
+                self.is_unclear &= dir == 0;
             }
             let is_up = self.peer.is_some();
             // Without the import table, just the neighbor has the routes.
@@ -409,7 +425,8 @@ impl World {
             if !has_routes || !is_calm || self.is_users_task[dir] {
                 continue;
             }
-            let is_allowed = self.conf.is_followed(dir) && self.last_auto[dir].is_none_or(|t| now >= t + interval);
+            let is_allowed =
+                self.conf.is_followed(dir) && self.last_auto[dir].is_none_or(|t| now >= t + interval);
             if !self.is_dirty[dir] || is_allowed {
                 let text = || self.text(&format!("{name}: dirty: {} {log:#?}", self.is_dirty[dir]));
                 assert_eq!(self.found(dir), self.expected(dir), "{}", text());
@@ -428,7 +445,7 @@ fn random_changes(seed: u64, steps: usize) -> [usize; 4] {
         tables: [r.one_of(2), !r.one_of(3)],
         other: 0,
     };
-    let mut w = World::new(seed, seed % 2 == 0, conf);
+    let mut w = World::new(seed, seed.is_multiple_of(2), conf);
     for _ in 0..steps {
         match r.below(24) {
             0..9 => w.change_record(r.below(2) as usize, r.below(NETS) as usize, r.below(2) as usize),
@@ -475,9 +492,9 @@ fn random_changes(seed: u64, steps: usize) -> [usize; 4] {
     w.check();
     w.answer(None);
     w.check();
-    for dir in 0..2 {
+    for (dir, before) in found.into_iter().enumerate() {
         assert_eq!(w.found(dir), w.expected(dir), "{}", w.text(DIRS[dir]));
-        assert!(found[dir].as_ref().is_none_or(|f| *f == w.found(dir)), "{}", w.text(DIRS[dir]));
+        assert!(before.is_none_or(|f| f == w.found(dir)), "{}", w.text(DIRS[dir]));
     }
     w.counts
 }
@@ -522,13 +539,7 @@ fn random_changes_4() {
 /// for.
 #[test]
 fn warnings() {
-    let conf = Conf {
-        filters: [Kind::Plain; 2],
-        interval: 0,
-        is_on: true,
-        tables: [false; 2],
-        other: 0,
-    };
+    let conf = Conf { filters: [Kind::Plain; 2], interval: 0, is_on: true, tables: [false; 2], other: 0 };
     for (new, expected) in [
         (conf.clone(), vec!["import", "export"]),
         (Conf { is_on: false, ..conf.clone() }, vec![]),
@@ -542,7 +553,8 @@ fn warnings() {
         net.lab.settle();
         let warnings = |net: &mut Net| -> Vec<String> {
             let log = net.lab.log();
-            let list = log.iter().filter_map(|m| m.strip_prefix("b1.ipv4: Automatic RPKI reload not active for "));
+            let list =
+                log.iter().filter_map(|m| m.strip_prefix("b1.ipv4: Automatic RPKI reload not active for "));
             list.map(String::from).collect()
         };
         assert_eq!(warnings(&mut net), expected, "{new:?}");
