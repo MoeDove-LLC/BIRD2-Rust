@@ -176,7 +176,9 @@ impl Core {
         match state {
             ChState::Start => {}
             ChState::Up => {
-                // Routes may have been loaded from the import table during a restart.
+                // All routes are announced again after a restart of the neighbor, in both directions.
+                self.channels[ch].reset_limits();
+                // Some may have been loaded from the import table meanwhile.
                 self.damping_channel_down(ch);
                 self.channel_start_export(ch);
                 // After the hook `channel_start`, which may set up tables.
@@ -204,11 +206,9 @@ impl Core {
     fn channel_do_start(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.export_map.reset();
-        (c.in_table_lacks, c.in_table_kept) = (false, 0);
+        c.in_table_kept = 0;
         c.stats = ChannelStats::default();
-        for l in [&mut c.rx_limit, &mut c.in_limit, &mut c.out_limit] {
-            l.reset();
-        }
+        c.reset_limits();
         let (pid, table) = (c.proto, c.table);
         self.tables[table].channels.push(ch);
         self.protos[pid].active_channels += 1;
@@ -686,6 +686,13 @@ impl Channel {
     /// `channel_is_active`
     pub fn is_active(&self) -> bool {
         matches!(self.state, ChState::Start | ChState::Up)
+    }
+    /// Nothing was refused by limits yet.
+    fn reset_limits(&mut self) {
+        self.in_table_lacks = false;
+        for l in [&mut self.rx_limit, &mut self.in_limit, &mut self.out_limit] {
+            l.reset();
+        }
     }
     /// The neighbor restarts gracefully, and routes received before are in the import table.
     pub(super) fn has_kept_routes(&self) -> bool {

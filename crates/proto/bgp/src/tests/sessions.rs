@@ -751,7 +751,7 @@ fn restart_with_an_import_table() {
         assert!(net.lab.cli("show route").contains("10.4.0.0/16"));
         assert!(!net.show().contains("[HIT]"));
         // A table which is not used any more is released.
-        net.configure(&config(opts, 3, 65002).replace("ms; }", "ms; sorted; }"));
+        net.configure(&config(opts, 3, 65002).replace("table r", "table other").replace("(r,", "(other,"));
         assert_eq!(net.lab.core.config_status().0, bird_core::conf::CommitResult::Done);
         drop(p);
         net.wait_state("start");
@@ -1494,4 +1494,97 @@ fn options_of_a_roa_table() {
             assert_eq!(net.lab.table("r").rt_count, 1);
         }
     }
+}
+
+/// Routes from before a restart do not count for the limit until they are announced again, and then they do. Without an
+/// import table, they count all the time, as in the original.
+#[test]
+fn receive_limit_after_a_restart() {
+    for (limit, expected) in [
+        ("receive limit 2 action block;", ["10.2.0.0/16", "10.3.0.0/16"]),
+        ("import table; receive limit 2 action block;", ["10.4.0.0/16", "10.5.0.0/16"]),
+    ] {
+        let mut net = Net::passive("", limit);
+        let mut p = net.establish(&open_with(GR));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        net.wait_route(true);
+        drop(p);
+        net.wait_state("start");
+        net.lab.log();
+        let mut p = net.establish(&open_with(GR));
+        // Two new routes, and then the old ones
+        p.send(UPDATE, &update("", ATTRS, "10 0a04 10 0a05"));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        net.wait_log("Protocol b1 hits route receive limit (2), action: block");
+        p.end_of_rib();
+        net.wait_log("Neighbor graceful restart done");
+        net.lab.settle();
+        let routes = net.lab.routes("master4");
+        let nets: Vec<_> = routes.iter().filter_map(|r| r.split(' ').next()).collect();
+        assert_eq!(nets, expected, "{limit}");
+        assert!(net.show().contains("2 [HIT]"));
+    }
+    let mut net = Net::passive("", "import table; receive limit 1 action disable;");
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, "10 0a04"));
+    p.announce();
+    net.wait_log("Protocol b1 hits route receive limit (1), action: disable");
+    net.wait_state("down");
+}
+
+/// A limit which was hit before a restart does not refuse anything after it while there is space.
+#[test]
+fn limit_hit_before_a_restart() {
+    let channel = "import table; receive limit 2 action block; export where source = RTS_STATIC; export limit 1 action block;";
+    let mut net = Net::new(&format!(
+        "protocol static ours {{ ipv4; route 10.8.0.0/16 blackhole; route 10.9.0.0/16 blackhole; }} {}",
+        passive("", channel).replace("export none;", "")
+    ));
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03 10 0a04")));
+    p.end_of_rib();
+    net.wait_log("b1 hits route receive limit (2), action: block");
+    net.lab.settle();
+    assert_eq!(net.show().matches("[HIT]").count(), 2, "{}", net.show());
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a05")));
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    net.lab.settle();
+    let routes = net.lab.routes("master4");
+    assert!(routes.len() == 4 && routes[0].starts_with("10.2.") && routes[1].starts_with("10.5."), "{routes:?}");
+    let exported = net.lab.cli("show route exported b1");
+    assert!(exported.contains("10.8.0.0/16") && !exported.contains("10.9.0.0/16"), "{exported} {}", net.show());
+}
+
+/// Routes from before a restart are still imported, so they count for `import limit`. What was refused because of them
+/// comes when somebody asks for it.
+#[test]
+fn import_limit_after_a_restart() {
+    let config = passive("", "import table; import limit 2 action block;");
+    let mut net = Net::new(&config);
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a05")));
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    net.lab.settle();
+    assert_eq!(net.lab.routes("master4").len(), 1);
+    net.configure(&config);
+    net.lab.settle();
+    assert_eq!(net.lab.routes("master4").len(), 2);
 }

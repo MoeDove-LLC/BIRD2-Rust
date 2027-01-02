@@ -244,6 +244,9 @@ These are not differences, so they are not in `DIFFERENCES.md`:
   exported` tells what has been exported.
 - When a hit export limit gets space because exported routes are gone, refused routes come
   with the next `configure` or `reload out`.
+- While a neighbor restarts gracefully, its old routes count for `import limit`, and without an
+  import table also for `receive limit`. New ones refused because of that come with the next
+  `configure` or `reload in`.
 - Protocol `kernel`: routes of the type `throw` are ignored, flow specifications and SRv6
   are not supported, and one kernel table cannot be used for `ipv6` and `ipv6 sadr`.
 - There is no multicast database of bridges, no VRF as an object with a table of its own and no

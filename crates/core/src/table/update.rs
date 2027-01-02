@@ -892,10 +892,13 @@ impl Core {
             r
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
-        if self.channels[ch].in_table_kept > 0 {
-            self.count_kept(ch, t, slot.ok().zip(pos));
-        }
+        // Is the route from before a graceful restart of the neighbor? For the limit, it is a new one.
+        let is_kept = self.channels[ch].in_table_kept > 0
+            && slot.ok().zip(pos).is_some_and(|pos| self.stored_route(t, pos).flags.contains(RteFlags::STALE));
         let Some(new) = new else {
+            if is_kept {
+                self.channels[ch].in_table_kept -= 1;
+            }
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
                 s.imp_withdraws_received += 1;
@@ -912,6 +915,14 @@ impl Core {
             s.imp_updates_ignored += 1;
             Err(Unchanged)
         };
+        if (pos.is_none() || is_kept) && !self.is_within_limit(ch, LimitDir::Rx, self.channel_received_routes(ch)) {
+            self.channels[ch].in_table_lacks = true;
+            self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
+            return ignore(self);
+        }
+        if is_kept {
+            self.channels[ch].in_table_kept -= 1;
+        }
         if let (Ok(slot), Some(pos)) = (slot, pos) {
             let old = self.stored_route_mut(t, (slot, pos));
             if rte_same(old, &new) {
@@ -921,21 +932,9 @@ impl Core {
                 old.flags -= Rte::REFRESH;
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
-        } else if !self.is_within_limit(ch, LimitDir::Rx, self.channel_received_routes(ch)) {
-            self.channels[ch].in_table_lacks = true;
-            self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
-            return ignore(self);
         }
         self.replace_simple(t, n, Some(new.clone()), slot, pos);
         Ok(Some(new))
-    }
-
-    /// After a graceful restart of the neighbor, a route is announced again or withdrawn.
-    #[cold]
-    fn count_kept(&mut self, ch: ChannelId, t: TableId, pos: Option<(u32, usize)>) {
-        if pos.is_some_and(|pos| self.stored_route(t, pos).flags.contains(RteFlags::STALE)) {
-            self.channels[ch].in_table_kept -= 1;
-        }
     }
 
     /// Change a route in an import or export table and announce it. There is no
