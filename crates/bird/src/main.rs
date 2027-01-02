@@ -178,13 +178,14 @@ fn start_daemon(
     }
 
     proc::raise_max_files();
+    // From now on, somebody who ends the daemon gets a regular shutdown, which leaves no files.
+    signal::signal_init(core.waker()).map_err(|e| format!("sigaction: {e}"))?;
     if !opts.foreground {
         *launcher = Some(proc::daemonize(|e| log_fatal!("{e}")).map_err(failed)?);
     }
     if let Some(f) = pid_file {
         f.write().map_err(failed)?;
     }
-    signal::signal_init(core.waker()).map_err(|e| format!("sigaction: {e}"))?;
     core.config_commit(config, Reconfig::Hard, Btime::ZERO);
     core.start_error.map_or(Ok(()), |e| Err(e.into()))
 }

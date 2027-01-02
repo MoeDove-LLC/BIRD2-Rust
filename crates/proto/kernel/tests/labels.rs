@@ -148,6 +148,13 @@ bird_core::sys::netns_tests! {
             l.wait(Btime::millis(300) + Btime::secs(1 << i));
             assert_eq!(shown(), wanted, "{change}");
         }
+        // A route of another origin excludes ours until it is removed.
+        cmd("ip -f mpls route replace 100 as to 201 via inet 10.0.0.2 proto static");
+        l.wait(Btime::millis(4300));
+        assert_ne!(shown(), wanted);
+        cmd("ip -f mpls route del 100");
+        l.wait(Btime::millis(8300));
+        assert_eq!(shown(), wanted);
     }
 
     /// Only interfaces which a protocol uses accept labels (RFC 8402 8.1).

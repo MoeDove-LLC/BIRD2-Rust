@@ -64,11 +64,9 @@ pub fn bgp_compare(a: &Rta, b: &Rta) -> Ordering {
         })
         .then_with(|| igp_metric(a).cmp(&igp_metric(b)))
         .then_with(|| {
+            // A route which was not reflected is before others, as with the length of the cluster list (RFC 4456 9).
             let originator = |a: &Rta| a.eattrs.find(EA_BGP_ORIGINATOR_ID).map(|e| e.val.int());
-            match (originator(a), originator(b)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => Ordering::Equal,
-            }
+            originator(a).cmp(&originator(b))
         })
 }
 

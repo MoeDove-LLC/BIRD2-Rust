@@ -52,14 +52,12 @@ pub static EVPN: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(Evpn::new(core, pid, cf)),
     rte: RteHooks {
-        better: Some(|_, _, new, old| {
-            let mobility = |r: &Rte| Mobility::new(communities(&r.attrs));
-            // Routes of one router usually share their attributes.
-            !Rc::ptr_eq(&new.attrs, &old.attrs)
-                && macs::compare(&new.attrs, mobility(new), &old.attrs, mobility(old)).is_lt()
-        }),
+        better: Some(|_, _, new, old| select::better(new, old, macs::compare_routes)),
         mergable: None,
-        recalculate: None,
+        recalculate: Some(Recalculate {
+            is_needed: |routes, old, new| select::is_group_needed(routes, old, new, ProtoClassId::Evpn),
+            select: |routes, _| select::mark_worse(routes, ProtoClassId::Evpn, macs::compare_routes),
+        }),
         modify: None,
         igp_metric: None,
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),

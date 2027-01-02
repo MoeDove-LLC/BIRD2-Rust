@@ -318,10 +318,15 @@ Reconfiguration and dumps:
   stays too until the neighbor is back, which may take days with long-lived graceful restart.
   Here the import table is kept over the restart, and reloads use it. Routes in it which the
   neighbor did not announce again are not counted by `receive limit`.
-- When an option of a table like `sorted` is changed, a new table replaces the old one. C
-  takes filters with `roa_check` or `aspa_check` of this table for unchanged, so their channels
-  keep the old one, the reconfiguration never ends, and all later ones just wait in the queue.
-  Here these filters are changed ones, so routes are loaded again with the new table.
+- A limit with the action `block` which was hit before a neighbor restarts gracefully stays hit in C. So
+  all new routes of the next session are refused, and with an import table all routes, even when
+  there are fewer than before; here limits begin again with each session.
+- When an option of a table like `sorted` is changed, a new table replaces the old one. For tables
+  used by `roa_check` and `aspa_check`, that has two bad consequences in C. Channels which follow
+  their changes keep the old one, so the reconfiguration never ends, and all later ones just wait
+  in the queue. Others use the new one at once, which is empty until the protocol `rpki` has started
+  again and got its data, so they accept invalid routes meanwhile. Here options of such tables are
+  changed in place, and nothing is restarted.
 - Two protocols waiting for a socket, one with any local address and another with a
   given one, may both get the lock in C; here the second one waits.
 
@@ -770,7 +775,8 @@ Others:
   one route distinguisher, which are separate destinations here.
 - Routes in the ethernet table keep attributes of BGP and the IGP metric. They are
   compared by the sequence number of MAC mobility, rules of BGP and the address of the
-  router; C compares the metric, which is always zero there. `show route` shows it.
+  router; C compares the metric, which is always zero there. `show route` shows it. MED is
+  compared as with `deterministic med` of BGP, except in sorted tables.
 - MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. The
   place to which an address has moved last wins. In C, a remote route always wins over the
   local one, whichever is newer. New option `duplicate detection`, see `docs/VPN.md`.
@@ -1441,7 +1447,10 @@ Graceful restart:
   periodic scan, and never with `scan time 0`; here the table is scanned after a second. Each
   time when that happens again, the delay is twice as long, up to a minute, so there is no endless
   fight with a program which removes the route again and again. Changes made by means which do not
-  tell the kernel who wants them (the old command `route`) are repaired as in C.
+  tell the kernel who wants them (the old command `route`) are repaired as in C. A route of another
+  origin with the same metric, as made by `ip route replace` without `proto bird`, excludes ours in
+  both programs; when it is removed, ours comes back after the same time here, and at the next
+  periodic scan in C.
 - `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
   unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here
@@ -1451,7 +1460,7 @@ Graceful restart:
   lost; here such messages are used just for VLANs of the port.
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
-  destinations only.
+  destinations only. This is done once: when another program changes them again, they stay.
 - After a start, C installs all exported routes again, although the previous daemon has left
   the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes without a
   gateway (to an interface, `blackhole` and the like) are deleted and added, so packets are lost
@@ -1577,7 +1586,8 @@ Graceful restart:
   at once.
 - `bird` in C goes to the background before it uses the configuration, and ends with status 0
   even when the daemon cannot start (`Cannot determine router ID`). Here it waits until the
-  configuration is in use, reports the error to the terminal and ends with status 1. A failed start,
+  configuration is in use, reports the error to the terminal and ends with status 1. `SIGINT` and
+  `SIGTERM` sent to it meanwhile end the daemon, too. A failed start,
   also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
   removes them.
 - At its end C removes the PID file also when another daemon has written its number there

@@ -75,6 +75,53 @@ fn selection_by_med() {
     }
 }
 
+/// The same with routes which change, which have other preferences and longer paths.
+#[test]
+fn random_selection_by_med() {
+    // Neighboring AS, MED, metric, local preference, length of the path; `None` is no route.
+    type Version = Option<(u32, u32, u32, u32, u32)>;
+    let best = |versions: &[Version]| {
+        let active = || versions.iter().enumerate().filter_map(|(i, v)| Some((i, (*v)?)));
+        let key = |v: &(u32, u32, u32, u32, u32)| (std::cmp::Reverse(v.3), v.4);
+        let top = active().map(|(_, v)| key(&v)).min()?;
+        let top: Vec<_> = active().filter(|(_, v)| key(v) == top).collect();
+        let is_first = |v: &(u32, u32, u32, u32, u32)| !top.iter().any(|(_, o)| o.0 == v.0 && o.1 < v.1);
+        let best = top.iter().filter(|(_, v)| is_first(v)).min_by_key(|(_, v)| v.2);
+        best.map(|(i, _)| format!("10.1.0.0/16 unicast 192.0.2.{}%eth0 [l]", 10 + i))
+    };
+    let route = |(i, v): (usize, &Version)| {
+        let Some((asn, med, metric, pref, len)) = *v else { return String::new() };
+        let more = ".prepend(77)".repeat(len as usize);
+        format!(
+            "protocol static pe{i} {{ vpn4 {{ table v4; }};
+            route 7:{i} 10.1.0.0/16 via 192.0.2.{} {{ bgp_ext_community.add((rt,1,1)); {}
+                bgp_path.prepend({asn}); bgp_med = {med}; igp_metric = {metric}; bgp_local_pref = {pref}; }}; }}",
+            10 + i,
+            if len > 0 { format!("bgp_path = +empty+{more};") } else { String::new() }
+        )
+    };
+    let mut l = lab();
+    let vpn = vpn(&format!("{MPLS} rd 1:1; import target (rt,1,1); export target none;"));
+    let mut versions: Vec<Version> = vec![None; 6];
+    let mut random = 7_u64;
+    let mut next = |n: u64| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((random >> 33) % n) as u32
+    };
+    for step in 0..600 {
+        for _ in 0..1 + next(2) {
+            let i = next(6) as usize;
+            // Different metrics, so there are no equal routes.
+            let metric = 6 * next(8) + i as u32 + 1;
+            let v = (1 + next(3), next(3), metric, 100 + next(8) / 7, next(8) / 7);
+            versions[i] = (next(4) > 0).then_some(v);
+        }
+        let routes: String = versions.iter().enumerate().map(route).collect();
+        configure(&mut l, &format!("{vpn} {routes}"));
+        assert_eq!(l.routes("t4").first(), best(&versions).as_ref(), "{step}: {versions:?}");
+    }
+}
+
 fn configure(l: &mut Lab, text: &str) {
     l.configure(&format!("{TABLES} {text}"));
 }
@@ -310,6 +357,22 @@ fn automatic_distinguisher_is_kept() {
     assert_eq!(used(&l), "7:7");
     configure(&mut l, &base);
     assert_eq!(used(&l), "10.0.0.1:1");
+}
+
+/// Automatic distinguishers begin with the router ID, and another router may get the old one. When the
+/// instance is replaced together with that, it has to get a new one.
+#[test]
+fn automatic_distinguisher_of_another_router() {
+    let mut l = lab();
+    let site =
+        |id| format!("{SITE} {}", vpn(&format!("router id {id}; {MPLS} rd auto; route target (rt,1,1);")));
+    configure(&mut l, &site("10.0.0.1"));
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
+    let other = site("10.0.0.2")
+        .replace("t4", "other")
+        .replace("protocol static", "ipv4 table other; protocol static");
+    configure(&mut l, &other);
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.2:1 10.1.0.0/16");
 }
 
 /// All packets of the VRF have one label and are routed by its table.

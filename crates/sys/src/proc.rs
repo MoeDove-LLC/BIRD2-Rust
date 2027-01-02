@@ -147,7 +147,8 @@ impl Launcher {
 
 /// Continue in a child process detached from the terminal. The parent exits
 /// here, when it hears that the child works, or with an error, which is passed to
-/// `report`. Must be called before any thread is created.
+/// `report`. Signals which ask the parent to end are passed on to the child, which has to
+/// handle them already. Must be called before any thread is created.
 pub fn daemonize(report: impl FnOnce(&str)) -> Result<Launcher, CallError> {
     let (mut reader, writer) = io::pipe().map_err(|err| CallError { call: "pipe", err })?;
     // SAFETY: there is one thread only, so the child is in a consistent state.
@@ -155,8 +156,10 @@ pub fn daemonize(report: impl FnOnce(&str)) -> Result<Launcher, CallError> {
     call("fork", pid)?;
     if pid > 0 {
         drop(writer);
+        crate::signal::pass_to(pid);
         let mut result = vec![];
         let _ = reader.read_to_end(&mut result);
+        crate::signal::end_if_passed();
         if result == STARTED {
             exit_now(0);
         }

@@ -673,6 +673,31 @@ fn memory_of_import_table() {
     assert_eq!(w.core.tables[it].rt_count, COUNT);
 }
 
+/// After a graceful restart, an import table without confirmed routes is emptied in one step.
+#[test]
+fn import_table_after_a_restart() {
+    for confirmed in [0, 3] {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let a = w.source(t, "a");
+        let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+        w.core.channels[a].in_table = Some(it);
+        (0..100).for_each(|i| w.update(a, &net(i), 0, 1));
+        w.core.channel_refresh_begin(a);
+        w.core.channels[a].in_table_kept = 100;
+        (0..confirmed).for_each(|i| w.update(a, &net(i), 0, 1));
+        let changes = w.core.tables[it].change_seq;
+        w.core.channel_refresh_end(a);
+        w.run_table(t);
+        let counts = [it, t].map(|t| (w.core.tables[t].rt_count, w.core.tables[t].fib.len()));
+        assert_eq!(counts, [(confirmed, confirmed as usize); 2]);
+        let changes = w.core.tables[it].change_seq - changes;
+        assert_eq!(changes, if confirmed == 0 { 0 } else { 97 });
+        w.update(a, &net(7), 0, 1);
+        assert_eq!(w.core.tables[t].rt_count, confirmed + 1);
+    }
+}
+
 /// Changes of an import table are announced, for BMP.
 #[test]
 fn import_table_with_channel() {

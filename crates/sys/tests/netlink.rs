@@ -289,7 +289,7 @@ fn own_changes_of_routes_are_not_reported() {
     }
     let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_LINK]);
     let mut s = socket();
-    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD, &[(Family::Ip4, 254), (Family::Ip6, 254)]).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
     r.ty = libc::RTN_BLACKHOLE;
     s.request(r.install_request(RouteOp::Add)).unwrap();
@@ -320,13 +320,51 @@ fn own_changes_of_routes_are_not_reported() {
     wait_for(&mut events, |e| matches!(e, Event::Link { .. }));
 }
 
+/// Another daemon with its own tables is not heard, but other programs are heard as always.
+fn routes_of_other_daemons_are_not_reported() {
+    cmd("ip link set lo up");
+    let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE]);
+    let change = |n: &str, table: u32, protocol: &str| {
+        let family = if n.contains(':') { "-6" } else { "-4" };
+        cmd(&format!("ip {family} route add blackhole {n} table {table} proto {protocol}"));
+        (n.to_string(), table)
+    };
+    let mut watch = |tables: &[(Family, u32)], list: &[(&str, u32)]| {
+        events.socket.ignore_own_changes(socket().port(), RTPROT_BIRD, tables).unwrap();
+        for (n, table) in list {
+            change(n, *table, "bird");
+        }
+        // A new route in some table of its own, which everybody hears about
+        let last = change("192.0.2.0/24", 7 + list.len() as u32, "static");
+        let mut seen = vec![];
+        loop {
+            match wait_for(&mut events, |e| matches!(e, Event::Route { .. })) {
+                Event::Route { route, .. } => seen.push((route.net.to_string(), route.table)),
+                _ => unreachable!(),
+            }
+            if seen.last() == Some(&last) {
+                seen.pop();
+                return seen;
+            }
+        }
+    };
+    let found = |n: &str, table| (n.to_string(), table);
+    assert_eq!(watch(&[], &[("10.1.0.0/16", 254)]), []);
+    let list = [("10.2.0.0/16", 254), ("10.3.0.0/16", 100), ("3000:2::/32", 254), ("3000:3::/32", 100), ("10.4.0.0/16", 1000)];
+    let tables = [(Family::Ip4, 254), (Family::Ip6, 100), (Family::Ip6, 1000)];
+    assert_eq!(watch(&tables, &list), [found("10.2.0.0/16", 254), found("3000:3::/32", 100)]);
+    // Large numbers look the same.
+    let list = [("10.5.0.0/16", 1000), ("10.6.0.0/16", 2000), ("10.7.0.0/16", 253), ("3000:7::/32", 1000)];
+    assert_eq!(watch(&[(Family::Ip4, 1000)], &list), [found("10.5.0.0/16", 1000), found("10.6.0.0/16", 2000)]);
+}
+
 fn own_entries_of_bridges_are_not_reported() {
     for c in ["ip link add br0 type bridge", "ip link add d0 type dummy", "ip link set d0 master br0 up"] {
         cmd(c);
     }
     let mut events = EventSocket::open().unwrap();
     events.join(libc::RTNLGRP_NEIGH).unwrap();
-    events.ignore_own_changes(socket().port(), RTPROT_BIRD).unwrap();
+    events.ignore_own_changes(socket().port(), RTPROT_BIRD, &[]).unwrap();
     for what in ["add", "del"] {
         cmd(&format!("/sbin/bridge fdb {what} 02:00:00:00:00:01 dev d0 master extern_learn"));
         // The database of the device itself
@@ -444,7 +482,7 @@ fn own_nexthop_objects() {
     }
     let mut s = socket();
     let mut events = Listener::new(&[libc::RTNLGRP_NEXTHOP]);
-    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD, &[]).unwrap();
     let lo = RouteNexthop { ifindex: index("lo"), ..RouteNexthop::default() };
     let object = |id, family, object| Nexthop { id, family, protocol: RTPROT_BIRD, object };
     let single = |id, family| object(id, Some(family), NexthopObject::Single(lo.clone()));

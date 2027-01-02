@@ -889,6 +889,7 @@ impl Core {
         // Anything may have changed since the command was entered.
         let Some(c) = self.channels.get(ch) else { return };
         let Some(s) = c.damping.as_deref().and_then(|d| d.key_status(self.now(), key)) else { return };
+        let p = &self.protos[c.proto];
         let state = match (s.suppressed, s.announced) {
             (true, true) => "suppressed",
             (true, false) => "suppressed, withdrawn",
@@ -901,8 +902,8 @@ impl Core {
             -CODE_ROW,
             "{:<20} {:<10} {:<16} {:>8.0} {:>6} {:>8}  {}",
             key.net,
-            key.private_id,
-            format!("{}.{}", self.protos[c.proto].name, c.name),
+            crate::attrs::shown_source(p.class.id, key.private_id),
+            format!("{}.{}", p.name, c.name),
             s.penalty,
             s.flaps,
             reuse,

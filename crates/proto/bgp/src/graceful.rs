@@ -89,6 +89,10 @@ impl BgpProto {
                 } else {
                     begin_long_lived(core, c);
                 }
+                if c.load_state == FeedState::Refreshing {
+                    // A reload may have waited for the end of the refresh, or was replaced by it.
+                    core.channel_schedule_reload(c.id);
+                }
             } else {
                 c.gr_active = GrActive::None;
                 core.timer_stop(c.stale_timer);

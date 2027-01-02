@@ -555,6 +555,61 @@ fn single_routes() {
     }
 }
 
+/// A route is written if and only if its message is not longer than the limit, and then the lengths in it
+/// are right. For all kinds of networks, next hops and optional parts.
+#[test]
+fn limit_of_single_routes() {
+    let vpn4 = NetAddr::Vpn4 { rd: Rd(7), prefix: Ip4(0x0a01_0200), pxlen: 24 };
+    let cases = [
+        (Afi::IPV4, prefix("10.1.2.0/24"), "10.0.0.2"),
+        (Afi::IPV4, prefix("0.0.0.0/0"), "10.0.0.2"),
+        (Afi::IPV4, prefix("10.1.2.0/24"), "2001:db8::2"),
+        (Afi::IPV4_MPLS, prefix("10.1.2.0/24"), "10.0.0.2"),
+        (Afi::IPV6, prefix("2001:db8::/32"), "2001:db8::2"),
+        (Afi::IPV6, prefix("::/0"), "2001:db8::2"),
+        (Afi::VPN4_MPLS, vpn4, "10.0.0.2"),
+    ];
+    for (afi, net, next_hop) in &cases {
+        let options = [(false, true, 4096), (true, false, 4096), (false, false, 65535), (true, true, 65535)];
+        for (add_path, as4, max_length) in options {
+            let format = UpdateFormat { add_path, as4, max_length, ..UpdateFormat::new(afi.desc().unwrap()) };
+            let format = UpdateFormat { mp: format.mp || next_hop.contains(':'), ..format };
+            for len in (0..90).map(|i| max_length - 19 - 4 * i) {
+                // Many short attributes, which have short headers, or one long one
+                for count in [1, 16] {
+                    let mut a = sample_attrs(next_hop);
+                    a.set_data(EA_LABEL_STACK, 0, EaType::IntSet, &100_u32.to_ne_bytes());
+                    for i in 0..count {
+                        a.set_data(bgp_ea(200 + i), 0xc0, EaType::Opaque, &vec![1; len / usize::from(count)]);
+                    }
+                    let write = |format: UpdateFormat| {
+                        let mut out = vec![];
+                        let fits = format.write_route(&mut out, net, 9, Some(&a));
+                        (fits, out)
+                    };
+                    let (_, whole) = write(UpdateFormat { max_length: 1 << 20, ..format });
+                    let (fits, out) = write(format);
+                    assert_eq!(fits, whole.len() + 19 <= max_length, "{afi:?} {net} {len} {count}");
+                    if !fits {
+                        continue;
+                    }
+                    assert_eq!(out, whole);
+                    let size = usize::from(u16::from_be_bytes([out[2], out[3]]));
+                    let mut rest = &out[4..4 + size];
+                    while !rest.is_empty() {
+                        let (header, n) = match rest[0] & 0x10 {
+                            0 => (3, usize::from(rest[2])),
+                            _ => (4, usize::from(u16::from_be_bytes([rest[2], rest[3]]))),
+                        };
+                        rest = &rest[header + n..];
+                    }
+                    assert_eq!(out.len() > 4 + size, !format.mp);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn table_dumps() {
     let write = |next_hop, ipv4| {

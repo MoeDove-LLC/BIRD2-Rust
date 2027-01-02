@@ -82,6 +82,35 @@ fn families_with_a_common_table() {
     }
 }
 
+/// The number before `L` in traces is the path identifier of the neighbor, as in the original, not the
+/// number of the source.
+#[test]
+fn traces_of_families_with_a_common_table() {
+    let mut w = external(
+        "debug all; ipv4 { import all; export none; }; ipv4 multicast { import all; export none; };",
+    );
+    w.lab.log();
+    let more = format!("{} 40010100 40020602010000fdea", reach("000102", "0a000003", "180a0102"));
+    w.receive("b1", &update("", &more, "")).unwrap();
+    let log = w.lab.log();
+    let added: Vec<_> = log.iter().filter(|l| l.contains("added [best] 10.1.2.0/24")).collect();
+    assert!(added.len() == 1 && added[0].contains("10.1.2.0/24 0L "), "{added:?}");
+}
+
+/// The same in `show damping`, whose column has ten characters.
+#[test]
+fn damping_of_families_with_a_common_table() {
+    let mut w = external(
+        "ipv4 { import all; export none; }; ipv4 multicast { import all; export none; import damping; };",
+    );
+    let more = format!("{} 40010100 40020602010000fdea", reach("000102", "0a000003", "180a0102"));
+    w.receive("b1", &update("", &more, "")).unwrap();
+    w.receive("b1", &update("", "800f07 000102 180a0102", "")).unwrap();
+    let shown = w.lab.cli("show damping");
+    let row = shown.lines().find(|l| l.contains("10.1.2.0/24")).unwrap();
+    assert_eq!(row.split_whitespace().nth(1), Some("0"), "{shown}");
+}
+
 #[test]
 fn malformed_messages() {
     let mut w = ipv4();

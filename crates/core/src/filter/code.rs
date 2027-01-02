@@ -448,7 +448,7 @@ impl Op {
     }
 
     fn same(&self, o: &Op) -> bool {
-        // A table whose options cannot be changed is replaced by another one of the same name.
+        // A table of another type may have the same name.
         let table = |a: &TableConfig, b: &TableConfig| a.name == b.name && a.table.get() == b.table.get();
         match (self, o) {
             (Op::Builtin(a), Op::Builtin(b)) | (Op::EaChange(a), Op::EaChange(b)) => a == b,

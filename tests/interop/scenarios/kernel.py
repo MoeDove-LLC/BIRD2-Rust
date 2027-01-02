@@ -720,6 +720,11 @@ def test_changed_by_others(lab, a, b):
         n.ip(*command.split())
         check(tables(n) != want, f"{command} has no effect")
         lab.wait(lambda: tables(n) == want, 8, f"repair after {command}")
+    # A route with another origin stays until somebody removes it.
+    for command in ("replace", "del"):
+        n.ip("-4", "route", command, "blackhole", "10.1.6.0/24", "metric", "32")
+    check(tables(n) != want, "the route was not replaced")
+    lab.wait(lambda: tables(n) == want, 12, "return of a replaced route")
 
 
 def monitor(n):

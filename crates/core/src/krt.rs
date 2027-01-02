@@ -194,6 +194,13 @@ impl Default for KernelLink {
 }
 
 impl KernelLink {
+    /// Tell the kernel which notifications we do not want. To be called after changes of watched tables.
+    fn filter_events(&self) {
+        let (Some(events), Some(requests)) = (&self.events, &self.requests) else { return };
+        let tables: Vec<_> = self.tables.keys().copied().collect();
+        // Without the filter, the notifications are just ignored later.
+        let _ = events.ignore_own_changes(requests.port(), RTPROT_BIRD, &tables);
+    }
     /// Keep the memory of next hop objects up to date.
     fn update_nexthops(&mut self, e: &Event) {
         self.objects.note(e);
@@ -267,10 +274,12 @@ impl Core {
     /// Get notifications about routes of one table, which has no other watcher.
     pub fn krt_watch_routes(&mut self, pid: ProtoId, table: KernelTable, hook: RouteHook) {
         self.krt.tables.insert(table, (pid, hook));
+        self.krt.filter_events();
         self.krt_join(EventKinds::ROUTE);
     }
     pub fn krt_unwatch_routes(&mut self, table: KernelTable) {
         self.krt.tables.remove(&table);
+        self.krt.filter_events();
     }
     /// The protocol which watches routes of the table
     pub fn krt_watcher_of(&self, table: KernelTable) -> Option<ProtoId> {
@@ -302,11 +311,7 @@ impl Core {
                 return;
             }
         };
-        if self.krt_open() {
-            // Without the filter, the notifications are just ignored later.
-            let port = self.krt.requests.as_ref().map_or(0, NlSocket::port);
-            let _ = events.ignore_own_changes(port, RTPROT_BIRD);
-        }
+        self.krt_open();
         let mut par = SockParams::new(SkType::Magic);
         par.fd = Some(events.as_raw_fd());
         par.hooks = SockHooks {
@@ -327,6 +332,7 @@ impl Core {
             Ok(_) => self.krt.events = Some(events),
             Err(e) => log_err!("Unable to open asynchronous rtnetlink socket: {e}"),
         }
+        self.krt.filter_events();
     }
 
     /// Set size of the receive buffer for notifications as the present configuration wants

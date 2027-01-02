@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -285,6 +286,33 @@ bird_core::sys::netns_tests! {
         }
         d.signal("-TERM");
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
+    }
+
+    /// Who interrupts the start ends the daemon, not only the process which waits for it.
+    fn interrupted_start() {
+        let d = Daemon::new("interrupted");
+        // Nobody reads the log, which has more than the pipe can keep, so the daemon has to wait.
+        let fifo = d.dir.join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let mut log = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        let routes: String = (0..3000).map(|i| format!("route 10.0.{}.{}/32 blackhole; ", i / 256, i % 256)).collect();
+        d.configure(&format!("{} protocol static {{ ipv4; {routes} }}", CONFIG.replace("\"log\"", "\"fifo\"")));
+        let mut launcher = d.command(&[]).stderr(Stdio::null()).spawn().unwrap();
+        wait_for("the daemon", || d.read("pid").ends_with('\n'));
+        assert!(Command::new("kill").args(["-TERM", &launcher.id().to_string()]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(launcher.try_wait().unwrap().is_none());
+        let (mut text, mut buf) = (String::new(), [0; 65536]);
+        let mut status = None;
+        wait_for("the end", || {
+            while let Some(n) = log.read(&mut buf).ok().filter(|n| *n > 0) {
+                text += &String::from_utf8_lossy(&buf[..n]);
+            }
+            status = launcher.try_wait().unwrap();
+            status.is_some()
+        });
+        assert_eq!(status.unwrap().signal(), Some(libc::SIGTERM));
+        assert!(text.contains("<INFO> Shutting down\n") && !d.dir.join("pid").exists() && !d.dir.join("bird.ctl").exists());
     }
 
     /// The reason of a failure is reported to who has started the daemon, and no files stay.

@@ -849,3 +849,33 @@ fn check_random_moves(first_number: u32) {
     assert_eq!(nets(&l, "ev", "e"), ["evpn imet 1:1 10 192.0.2.1"]);
     assert!(eth(&l).is_empty());
 }
+
+/// The best of several locations depends only on their routes, not on the order in which they came: MED is compared within a
+/// neighboring AS. That holds for routes under several distinguishers, and for those with several IP addresses under one.
+#[test]
+fn locations_with_med() {
+    // Number of the router, neighboring AS, MED and metric: each one is better than the next one in a circle.
+    let routes = [(2_u64, 1_u32, 1_u32, 30_u32), (3, 1, 2, 10), (4, 2, 0, 20)];
+    for has_one_rd in [false, true] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut l = simple_lab();
+            l.configure(&config("", ""));
+            for (i, asn, med, metric) in order.map(|i| routes[i]) {
+                let net = match has_one_rd {
+                    true => Remote::mac(2, 0, 1, Some(&format!("10.0.0.{i}"))).net,
+                    false => Remote::mac(i, 0, 1, None).net,
+                };
+                let r = Remote { metric, ..Remote::new(net, i) };
+                let mut a = r.attrs();
+                let path = bird_core::aspath::prepend(&[], 2, asn);
+                a.eattrs.set_data(EA_BGP_AS_PATH, 0, EaType::AsPath, &path);
+                a.eattrs.set_int(EA_BGP_MED, 0, EaType::Int, med);
+                update(&mut l, &r.net, Some(a));
+            }
+            let routes = eth(&l);
+            assert_eq!(routes.len(), if has_one_rd { 1 } else { 3 });
+            let best: Vec<_> = routes.into_iter().filter(|r| r.ends_with('*')).collect();
+            assert_eq!(best, ["1/0 192.0.2.4 200 100 80*"], "{has_one_rd} {order:?}");
+        }
+    }
+}

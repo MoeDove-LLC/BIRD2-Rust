@@ -766,11 +766,16 @@ impl Core {
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
         let opts = new.opts.borrow();
+        let is_same_order = tab.sorted == opts.sorted;
+        // Filters look into tables of ROA and ASPA at any time. A new one would be empty until somebody has filled
+        // it, and invalid routes would be accepted meanwhile. Nobody depends on the order of routes there.
+        let can_change = tab.addr_type.is_roa() || tab.addr_type == NetType::Aspa;
         let is_same_trie = tab.config.opts.borrow().trie_used == opts.trie_used;
-        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || !is_same_trie {
+        if tab.addr_type != new.addr_type || !(is_same_order && is_same_trie || can_change) {
             return false;
         }
         tab.use_trie(opts.trie_used || opts.trie_needed);
+        tab.sorted = opts.sorted;
         new.table.set(t);
         tab.name = new.name.clone();
         tab.debug = opts.debug;
@@ -778,6 +783,9 @@ impl Core {
         // The old configuration still refers to the table too, because filters of
         // protocols being stopped may need it.
         tab.config = new.clone();
+        if !is_same_order && self.tables[t].sorted {
+            self.rt_sort(t);
+        }
         true
     }
 }

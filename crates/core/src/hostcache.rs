@@ -7,6 +7,7 @@
 
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use crate::fib::FibCursor;
 use crate::iface::{IfFlags, Iface};
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
@@ -739,6 +740,17 @@ impl Core {
         for i in 1..routes.valid().count() {
             let place = self.place_in_sorted(n, routes, 0..i, &routes[i]);
             routes.move_up(i, place);
+        }
+    }
+    /// The same for a whole table which was not a sorted one before. Nobody is told about that.
+    pub(crate) fn rt_sort(&mut self, t: TableId) {
+        let mut cursor = FibCursor::default();
+        while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
+            let net = self.tables[t].fib.slot(slot).filter(|net| net.routes.len() > 1);
+            let Some(n) = net.map(|net| net.addr.clone()) else { continue };
+            let mut routes = self.take_routes(t, &Ok(slot));
+            self.sort_routes(&n, &mut routes);
+            self.store_routes(t, Ok(slot), &n, routes);
         }
     }
 
