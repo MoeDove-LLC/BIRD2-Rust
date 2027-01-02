@@ -1451,7 +1451,10 @@ Graceful restart:
   periodic scan, and never with `scan time 0`; here the table is scanned after a second. Each
   time when that happens again, the delay is twice as long, up to a minute, so there is no endless
   fight with a program which removes the route again and again. Changes made by means which do not
-  tell the kernel who wants them (the old command `route`) are repaired as in C.
+  tell the kernel who wants them (the old command `route`) are repaired as in C. A route of another
+  origin with the same metric, as made by `ip route replace` without `proto bird`, excludes ours in
+  both programs; when it is removed, ours comes back after the same time here, and at the next
+  periodic scan in C.
 - `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
   unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here
@@ -1461,7 +1464,7 @@ Graceful restart:
   lost; here such messages are used just for VLANs of the port.
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
-  destinations only.
+  destinations only. This is done once: when another program changes them again, they stay.
 - After a start, C installs all exported routes again, although the previous daemon has left
   the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes without a
   gateway (to an interface, `blackhole` and the like) are deleted and added, so packets are lost

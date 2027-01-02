@@ -888,10 +888,12 @@ impl Kernel {
     /// (`krt_got_route_async`).
     fn notified(&mut self, core: &mut Core, new: bool, r: &Route) {
         let Some((origin, r)) = self.accept(core, r) else { return };
+        // It was not changed here, as we do not hear about that.
+        if !self.is_of_other_daemon(&r) && (origin == Origin::Bird || self.is_in_our_place(core, &r)) {
+            self.changed_by_others(core, new, &r);
+        }
         match origin {
-            Origin::Bird if self.is_of_other_daemon(&r) => {}
-            // It was not changed here, as we do not hear about that.
-            Origin::Bird => self.changed_by_others(core, &r.net),
+            Origin::Bird => {}
             Origin::Redirect if new => {
                 self.trace(core, &r.net, "[redirect] deleting");
                 core.krt_request_later(r.delete_exact_request(), None, true);
@@ -902,13 +904,29 @@ impl Kernel {
             _ => self.learn_async(core, new, &r),
         }
     }
+    /// Does a route of another program exclude ours? When it replaces ours, the kernel does not tell that there is one
+    /// route less, and we can come back only when the other one has gone.
+    fn is_in_our_place(&self, core: &Core, r: &Route) -> bool {
+        let is_wanted = || {
+            let c = core.channels.get(self.main?)?;
+            Some(c.export_map.test(core.tables[c.table].fib.find(&r.net)?.best()?.id))
+        };
+        let has_metric = r.family() == Some(Family::Mpls) || r.priority == self.installed_metric(&r.net);
+        has_metric && is_wanted() == Some(true)
+    }
     /// The next scan looks what has happened to our route.
-    fn changed_by_others(&mut self, core: &mut Core, n: &NetAddr) {
-        self.trace(core, n, "changed by another program");
-        let table = self.main.and_then(|c| core.channels.get(c)).map(|c| &core.tables[c.table]);
-        if let Some(r) = table.and_then(|t| t.fib.find(n)?.best()) {
-            // The kernel has shown its attributes as wanted.
-            self.rewritten.clear(r.id);
+    fn changed_by_others(&mut self, core: &mut Core, new: bool, r: &Route) {
+        self.trace(core, &r.net, "changed by another program");
+        if let Some(ours) = self.exported(core, &r.net) {
+            let expected = self.encode(&r.net, &ours).map(Route::as_reported);
+            let is_same_dest = |e: Route| e.priority == r.priority && r.same_dest(&e);
+            if !(new && r.protocol == RTPROT_BIRD && expected.is_some_and(is_same_dest)) {
+                // The next scan compares attributes again.
+                self.rewritten.clear(ours.id);
+            } else if self.rewritten.test(ours.id) {
+                // Somebody wants other attributes again after we have set ours, and would do so for ever.
+                return;
+            }
         }
         let when = self.repair.plan(core.now(), self.scan_cost);
         self.scan_within(core, when - core.now());
