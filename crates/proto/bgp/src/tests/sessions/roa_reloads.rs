@@ -517,3 +517,39 @@ fn random_changes_3() {
 fn random_changes_4() {
     many(3);
 }
+
+/// The user is told when a filter uses ROAs whose changes are not followed, unless this is what the configuration asks
+/// for.
+#[test]
+fn warnings() {
+    let conf = Conf {
+        filters: [Kind::Plain; 2],
+        interval: 0,
+        is_on: true,
+        tables: [false; 2],
+        other: 0,
+    };
+    for (new, expected) in [
+        (conf.clone(), vec!["import", "export"]),
+        (Conf { is_on: false, ..conf.clone() }, vec![]),
+        (Conf { interval: 9, ..conf.clone() }, vec![]),
+        (Conf { tables: [false, true], ..conf.clone() }, vec!["export"]),
+        (Conf { tables: [true, false], ..conf.clone() }, vec!["import"]),
+        (Conf { filters: [Kind::Plain, Kind::Free], ..conf.clone() }, vec!["export"]),
+    ] {
+        let mut net = Net::new(&new.text());
+        let _p = net.establish(&standard_open());
+        net.lab.settle();
+        let warnings = |net: &mut Net| -> Vec<String> {
+            let log = net.lab.log();
+            let list = log.iter().filter_map(|m| m.strip_prefix("b1.ipv4: Automatic RPKI reload not active for "));
+            list.map(String::from).collect()
+        };
+        assert_eq!(warnings(&mut net), expected, "{new:?}");
+        // Again when the option is removed
+        if !new.is_on {
+            net.configure(&conf.text());
+            assert_eq!(warnings(&mut net), ["import", "export"]);
+        }
+    }
+}

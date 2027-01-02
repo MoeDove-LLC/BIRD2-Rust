@@ -473,3 +473,71 @@ fn random_changes_3() {
 fn random_changes_4() {
     many(3);
 }
+
+/// Two protocols with an interval of 100 s for changes of the table `e` used by the export filter of `f1`
+fn exporting(options: &str, is_recovering: bool) -> Lab {
+    hooks();
+    let mut l = Lab::new(&[&FAKE]);
+    l.core.params.graceful_recovery = is_recovering;
+    let quick = "min settle time 0 ms; max settle time 0 ms;";
+    l.configure(&format!(
+        "graceful restart wait 50; roa4 table e {{ {quick} }}; protocol fake re {{ roa4; }}
+         protocol fake s1 {{ ipv4; routes 600; }}
+         protocol fake f1 {{ ipv4 {{ export where roa_check(e, net, 1) != ROA_INVALID; rpki reload interval 100; }};
+           {options} }}"
+    ));
+    l
+}
+/// A new record, and how often `f1` was fed because of it
+fn feeds_after_a_record(l: &mut Lab, asn: u32) -> usize {
+    let pid = l.proto("re").id;
+    l.run(|core| {
+        let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 16, max_pxlen: 16, asn };
+        core.rte_update_main(pid, &n, Some(Rta::new(Rts::Static, Scope::Universe, Rtd::None)));
+    });
+    feeds(l, 0)
+}
+/// Number of feeds of `f1` in some time
+fn feeds(l: &mut Lab, seconds: i64) -> usize {
+    Lab::skip_time(Btime::secs(seconds));
+    for _ in 0..3 {
+        l.settle();
+        l.wait(Btime::millis(1));
+    }
+    hooks().iter().filter(|h| *h == "f1: ipv4 feed" || *h == "f1: ipv4 refeed").count()
+}
+
+/// Nothing is exported before the recovery after a restart of the daemon is finished, and everything then. What
+/// was waiting is not needed any more.
+#[test]
+fn waiting_reload_and_the_end_of_recovery() {
+    let mut l = exporting("recover;", true);
+    assert_eq!(l.channel("f1").export_state, ExportState::Down);
+    assert_eq!((feeds_after_a_record(&mut l, 1), feeds_after_a_record(&mut l, 2)), (0, 0));
+    assert_eq!(feeds(&mut l, 51), 1);
+    assert_eq!(l.channel("f1").export_state, ExportState::Ready);
+    assert_eq!(feeds(&mut l, 1000), 0, "routes have passed the filter since the last change");
+}
+
+/// A change during a feed is followed after its end, and the next one not before the end of an interval after that.
+#[test]
+fn interval_after_a_postponed_feed() {
+    let mut l = exporting("", false);
+    assert_eq!(feeds(&mut l, 0), 1);
+    let ch = l.proto("f1").channels[0];
+    // The user has asked for a feed, and it is not finished.
+    l.cli("reload out f1");
+    l.run(|core| {
+        core.run_once(Btime::ZERO);
+        core.channel_pause_feeding(ch, true);
+    });
+    assert_eq!(l.channel("f1").export_state, ExportState::Feeding);
+    assert_eq!(hooks().iter().filter(|h| *h == "f1: ipv4 refeed").count(), 1);
+    assert_eq!(feeds_after_a_record(&mut l, 1), 0);
+    assert_eq!(feeds(&mut l, 95), 0);
+    l.run(|core| core.channel_pause_feeding(ch, false));
+    assert_eq!(feeds(&mut l, 0), 1, "the one for the change");
+    assert_eq!(feeds_after_a_record(&mut l, 2), 0);
+    assert_eq!(feeds(&mut l, 50), 0, "the last automatic feed was 50 s ago");
+    assert_eq!(feeds(&mut l, 51), 1);
+}
