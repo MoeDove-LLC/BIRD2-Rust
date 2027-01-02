@@ -319,6 +319,11 @@ impl Proto for L3vpn {
         }
     }
 
+    fn replaces(&mut self, old: &ProtoSlot) {
+        if let Some(p) = old.instance::<L3vpn>().filter(|_| old.cf.spec::<L3vpnConfig>().rd == RdOption::Auto) {
+            self.rd = p.rd;
+        }
+    }
     fn show_proto_info(&self, core: &Core, cli: &CliRef) {
         if self.config().rd == RdOption::Auto && !self.rd.is_zero() {
             cli_msg!(cli, -1006, "  Route distinguisher: {}", self.rd);

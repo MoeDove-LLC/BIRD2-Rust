@@ -916,6 +916,11 @@ impl Proto for Evpn {
         }
     }
 
+    fn replaces(&mut self, old: &ProtoSlot) {
+        if let Some(p) = old.instance::<Evpn>().filter(|_| old.cf.spec::<EvpnConfig>().rd == RdOption::Auto) {
+            self.rd = p.rd;
+        }
+    }
     fn show_proto_info(&self, core: &Core, cli: &CliRef) {
         let c = self.config();
         if c.rd == RdOption::Auto && !self.rd.is_zero() {

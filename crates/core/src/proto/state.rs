@@ -127,7 +127,11 @@ impl Core {
         if let Some(cf) = &slot.obstacle {
             self.config_del_obstacle(cf);
         }
-        slot.cf_new.as_ref().map(|cf| self.proto_init(cf, pos))
+        let new = self.proto_init(slot.cf_new.as_ref()?, pos);
+        if let Some(inst) = &mut self.protos[new].inst {
+            inst.replaces(&slot);
+        }
+        Some(new)
     }
 
     /// Start or stop the protocol according to its configuration and commands
