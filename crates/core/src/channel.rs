@@ -229,7 +229,9 @@ pub struct Channel {
     /// neighbor. They do not count for the receive limit.
     pub(crate) in_table_kept: u32,
     pub out_table: Option<TableId>,
+    /// A reload from the import table was caused by a change of ROA tables and has not begun yet.
     pub reload_pending: bool,
+    /// The same for a feed
     pub refeed_pending: bool,
     pub rpki_reload: bool,
     pub bmp_hack: bool,
@@ -264,7 +266,7 @@ pub type ChannelId = Id<Channel>;
 pub(crate) struct RoaDelay {
     /// Routes have not passed the filter since the last change.
     pub is_due: bool,
-    /// Time of the last reload, from which `rpki reload interval` is counted.
+    /// Begin of the last automatic reload, from which `rpki reload interval` is counted
     pub last: Option<Btime>,
     /// Set while a reload is waiting for the end of the interval.
     pub timer: Option<TimerId>,

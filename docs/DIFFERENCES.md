@@ -401,11 +401,13 @@ Additional options, all of them with the behaviour of C as the default:
 - `disable after cease { hard reset, bfd down }`: new subcodes of Cease, which
   have texts too.
 - `rpki reload interval <n>`: at most one automatic reload in this time after
-  changes of RPKI tables. With it, channels of BGP without import and export tables
-  are reloaded too, by a route refresh. That is not the default, because RFC 9324
-  does not recommend it. A reload which waits for the end of the interval is not lost when the
+  changes of RPKI tables, counted from the begin of the last one. With it, channels of BGP
+  without import and export tables are reloaded too, by a route refresh. That is not the
+  default, because RFC 9324 does not recommend it. A reload which waits for the end of the interval is not lost when the
   configuration changes, and a changed interval applies to it. It is not needed any more when all
-  routes are loaded for another reason.
+  routes are loaded for another reason. Those which a neighbor announces again after its restart or
+  in a refresh do not count as loaded, so there may be a needless reload afterwards, but never one
+  too few.
 - `send hold time standard`: at least 8 minutes, as recommended by RFC 9687.
 - `advertise domain <text>`: domain name in the hostname capability.
 - `dynamic limit <n>`, `dynamic idle time <n>`, `dynamic release <switch>`: limit of

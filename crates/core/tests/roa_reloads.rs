@@ -483,16 +483,19 @@ fn exporting(options: &str, is_recovering: bool) -> Lab {
     hooks();
     let mut l = Lab::new(&[&FAKE]);
     l.core.params.graceful_recovery = is_recovering;
-    let quick = "min settle time 0 ms; max settle time 0 ms;";
-    l.configure(&format!(
-        "graceful restart wait 50; roa4 table e {{ {quick} }}; protocol fake re {{ roa4; }}
-         protocol fake s1 {{ ipv4; routes 600; }}
-         protocol fake f1 {{ ipv4 {{ export where roa_check(e, net, 1) != ROA_INVALID; rpki reload interval 100; }};
-           {options} }}"
-    ));
+    l.configure(&exporting_config(options, 100));
     l
 }
-/// A new record, and how often `f1` was fed because of it
+fn exporting_config(options: &str, interval: u32) -> String {
+    let quick = "min settle time 0 ms; max settle time 0 ms;";
+    format!(
+        "graceful restart wait 50; roa4 table e {{ {quick} }}; protocol fake re {{ roa4; }}
+         protocol fake s1 {{ ipv4; routes 600; }}
+         protocol fake f1 {{ ipv4 {{ debug {{ states }}; export where roa_check(e, net, 1) != ROA_INVALID;
+           rpki reload interval {interval}; }}; {options} }}"
+    )
+}
+/// A new record, and how often `f1` was fed after it
 fn feeds_after_a_record(l: &mut Lab, asn: u32) -> usize {
     let pid = l.proto("re").id;
     l.run(|core| {
@@ -515,12 +518,17 @@ fn feeds(l: &mut Lab, seconds: i64) -> usize {
 /// was waiting is not needed any more.
 #[test]
 fn waiting_reload_and_the_end_of_recovery() {
-    let mut l = exporting("recover;", true);
-    assert_eq!(l.channel("f1").export_state, ExportState::Down);
-    assert_eq!((feeds_after_a_record(&mut l, 1), feeds_after_a_record(&mut l, 2)), (0, 0));
-    assert_eq!(feeds(&mut l, 51), 1);
-    assert_eq!(l.channel("f1").export_state, ExportState::Ready);
-    assert_eq!(feeds(&mut l, 1000), 0, "routes have passed the filter since the last change");
+    for is_changed in [false, true] {
+        let mut l = exporting("recover;", true);
+        assert_eq!(l.channel("f1").export_state, ExportState::Down);
+        assert_eq!((feeds_after_a_record(&mut l, 1), feeds_after_a_record(&mut l, 2)), (0, 0));
+        assert_eq!(feeds(&mut l, 51), 1);
+        assert_eq!(l.channel("f1").export_state, ExportState::Ready);
+        if is_changed {
+            assert_eq!(feeds_after_a_record(&mut l, 3), 1, "the first automatic feed");
+        }
+        assert_eq!(feeds(&mut l, 1000), 0, "routes have passed the filter since the last change");
+    }
 }
 
 /// A change during a feed is followed after its end, and the next one not before the end of an interval after that.
@@ -529,21 +537,42 @@ fn interval_after_a_postponed_feed() {
     let mut l = exporting("", false);
     assert_eq!(feeds(&mut l, 0), 1);
     let ch = l.proto("f1").channels[0];
+    let pause = |l: &mut Lab, is_paused| l.run(|core| core.channel_pause_feeding(ch, is_paused));
+    let triggers = |l: &mut Lab| l.log().iter().filter(|m| m.contains("triggered by RPKI change")).count();
     // The user has asked for a feed, and it is not finished.
     l.cli("reload out f1");
     l.run(|core| {
         core.run_once(Btime::ZERO);
-        core.channel_pause_feeding(ch, true);
     });
+    pause(&mut l, true);
     assert_eq!(l.channel("f1").export_state, ExportState::Feeding);
     assert_eq!(hooks().iter().filter(|h| *h == "f1: ipv4 refeed").count(), 1);
-    assert_eq!(feeds_after_a_record(&mut l, 1), 0);
+    assert_eq!((feeds_after_a_record(&mut l, 1), triggers(&mut l)), (0, 1));
+    // It is not asked for again when something else changes.
+    l.configure(&exporting_config("", 0));
+    assert_eq!((feeds(&mut l, 0), triggers(&mut l)), (0, 0));
+    l.configure(&exporting_config("", 100));
     assert_eq!(feeds(&mut l, 95), 0);
-    l.run(|core| core.channel_pause_feeding(ch, false));
+    pause(&mut l, false);
     assert_eq!(feeds(&mut l, 0), 1, "the one for the change");
     assert_eq!(feeds_after_a_record(&mut l, 2), 0);
     assert_eq!(feeds(&mut l, 50), 0, "the last automatic feed was 50 s ago");
     assert_eq!(feeds(&mut l, 51), 1);
+
+    // One which cannot begin yet. It is for all changes before its begin, and the interval is counted from there.
+    for (first, is_followed) in [(3, false), (5, true)] {
+        assert_eq!(feeds(&mut l, 1000), 0);
+        pause(&mut l, true);
+        assert_eq!((feeds_after_a_record(&mut l, first), feeds_after_a_record(&mut l, first + 1)), (0, 0));
+        assert_eq!(feeds(&mut l, 95), 0);
+        pause(&mut l, false);
+        assert_eq!(feeds(&mut l, 0), 1);
+        if is_followed {
+            assert_eq!(feeds_after_a_record(&mut l, 7), 0);
+        }
+        assert_eq!((feeds(&mut l, 98), feeds(&mut l, 3)), (0, usize::from(is_followed)));
+    }
+    assert_eq!(feeds(&mut l, 1000), 0);
 }
 
 /// Time for one change of a ROA table which is used by filters of many channels, when reloads are off.

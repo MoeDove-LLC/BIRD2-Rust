@@ -311,6 +311,8 @@ impl Core {
             && !c.export_wait
             && self.protos[c.proto].wants.contains(Wants::ROUTES)
         {
+            // Nothing was exported because of earlier changes.
+            self.channel_roa_reset(ch, false);
             self.channel_schedule_feed(ch, true);
             self.rt_export_started(ch);
         }
@@ -341,11 +343,10 @@ impl Core {
         if !self.channel_is_feeding(ch) || self.channels[ch].feed_paused {
             return;
         }
-        let c = &mut self.channels[ch];
-        let (pid, event) = (c.proto, c.feed_event);
+        let c = &self.channels[ch];
+        let (pid, event, initial) = (c.proto, c.feed_event, !c.refeeding);
         if c.feed_active.is_none() {
-            c.refeed_pending = false;
-            let initial = !c.refeeding;
+            self.channel_roa_begin(ch, false);
             self.with_inst(pid, |p, core| p.feed_begin(core, ch, initial));
             if !self.channel_is_feeding(ch) {
                 return;
@@ -494,11 +495,11 @@ impl Core {
         self.event_postpone(event);
     }
     fn channel_reload_loop(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get_mut(ch).filter(|c| c.can_load()) else { return };
-        if c.reload_active.is_none() {
-            c.reload_pending = false;
-        }
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_load()) else { return };
         let event = c.reload_event;
+        if c.reload_active.is_none() {
+            self.channel_roa_begin(ch, true);
+        }
         if !self.rt_reload_channel(ch) {
             // One which was aborted meanwhile does not go on, and one which has to begin
             // again is scheduled already.
@@ -543,8 +544,11 @@ impl Core {
 /// Reload after changes of tables used by functions `roa_check` and
 /// `aspa_check`.
 ///
-/// A reload is due from a change until something lets all routes of the direction pass the filter
-/// again. Options may forbid it for a while, it is done as soon as they allow it.
+/// A reload is due from a change until another one or a feed lets all routes of the direction pass the
+/// filter again. Options may forbid it for a while, it is done as soon as they allow it.
+///
+/// It stays due when the neighbor announces all routes again, after a restart or in a refresh. This may be
+/// needless, but tables may change meanwhile, and routes refused by a limit get another chance just by a reload.
 impl Core {
     /// Subscribe to tables used by filters, also when automatic reloads are not possible now.
     pub(super) fn channel_roa_subscribe(&mut self, ch: ChannelId) {
@@ -604,8 +608,22 @@ impl Core {
         for (t, _, id) in ended {
             self.rt_unsubscribe(t, id);
         }
+        self.channel_roa_reset(ch, import);
+    }
+    /// Earlier changes and reloads do not matter any more.
+    fn channel_roa_reset(&mut self, ch: ChannelId, import: bool) {
         self.channel_roa_done(ch, import);
         self.channels[ch].roa_delays[usize::from(import)].last = None;
+    }
+    /// A reload from the import table or a feed begins, perhaps long after it was asked for.
+    fn channel_roa_begin(&mut self, ch: ChannelId, import: bool) {
+        let now = self.now();
+        self.channel_roa_done(ch, import);
+        let c = &mut self.channels[ch];
+        let pending = if import { &mut c.reload_pending } else { &mut c.refeed_pending };
+        if std::mem::take(pending) {
+            c.roa_delays[usize::from(import)].last = Some(now);
+        }
     }
     /// All routes of a direction are going to pass the filter.
     fn channel_roa_done(&mut self, ch: ChannelId, import: bool) {
@@ -658,9 +676,9 @@ impl Core {
         let active = self.event_active(c.reload_event);
         let note = if active { " - already active" } else { "" };
         channel_trace!(self, ch, "Reload triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].reload_pending = true;
-        } else {
+        let c = &mut self.channels[ch];
+        c.reload_pending = c.in_table.is_some();
+        if !active {
             self.channel_request_reload(ch);
         }
     }
@@ -671,9 +689,9 @@ impl Core {
         let active = self.channel_is_feeding(ch);
         let note = if active { " - already active" } else { "" };
         channel_trace!(self, ch, "Feeding triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].refeed_pending = true;
-        } else {
+        let c = &mut self.channels[ch];
+        c.refeed_pending = c.export_state != ExportState::Down;
+        if !active {
             self.channel_request_feeding(ch);
         }
     }

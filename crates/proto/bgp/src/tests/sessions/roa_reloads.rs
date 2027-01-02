@@ -118,7 +118,10 @@ struct World {
     received: BTreeSet<u32>,
     /// By directions, networks and AS numbers: the right one and another one
     records: [[[bool; 2]; NETS as usize]; 2],
+    /// When the last automatic reload began
     last_auto: [Option<Btime>; 2],
+    /// One from the import table begins at the end of a refresh.
+    is_postponed: bool,
     /// Something has changed since routes have passed the filter.
     is_dirty: [bool; 2],
     /// A reload from the import table may follow although it is not needed.
@@ -152,6 +155,7 @@ impl World {
             received: BTreeSet::new(),
             records: Default::default(),
             last_auto: [None; 2],
+            is_postponed: false,
             is_dirty: [false; 2],
             is_unclear: false,
             is_users_task: [false; 2],
@@ -287,7 +291,7 @@ impl World {
         self.net.wait_state("start");
         self.peer = None;
         self.session_ended();
-        self.last_auto = [None; 2];
+        (self.last_auto, self.is_postponed) = ([None; 2], false);
         self.known.clear();
         (self.is_dirty, self.is_users_task) = ([false; 2], [false; 2]);
         self.is_unclear = false;
@@ -413,6 +417,10 @@ impl World {
                 }
                 assert!(autos == 1, "{}", self.text(&format!("{name}: {autos} {log:#?}")));
                 self.last_auto[dir] = Some(now);
+                self.is_postponed |= dir == 1 && self.conf.tables[1];
+            }
+            if dir == 1 && self.refreshing.is_none() && std::mem::take(&mut self.is_postponed) {
+                self.last_auto[1] = Some(now);
             }
             if loads != 0 {
                 (self.is_dirty[dir], self.is_users_task[dir]) = (false, false);
@@ -533,6 +541,43 @@ fn random_changes_3() {
 #[test]
 fn random_changes_4() {
     many(3);
+}
+
+/// A reload from the import table waits for the end of a refresh, and the next one is counted from there.
+#[test]
+fn interval_after_a_postponed_reload() {
+    let conf = Conf {
+        filters: [Kind::Free, Kind::Plain],
+        interval: 100,
+        is_on: true,
+        tables: [false, true],
+        other: 0,
+    };
+    let mut w = World::new(0, true, conf);
+    let all = [0, 1, 2, 3, 4];
+    w.peer.as_mut().unwrap().send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    w.refreshing = Some(BTreeSet::new());
+    w.check();
+    w.change_record(1, 0, 1);
+    for (seconds, change, routes) in [
+        (0, None, &all[..]),
+        (90, None, &all),
+        // The refresh ends, and something else changes.
+        (0, Some(1), &all[1..]),
+        (99, None, &all[1..]),
+        (2, None, &all[2..]),
+        (1000, None, &all[2..]),
+    ] {
+        w.skip(seconds);
+        if w.refreshing.is_some() && change.is_some() {
+            w.answer(None);
+            w.check();
+        }
+        change.into_iter().for_each(|i| w.change_record(1, i, 1));
+        w.check();
+        assert_eq!(w.found(1), routes.iter().copied().collect(), "{}", w.text("routes"));
+    }
+    assert_eq!(w.counts[1], 2);
 }
 
 /// The user is told when a filter uses ROAs whose changes are not followed, unless this is what the configuration asks

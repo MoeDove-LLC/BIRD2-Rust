@@ -804,6 +804,22 @@ fn waiting_reloads_and_intervals() {
     }
 }
 
+/// There is just one timer for what waits, whatever happens meanwhile.
+#[test]
+fn waiting_reloads_and_timers() {
+    let count = |f: &Followed| f.l.core.evloop.timers.len();
+    let mut f = Followed::new(false);
+    let waiting = count(&f);
+    for i in 0..5 {
+        for (ty, export) in [(Reconfig::Hard, ""), (Reconfig::Soft, "other"), (Reconfig::Soft, "")] {
+            f.configure(ty, "", export, &format!("rpki reload interval {};", 200 + i));
+            assert_eq!(count(&f), waiting, "{i} {ty:?} {export}");
+        }
+    }
+    f.configure(Reconfig::Hard, "", "", "rpki reload off;");
+    assert_eq!(count(&f), waiting - 2);
+}
+
 /// Changes which are not followed are not forgotten. The original forgets them, so routes stay as they are until the next
 /// change.
 #[test]
