@@ -1252,7 +1252,8 @@ Graceful restart:
   another record with the same prefix and AS exists; here the last one removes it.
 - A Serial Notify which comes during a synchronisation is lost in C; here the query
   follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
-  notification of another session causes a full synchronisation.
+  notification of another session causes a full synchronisation. Known records are used until
+  its end, and removed when it fails.
 - After a message with a wrong length C throws received data away and goes on with
   whatever comes next; here Error Report is sent and the connection is closed. The same
   happens after a malformed router key and after an ASPA record without providers or with
@@ -1275,6 +1276,9 @@ Graceful restart:
   interval passes, and another attempt comes after the retry interval. The draft of
   version 2 wants to flush them, but routers would lose all protection by a
   single malformed message.
+- When an answer of the cache has another Session ID than before, or the cache says so about our
+  query, all records are removed (RFC 8210 5.1) as in C, and the next connection is made at once,
+  but only once within the retry interval.
 - The last error is shown by `show protocols all`.
 - Names are resolved without blocking other protocols, and all addresses of the server
   are tried; C blocks and uses only the first one. There is a warning when the address is
