@@ -139,7 +139,7 @@ impl Cli {
         if !write(&mut out) {
             return out.truncate(start);
         }
-        if out.len() - start < LINE_SIZE - 1 && !out[body..].contains('\n') {
+        if fits(body - start, &out[body..]) && !out[body..].contains('\n') {
             out.push('\n');
             return self.last_reply.set(reply);
         }
@@ -153,11 +153,21 @@ impl Cli {
             self.line(if last || code == CLI_ASYNC_CODE { code } else { -code.abs() }, l);
         }
     }
+    /// Final reply with an error, which may have a long word of the input. It is shortened, so that
+    /// its code is not replaced by that of too long lines.
+    pub(crate) fn error(&self, code: i32, text: &str) {
+        /// Length of a code
+        const CODE: usize = 5;
+        if fits(CODE, text) {
+            return self.msg(code, format_args!("{text}"));
+        }
+        self.msg(code, format_args!("{}...", beginning(text, LINE_SIZE - 2 - CODE - 3)))
+    }
     fn line(&self, code: i32, text: &str) {
         let mut out = self.out.borrow_mut();
         let start = out.len();
         self.last_reply.set(self.push_code(&mut out, code));
-        if out.len() - start + text.len() >= LINE_SIZE - 1 {
+        if !fits(out.len() - start, text) {
             out.truncate(start);
             drop(out);
             let code = match code {
@@ -264,16 +274,25 @@ impl Cli {
     }
 }
 
+/// Does a text fit to a line after the given length of its code? Octets are counted as they are sent.
+fn fits(before: usize, text: &str) -> bool {
+    let max = LINE_SIZE - 2 - before;
+    text.len() <= max || text::encoded_len(text) <= max
+}
+/// The longest beginning of a text with the given number of octets at most.
+fn beginning(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 /// Parts of a line which fit to the limit together with the mark and the end.
 fn short_lines(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
     std::iter::from_fn(move || {
         let line = rest?;
-        let mut end = line.len().min(LINE_SIZE - 2);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (part, next) = line.split_at(end);
+        let (part, next) = line.split_at(beginning(line, LINE_SIZE - 2).len());
         rest = (!next.is_empty()).then_some(next);
         Some(part)
     })
@@ -576,7 +595,7 @@ impl Core {
         }
         match self.cli_parse(cli, line) {
             Ok(action) => action(self, cli),
-            Err(e) => cli_msg!(cli, 9001, "{}", e.msg),
+            Err(e) => cli.error(9001, &e.msg),
         }
     }
 

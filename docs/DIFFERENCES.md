@@ -95,7 +95,8 @@ Reconfiguration:
   resident memory of the process and the second column its part shared with other
   processes. There are no lines about pages, as there is no page allocator.
 - Replies longer than 511 octets, such as that of `eval`, are replaced by `<line
-  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096.
+  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096. Longer messages
+  about errors in a configuration or a command are shortened, so they keep their code.
 - `dump resources` shows numbers of objects instead of the tree of memory pools.
 - `dump routes` has names from filters for types and destinations of routes, values of
   attributes in network order and no hashes and use counts, which describe memory of C.
