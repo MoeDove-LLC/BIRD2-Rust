@@ -5,6 +5,7 @@ use crate::attrs::{bgp_ea, BA_LOCAL_PREF};
 use crate::error::describe;
 use crate::BGP;
 use bird_core::bgpwatch::{BgpDownReason, BgpEvent, TOPIC_BGP};
+use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::table::RteFlags;
 use bird_testkit::Lab;
@@ -174,9 +175,13 @@ impl Net {
         Net::new(&passive(opts, channel))
     }
     fn configure(&mut self, config: &str) {
+        self.commit(config, Reconfig::Hard);
+        self.lab.settle();
+    }
+    fn commit(&mut self, config: &str, ty: Reconfig) {
         let peer = self.listener.local_addr().unwrap().port();
         let config = config.replace("PORT", &self.port.to_string()).replace("PEER", &peer.to_string());
-        self.lab.configure(&format!("router id 1.1.1.1; {config}"));
+        self.lab.commit(&format!("router id 1.1.1.1; {config}"), ty);
     }
     fn connect(&mut self) -> Peer {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
@@ -1587,4 +1592,46 @@ fn import_limit_after_a_restart() {
     net.configure(&config);
     net.lab.settle();
     assert_eq!(net.lab.routes("master4").len(), 2);
+}
+
+/// A new import filter is applied to kept routes also when the session ends while the neighbor is announcing its
+/// routes again. A reload waits for the end of that, or gives way to it when it has begun before.
+#[test]
+fn restart_during_a_refresh() {
+    let config = |pref: u32| {
+        passive("", &format!("import table; import filter {{ bgp_local_pref = {pref}; accept; }};"))
+    };
+    for is_before in [false, true] {
+        let mut net = Net::new(&config(1));
+        let mut p = net.establish(&open_with(&format!("{GR} 4600")));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        net.wait_route(true);
+        net.lab.settle();
+        let pid = net.lab.proto("b1").id;
+        let refresh = |core: &mut Core| {
+            if is_before {
+                core.channel_schedule_reload(core.protos[pid].channels[0]);
+            }
+            core.with_proto(pid, |p: &mut crate::proto::BgpProto, core| p.refresh_begin(core, 0));
+        };
+        if is_before {
+            net.commit(&config(2), Reconfig::Soft);
+        }
+        net.lab.run(refresh);
+        if !is_before {
+            net.configure(&config(2));
+        }
+        let prefs = |net: &Net| {
+            let routes = net.lab.table("master4").fib.iter().flat_map(|n| n.routes.iter());
+            routes.map(|r| r.attrs.eattrs.get_int(bgp_ea(BA_LOCAL_PREF), 0)).collect::<Vec<_>>()
+        };
+        net.lab.settle();
+        assert_eq!(prefs(&net), [1, 1]);
+        drop(p);
+        net.wait_state("start");
+        net.lab.settle();
+        assert_eq!(prefs(&net), [2, 2], "{is_before}, {:#?}", net.lab.log());
+        assert!(is_stale(&net));
+    }
 }

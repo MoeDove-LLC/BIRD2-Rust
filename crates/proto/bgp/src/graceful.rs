@@ -40,6 +40,10 @@ impl BgpProto {
                     GrActive::LongLived => core.rt_modify_stale(core.channels[c.id].table, c.id),
                     _ => c.gr_active = GrActive::Regular,
                 }
+                if c.load_state == FeedState::Refreshing {
+                    // A reload may have waited for the end of the refresh, or was replaced by it.
+                    core.channel_schedule_reload(c.id);
+                }
             }
             c.tx.clear();
             c.origins.clear();
