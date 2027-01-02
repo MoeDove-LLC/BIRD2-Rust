@@ -799,7 +799,8 @@ Others:
 - Routes in one table are compared only by the IGP metric in C; here by rules of BGP
   before it (local preference, length of the path, origin, MED) and by the
   originator after it. Routes without these attributes have default values, so the
-  result is the same as in C when BGP is not involved.
+  result is the same as in C when BGP is not involved. MED is compared as with
+  `deterministic med` of BGP, except in sorted tables.
 - A range in `export target` attaches its lowest value, as in C, but with a warning.
 - `label policy vrf` without `vrf` gives routes without a label in C silently; here
   there is a warning in the configuration and another one at the start.
