@@ -340,6 +340,9 @@ Reconfiguration and dumps:
 - Neighbors of RIP, next hops of OSPF and gateways of routes learned from the kernel are not
   remembered (`dump neighbors`) when they are not used any more; in C they are until the
   protocol is down, so ever new addresses fill the memory.
+- When the system refuses to open the socket of `rip`, `babel` or `radv` on an interface, C does
+  not try it again before the interface changes or the protocol is restarted; here the next
+  `configure` does.
 - `dump interfaces` in C prints `LINK-UP` for interfaces which are up
   administratively; here `ADMIN-UP` and `LINK-UP` are separate.
 
