@@ -310,8 +310,13 @@ Reconfiguration and dumps:
   as an ignored withdraw; here just as an ignored update.
 - After a start with `-R`, C waits for protocols which should recover until the time limit
   even when they were disabled or removed meanwhile; here it does not.
-- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
-  here they end.
+- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`, and have no
+  effect then; here they end, except for the following case.
+- While a neighbor restarts gracefully, its routes stay in use. C empties their import table, so a
+  route which has become invalid by a change of a ROA table, or is rejected by a new import filter,
+  stays too until the neighbor is back, which may take days with long-lived graceful restart.
+  Here the import table is kept over the restart, and reloads use it. Routes in it which the
+  neighbor did not announce again are not counted by `receive limit`.
 - When an option of a table like `sorted` is changed, a new table replaces the old one. C
   takes filters with `roa_check` or `aspa_check` of this table for unchanged, so their channels
   keep the old one, the reconfiguration never ends, and all later ones just wait in the queue.

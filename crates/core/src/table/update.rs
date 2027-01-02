@@ -312,7 +312,8 @@ impl Core {
             }
             if new.as_ref().is_some_and(|new| rte_same(old, new)) {
                 if let (Ok(slot), Some(i)) = (slot, old_place) {
-                    self.rte_refresh(ch, n, (slot, i));
+                    let is_stale = new.as_ref().is_some_and(|r| r.flags.contains(RteFlags::STALE));
+                    self.rte_refresh(ch, n, (slot, i), is_stale);
                 }
                 return None;
             }
@@ -576,10 +577,12 @@ impl Core {
         }
     }
 
-    /// The same route was received again.
-    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize)) {
+    /// The same route was received again, or loaded from the import table, where it may be
+    /// still stale.
+    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize), is_stale: bool) {
         let r = self.stored_route_mut(self.channels[ch].table, pos);
         r.flags -= Rte::REFRESH;
+        r.flags.set(RteFlags::STALE, is_stale);
         if !r.is_filtered() {
             let r = r.clone();
             self.channels[ch].stats.imp_updates_ignored += 1;
@@ -832,21 +835,30 @@ impl Core {
         // Removed first, as the hook may keep the route as it is.
         let Some(pos) = self.find_route(t, n, |x| x.id == r.id) else { return };
         self.stored_route_mut(t, pos).flags -= RteFlags::MODIFY;
-        let Some(hook) = r.src.class.rte.modify else { return };
         let ch = r.sender(self);
-        let Some(mut new) = hook(self, r) else {
+        let Some(mut new) = self.rte_modified(r) else {
             if self.channels.contains(ch) {
                 self.rte_discard_at(t, pos.0, pos.1, false);
             }
             return;
         };
         new.attrs = self.rta_lookup(new.attrs);
-        new.flags = r.flags - RteFlags::MODIFY;
         if Rc::ptr_eq(&new.attrs, &r.attrs) {
             self.stored_route_mut(t, pos).pflags = new.pflags;
         } else if self.channels.contains(ch) {
             self.rte_replace(ch, n, Some(new), &r.src, Reason::Discard, self.uses_mpls_map(ch));
         }
+    }
+
+    /// The version of a route for a neighbor which is restarting for a long time, if the route may
+    /// stay. Protocols without the hook change nothing.
+    fn rte_modified(&self, r: &Rte) -> Option<Rte> {
+        let mut new = match r.src.class.rte.modify {
+            Some(hook) => hook(self, r)?,
+            None => r.clone(),
+        };
+        new.flags = r.flags - RteFlags::MODIFY;
+        Some(new)
     }
 
     /// Use a route which was suppressed by damping until now: clear `DAMPED` and
@@ -880,6 +892,9 @@ impl Core {
             r
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
+        if self.channels[ch].in_table_kept > 0 {
+            self.count_kept(ch, t, slot.ok().zip(pos));
+        }
         let Some(new) = new else {
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
@@ -906,13 +921,21 @@ impl Core {
                 old.flags -= Rte::REFRESH;
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
-        } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
+        } else if !self.is_within_limit(ch, LimitDir::Rx, self.channel_received_routes(ch)) {
             self.channels[ch].in_table_lacks = true;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }
         self.replace_simple(t, n, Some(new.clone()), slot, pos);
         Ok(Some(new))
+    }
+
+    /// After a graceful restart of the neighbor, a route is announced again or withdrawn.
+    #[cold]
+    fn count_kept(&mut self, ch: ChannelId, t: TableId, pos: Option<(u32, usize)>) {
+        if pos.is_some_and(|pos| self.stored_route(t, pos).flags.contains(RteFlags::STALE)) {
+            self.channels[ch].in_table_kept -= 1;
+        }
     }
 
     /// Change a route in an import or export table and announce it. There is no
@@ -984,7 +1007,7 @@ impl Core {
     /// position is in `Channel::reload_active`.
     pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
         const ROUTES_PER_RUN: usize = 64;
-        let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return true };
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_load()) else { return true };
         let (main, Some(t)) = (c.table, c.in_table) else { return true };
         let mut cursor = c.reload_active.unwrap_or_else(|| self.rt_begin_walk(main, t));
         let mut count = 0;
@@ -1004,12 +1027,17 @@ impl Core {
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
                 }
-                r.flags = RteFlags::empty();
+                // The neighbor has not confirmed a stale route by that.
+                r.flags &= RteFlags::STALE | RteFlags::MODIFY;
                 let src = r.src.clone();
-                self.rte_update2(ch, &n, Some(r), &src);
+                self.channels[ch].stats.imp_updates_received += 1;
+                let new = self.rte_process(ch, &n, r).and_then(|r| {
+                    if r.flags.contains(RteFlags::MODIFY) { self.rte_modified(&r) } else { Some(r) }
+                });
+                self.rte_recalculate(ch, &n, new, &src, Reason::Update);
             }
             self.run_deferred();
-            match self.channels.get(ch).filter(|c| c.state == ChState::Up && c.in_table == Some(t)) {
+            match self.channels.get(ch).filter(|c| c.can_load() && c.in_table == Some(t)) {
                 None => return true,
                 // It has to begin again.
                 Some(c) if c.reload_active != Some(cursor) => return false,
@@ -1029,7 +1057,7 @@ impl Core {
         id: u32,
     ) -> Option<(NetAddr, Rte)> {
         let c = self.channels.get(ch)?;
-        if c.state != ChState::Up || c.in_table != Some(t) || c.reload_active != Some(cursor) {
+        if !c.can_load() || c.in_table != Some(t) || c.reload_active != Some(cursor) {
             return None;
         }
         let net = self.tables[t].fib.slot(slot)?;

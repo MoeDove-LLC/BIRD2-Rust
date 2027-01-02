@@ -88,10 +88,15 @@ impl Core {
         let c = &self.channels[ch];
         let s = &c.stats;
         let received = match c.in_table {
-            Some(t) => self.tables[t].rt_count,
+            Some(_) => self.channel_received_routes(ch),
             None => s.imp_routes + s.filt_routes + s.damp_routes,
         };
         [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
+    }
+    /// Number of routes in the import table to which the receive limit applies.
+    pub(crate) fn channel_received_routes(&self, ch: ChannelId) -> u32 {
+        let c = &self.channels[ch];
+        c.in_table.map_or(0, |t| self.tables[t].rt_count.saturating_sub(c.in_table_kept))
     }
     /// `channel_verify_limits`
     fn channel_verify_limits(&mut self, ch: ChannelId) {
@@ -229,13 +234,14 @@ impl Core {
         }
         self.channels[ch].cf = cf.clone();
 
-        // A channel which is not open has no routes.
-        if self.channels[ch].state == ChState::Up {
+        // Others have no routes, or the neighbor restarts and announces them again.
+        let is_up = self.channels[ch].state == ChState::Up;
+        if is_up || self.channels[ch].has_kept_routes() {
             if import_changed || export_changed || roa_changed {
                 self.channel_roa_unsubscribe(ch);
                 self.channel_roa_subscribe(ch);
             }
-            if !self.channel_apply_changes(ch, import_changed, export_changed) {
+            if !self.channel_apply_changes(ch, import_changed, is_up && export_changed) {
                 return false;
             }
         }

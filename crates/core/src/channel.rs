@@ -225,6 +225,9 @@ pub struct Channel {
     pub in_table: Option<TableId>,
     /// Some routes are missing in the import table because of the receive limit.
     pub(crate) in_table_lacks: bool,
+    /// Number of routes in the import table which are left from before a graceful restart of the
+    /// neighbor. They do not count for the receive limit.
+    pub(crate) in_table_kept: u32,
     pub out_table: Option<TableId>,
     pub reload_pending: bool,
     pub refeed_pending: bool,
