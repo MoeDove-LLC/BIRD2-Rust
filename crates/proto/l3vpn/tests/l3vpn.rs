@@ -312,6 +312,22 @@ fn automatic_distinguisher_is_kept() {
     assert_eq!(used(&l), "10.0.0.1:1");
 }
 
+/// Automatic distinguishers begin with the router ID, and another router may get the old one. When the
+/// instance is replaced together with that, it has to get a new one.
+#[test]
+fn automatic_distinguisher_of_another_router() {
+    let mut l = lab();
+    let site =
+        |id| format!("{SITE} {}", vpn(&format!("router id {id}; {MPLS} rd auto; route target (rt,1,1);")));
+    configure(&mut l, &site("10.0.0.1"));
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
+    let other = site("10.0.0.2")
+        .replace("t4", "other")
+        .replace("protocol static", "ipv4 table other; protocol static");
+    configure(&mut l, &other);
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.2:1 10.1.0.0/16");
+}
+
 /// All packets of the VRF have one label and are routed by its table.
 #[test]
 fn label_policy_vrf() {
