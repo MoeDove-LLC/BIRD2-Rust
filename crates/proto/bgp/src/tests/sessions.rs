@@ -1635,3 +1635,34 @@ fn restart_during_a_refresh() {
         assert!(is_stale(&net));
     }
 }
+
+/// What the neighbor announces after a restart is not a flap, also when its old routes were loaded from the import table
+/// meanwhile. The next change is one.
+#[test]
+fn damping_after_a_restart() {
+    let config = |pref: u32| {
+        let filter = format!("import filter {{ bgp_local_pref = {pref}; accept; }};");
+        passive("", &format!("import table; import damping; {filter}"))
+    };
+    let mut net = Net::new(&config(1));
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    net.configure(&config(2));
+    assert!(net.lab.cli("show route all").contains("BGP.local_pref: 2"), "{}", net.lab.cli("show route all"));
+    let mut p = net.establish(&open_with(GR));
+    p.expect(&mut net.lab, UPDATE);
+    let with_med = |med: u8| format!("{ATTRS} 800404 000000{med:02x}");
+    for (med, histories) in [(1, "0 with history"), (2, "1 with history")] {
+        p.send(UPDATE, &update("", &with_med(med), NET));
+        net.lab.run_until("the new route", |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            t.fib.iter().flat_map(|n| n.routes.iter()).any(|r| r.attrs.eattrs.get_int(bgp_ea(4), 9) == med.into())
+        });
+        let shown = net.show();
+        assert!(shown.contains(histories), "{med}: {shown}");
+    }
+}
