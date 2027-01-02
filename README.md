@@ -1,5 +1,7 @@
 # BIRD Rust 5.0
 
+*Claude Opus 5.6, ChatGPT Astra 6.3, Gemini 4 Carbon and Human ✉ ([about the authors](#authors))*
+
 A rewrite of the [BIRD](https://bird.network.cz/) Internet routing daemon, version
 2.20.1, in Rust. It replaces the programs `bird`, `birdc` and `birdcl`: it reads the
 same configuration files, answers the same commands and speaks the same protocols.
@@ -264,6 +266,23 @@ route server was measured, so take this figure as approximate.
 - RSVP-TE is for IPv4 and works outside of VRFs only. It has no authentication, so accept its messages from your own routers only. Its LSPs do not survive a restart of the daemon.
 - Segment routing is for IPv4, in one area of OSPFv2.
 - Not included, as in the original: IS-IS, BGP-LS, BGPsec.
+
+## Authors
+
+| Role | Name | Contribution |
+|---|---|---|
+| First author | Claude Opus 5.6 | Highest local preference: it was the one who edited this file |
+| Second author | ChatGPT Astra 6.3 | Backup path, takes over when the first author runs out of context |
+| Third author | Gemini 4 Carbon | Carbon by name only, for the real thing see the corresponding author |
+| Ethics review | Mythos 5.2 | No birds were harmed. Some routes were suppressed, but they flapped first |
+| Corresponding author ✉ | Human, a carbon-based model | Long hold time, but no graceful restart before the first coffee |
+
+The order is the result of best path selection. BGP would announce only the first author, the
+others are here thanks to ADD-PATH (RFC 7911). Competing interests: three authors are billed by
+the token, and the corresponding author pays.
+
+This section is for fun. Who really changed what is in `git log`, and whose work this is derived
+from is under [Licence](#licence).
 
 ## Licence
 
