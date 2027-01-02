@@ -25,12 +25,12 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
     gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
 它只换掉 `bird`、`birdc`、`birdcl` 三个程序，服务、用户和 `/etc/bird` 都沿用已安装的 `bird2`。安装时
 先用新程序检查配置，再重启服务（会话会断一次）；新程序不能正常运行时自动换回原来的版本。
 
-    bird2-rust status           # 现在用的是哪个版本
+    sudo bird2-rust status      # 选用的版本和正在运行的版本
     sudo bird2-rust off         # 换回原版，on 再换过来
     sudo apt remove bird2-rust  # 卸载，恢复原版
 
@@ -55,7 +55,7 @@ flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 
 ## 编译和安装
 
 只支持 Linux。需要 Rust（测试过的版本写在 `.github/workflows/ci.yml` 里）和 C 编译器 GCC
-（内存分配器和栈展开库要用）。
+（内存分配器、栈展开库，以及 RPKI 的 SSH、TLS 加密库要用）。
 
     cargo build --release --locked
 
@@ -67,7 +67,7 @@ flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 
 | `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
 | `BIRD_VERSION` | 原版的版本号；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
 
-如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
+想用 C 库自带的内存分配器，可以这样编译守护进程：
 `cargo build --release -p bird --no-default-features`。
 
 替换正在运行的守护进程之前，先检查配置：
@@ -122,7 +122,7 @@ flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 
 `unshare`，不需要 root。
 
 `ao_real`（TCP-AO）和 `mpls_real`（MPLS）需要内核支持，以及 iproute2、`ss`、`ping` 和
-`tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
+`tcpdump`。缺少时结果显示为 `SKIP`，不计入通过数；加上 `--strict` 则算作失败。
 
 ## 性能
 

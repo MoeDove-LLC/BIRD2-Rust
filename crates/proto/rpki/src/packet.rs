@@ -162,10 +162,15 @@ pub struct ErrorReport<'a> {
 pub struct Fault {
     pub code: u16,
     pub text: String,
+    /// The cache is in another session than the router.
+    pub is_other_session: bool,
 }
 impl Fault {
     pub fn new(code: u16, text: impl Into<String>) -> Fault {
-        Fault { code, text: text.into() }
+        Fault { code, text: text.into(), is_other_session: false }
+    }
+    pub fn other_session(text: String) -> Fault {
+        Fault { is_other_session: true, ..Fault::corrupt(text) }
     }
     pub fn corrupt(text: impl Into<String>) -> Fault {
         Fault::new(code::CORRUPT_DATA, text)

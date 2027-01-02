@@ -1,9 +1,11 @@
 //! Sessions with a neighbor played by the test over real connections.
 
 use super::{hex, update};
+use crate::attrs::{bgp_ea, BA_LOCAL_PREF};
 use crate::error::describe;
 use crate::BGP;
 use bird_core::bgpwatch::{BgpDownReason, BgpEvent, TOPIC_BGP};
+use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::table::RteFlags;
 use bird_testkit::Lab;
@@ -163,7 +165,7 @@ impl Net {
     /// `PORT` and `PEER` in the configuration are replaced by numbers of ports.
     fn new(config: &str) -> Net {
         let port = free_port();
-        let mut net = Net { lab: Lab::new(&[&BGP]), port, listener: listen() };
+        let mut net = Net { lab: Lab::new(&[&BGP, &bird_proto_static::STATIC]), port, listener: listen() };
         net.configure(config);
         net
     }
@@ -173,9 +175,13 @@ impl Net {
         Net::new(&passive(opts, channel))
     }
     fn configure(&mut self, config: &str) {
+        self.commit(config, Reconfig::Hard);
+        self.lab.settle();
+    }
+    fn commit(&mut self, config: &str, ty: Reconfig) {
         let peer = self.listener.local_addr().unwrap().port();
         let config = config.replace("PORT", &self.port.to_string()).replace("PEER", &peer.to_string());
-        self.lab.configure(&format!("router id 1.1.1.1; {config}"));
+        self.lab.commit(&format!("router id 1.1.1.1; {config}"), ty);
     }
     fn connect(&mut self) -> Peer {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
@@ -485,6 +491,33 @@ fn messages_of_shutdown() {
     p.expect_error(&mut net.lab, 6, 3);
 }
 
+/// A disabled protocol does not take connections from another one for the same neighbor or range.
+#[test]
+fn disabled_protocol_for_the_same_neighbor() {
+    let twins = |opts: &str| format!("{} {}", passive(opts, "").replace("bgp b1", "bgp b0"), passive("", ""));
+    let mut net = Net::new(&twins("disabled;"));
+    net.establish(&standard_open());
+    assert_eq!(net.lab.state("b0"), "down");
+
+    // The same with a command
+    let mut net = Net::new(&twins(""));
+    net.lab.command("disable b0");
+    net.establish(&standard_open());
+
+    let range = RANGE.replace("bgp dyn", "bgp off").replace("dynamic name \"b\"", "dynamic name \"off\"");
+    let mut net = Net::new(&format!("{} {}", range.replace("OPTS", "disabled;"), RANGE.replace("OPTS", "")));
+    net.establish(&standard_open());
+
+    // Nobody else takes the neighbor of a disabled one.
+    let mut net = Net::new(&format!(
+        "{} {}",
+        passive("disabled;", ""),
+        RANGE.replace("OPTS", "").replace("\"b\"", "\"c\"")
+    ));
+    net.connect().expect_close(&mut net.lab);
+    net.wait_log("b1: Incoming connection from 127.0.0.1");
+}
+
 /// Instance which connects too, without a delay after errors.
 fn active(opts: &str) -> String {
     passive(opts, "").replace("passive;", "connect delay time 1; error wait time 1, 1;")
@@ -656,6 +689,80 @@ fn new_connection_means_a_restart() {
     net.wait_log("Neighbor graceful restart done");
     assert!(!is_stale(&net));
     net.wait_route(true);
+}
+
+/// Routes in the import table are kept too, so they follow changes of ROA tables and of the import
+/// filter, but only the neighbor can confirm them.
+#[test]
+fn restart_with_an_import_table() {
+    let config = |opts: &str, pref: u32, asn: u32| {
+        let channel = format!(
+            "import table; receive limit 2;
+            import filter {{
+                if roa_check(r, net, 65002) = ROA_INVALID then reject;
+                bgp_local_pref = {pref}; accept;
+            }};"
+        );
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+            protocol static roas {{ roa4 {{ table r; }}; route 10.3.0.0/16 max 16 as {asn}; }} {}",
+            passive(opts, &channel)
+        )
+    };
+    let wait_prefs = |net: &mut Net, what: &str, prefs: &[u32]| {
+        net.lab.run_until(what, |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            let mut nets: Vec<_> = t.fib.iter().collect();
+            nets.sort_by(|a, b| a.addr.cmp(&b.addr));
+            let routes = nets.iter().flat_map(|n| n.routes.iter());
+            routes.map(|r| r.attrs.eattrs.get_int(bgp_ea(BA_LOCAL_PREF), 0)).eq(prefs.iter().copied())
+        });
+    };
+    let long = ["max graceful restart time 1; long lived graceful restart aware;", &llgr("80")];
+    for [opts, caps] in [["", GR], long] {
+        let mut net = Net::new(&config(opts, 1, 65002));
+        let mut p = net.establish(&open_with(caps));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        wait_prefs(&mut net, "routes", &[1, 1]);
+        drop(p);
+        net.wait_state("start");
+        if !opts.is_empty() {
+            net.wait_log("Neighbor graceful restart timeout");
+        }
+        // Changes of the ROA table, then of the filter
+        net.configure(&config(opts, 1, 7));
+        wait_prefs(&mut net, "removal of an invalid route", &[1]);
+        net.configure(&config(opts, 1, 65002));
+        wait_prefs(&mut net, "return of the route", &[1, 1]);
+        net.configure(&config(opts, 2, 65002));
+        wait_prefs(&mut net, "another filter", &[2, 2]);
+        net.lab.settle();
+        let nets = net.lab.table("master4").fib.iter();
+        assert!(nets.flat_map(|n| n.routes.iter()).all(|r| r.flags.contains(RteFlags::STALE)));
+        let marked = |net: &mut Net| net.lab.cli("show route all").matches("(65535,6)").count();
+        assert_eq!(marked(&mut net), if opts.is_empty() { 0 } else { 2 });
+
+        // One route is announced again, and another one. There is space for it.
+        let mut p = net.establish(&open_with(caps));
+        p.announce();
+        p.send(UPDATE, &update("", ATTRS, "10 0a04"));
+        wait_prefs(&mut net, "new routes", &[2, 2, 2]);
+        net.configure(&config(opts, 3, 65002));
+        wait_prefs(&mut net, "the third filter", &[3, 3, 3]);
+        p.end_of_rib();
+        wait_prefs(&mut net, "the end of the restart", &[3, 3]);
+        assert_eq!((net.lab.routes("master4").len(), marked(&mut net)), (2, 0));
+        assert!(net.lab.cli("show route").contains("10.4.0.0/16"));
+        assert!(!net.show().contains("[HIT]"));
+        // A table which is not used any more is released.
+        net.configure(&config(opts, 3, 65002).replace("table r", "table other").replace("(r,", "(other,"));
+        assert_eq!(net.lab.core.config_status().0, bird_core::conf::CommitResult::Done);
+        drop(p);
+        net.wait_state("start");
+        net.configure(&config(opts, 3, 65002));
+        assert_eq!(net.lab.core.config_status().0, bird_core::conf::CommitResult::Done);
+    }
 }
 
 #[test]
@@ -1352,4 +1459,210 @@ fn import_filter_of_neighbors() {
     let log = lab.log();
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
+}
+
+/// Another option of a ROA table lets no invalid route in or out, neither where changes of the table are followed nor
+/// where they are not.
+#[test]
+fn options_of_a_roa_table() {
+    let config = |table: &str, channel: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; {table} }}
+            protocol static roas {{ roa4 {{ table r; }}; route 10.0.0.0/8 max 8 as 7; }}
+            protocol static ours {{ ipv4; route 10.3.0.0/16 blackhole; }}
+            {}",
+            passive("", &format!("debug {{ routes }}; {channel}")).replace("import all; export none;", "")
+        )
+    };
+    let is_valid = "roa_check(r, net, 65002) != ROA_INVALID";
+    for channel in [
+        format!("import where {is_valid}; export none;"),
+        format!("rpki reload off; import where {is_valid}; export none;"),
+        format!("import table; import where {is_valid}; export none;"),
+        format!("import none; export where {is_valid};"),
+        format!("import none; export table; export where {is_valid};"),
+    ] {
+        let mut net = Net::new(&config("", &channel));
+        let mut p = net.establish(&standard_open());
+        p.announce();
+        net.lab.settle();
+        net.lab.log();
+        for option in ["sorted;", "trie;", ""] {
+            net.configure(&config(option, &channel));
+            net.lab.wait(Btime::millis(20));
+            net.lab.settle();
+            let log = net.lab.log();
+            let used: Vec<_> = log.iter().filter(|l| l.contains("b1.ipv4") && l.contains(" 10.")).collect();
+            assert!(used.is_empty(), "{channel} {option} {used:#?}");
+            assert_eq!(net.lab.routes("master4"), ["10.3.0.0/16 blackhole [ours]"], "{channel} {option}");
+            assert!(!net.lab.cli("show route exported b1").contains("10.3.0.0/16"), "{channel} {option}");
+            assert_eq!(net.lab.table("r").rt_count, 1);
+        }
+    }
+}
+
+/// Routes from before a restart do not count for the limit until they are announced again, and then they do. Without an
+/// import table, they count all the time, as in the original.
+#[test]
+fn receive_limit_after_a_restart() {
+    for (limit, expected) in [
+        ("receive limit 2 action block;", ["10.2.0.0/16", "10.3.0.0/16"]),
+        ("import table; receive limit 2 action block;", ["10.4.0.0/16", "10.5.0.0/16"]),
+    ] {
+        let mut net = Net::passive("", limit);
+        let mut p = net.establish(&open_with(GR));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        net.wait_route(true);
+        drop(p);
+        net.wait_state("start");
+        net.lab.log();
+        let mut p = net.establish(&open_with(GR));
+        // Two new routes, and then the old ones
+        p.send(UPDATE, &update("", ATTRS, "10 0a04 10 0a05"));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        net.wait_log("Protocol b1 hits route receive limit (2), action: block");
+        p.end_of_rib();
+        net.wait_log("Neighbor graceful restart done");
+        net.lab.settle();
+        let routes = net.lab.routes("master4");
+        let nets: Vec<_> = routes.iter().filter_map(|r| r.split(' ').next()).collect();
+        assert_eq!(nets, expected, "{limit}");
+        assert!(net.show().contains("2 [HIT]"));
+    }
+    let mut net = Net::passive("", "import table; receive limit 1 action disable;");
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, "10 0a04"));
+    p.announce();
+    net.wait_log("Protocol b1 hits route receive limit (1), action: disable");
+    net.wait_state("down");
+}
+
+/// A limit which was hit before a restart does not refuse anything after it while there is space.
+#[test]
+fn limit_hit_before_a_restart() {
+    let channel = "import table; receive limit 2 action block; export where source = RTS_STATIC; export limit 1 action block;";
+    let mut net = Net::new(&format!(
+        "protocol static ours {{ ipv4; route 10.8.0.0/16 blackhole; route 10.9.0.0/16 blackhole; }} {}",
+        passive("", channel).replace("export none;", "")
+    ));
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03 10 0a04")));
+    p.end_of_rib();
+    net.wait_log("b1 hits route receive limit (2), action: block");
+    net.lab.settle();
+    assert_eq!(net.show().matches("[HIT]").count(), 2, "{}", net.show());
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a05")));
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    net.lab.settle();
+    let routes = net.lab.routes("master4");
+    assert!(routes.len() == 4 && routes[0].starts_with("10.2.") && routes[1].starts_with("10.5."), "{routes:?}");
+    let exported = net.lab.cli("show route exported b1");
+    assert!(exported.contains("10.8.0.0/16") && !exported.contains("10.9.0.0/16"), "{exported} {}", net.show());
+}
+
+/// Routes from before a restart are still imported, so they count for `import limit`. What was refused because of them
+/// comes when somebody asks for it.
+#[test]
+fn import_limit_after_a_restart() {
+    let config = passive("", "import table; import limit 2 action block;");
+    let mut net = Net::new(&config);
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(GR));
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a05")));
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    net.lab.settle();
+    assert_eq!(net.lab.routes("master4").len(), 1);
+    net.configure(&config);
+    net.lab.settle();
+    assert_eq!(net.lab.routes("master4").len(), 2);
+}
+
+/// A new import filter is applied to kept routes also when the session ends while the neighbor is announcing its
+/// routes again. A reload waits for the end of that, or gives way to it when it has begun before.
+#[test]
+fn restart_during_a_refresh() {
+    let config = |pref: u32| {
+        passive("", &format!("import table; import filter {{ bgp_local_pref = {pref}; accept; }};"))
+    };
+    for is_before in [false, true] {
+        let mut net = Net::new(&config(1));
+        let mut p = net.establish(&open_with(&format!("{GR} 4600")));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        net.wait_route(true);
+        net.lab.settle();
+        let pid = net.lab.proto("b1").id;
+        let refresh = |core: &mut Core| {
+            if is_before {
+                core.channel_schedule_reload(core.protos[pid].channels[0]);
+            }
+            core.with_proto(pid, |p: &mut crate::proto::BgpProto, core| p.refresh_begin(core, 0));
+        };
+        if is_before {
+            net.commit(&config(2), Reconfig::Soft);
+        }
+        net.lab.run(refresh);
+        if !is_before {
+            net.configure(&config(2));
+        }
+        let prefs = |net: &Net| {
+            let routes = net.lab.table("master4").fib.iter().flat_map(|n| n.routes.iter());
+            routes.map(|r| r.attrs.eattrs.get_int(bgp_ea(BA_LOCAL_PREF), 0)).collect::<Vec<_>>()
+        };
+        net.lab.settle();
+        assert_eq!(prefs(&net), [1, 1]);
+        drop(p);
+        net.wait_state("start");
+        net.lab.settle();
+        assert_eq!(prefs(&net), [2, 2], "{is_before}, {:#?}", net.lab.log());
+        assert!(is_stale(&net));
+    }
+}
+
+/// What the neighbor announces after a restart is not a flap, also when its old routes were loaded from the import table
+/// meanwhile. The next change is one.
+#[test]
+fn damping_after_a_restart() {
+    let config = |pref: u32| {
+        let filter = format!("import filter {{ bgp_local_pref = {pref}; accept; }};");
+        passive("", &format!("import table; import damping; {filter}"))
+    };
+    let mut net = Net::new(&config(1));
+    let mut p = net.establish(&open_with(GR));
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    net.configure(&config(2));
+    assert!(net.lab.cli("show route all").contains("BGP.local_pref: 2"), "{}", net.lab.cli("show route all"));
+    let mut p = net.establish(&open_with(GR));
+    p.expect(&mut net.lab, UPDATE);
+    let with_med = |med: u8| format!("{ATTRS} 800404 000000{med:02x}");
+    for (med, histories) in [(1, "0 with history"), (2, "1 with history")] {
+        p.send(UPDATE, &update("", &with_med(med), NET));
+        net.lab.run_until("the new route", |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            t.fib.iter().flat_map(|n| n.routes.iter()).any(|r| r.attrs.eattrs.get_int(bgp_ea(4), 9) == med.into())
+        });
+        let shown = net.show();
+        assert!(shown.contains(histories), "{med}: {shown}");
+    }
 }

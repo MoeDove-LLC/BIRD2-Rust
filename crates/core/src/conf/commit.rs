@@ -50,6 +50,8 @@ pub struct ConfState {
     pub old: Option<Rc<Config>>,
     /// How the running configuration was committed.
     old_type: Reconfig,
+    /// Number of commits. An undo is another one, although it uses the same configuration again.
+    pub(crate) commits: u64,
     queued: Option<Queued>,
     undo_available: bool,
     /// Shutdown was requested, no changes are accepted.
@@ -129,6 +131,7 @@ impl Core {
         let dropped = std::mem::replace(&mut self.conf.old, old.clone());
         self.conf.is_large |= new.is_large() || dropped.is_some_and(|c| c.is_large());
         self.conf.old_type = ty;
+        self.conf.commits += 1;
         self.conf.configuring = true;
         if let Some(old) = &old {
             if !new.shutdown {
@@ -138,13 +141,14 @@ impl Core {
             self.config_add_obstacle(old);
         }
         let old_ref = old.as_ref();
-        crate::filter::filter_commit(&new, old.as_deref());
         if let Some(commit) = self.sysdep.commit {
             commit(self, &new, old_ref);
         }
         self.global_commit(&new, old_ref);
         self.mpls_commit(&new, old_ref);
         self.rt_commit(&new, old_ref);
+        // Filters which use a replaced table are not the same.
+        crate::filter::filter_commit(&new, old.as_deref());
         self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft);
         self.trim_after_configuration();
         // The original does all immediate consequences inside of the calls.

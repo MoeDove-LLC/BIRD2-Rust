@@ -48,6 +48,68 @@ fn announcement_and_withdrawal() {
     }
 }
 
+/// A network may come by several families of one session to the same table.
+#[test]
+fn families_with_a_common_table() {
+    for (options, nlri, id) in [("", "180a0102", 0), ("add paths rx;", "00000007 180a0102", 7)] {
+        let mut w = external(&format!(
+            "ipv4 {{ import all; export none; {options} }};
+             ipv4 multicast {{ import where bgp_next_hop = 10.0.0.3; export none; {options} }};"
+        ));
+        let unicast = "10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]";
+        let multicast = "10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]";
+        let receive = |w: &mut Wire, body: &[u8], expected: &[&str]| {
+            w.receive("b1", body).unwrap();
+            let routes = w.lab.routes("master4");
+            assert_eq!(routes, expected);
+            // Each route is accounted to the channel which has imported it.
+            for (name, route) in [("ipv4", unicast), ("ipv4-mc", multicast)] {
+                let ch = w.lab.core.proto_find_channel_by_name(w.lab.proto("b1").id, name).unwrap();
+                let count = routes.iter().filter(|r| *r == route).count();
+                assert_eq!(w.lab.core.channels[ch].stats.imp_routes, count as u32, "{name}");
+            }
+        };
+        let mp = |hop: &str| update("", &format!("{} 40010100 40020602010000fdea", reach("000102", hop, nlri)), "");
+        receive(&mut w, &update("", BASE, nlri), &[unicast]);
+        receive(&mut w, &mp("0a000003"), &[unicast, multicast]);
+        let ids = w.lab.table("master4").fib.iter().flat_map(|n| n.routes.iter()).map(|r| r.src.path_id());
+        assert!(ids.eq([id, id]));
+        // Rejected by the filter
+        receive(&mut w, &mp("0a000004"), &[unicast]);
+        receive(&mut w, &mp("0a000003"), &[unicast, multicast]);
+        receive(&mut w, &update(nlri, "", ""), &[multicast]);
+    }
+}
+
+/// The number before `L` in traces is the path identifier of the neighbor, as in the original, not the
+/// number of the source.
+#[test]
+fn traces_of_families_with_a_common_table() {
+    let mut w = external(
+        "debug all; ipv4 { import all; export none; }; ipv4 multicast { import all; export none; };",
+    );
+    w.lab.log();
+    let more = format!("{} 40010100 40020602010000fdea", reach("000102", "0a000003", "180a0102"));
+    w.receive("b1", &update("", &more, "")).unwrap();
+    let log = w.lab.log();
+    let added: Vec<_> = log.iter().filter(|l| l.contains("added [best] 10.1.2.0/24")).collect();
+    assert!(added.len() == 1 && added[0].contains("10.1.2.0/24 0L "), "{added:?}");
+}
+
+/// The same in `show damping`, whose column has ten characters.
+#[test]
+fn damping_of_families_with_a_common_table() {
+    let mut w = external(
+        "ipv4 { import all; export none; }; ipv4 multicast { import all; export none; import damping; };",
+    );
+    let more = format!("{} 40010100 40020602010000fdea", reach("000102", "0a000003", "180a0102"));
+    w.receive("b1", &update("", &more, "")).unwrap();
+    w.receive("b1", &update("", "800f07 000102 180a0102", "")).unwrap();
+    let shown = w.lab.cli("show damping");
+    let row = shown.lines().find(|l| l.contains("10.1.2.0/24")).unwrap();
+    assert_eq!(row.split_whitespace().nth(1), Some("0"), "{shown}");
+}
+
 #[test]
 fn malformed_messages() {
     let mut w = ipv4();

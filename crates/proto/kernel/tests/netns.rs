@@ -240,6 +240,134 @@ bird_core::sys::netns_tests! {
         }
     }
 
+    /// Somebody else who changes routes of the daemon is heard, also without periodic scans. Its own
+    /// changes cause nothing.
+    fn routes_changed_by_others() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 0; ipv4 { export all; }; debug { events }; }
+             protocol kernel k6 { scan time 0; ipv6 { export all; }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }
+             protocol static st6 { ipv6; route 3000::/16 via 2001:db8:0::2; }",
+        );
+        s.lab.wait(Btime::millis(1300));
+        s.scans();
+        for igp_metric in 1..5 {
+            s.change("st", "10.6.0.0/16", |a| (a.nh[0].gw, a.igp_metric) = (IpAddr::parse(&format!("10.0.0.{}", 6 - igp_metric)).unwrap(), igp_metric));
+        }
+        // Another daemon with a metric of its own
+        cmd("ip route add 10.8.0.0/16 dev d0 proto bird metric 64");
+        s.lab.wait(Btime::millis(1300));
+        assert_eq!(s.scans(), 0);
+
+        let shown = || (cmd("ip route show proto bird metric 32"), cmd("ip -6 route show proto bird"));
+        let want = shown();
+        assert!(want.0.lines().count() == 2 && want.0.contains("10.6.0.0/16 via 10.0.0.2 ") && want.1.lines().count() == 1, "{want:?}");
+        for (i, change) in [
+            "route replace 10.6.0.0/16 via 10.0.0.3",
+            "route replace 10.6.0.0/16 via 10.0.0.2 mtu 1300",
+            "route del 10.6.0.0/16",
+        ]
+        .iter()
+        .enumerate()
+        {
+            cmd(&format!("ip {change} proto bird metric 32"));
+            assert_ne!(shown(), want);
+            // Every delay is twice the previous one.
+            s.lab.wait(Btime::millis(300) + Btime::secs(1 << i));
+            assert_eq!((shown(), s.scans()), (want.clone(), 1), "{change}");
+        }
+        // Another protocol, where that happens for the first time
+        cmd("ip -6 route del 3000::/16 proto bird");
+        s.lab.wait(Btime::millis(1300));
+        assert_eq!(shown(), want);
+    }
+
+    /// Attributes which somebody sets again after the daemon has set its own ones stay, as BIRD 2 compares just
+    /// destinations. Otherwise both would overwrite each other for ever. Some attributes are not even known here.
+    fn attributes_set_by_others() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 1; ipv4 { export all; }; debug { events }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2; }",
+        );
+        s.lab.wait(Btime::millis(1300));
+        for is_kept in [false, true, true] {
+            cmd("ip route change 10.6.0.0/16 via 10.0.0.2 proto bird metric 32 initcwnd 30");
+            s.lab.wait(Btime::millis(2300));
+            assert_eq!(cmd("ip route show 10.6.0.0/16").contains("initcwnd 30"), is_kept);
+        }
+        // After a change of the destination, the route is that of the daemon again.
+        cmd("ip route change 10.6.0.0/16 via 10.0.0.3 proto bird metric 32 initcwnd 30");
+        s.lab.wait(Btime::millis(1300));
+        let shown = cmd("ip route show 10.6.0.0/16");
+        assert!(shown.contains("via 10.0.0.2 ") && !shown.contains("initcwnd"), "{shown}");
+    }
+
+    /// `ip route replace` gives a route another origin than `bird`, and the kernel does not say that ours is gone. Ours
+    /// cannot come back before the other one is removed, but then it does, also without periodic scans.
+    fn routes_replaced_by_others() {
+        let mut s = Setup::new();
+        for metric in [32, 0] {
+            s.lab.configure(&format!(
+                "protocol kernel k {{ scan time 0; metric {metric}; ipv4 {{ export all; }}; debug {{ events, routes }}; }}
+                 protocol kernel k6 {{ scan time 0; metric {metric}; ipv6 {{ export all; }}; debug {{ events, routes }}; }}
+                 protocol static st {{ ipv4; route 10.6.0.0/16 via 10.0.0.2; }}
+                 protocol static st6 {{ ipv6; route 3000::/16 via 2001:db8:0::2; }}"
+            ));
+            s.lab.wait(Btime::millis(1300));
+            let shown = || (cmd("ip route show 10.6.0.0/16"), cmd("ip -6 route show 3000::/16"));
+            let want = shown();
+            assert!(want.0.contains("via 10.0.0.2 ") && want.1.contains("via 2001:db8::2 "), "{want:?}");
+            let change = |command: &str, metrics: [u32; 2]| {
+                cmd(&format!("ip route {command} 10.6.0.0/16 via 10.0.0.3 metric {}", metrics[0]));
+                cmd(&format!("ip -6 route {command} 3000::/16 via 2001:db8:0::3 metric {}", metrics[1]));
+            };
+            // Routes with another metric do not matter.
+            change("add", [77, 77]);
+            change("del", [77, 77]);
+            s.lab.log();
+            s.lab.wait(Btime::millis(100));
+            let log = s.lab.log();
+            assert!(!log.iter().any(|l| l.contains("changed by another program")), "{log:?}");
+            // The defaults of the kernel
+            let metrics = if metric == 0 { [0, 1024] } else { [metric; 2] };
+            change("replace", metrics);
+            s.lab.wait(Btime::millis(1300));
+            assert_eq!(s.scans(), 2);
+            assert!(!shown().0.contains("10.0.0.2") && !shown().1.contains("db8::2"), "{:?}", shown());
+            change("del", metrics);
+            s.lab.wait(Btime::millis(2300));
+            assert_eq!((shown(), s.scans()), (want, 2));
+        }
+    }
+
+    /// Routes of another daemon with a table of its own do not fill the buffer for notifications while this one is busy.
+    /// Otherwise it would read all of its tables again.
+    fn routes_of_a_neighbor_daemon() {
+        let mut s = Setup::new();
+        // The default size of the buffer is a setting of the computer, and some have a large one.
+        s.lab.configure(
+            "protocol kernel k { scan time 0; netlink rx buffer 50000; ipv4 { export all; }; debug { events }; }
+             protocol kernel k6 { scan time 0; ipv6 { export all; }; debug { events }; }
+             ipv4 table t; protocol kernel k7 { scan time 0; kernel table 7; ipv4 { table t; export all; }; debug { events }; }",
+        );
+        s.lab.wait(Btime::millis(1300));
+        s.scans();
+        let file = std::env::temp_dir().join(format!("bird-batch-{}", std::process::id()));
+        let mut add = |table: &str| {
+            let route = |i: u32| format!("20.0.{}.{}/32 dev d0 proto bird metric 64 table {table}\n", i / 256, i % 256);
+            std::fs::write(&file, (0..1000).map(|i| format!("route add {}", route(i))).collect::<String>()).unwrap();
+            cmd(&format!("ip -batch {}", file.display()));
+            std::fs::remove_file(&file).unwrap();
+            s.lab.wait(Btime::millis(2300));
+            s.lab.log().iter().filter(|l| l.contains("Scanning") || l.contains("dropped")).count()
+        };
+        assert_eq!(add("100"), 0);
+        // The buffer is large enough for the routes of no table which is watched.
+        assert_ne!(add("7"), 0);
+    }
+
     /// Requests to the kernel wait for others, but not longer than somebody asks for results.
     fn result_of_waiting_requests() {
         let mut s = Setup::new();

@@ -664,33 +664,42 @@ fn flooding_to_present_neighbors() {
 }
 
 /// It is known whether a neighbor has not got a change, or just a new instance with the same
-/// content, which does not prevent helping it in a restart.
+/// content, which does not prevent helping it in a restart (RFC 3623 3.1). Others do not matter.
 #[test]
 fn changes_on_the_way() {
     let mut n = router();
-    let ifa = n.proto().iface_list[0];
-    n.neighbor(ifa, r(2), "10.1.1.2", 0);
-    let x = n.proto().neighbors.ids()[0];
-    let flood = |n: &mut TestNet, metric, is_acked| {
-        let id = n.lsa(LsaKey { rt: r(3), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
+    let (first, second) = (n.proto().iface_list[0], n.iface(2, Ptp));
+    n.neighbor(first, r(2), "10.1.1.2", 0);
+    n.neighbor(second, r(3), "10.1.2.2", 0);
+    let [a, b] = [first, second].map(|i| n.proto().ifaces[i].neighbors[0]);
+    // Returns who still needs a change, when the given ones have acknowledged everything before.
+    let flood = |n: &mut TestNet, metric, acks: &[neighbor::NeighId]| {
+        let id = n.lsa(LsaKey { rt: r(9), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
         n.with(|p, core| {
             p.flood_lsa(core, id, None);
             p.flood_queued(core);
-            let is_change = p.lsdb[id].is_change_waiting;
-            if is_acked {
-                p.lsa_acked(core, x, id);
-                assert!(!p.lsdb[id].is_change_waiting);
-            }
-            is_change
+            let changes = [a, b].map(|x| p.lsdb[id].waiting.has_change(x.index()));
+            acks.iter().for_each(|x| assert!(p.lsa_acked(core, *x, id)));
+            assert!(acks.iter().all(|x| !p.lsdb[id].waiting.has_change(x.index())));
+            changes
         })
     };
-    assert!(flood(&mut n, 1, true));
-    assert!(!flood(&mut n, 1, true));
-    assert!(!flood(&mut n, 1, true));
-    assert!(flood(&mut n, 2, false));
+    assert_eq!(flood(&mut n, 1, &[a, b]), [true, true]);
+    assert_eq!(flood(&mut n, 1, &[a, b]), [false, false]);
+    assert_eq!(flood(&mut n, 2, &[]), [true, true]);
     // The change has not been acknowledged yet.
-    assert!(flood(&mut n, 2, true));
-    assert!(!flood(&mut n, 2, true));
+    assert_eq!(flood(&mut n, 2, &[a]), [true, true]);
+    assert_eq!(flood(&mut n, 2, &[]), [false, true]);
+
+    for x in [a, b] {
+        let (domain, rt) = (n.proto().ifaces[n.proto().neighbors[x].ifa].iface_id, n.proto().neighbors[x].rid);
+        let mut body = vec![];
+        put_tlv(&mut body, LSA_GR_PERIOD, &120u32.to_be_bytes());
+        put_tlv(&mut body, LSA_GR_REASON, &[1]);
+        let grace = n.lsa(LsaKey { domain, ty: LsaType::GR, id: 3 << 24, rt }, OPT_O, body);
+        n.with(|p, core| p.neigh_notify_grace_lsa(core, x, grace));
+    }
+    assert_eq!([a, b].map(|x| n.proto().neighbors[x].gr_active), [true, false]);
 }
 
 /// A neighbor which has described a newer instance does not have to acknowledge the

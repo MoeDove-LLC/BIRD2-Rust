@@ -13,8 +13,9 @@ New options are listed with examples in [OPTIONS.md](OPTIONS.md).
   pattern as it is, even when that is `*` or `?`. So `**` and `*?` match only strings
   which have this very character there: `**` matches `*`, but not `eth0`. Here every
   `*` stands for any string and `?` for any character.
-- Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
-  never applied, so they are an hour off in summer; here they are local time.
+- Times in configuration (`"2026-07-01 12:00:00"`) are read by C as if summer time
+  never applied, so they are an hour off in summer; here they are local time. Of the hour
+  which occurs twice in autumn, both use the second one.
 - `%t` of negative times prints two minus signs in C; here one.
 - Flowspec: numeric values of 8 octets are treated as zero by C when printing;
   here they are printed.
@@ -94,7 +95,8 @@ Reconfiguration:
   resident memory of the process and the second column its part shared with other
   processes. There are no lines about pages, as there is no page allocator.
 - Replies longer than 511 octets, such as that of `eval`, are replaced by `<line
-  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096.
+  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096. Longer messages
+  about errors in a configuration or a command are shortened, so they keep their code.
 - `dump resources` shows numbers of objects instead of the tree of memory pools.
 - `dump routes` has names from filters for types and destinations of routes, values of
   attributes in network order and no hashes and use counts, which describe memory of C.
@@ -128,6 +130,9 @@ Reconfiguration:
 - C aborts when a session goes down while `show route import table` or
   `export table` of its channel is being printed; here the listing goes on or
   ends with a message.
+- A listing which is not finished when the configuration is changed and changed back (`configure
+  undo`) goes on in C, although its protocols may be others now; here it ends as after any other
+  change (`Stopped due to reconfiguration`).
 
 ## Routing tables
 
@@ -310,8 +315,22 @@ Reconfiguration and dumps:
   as an ignored withdraw; here just as an ignored update.
 - After a start with `-R`, C waits for protocols which should recover until the time limit
   even when they were disabled or removed meanwhile; here it does not.
-- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
-  here they end.
+- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`, and have no
+  effect then; here they end, except for the following case.
+- While a neighbor restarts gracefully, its routes stay in use. C empties their import table, so a
+  route which has become invalid by a change of a ROA table, or is rejected by a new import filter,
+  stays too until the neighbor is back, which may take days with long-lived graceful restart.
+  Here the import table is kept over the restart, and reloads use it. Routes in it which the
+  neighbor did not announce again are not counted by `receive limit`.
+- A limit with the action `block` which was hit before a neighbor restarts gracefully stays hit in C. So
+  all new routes of the next session are refused, and with an import table all routes, even when
+  there are fewer than before; here limits begin again with each session.
+- When an option of a table like `sorted` is changed, a new table replaces the old one. For tables
+  used by `roa_check` and `aspa_check`, that has two bad consequences in C. Channels which follow
+  their changes keep the old one, so the reconfiguration never ends, and all later ones just wait
+  in the queue. Others use the new one at once, which is empty until the protocol `rpki` has started
+  again and got its data, so they accept invalid routes meanwhile. Here options of such tables are
+  changed in place, and nothing is restarted.
 - Two protocols waiting for a socket, one with any local address and another with a
   given one, may both get the lock in C; here the second one waits.
 
@@ -340,6 +359,9 @@ Reconfiguration and dumps:
 - Neighbors of RIP, next hops of OSPF and gateways of routes learned from the kernel are not
   remembered (`dump neighbors`) when they are not used any more; in C they are until the
   protocol is down, so ever new addresses fill the memory.
+- When the system refuses to open the socket of `rip`, `babel` or `radv` on an interface, C does
+  not try it again before the interface changes or the protocol is restarted; here the next
+  `configure` does.
 - `dump interfaces` in C prints `LINK-UP` for interfaces which are up
   administratively; here `ADMIN-UP` and `LINK-UP` are separate.
 
@@ -418,6 +440,9 @@ Connections:
 - Collisions of neighbors with the same router ID are resolved by the AS number
   from OPEN; C uses the configured one, which may be missing, and then both
   connections are closed.
+- Connections from a neighbor for which there are two protocols are refused by C when the
+  first of them is disabled; here the enabled one gets them, also of two with the same
+  `neighbor range`.
 - An incoming connection replaces another one whose OPEN has not been received
   yet. C refuses it, so a restarted neighbor may have to wait for 4 minutes.
 - The default of `capabilities` falls back to OPEN without them when the neighbor
@@ -475,6 +500,10 @@ Others:
   own address of the session are accepted by C with `gateway recursive`, and refused with
   `gateway direct`; here the route is withdrawn in both cases
   (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).
+- When several channels of one session use the same table, as `ipv4` and `ipv4 multicast` or
+  `ipv4 mpls` do by default, and the neighbor announces a network in more of them, C has just one
+  route for it: the last one replaces others, and a withdrawal in any channel removes it. Here each
+  channel has its own route.
 - An UPDATE with IPv4 networks and no attributes at all withdraws them silently
   in C; here a missing mandatory attribute is logged too.
 - The default LOCAL_PREF is attached by C only if no LOCAL_PREF was received,
@@ -493,6 +522,9 @@ Others:
   identifier there in C. A rule longer than a whole message makes C send
   endless empty messages, which are End-of-RIB marks; here it is logged and the
   route withdrawn.
+- A route whose attributes take more than 3072 octets (64511 with extended messages) is not
+  sent by C (`Attribute list too long`), such as one with 800 communities. Here they may take the
+  whole message except for the network.
 - EVPN routes without a label have no next hop with `gateway recursive` in C, or
   that of the route before them in the message; here every route has its own.
 - A network with more than 8 labels makes all networks behind it in the message
@@ -747,7 +779,8 @@ Others:
   one route distinguisher, which are separate destinations here.
 - Routes in the ethernet table keep attributes of BGP and the IGP metric. They are
   compared by the sequence number of MAC mobility, rules of BGP and the address of the
-  router; C compares the metric, which is always zero there. `show route` shows it.
+  router; C compares the metric, which is always zero there. `show route` shows it. MED is
+  compared as with `deterministic med` of BGP, except in sorted tables.
 - MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. The
   place to which an address has moved last wins. In C, a remote route always wins over the
   local one, whichever is newer. New option `duplicate detection`, see `docs/VPN.md`.
@@ -786,7 +819,8 @@ Others:
 - Routes in one table are compared only by the IGP metric in C; here by rules of BGP
   before it (local preference, length of the path, origin, MED) and by the
   originator after it. Routes without these attributes have default values, so the
-  result is the same as in C when BGP is not involved.
+  result is the same as in C when BGP is not involved. MED is compared as with
+  `deterministic med` of BGP, except in sorted tables.
 - A range in `export target` attaches its lowest value, as in C, but with a warning.
 - `label policy vrf` without `vrf` gives routes without a label in C silently; here
   there is a warning in the configuration and another one at the start.
@@ -1252,7 +1286,8 @@ Graceful restart:
   another record with the same prefix and AS exists; here the last one removes it.
 - A Serial Notify which comes during a synchronisation is lost in C; here the query
   follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
-  notification of another session causes a full synchronisation.
+  notification of another session causes a full synchronisation. Known records are used until
+  its end, and removed when it fails.
 - After a message with a wrong length C throws received data away and goes on with
   whatever comes next; here Error Report is sent and the connection is closed. The same
   happens after a malformed router key and after an ASPA record without providers or with
@@ -1275,6 +1310,9 @@ Graceful restart:
   interval passes, and another attempt comes after the retry interval. The draft of
   version 2 wants to flush them, but routers would lose all protection by a
   single malformed message.
+- When an answer of the cache has another Session ID than before, or the cache says so about our
+  query, all records are removed (RFC 8210 5.1) as in C, and the next connection is made at once,
+  but only once within the retry interval.
 - The last error is shown by `show protocols all`.
 - Names are resolved without blocking other protocols, and all addresses of the server
   are tried; C blocks and uses only the first one. There is a warning when the address is
@@ -1409,6 +1447,14 @@ Graceful restart:
   for every answer.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
+- When another program removes or changes an installed route, C repairs it at the next
+  periodic scan, and never with `scan time 0`; here the table is scanned after a second. Each
+  time when that happens again, the delay is twice as long, up to a minute, so there is no endless
+  fight with a program which removes the route again and again. Changes made by means which do not
+  tell the kernel who wants them (the old command `route`) are repaired as in C. A route of another
+  origin with the same metric, as made by `ip route replace` without `proto bird`, excludes ours in
+  both programs; when it is removed, ours comes back after the same time here, and at the next
+  periodic scan in C.
 - `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
   unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here
@@ -1418,7 +1464,7 @@ Graceful restart:
   lost; here such messages are used just for VLANs of the port.
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
-  destinations only.
+  destinations only. This is done once: when another program changes them again, they stay.
 - After a start, C installs all exported routes again, although the previous daemon has left
   the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes without a
   gateway (to an interface, `blackhole` and the like) are deleted and added, so packets are lost
@@ -1542,6 +1588,14 @@ Graceful restart:
 - A signal which comes while the previous one is being handled is lost in C, one
   which comes just before waiting is delayed up to 3 seconds; here it is handled
   at once.
+- `bird` in C goes to the background before it uses the configuration, and ends with status 0
+  even when the daemon cannot start (`Cannot determine router ID`). Here it waits until the
+  configuration is in use, reports the error to the terminal and ends with status 1. `SIGINT` and
+  `SIGTERM` sent to it meanwhile end the daemon, too. A failed start,
+  also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
+  removes them.
+- At its end C removes the PID file also when another daemon has written its number there
+  meanwhile; here the number of another one stays.
 - `SIGINT` (Ctrl-C with `-f` or `-d`) kills C, which leaves the control socket
   and PID file behind; here it is a regular shutdown and only the second one
   kills.

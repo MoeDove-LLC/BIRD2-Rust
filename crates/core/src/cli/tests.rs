@@ -88,6 +88,37 @@ fn long_lines_are_replaced() {
     assert_eq!(lines[2..], ["8000-<line overflow>", "8000 <line overflow>"]);
 }
 
+/// Octets count, as in the original, not their representation in the daemon.
+#[test]
+fn length_of_lines_in_other_encodings() {
+    let c = Cli::detached();
+    for (octet, count) in [(&b"\xe9"[..], LINE_SIZE - 7), ("\u{e9}".as_bytes(), (LINE_SIZE - 7) / 2)] {
+        let text = text::decode(&octet.repeat(count)).into_owned();
+        cli_msg!(c, -1002, "{text}");
+        c.end();
+        let out = text::encode(&c.take_output()).into_owned();
+        assert_eq!(out, [b"1002-", &octet.repeat(count)[..], b"\n0000 \n"].concat());
+        cli_msg!(c, -1002, "{text}{}", text::decode(octet));
+        assert_eq!(c.take_output(), "8000-<line overflow>\n");
+    }
+}
+
+/// Programs look at the code of an error.
+#[test]
+fn long_errors_are_shortened() {
+    let mut core = Core::new(vec![]);
+    let file = dir("errors") + "/bird.conf";
+    for word in ["x".to_owned(), "x".repeat(4050), "x".repeat(20_000)] {
+        std::fs::write(&file, &word).unwrap();
+        let out = core.cli_run(&format!("configure check \"{file}\""));
+        let last = out.lines().last().unwrap();
+        assert!(last.starts_with(&format!("8002 {file}:1:1 syntax error, unknown symbol x")), "{last}");
+        assert!(last.ends_with(if word.len() == 1 { "x" } else { "..." }) && last.len() < LINE_SIZE - 1, "{last}");
+    }
+    let out = core.cli_run(&format!("show {}", "x".repeat(4080)));
+    assert!(out.starts_with("9001 ") && out.ends_with("xxx...\n"), "{out}");
+}
+
 #[test]
 fn input_lines() {
     let mut i = Input { buf: b"show\r status\r\n\nhalf".to_vec(), ..Input::default() };
@@ -248,6 +279,31 @@ fn silent_command_of_a_closed_session() {
         core.run_once(Btime::millis(1));
     }
     assert!(core.cli.sessions.is_empty() && count.get() < 20);
+}
+
+/// The same while more input is waiting than what is read at once.
+#[test]
+fn silent_command_of_a_closed_session_with_much_input() {
+    let (mut core, _, mut client) = setup("silent3");
+    let cli = core.cli.sessions[0].clone();
+    let count = Rc::new(Cell::new(0));
+    let c = count.clone();
+    cli.set_cont(Box::new(move |_, _| {
+        c.set(c.get() + 1);
+        false
+    }));
+    client.send(&"\n".repeat(3 * INPUT_MAX));
+    core.event_schedule(cli.event.get());
+    let start = Instant::now();
+    while cli.input.borrow().buf.len() <= INPUT_MAX {
+        core.run_once(Btime(0));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    assert_eq!(core.cli.sessions.len(), 1);
+    drop(client);
+    let before = count.get();
+    (0..10_000).for_each(|_| core.run_once(Btime(0)));
+    assert!(core.cli.sessions.is_empty(), "{} steps", count.get() - before);
 }
 
 #[test]

@@ -84,6 +84,9 @@ class Node:
         self.impl = impl
         conf = self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
         binary = self.lab.binaries[impl]
+        if not self.proc and os.path.exists(self.path("ctl")):
+            # Left by a daemon which was killed
+            os.unlink(self.path("ctl"))
         out = open(self.path("stderr"), "w")
         env = dict(os.environ)
         if impl == "ref" and self.lab.ref_libs:
@@ -216,6 +219,13 @@ class Lab:
             return state == "up" and info in (text or "")
 
         self.wait(up, timeout, f"{node.name}: {proto} up {info}")
+
+    def ended(self):
+        """Processes which ended although nobody has stopped them or waited for their end."""
+        # The code is set when a scenario asks for it.
+        new = [p for p in self.procs if p.returncode is None and p.poll() is not None]
+        stopped = (-signal.SIGTERM, -signal.SIGKILL)
+        return [f"{' '.join(p.args[4:])[:200]} ended with {p.returncode}" for p in new if p.returncode not in stopped]
 
     def close(self, keep=None):
         for n in self.nodes.values():

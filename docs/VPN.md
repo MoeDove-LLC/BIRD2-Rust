@@ -8,9 +8,10 @@ are listed in `docs/DIFFERENCES.md`.
 
 `rd auto` (or `route distinguisher auto`) assigns a route distinguisher of the form
 `<router id>:<number>`, where the number is the lowest one not used by another
-instance of the protocol. It does not change as long as the instance exists, even
-over a restart of the protocol. It may change with a restart of the daemon when
-instances were added or removed. `show protocols all` prints it.
+instance of the protocol. It does not change as long as the configuration has the instance,
+even when a change of options restarts the protocol. It may change with a restart of the daemon when
+instances were added or removed. Another router ID is used when the protocol starts again. `show
+protocols all` prints the distinguisher.
 
 `route origin <ec> | none` attaches a route origin community, such as `(ro, 65000,
 1)`, to exported routes which do not have any. It identifies the site from which

@@ -2,8 +2,9 @@
 
 mod common;
 
-use bird_core::conf::Reconfig;
+use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
+use bird_core::table::Roa;
 use common::{finish, hooks, hooks_with, Lab, FAKE};
 
 fn lab(text: &str) -> Lab {
@@ -548,6 +549,93 @@ fn reload_after_a_change_of_roa() {
     assert_eq!(l.routes("master4").len(), 1);
     change(&mut l, false);
     assert!(l.routes("master4").is_empty());
+}
+
+/// Options of a table of ROA or ASPA change, but nothing in it does: filters may ask at any time, and a new table would
+/// be empty for a while. So nobody has to load routes again.
+#[test]
+fn roa_tables_keep_their_routes() {
+    let config = |options: &str| {
+        let aspa_options = options.trim_start_matches("trie;");
+        format!(
+            "roa4 table r {{ {options} }}; aspa table a {{ {aspa_options} }};
+            filter valid {{ if roa_check(r, net, 1) = ROA_VALID then accept; reject; }}
+            protocol fake f1 {{ ipv4 {{ import filter valid; export where aspa_check(a, +empty+, true) = ASPA_VALID; }}; routes 1; }}
+            protocol fake f2 {{ roa4 {{ table r; }}; aspa {{ table a; }}; }}
+            protocol fake f3 {{ roa4 {{ table r; }}; }}
+            protocol fake f4 {{ roa4 {{ table r; }}; }}"
+        )
+    };
+    let roa = |asn| NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn };
+    let mut l = lab(&config(""));
+    let pids = ["f2", "f3", "f4"].map(|n| l.proto(n).id);
+    let set = |l: &mut Lab, i: usize, asn, is_there: bool| {
+        let a = is_there
+            .then(|| Rta { pref: [30, 10, 20][i], ..Rta::new(Rts::Static, Scope::Universe, Rtd::None) });
+        l.run(|core| core.rte_update_main(pids[i], &roa(asn), a));
+    };
+    for i in 0..3 {
+        set(&mut l, i, 1, true);
+        set(&mut l, i, 2, true);
+    }
+    let order = |l: &Lab| {
+        let routes = l.table("r").fib.iter().find(|net| net.addr == roa(1)).unwrap().routes.iter();
+        routes.map(|r| r.attrs.pref).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&l), [30, 10, 20]);
+    hooks();
+    for options in ["trie;", "trie; sorted;", "sorted;", "", "trie; sorted;"] {
+        l.configure(&config(options));
+        assert_eq!(l.core.config_status().0, CommitResult::Done, "{options}");
+        assert_eq!(hooks().iter().filter(|h| !h.contains("reconfigure")).count(), 0, "{options}");
+        assert_eq!(l.table("r").trie.is_some(), options.contains("trie"));
+    }
+    l.run(Core::config_undo);
+    l.settle();
+    assert_eq!((l.core.config_status().0, l.table("r").trie.is_some()), (CommitResult::Done, false));
+    // The next one is the best one in a sorted table.
+    l.configure(&config("trie; sorted;"));
+    assert_eq!(order(&l), [30, 20, 10]);
+    set(&mut l, 0, 1, false);
+    assert_eq!(order(&l), [20, 10]);
+    // The trie knows that there are two networks for one prefix.
+    let n = NetAddr::Ip4 { prefix: Ip4(0x0a01_0000), pxlen: 16 };
+    let check = |l: &mut Lab, i, asn| {
+        set(l, i, asn, false);
+        let t = l.table("r");
+        (t.fib.len(), t.roa_check(&n, 1))
+    };
+    assert_eq!(check(&mut l, 2, 1), (2, Roa::Valid));
+    assert_eq!(check(&mut l, 1, 1), (1, Roa::Invalid));
+    assert_eq!(check(&mut l, 0, 2), (1, Roa::Invalid));
+    assert_eq!(check(&mut l, 1, 2), (1, Roa::Invalid));
+    assert_eq!(check(&mut l, 2, 2), (0, Roa::Unknown));
+}
+
+/// A table of another type with the same name is a new one. All channels leave the old one, otherwise the reconfiguration
+/// would never end.
+#[test]
+fn reload_after_a_replacement_of_a_roa_table() {
+    let config = |ty: &str| {
+        format!(
+            "{ty} table r; {ty} table s;
+            function f() -> bool {{ return roa_check(r, net, 1) = ROA_VALID; }}
+            filter named {{ if f() then accept; reject; }}
+            protocol fake f1 {{ ipv4 {{ import filter named; export where roa_check(s, net, 1) = ROA_VALID; }}; }}"
+        )
+    };
+    let mut l = lab(&config("roa4"));
+    hooks();
+    let expect_loads = |l: &Lab| {
+        assert_eq!(l.core.config_status().0, CommitResult::Done);
+        let loads: Vec<_> = hooks().into_iter().filter(|h| h.contains("load") || h.contains("refeed")).collect();
+        assert_eq!(loads, ["f1: ipv4 reload", "f1: ipv4 refeed"]);
+    };
+    l.configure(&config("roa6"));
+    expect_loads(&l);
+    l.run(Core::config_undo);
+    l.settle();
+    expect_loads(&l);
 }
 
 #[test]

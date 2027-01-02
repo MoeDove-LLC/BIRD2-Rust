@@ -334,22 +334,25 @@ fn push_local_time(fmt: &str, secs: i64, out: &mut String) -> Option<()> {
         &mut long[..]
     };
     let cfmt = std::ffi::CString::new(fmt).ok()?;
-    let secs = secs as libc::time_t;
-    // SAFETY: all pointers refer to live, properly sized objects, and
-    // `localtime_r` fills `tm` before `strftime` reads it.
-    let n = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&secs, &mut tm).is_null() {
-            return None;
-        }
-        libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm)
-    };
+    let tm = local_time(secs)?;
+    // SAFETY: all pointers refer to live, properly sized objects.
+    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm) };
     out.push_str(&String::from_utf8_lossy(&buf[..n]));
     Some(())
 }
 
+fn local_time(secs: i64) -> Option<libc::tm> {
+    let secs = secs as libc::time_t;
+    // SAFETY: all zeros are a valid `tm`, and both pointers refer to live objects.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&secs, &mut tm).is_null()).then_some(tm)
+    }
+}
+
 /// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`). Fields
-/// out of their usual range are carried over to the next one by `mktime`.
+/// out of their usual range are carried over to the next one by `mktime`. Of a time which
+/// occurs twice, because the clock was put back, the second one is meant, as in C.
 pub fn parse_time(s: &str) -> Option<Btime> {
     let mut p = Scanner(s);
     let date = [p.int()?, p.after('-')?, p.after('-')?];
@@ -366,7 +369,7 @@ pub fn parse_time(s: &str) -> Option<Btime> {
         }
     }
     // SAFETY: `tm` is fully initialised before `mktime` reads it.
-    let t = unsafe {
+    let (t, tm) = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         tm.tm_year = date[0].checked_sub(1900)?;
         tm.tm_mon = date[1].checked_sub(1)?;
@@ -374,11 +377,21 @@ pub fn parse_time(s: &str) -> Option<Btime> {
         [tm.tm_hour, tm.tm_min, tm.tm_sec] = clock;
         // Let the library find out whether summer time applies.
         tm.tm_isdst = -1;
-        libc::mktime(&mut tm)
+        (libc::mktime(&mut tm), tm)
     };
-    let t = Btime::secs(Some(t).filter(|t| (0..=1 << 40).contains(t))?) + Btime(us);
+    let t = second_occurrence(Some(t).filter(|t| (0..=1 << 40).contains(t))?, &tm);
+    let t = Btime::secs(t) + Btime(us);
     // The epoch itself is reserved for "no time".
     (!t.is_zero()).then_some(t)
+}
+
+/// The last time which looks in the same way as `t`, whose local form is `tm`. `mktime` returns any
+/// of them, depending on what it has converted before.
+fn second_occurrence(t: i64, tm: &libc::tm) -> i64 {
+    let offset = |t| local_time(t).map(|tm| tm.tm_gmtoff);
+    let Some(after) = offset(t + 24 * 3600) else { return t };
+    let second = t + tm.tm_gmtoff - after;
+    if offset(second) == Some(after) { second } else { t }
 }
 
 /// Reads numbers like `scanf`.
@@ -462,6 +475,38 @@ mod tests {
             "99999999999-01-01",
         ] {
             assert_eq!(parse_time(s), None, "{s}");
+        }
+    }
+
+    /// Times around changes of the clock do not depend on what was converted before.
+    #[test]
+    fn changes_of_the_clock() {
+        // The zone is common to the whole process, so the test runs in another one.
+        const ZONE: &str = "EST5EDT,M3.2.0,M11.1.0";
+        if std::env::var("TZ").as_deref() != Ok(ZONE) {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "time::tests::changes_of_the_clock"]).env("TZ", ZONE);
+            let out = c.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+            return;
+        }
+        for before in ["2026-01-10 12:00:00", "2026-07-10 12:00:00", "2026-01-10 12:00:00"] {
+            for (time, expected) in [
+                ("2026-11-01 00:59:59", 1_793_509_199),
+                // Twice
+                ("2026-11-01 01:00:00", 1_793_512_800),
+                ("2026-11-01 01:30:00", 1_793_514_600),
+                ("2026-11-01 02:00:00", 1_793_516_400),
+                ("2026-10-31 01:30:00", 1_793_424_600),
+                ("2026-11-02 01:30:00", 1_793_601_000),
+                ("2026-03-08 01:30:00", 1_772_951_400),
+                // Never
+                ("2026-03-08 02:30:00", 1_772_955_000),
+                ("2026-03-08 03:30:00", 1_772_955_000),
+            ] {
+                parse_time(before).unwrap();
+                assert_eq!(parse_time(time), Some(Btime::secs(expected)), "{time} after {before}");
+            }
         }
     }
 

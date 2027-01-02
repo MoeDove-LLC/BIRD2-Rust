@@ -1,6 +1,7 @@
 //! Netlink sockets: requests, dumps and notifications.
 
 use super::msg::{align, get_u32, Attrs, Msg, Msgs, Request, HEADER};
+use super::route::Family;
 use crate::sock::get_int;
 use smallvec::SmallVec;
 use std::fmt;
@@ -465,38 +466,67 @@ impl EventSocket {
 
     /// Do not receive notifications about changes which were made by this daemon. They would
     /// only fill the buffer during many changes and wake up the daemon. These are routes
-    /// changed through the socket with the given port, any routes with the given origin
-    /// (`RTPROT_*`), and entries of forwarding databases which were learned externally.
-    /// Neighbors which are not in the database of a bridge are left out too.
-    pub fn ignore_own_changes(&self, port: u32, origin: u8) -> io::Result<()> {
+    /// changed through the socket with the given port, and entries of forwarding databases which
+    /// were learned externally. Neighbors which are not in the database of a bridge are left out
+    /// too, and routes with the given origin (`RTPROT_*`) which the kernel itself has changed: it
+    /// removes them with their interface, maybe all of them. When others change routes with this origin, just those
+    /// in the given tables are reported, as another daemon may have a lot of them in its own tables. Tables with
+    /// numbers above 255 cannot be told apart here, and when very many are given, all are reported.
+    pub fn ignore_own_changes(&self, port: u32, origin: u8, tables: &[(Family, u32)]) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
         const LOAD_HALF: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
         const LOAD_BYTE: u32 = libc::BPF_LD | libc::BPF_B | libc::BPF_ABS;
         const JUMP_EQ: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
         const JUMP_SET: u32 = libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K;
+        const SHIFT: u32 = libc::BPF_ALU | libc::BPF_LSH | libc::BPF_K;
+        const OR_X: u32 = libc::BPF_ALU | libc::BPF_OR | libc::BPF_X;
+        const COPY_TO_X: u32 = libc::BPF_MISC | libc::BPF_TAX;
         const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
         let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
         let is = |ty: u16, jt| op(JUMP_EQ, jt, 0, ty.to_be().into());
-        let mut prog = [
+        let mut prog = vec![
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
             is(libc::RTM_NEWROUTE, 4),
             is(libc::RTM_DELROUTE, 3),
-            is(libc::RTM_NEWNEIGH, 6),
-            is(libc::RTM_DELNEIGH, 5),
+            is(libc::RTM_NEWNEIGH, 7),
+            is(libc::RTM_DELNEIGH, 6),
             op(RETURN, 0, 0, u32::MAX),
-            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
-            op(JUMP_EQ, 6, 0, origin.into()),
             op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
-            op(JUMP_EQ, 4, 5, port.to_be()),
+            op(JUMP_EQ, 7, 0, port.to_be()),
+            op(JUMP_EQ, 0, 8, 0),
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
+            op(JUMP_EQ, 4, 5, origin.into()),
             op(LOAD_BYTE, 0, 0, HEADER as u32), // ndm_family
             op(JUMP_EQ, 0, 2, libc::AF_BRIDGE as u32),
             op(LOAD_BYTE, 0, 0, HEADER as u32 + 10), // ndm_flags
             op(JUMP_SET, 0, 1, (libc::NTF_SELF | libc::NTF_EXT_LEARNED).into()),
             op(RETURN, 0, 0, 0),
             op(RETURN, 0, 0, u32::MAX),
+            // Routes changed by other programs
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5),
+            op(JUMP_EQ, 1, 0, origin.into()),
+            op(RETURN, 0, 0, u32::MAX),
+            op(LOAD_BYTE, 0, 0, HEADER as u32), // rtm_family
+            op(SHIFT, 0, 0, 8),
+            op(COPY_TO_X, 0, 0, 0),
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 4), // rtm_table
+            op(OR_X, 0, 0, 0),
         ];
+        let octet = |number: u32| u8::try_from(number).unwrap_or(libc::RT_TABLE_COMPAT);
+        let mut keys: Vec<u32> =
+            tables.iter().map(|(f, number)| u32::from_be_bytes([0, 0, f.code(), octet(*number)])).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // The kernel limits the memory for it, in older versions to 20 kB for two of them.
+        const MAX_KEYS: usize = 200;
+        let has_all = keys.len() <= MAX_KEYS;
+        for key in keys.iter().filter(|_| has_all) {
+            prog.extend([op(JUMP_EQ, 0, 1, *key), op(RETURN, 0, 0, u32::MAX)]);
+        }
+        prog.push(op(RETURN, 0, 0, if has_all { 0 } else { u32::MAX }));
         let prog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_mut_ptr() };
+        // It replaces the previous one.
         set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)
     }
 

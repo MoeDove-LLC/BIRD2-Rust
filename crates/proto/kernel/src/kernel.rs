@@ -212,10 +212,33 @@ const RETRY_DELAY: Btime = Btime::secs(5);
 fn delay_after(cost: Btime) -> Btime {
     SCAN_DELAY.max(Btime(cost.0.saturating_mul(SCAN_REST)))
 }
+/// Somebody who changes our routes again and again causes a scan in this time at most.
+const MAX_REPAIR_DELAY: Btime = Btime::secs(60);
 /// Number of repeated attempts to get a complete list of routes.
 const MAX_FAILURES: u8 = 5;
 /// Number of scans which wait for the kernel to remove routes of an interface.
 const DOWN_SCANS: u8 = 3;
+
+/// When to scan because somebody else has changed our routes. Another program, which may not stop,
+/// should not keep us busy: each delay is twice the previous one until there is quiet for a while.
+#[derive(Default)]
+struct Repair {
+    /// The last planned scan, which may be over
+    when: Btime,
+    delay: Btime,
+}
+impl Repair {
+    /// The time of the next scan, when the last one took the given time
+    fn plan(&mut self, now: Btime, cost: Btime) -> Btime {
+        if now >= self.when {
+            let is_quiet = now - self.when > MAX_REPAIR_DELAY;
+            let last = if is_quiet { Btime(0) } else { self.delay };
+            self.delay = (last * 2).clamp(SCAN_DELAY, MAX_REPAIR_DELAY);
+            self.when = now + self.delay.max(delay_after(cost));
+        }
+        self.when
+    }
+}
 
 struct Kernel {
     id: ProtoId,
@@ -242,6 +265,7 @@ struct Kernel {
     /// Start of the running scan and duration of the last one.
     scan_started: Btime,
     scan_cost: Btime,
+    repair: Repair,
     /// A scan has compared all routes with the kernel, and the export filter is the same since then.
     is_compared: bool,
     /// Interfaces which went down or lost an address after the last scan. The kernel removes their
@@ -371,6 +395,7 @@ impl Kernel {
             failures: 0,
             scan_started: Btime(0),
             scan_cost: Btime(0),
+            repair: Repair::default(),
             is_compared: false,
             disturbed: vec![],
             sync: Default::default(),
@@ -863,8 +888,11 @@ impl Kernel {
     /// (`krt_got_route_async`).
     fn notified(&mut self, core: &mut Core, new: bool, r: &Route) {
         let Some((origin, r)) = self.accept(core, r) else { return };
+        // It was not changed here, as we do not hear about that.
+        if !self.is_of_other_daemon(&r) && (origin == Origin::Bird || self.is_in_our_place(core, &r)) {
+            self.changed_by_others(core, new, &r);
+        }
         match origin {
-            // Echo of a change made here.
             Origin::Bird => {}
             Origin::Redirect if new => {
                 self.trace(core, &r.net, "[redirect] deleting");
@@ -875,6 +903,33 @@ impl Kernel {
             _ if !self.learns() => {}
             _ => self.learn_async(core, new, &r),
         }
+    }
+    /// Does a route of another program exclude ours? When it replaces ours, the kernel does not tell that there is one
+    /// route less, and we can come back only when the other one has gone.
+    fn is_in_our_place(&self, core: &Core, r: &Route) -> bool {
+        let is_wanted = || {
+            let c = core.channels.get(self.main?)?;
+            Some(c.export_map.test(core.tables[c.table].fib.find(&r.net)?.best()?.id))
+        };
+        let has_metric = r.family() == Some(Family::Mpls) || r.priority == self.installed_metric(&r.net);
+        has_metric && is_wanted() == Some(true)
+    }
+    /// The next scan looks what has happened to our route.
+    fn changed_by_others(&mut self, core: &mut Core, new: bool, r: &Route) {
+        self.trace(core, &r.net, "changed by another program");
+        if let Some(ours) = self.exported(core, &r.net) {
+            let expected = self.encode(&r.net, &ours).map(Route::as_reported);
+            let is_same_dest = |e: Route| e.priority == r.priority && r.same_dest(&e);
+            if !(new && r.protocol == RTPROT_BIRD && expected.is_some_and(is_same_dest)) {
+                // The next scan compares attributes again.
+                self.rewritten.clear(ours.id);
+            } else if self.rewritten.test(ours.id) {
+                // Somebody wants other attributes again after we have set ours, and would do so for ever.
+                return;
+            }
+        }
+        let when = self.repair.plan(core.now(), self.scan_cost);
+        self.scan_within(core, when - core.now());
     }
     /// `krt_learn_async`
     fn learn_async(&mut self, core: &mut Core, new: bool, r: &Route) {
@@ -1273,6 +1328,26 @@ mod tests {
         (r.protocol, r.priority) = (libc::RTPROT_STATIC, 5);
         r.nexthops.push(RouteNexthop { gw: IpAddr::parse(gw).unwrap(), ifindex: 7, ..Default::default() });
         r
+    }
+
+    /// A program which undoes every repair gets one scan in a minute at the end.
+    #[test]
+    fn delays_of_repairs() {
+        let (mut r, cost) = (Repair::default(), Btime(0));
+        let mut now = Btime::secs(5);
+        let mut next = |gap: i64, cost: Btime| {
+            now += Btime::secs(gap);
+            let when = r.plan(now, cost);
+            assert_eq!(r.plan(now + Btime::millis(500), cost), when, "one scan for more changes");
+            let delay = when - now;
+            now = when;
+            delay.to_s()
+        };
+        assert_eq!([0; 9].map(|gap| next(gap, cost)), [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!([59, 61, 0].map(|gap| next(gap, cost)), [60, 1, 2]);
+        // Scans of a large table take a part of the time in any case.
+        assert_eq!([61, 0, 0, 0].map(|gap| next(gap, Btime::secs(1))), [5, 5, 5, 8]);
+        assert_eq!(next(61, Btime::secs(20)), 100);
     }
 
     #[test]

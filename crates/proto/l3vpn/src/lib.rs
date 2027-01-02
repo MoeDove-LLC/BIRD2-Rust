@@ -34,9 +34,12 @@ pub static L3VPN: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(L3vpn::new(core, pid, cf)),
     rte: RteHooks {
-        better: Some(|_, _, new, old| bgp_better(new, old)),
+        better: Some(|_, _, new, old| select::better(new, old, bgp_compare)),
         mergable: None,
-        recalculate: None,
+        recalculate: Some(Recalculate {
+            concerns: |_| true,
+            select: |_, routes, _, _, _| select::mark_worse(routes, ProtoClassId::L3vpn, bgp_compare),
+        }),
         modify: None,
         igp_metric: None,
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
@@ -319,6 +322,11 @@ impl Proto for L3vpn {
         }
     }
 
+    fn replaces(&mut self, old: &ProtoSlot) {
+        if let Some(p) = old.instance::<L3vpn>().filter(|_| old.cf.spec::<L3vpnConfig>().rd == RdOption::Auto) {
+            self.rd = p.rd;
+        }
+    }
     fn show_proto_info(&self, core: &Core, cli: &CliRef) {
         if self.config().rd == RdOption::Auto && !self.rd.is_zero() {
             cli_msg!(cli, -1006, "  Route distinguisher: {}", self.rd);

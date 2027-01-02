@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -285,6 +286,61 @@ bird_core::sys::netns_tests! {
         }
         d.signal("-TERM");
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
+    }
+
+    /// Who interrupts the start ends the daemon, not only the process which waits for it.
+    fn interrupted_start() {
+        let d = Daemon::new("interrupted");
+        // Nobody reads the log, which has more than the pipe can keep, so the daemon has to wait.
+        let fifo = d.dir.join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let mut log = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        let routes: String = (0..3000).map(|i| format!("route 10.0.{}.{}/32 blackhole; ", i / 256, i % 256)).collect();
+        d.configure(&format!("{} protocol static {{ ipv4; {routes} }}", CONFIG.replace("\"log\"", "\"fifo\"")));
+        let mut launcher = d.command(&[]).stderr(Stdio::null()).spawn().unwrap();
+        wait_for("the daemon", || d.read("pid").ends_with('\n'));
+        assert!(Command::new("kill").args(["-TERM", &launcher.id().to_string()]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(launcher.try_wait().unwrap().is_none());
+        let (mut text, mut buf) = (String::new(), [0; 65536]);
+        let mut status = None;
+        wait_for("the end", || {
+            while let Some(n) = log.read(&mut buf).ok().filter(|n| *n > 0) {
+                text += &String::from_utf8_lossy(&buf[..n]);
+            }
+            status = launcher.try_wait().unwrap();
+            status.is_some()
+        });
+        assert_eq!(status.unwrap().signal(), Some(libc::SIGTERM));
+        assert!(text.contains("<INFO> Shutting down\n") && !d.dir.join("pid").exists() && !d.dir.join("bird.ctl").exists());
+    }
+
+    /// The reason of a failure is reported to who has started the daemon, and no files stay.
+    fn failed_start() {
+        let d = Daemon::new("failed");
+        let files = || {
+            let list = std::fs::read_dir(&d.dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+            let mut list: Vec<_> = list.collect();
+            list.sort();
+            list.join(" ")
+        };
+        // There is no interface whose address could be used.
+        d.configure(&CONFIG.replace("router id 10.0.0.1;", ""));
+        let reason = "Cannot determine router ID, please configure it manually";
+        assert_eq!(d.run(&[]), (false, format!("bird: {reason}\n")));
+        assert!(d.log().ends_with(&format!("<FATAL> {reason}\n")), "{}", d.log());
+        assert_eq!(files(), "bird.conf log");
+        // In the foreground, messages go just where the configuration says.
+        assert_eq!(d.run(&["-f"]), (false, String::new()));
+        assert_eq!(files(), "bird.conf log");
+
+        d.configure("nonsense");
+        assert!(!d.run(&[]).0);
+        assert_eq!(files(), "bird.conf log");
+        // The number of another daemon stays.
+        std::fs::write(d.dir.join("pid"), "123\n").unwrap();
+        assert!(!d.run(&[]).0);
+        assert_eq!((files().as_str(), d.read("pid").as_str()), ("bird.conf log pid", "123\n"));
     }
 
     fn huge_pages_are_disabled() {

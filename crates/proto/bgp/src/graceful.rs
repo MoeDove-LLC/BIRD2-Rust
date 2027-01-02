@@ -26,20 +26,23 @@ impl BgpProto {
         self.end_session(core, reason);
 
         for c in self.channels.iter_mut().filter(|c| c.active) {
-            let t = core.channels[c.id].table;
             core.timer_stop(c.refresh_timer);
             if !c.gr_ready || c.gr_active == GrActive::Regular {
                 // Nothing else than a flush of routes which are not fresh.
                 if !c.gr_ready {
-                    core.rt_refresh_begin(t, c.id);
+                    core.channel_refresh_begin(c.id);
                 }
-                core.rt_refresh_end(t, c.id);
+                core.channel_refresh_end(c.id);
             }
             if c.gr_ready {
-                core.rt_refresh_begin(t, c.id);
+                core.channel_refresh_begin(c.id);
                 match c.gr_active {
-                    GrActive::LongLived => core.rt_modify_stale(t, c.id),
+                    GrActive::LongLived => core.rt_modify_stale(core.channels[c.id].table, c.id),
                     _ => c.gr_active = GrActive::Regular,
+                }
+                if c.load_state == FeedState::Refreshing {
+                    // A reload may have waited for the end of the refresh, or was replaced by it.
+                    core.channel_schedule_reload(c.id);
                 }
             }
             c.tx.clear();
@@ -67,7 +70,7 @@ impl BgpProto {
         let c = &self.channels[i];
         core.timer_stop(c.stale_timer);
         core.timer_stop(c.refresh_timer);
-        core.rt_refresh_end(core.channels[c.id].table, c.id);
+        core.channel_refresh_end(c.id);
     }
 
     /// The neighbor has not come back in time (`bgp_graceful_restart_timeout`).
@@ -154,13 +157,8 @@ impl BgpProto {
         c.load_state = FeedState::Refreshing;
         // It would confirm routes which the neighbor may not announce again.
         core.channel_abort_reload(c.id);
-        let ch = &core.channels[c.id];
-        let (table, in_table) = (ch.table, ch.in_table);
         core.damping_refresh(c.id);
-        core.rt_refresh_begin(table, c.id);
-        if let Some(t) = in_table {
-            core.rt_refresh_begin(t, c.id);
-        }
+        core.channel_refresh_begin(c.id);
         self.limit_stale(core, i);
     }
     /// `bgp_refresh_end`
@@ -176,12 +174,7 @@ impl BgpProto {
         let c = &mut self.channels[i];
         c.load_state = FeedState::None;
         core.timer_stop(c.refresh_timer);
-        let ch = &core.channels[c.id];
-        let (table, in_table) = (ch.table, ch.in_table);
-        core.rt_refresh_end(table, c.id);
-        if let Some(t) = in_table {
-            core.rt_prune_sync(t, false);
-        }
+        core.channel_refresh_end(c.id);
         if std::mem::take(&mut c.postponed_reload) {
             trace!(core, self.id, D_EVENTS, "Reload resumed (route refresh completed)");
             core.channel_schedule_reload(c.id);
