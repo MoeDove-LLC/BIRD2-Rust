@@ -480,6 +480,23 @@ impl Table {
         }
         Some(net)
     }
+    /// Make a trie of present networks, or remove it.
+    fn use_trie(&mut self, is_used: bool) {
+        if self.trie.is_some() == is_used {
+            return;
+        }
+        (self.trie, self.trie_refs) = (None, HashMap::new());
+        if is_used {
+            let mut trie = Trie::new();
+            for p in self.fib.iter().filter_map(|net| lookup::ip_part(&net.addr)) {
+                trie.add_net(&p);
+                if !self.addr_type.is_ip() {
+                    *self.trie_refs.entry(p).or_insert(0) += 1;
+                }
+            }
+            self.trie = Some(trie);
+        }
+    }
     /// Release memory after removal of many networks; returns `true` if there was a lot of
     /// it.
     fn compact(&mut self) -> bool {
@@ -682,10 +699,16 @@ impl Core {
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
         let opts = new.opts.borrow();
-        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || tab.trie.is_some() != opts.trie_used
-        {
+        let is_same_order = tab.sorted == opts.sorted;
+        // Filters look into tables of ROA and ASPA at any time. A new one would be empty until somebody has filled
+        // it, and invalid routes would be accepted meanwhile. Nobody depends on the order of routes there.
+        let can_change = tab.addr_type.is_roa() || tab.addr_type == NetType::Aspa;
+        let is_same = is_same_order && tab.trie.is_some() == opts.trie_used;
+        if tab.addr_type != new.addr_type || !is_same && !can_change {
             return false;
         }
+        tab.use_trie(opts.trie_used);
+        tab.sorted = opts.sorted;
         new.table.set(t);
         tab.name = new.name.clone();
         tab.debug = opts.debug;
@@ -693,6 +716,9 @@ impl Core {
         // The old configuration still refers to the table too, because filters of
         // protocols being stopped may need it.
         tab.config = new.clone();
+        if !is_same_order && self.tables[t].sorted {
+            self.rt_sort(t);
+        }
         true
     }
 }

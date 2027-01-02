@@ -1455,3 +1455,43 @@ fn import_filter_of_neighbors() {
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
 }
+
+/// Another option of a ROA table lets no invalid route in or out, neither where changes of the table are followed nor
+/// where they are not.
+#[test]
+fn options_of_a_roa_table() {
+    let config = |table: &str, channel: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; {table} }}
+            protocol static roas {{ roa4 {{ table r; }}; route 10.0.0.0/8 max 8 as 7; }}
+            protocol static ours {{ ipv4; route 10.3.0.0/16 blackhole; }}
+            {}",
+            passive("", &format!("debug {{ routes }}; {channel}")).replace("import all; export none;", "")
+        )
+    };
+    let is_valid = "roa_check(r, net, 65002) != ROA_INVALID";
+    for channel in [
+        format!("import where {is_valid}; export none;"),
+        format!("rpki reload off; import where {is_valid}; export none;"),
+        format!("import table; import where {is_valid}; export none;"),
+        format!("import none; export where {is_valid};"),
+        format!("import none; export table; export where {is_valid};"),
+    ] {
+        let mut net = Net::new(&config("", &channel));
+        let mut p = net.establish(&standard_open());
+        p.announce();
+        net.lab.settle();
+        net.lab.log();
+        for option in ["sorted;", "trie;", ""] {
+            net.configure(&config(option, &channel));
+            net.lab.wait(Btime::millis(20));
+            net.lab.settle();
+            let log = net.lab.log();
+            let used: Vec<_> = log.iter().filter(|l| l.contains("b1.ipv4") && l.contains(" 10.")).collect();
+            assert!(used.is_empty(), "{channel} {option} {used:#?}");
+            assert_eq!(net.lab.routes("master4"), ["10.3.0.0/16 blackhole [ours]"], "{channel} {option}");
+            assert!(!net.lab.cli("show route exported b1").contains("10.3.0.0/16"), "{channel} {option}");
+            assert_eq!(net.lab.table("r").rt_count, 1);
+        }
+    }
+}

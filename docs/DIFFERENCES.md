@@ -322,10 +322,12 @@ Reconfiguration and dumps:
   stays too until the neighbor is back, which may take days with long-lived graceful restart.
   Here the import table is kept over the restart, and reloads use it. Routes in it which the
   neighbor did not announce again are not counted by `receive limit`.
-- When an option of a table like `sorted` is changed, a new table replaces the old one. C
-  takes filters with `roa_check` or `aspa_check` of this table for unchanged, so their channels
-  keep the old one, the reconfiguration never ends, and all later ones just wait in the queue.
-  Here these filters are changed ones, so routes are loaded again with the new table.
+- When an option of a table like `sorted` is changed, a new table replaces the old one. For tables
+  used by `roa_check` and `aspa_check`, that has two bad consequences in C. Channels which follow
+  their changes keep the old one, so the reconfiguration never ends, and all later ones just wait
+  in the queue. Others use the new one at once, which is empty until the protocol `rpki` has started
+  again and got its data, so they accept invalid routes meanwhile. Here options of such tables are
+  changed in place, and nothing is restarted.
 - Two protocols waiting for a socket, one with any local address and another with a
   given one, may both get the lock in C; here the second one waits.
 
