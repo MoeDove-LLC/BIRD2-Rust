@@ -290,6 +290,72 @@ fn route_server() {
     assert_eq!(run(none, rs, more), Some(super::hex(&format!("80040400000005 {usual}"))));
 }
 
+/// RFC 8097 2: the state of origin validation from another autonomous system is ignored, and it does not get there.
+/// Both can be allowed for an AS of the same administration.
+#[test]
+fn origin_validation_state() {
+    let (valid, invalid, target) = ("4300000000000000", "4300000000000002", "0002000100000001");
+    let list = |parts: &[&str]| format!("c010{:02x}{}", 8 * parts.len(), parts.concat());
+    // Options of the neighbor which sends the route and of the one which gets it, and the filter in between
+    let run = |from: &str, to: &str, filter: &str, attributes: &str| {
+        let config = format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 {from}; direct; ipv4 {{ import all; export none; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 {to}; direct; ipv4 {{ import none; export filter {{ {filter} accept; }}; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        let path = match from {
+            _ if from.contains("member") => "40020603010000fdea 40050400000064",
+            _ if from.contains("65001") => "400200 40050400000064",
+            _ => "40020602010000fdea",
+        };
+        let all = format!("40010100 4003040a000002 {path}{attributes}");
+        w.receive("b1", &update("", &all, "180a0102")).unwrap();
+        let shown = attrs(&mut w, "").iter().find_map(|l| Some(l.strip_prefix("ext_community: ")?.to_owned()));
+        let sent = w.sent("b2");
+        assert_eq!(sent.len(), 1, "{from} {to} {filter} {attributes} {:?}", w.lab.log());
+        let sent = super::prefix_sid::find_attr(&sent[0], BA_EXT_COMMUNITY);
+        (shown, sent, w.lab.log())
+    };
+    let message = ["b1: Discarding origin validation state received from EBGP neighbor"];
+    let (state, rt) = ("(generic, 0x43000000, 0x0)", "(rt, 1, 1)");
+    let member = "as 65002; confederation 65000; confederation member yes";
+    let allowed = "as 65002; allow origin validation state";
+    for (from, is_kept) in [
+        ("as 65002", false),
+        ("as 65002; rs client", false),
+        ("as 65002; allow origin validation state off", false),
+        (allowed, true),
+        ("as 65001", true),
+        ("as 65001; rr client", true),
+        (member, true),
+    ] {
+        let (shown, sent, log) = run(from, "as 65003", "", &list(&[valid, target]));
+        assert_eq!(shown, Some(if is_kept { format!("{state} {rt}") } else { rt.into() }), "{from}");
+        assert_eq!(sent, Some(super::hex(&list(&[target]))), "{from}");
+        assert_eq!(log, if is_kept { &[][..] } else { &message[..] }, "{from}");
+        // The attribute is not there without other communities.
+        let (shown, sent, log) = run(from, "as 65003", "", &list(&[valid]));
+        assert_eq!((shown, sent), (is_kept.then(|| state.into()), None), "{from}");
+        assert_eq!(log.is_empty(), is_kept, "{from}");
+        // Nothing changes for other lists, also not for other communities which are not transitive.
+        let others = list(&[target, "4301000000000000", "4004000100000001"]);
+        let (shown, _, log) = run(from, "as 65003", "", &others);
+        let expected = format!("{rt} (generic, 0x43010000, 0x0) (unknown 0x4004, 1, 1)");
+        assert_eq!((shown, log.len()), (Some(expected), 0), "{from}");
+    }
+    let both = list(&[target, valid]);
+    for (to, is_sent) in
+        [("as 65003", false), ("as 65003; allow origin validation state", true), ("as 65001; rr client", true)]
+    {
+        let (_, sent, _) = run(allowed, to, "", &both);
+        assert_eq!(sent, Some(super::hex(&if is_sent { both.clone() } else { list(&[target]) })), "{to}");
+    }
+    // A route server can still tell its clients what it has found.
+    let filter = "bgp_ext_community.add((generic, 0x43000000, 2));";
+    let (_, sent, _) = run("as 65002; rs client", "as 65003; rs client", filter, &both);
+    assert_eq!(sent, Some(super::hex(&list(&[target, invalid]))));
+}
+
 /// RFC 8955 6: flow specifications from external neighbors are validated without any option.
 #[test]
 fn flowspec_is_validated() {

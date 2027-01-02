@@ -30,9 +30,9 @@ tests = ["dead_neighbor_on_demand_circuits", "unanswered_requests_on_demand_circ
 title = "RIPv2 entries without a mask"
 rfc = "RFC 2453 4.3"
 before = "An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route."
-now = "A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host."
-files = ["crates/proto/rip/src/packet.rs"]
-tests = ["validation"]
+now = "A zero mask means that it is missing, so the entry is a classful network, a subnet or a host. It is a subnet when it belongs to the classful network of the interface with the neighbor and has no host bits according to the mask there (RFC 2453 3.7): with 10.0.1.1/24 on the interface, 10.0.3.0 is 10.0.3.0/24."
+files = ["crates/proto/rip/src/packet.rs", "crates/proto/rip/src/neighbor.rs"]
+tests = ["validation", "subnets_without_a_mask", "rfc_rip.missing_masks"]
 
 [["Protocol rip"]]
 title = "Metric zero and network zero in RIP"
@@ -688,6 +688,22 @@ files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs
 tests = ["flowspec_is_validated", "trie_needed_later", "flow specifications of external neighbors are validated", "validation of flow specifications without unicast routes in the session", "flow specifications with a base table without a trie"]
 
 [["BGP: messages and routes"]]
+title = "Origin validation state from external neighbors"
+rfc = "RFC 8097 2"
+before = "The extended community with the state of origin validation (0x4300) was accepted from everybody, so another AS could tell a filter that a route is valid."
+now = "It is removed from routes of external neighbors with a message. Other extended communities of the route stay. Neighbors in the same AS or confederation are not concerned, and a route server can still add the community for its clients in the export filter."
+option = "`allow origin validation state`, which also sends it to this neighbor"
+example = '''
+protocol bgp {
+        local 192.0.2.1 as 65001; neighbor 192.0.2.9 as 65009;          # another AS of the same operator
+        allow origin validation state;
+        ipv4 { import all; export all; };
+}
+'''
+files = ["crates/proto/bgp/src/attrs.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/core/src/sets.rs"]
+tests = ["origin_validation_state", "origin validation state from another AS"]
+
+[["BGP: messages and routes"]]
 title = "Communities on a route server"
 rfc = "RFC 7947 2.2, 2.2.4"
 before = "A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive."
@@ -775,7 +791,7 @@ tests = ["border_router_without_backbone", "border_router_of_other_areas", "defa
 title = "Discard routes for address ranges"
 rfc = "RFC 2328 11.1"
 before = "Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other."
-now = "Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none."
+now = "Each range of `networks` with a network inside has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. That is also true for a hidden range, and for one whose networks all belong to more specific ranges, so that nothing is announced for it. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none."
 option = "`discard routes no`"
 example = '''
 protocol ospf v2 {
@@ -788,7 +804,7 @@ protocol ospf v2 {
 }
 '''
 files = ["crates/proto/ospf/src/rt.rs", "crates/proto/ospf/src/rt/inter_area.rs", "crates/proto/ospf/src/rt/external.rs", "crates/proto/ospf/src/rt/sync.rs", "crates/proto/ospf/src/rt/hops.rs", "crates/core/src/attrs.rs", "crates/core/src/table/announce.rs", "crates/core/src/rtshow.rs"]
-tests = ["discard_routes_of_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
+tests = ["discard_routes_of_ranges", "discard_routes_of_nested_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
 
 [["Protocol ospf: database and routes"]]
 title = "RFC 1583 compatibility is on by default"

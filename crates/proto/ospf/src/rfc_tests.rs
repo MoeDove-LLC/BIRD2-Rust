@@ -155,6 +155,61 @@ fn discard_routes_of_ranges() {
     assert_eq!(n.own(0, LsaType::SUM_NET), summaries);
 }
 
+/// RFC 2328 11.1, 16.2 (3): a range is also active when all of its networks belong to a more specific one. Nothing
+/// is announced for it then.
+#[test]
+fn discard_routes_of_nested_ranges() {
+    let (outer, inner, discard) = ("10.30.0.0/16", "10.30.0.0/20", "Inter 16777215 unreachable");
+    let link = ptp(r(1), "10.1.2.2", 10);
+    let net = |options: &str, hidden: &str| {
+        let ranges = format!("networks {{ 10.0.0.0/8; {outer}; {inner}{hidden}; 0.0.0.0/0; }};");
+        let mut n = border_router(options, "", &ranges);
+        n.rt_lsa(0, r(2), OPT_RT_B | OPT_RT_E, &[ptp(r(1), "10.1.1.2", 10)]);
+        n.rt_lsa(1, r(3), 0, &[link, stub("10.30.1.0/24", 1)]);
+        n.sum_net(0, r(2), outer, 5);
+        n.ext(r(2), ext2("0.0.0.0/0", 7));
+        n.converge();
+        n
+    };
+    for (hidden, summaries) in [("", vec!["10.30.0.0/20 11"]), (" hidden", vec![])] {
+        let mut n = net("", hidden);
+        for range in ["10.0.0.0/8", outer, inner] {
+            assert_eq!(n.route(range), discard, "{range}{hidden}");
+        }
+        assert_eq!(n.route("10.30.1.0/24"), "Intra 11 via 10.1.2.2%eth2");
+        assert_eq!(n.route("0.0.0.0/0"), "Ext2 10/7 via 10.1.1.2%eth1");
+        // The range 0.0.0.0/0 has the network of the link, which is in 10.0.0.0/8.
+        let announced: Vec<_> =
+            n.own(0, LsaType::SUM_NET).into_iter().filter(|s| s != "10.0.0.0/8 10").collect();
+        assert_eq!(announced, summaries);
+
+        // None of them has a network now but the one with the link.
+        n.rt_lsa(1, r(3), 0, &[link]);
+        n.converge();
+        assert_eq!([outer, inner].map(|x| n.route(x)), ["Inter 15 via 10.1.1.2%eth1", "none"]);
+        assert_eq!(n.route("10.0.0.0/8"), discard);
+    }
+    // As before
+    let mut n = net("discard routes no;", "");
+    assert_eq!([outer, inner].map(|x| n.route(x)), ["Inter 15 via 10.1.1.2%eth1", "none"]);
+}
+
+/// A range is announced for its networks also when this router has no route to them: a configured stub network, or
+/// next hops which are no neighbors. Packets which come for it must not return by a less specific route.
+#[test]
+fn discard_routes_of_ranges_without_routes() {
+    let discard = "Inter 16777215 unreachable";
+    let ranges = "stubnet 10.40.1.0/24 { cost 6; }; networks { 10.30.0.0/16; 10.40.0.0/16; };";
+    let mut n = border_router("", "", ranges);
+    let id = n.proto().neighbors.iter().find(|(_, x)| x.rid == r(3)).map(|(id, _)| id).unwrap();
+    n.with(|p, _| p.neighbors[id].ip = ip("10.77.0.2"));
+    n.rt_lsa(1, r(3), 0, &[ptp(r(1), "10.77.0.2", 10), stub("10.30.0.0/24", 1)]);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::SUM_NET), ["10.1.2.0/24 10", "10.30.0.0/16 11", "10.40.0.0/16 6"]);
+    assert_eq!(["10.30.0.0/24", "10.40.1.0/24"].map(|x| n.route(x)), ["none", "none"]);
+    assert_eq!(["10.30.0.0/16", "10.40.0.0/16"].map(|x| n.route(x)), [discard, discard]);
+}
+
 fn iface_of_area(n: &TestNet, id: u32) -> IfaceId {
     let p = n.proto();
     let is_wanted = |ifa: &IfaceId| p.areas[p.ifaces[*ifa].oa].id == id;

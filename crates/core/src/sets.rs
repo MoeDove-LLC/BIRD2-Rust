@@ -173,13 +173,15 @@ pub fn without_repeated<T: SetItem>(set: &[u8]) -> Option<Adata> {
     items.sort_unstable_by_key(|x| x.1);
     Some(from_iter(items.into_iter().map(|x| x.0)))
 }
-/// Drop non-transitive extended communities (`ec_set_del_nontrans`).
-pub fn ec_del_nontrans(set: &Adata) -> Adata {
-    let is_transitive = |e: &u64| (e >> 32) as u32 & EC_TBIT == 0;
-    if iter::<u64>(set).all(|e| is_transitive(&e)) {
-        return set.clone();
-    }
-    from_iter(iter::<u64>(set).filter(is_transitive))
+/// Drop non-transitive extended communities which are not allowed (`ec_set_del_nontrans`).
+pub fn ec_del_nontrans(set: &Adata, is_allowed: impl Fn(u64) -> bool) -> Adata {
+    let is_transitive = |e: u64| (e >> 32) as u32 & EC_TBIT == 0;
+    ec_retain(set, |e| is_transitive(e) || is_allowed(e)).unwrap_or_else(|| set.clone())
+}
+/// Keep some extended communities. `None` when these are all.
+pub fn ec_retain(set: &[u8], is_kept: impl Fn(u64) -> bool) -> Option<Adata> {
+    let is_whole = iter::<u64>(set).all(&is_kept);
+    (!is_whole).then(|| from_iter(iter::<u64>(set).filter(|e| is_kept(*e))))
 }
 
 /// Lowest item (`int_set_min` and others).
@@ -351,6 +353,8 @@ mod tests {
     #[test]
     fn nontransitive() {
         let set = from_iter([ec_as2(EcKind::Rt, 1, 2), 0x4002_0001_0000_0002, ec_generic(0x80000000, 1)]);
-        assert_eq!(*ec_del_nontrans(&set), *from_iter([ec_as2(EcKind::Rt, 1, 2), ec_generic(0x80000000, 1)]));
+        let rest = from_iter([ec_as2(EcKind::Rt, 1, 2), ec_generic(0x80000000, 1)]);
+        assert_eq!(*ec_del_nontrans(&set, |_| false), *rest);
+        assert_eq!(*ec_del_nontrans(&set, |e| e >> 48 == 0x4002), *set);
     }
 }

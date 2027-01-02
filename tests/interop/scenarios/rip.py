@@ -492,12 +492,12 @@ def routes6(data, start=4):
     return out
 
 
-def alone(lab, impl, i=1, **kw):
+def alone(lab, impl, i=1, v4=("192.0.2.1/24", "192.0.2.2/24"), **kw):
     """A daemon and sockets of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")
     no_generated_address(n)
     no_generated_address(peer)
-    lab.link(n, peer, ("192.0.2.1/24", "192.0.2.2/24"), ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
+    lab.link(n, peer, v4, ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
     wait_ready(lab, n, "to-peer")
     wait_ready(lab, peer, "to-n")
     sockets = Udp(peer, "to-n", 520, "224.0.0.9"), Udp(peer, "to-n", 521, "ff02::9", ttl=255)

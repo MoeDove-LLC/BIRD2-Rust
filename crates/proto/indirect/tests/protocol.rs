@@ -505,6 +505,38 @@ fn errors() {
     );
 }
 
+/// The administrator may enable a second instance. The one whose labels are in use is shown.
+#[test]
+fn shown_instance() {
+    let first = |l: &mut Lab| l.cli("show indirect").lines().next().unwrap_or("").to_owned();
+    let other = "protocol indirect j { disabled; mpls { table mtab; }; } ";
+    let behind = config(10, "", SERVICES) + other;
+    let before = config(10, "", SERVICES).replace("protocol indirect i", &format!("{other} protocol indirect i"));
+    for text in [behind, before] {
+        let mut l = lab();
+        l.configure(&text);
+        assert_eq!(first(&mut l), "1040-i: 2 routers");
+        l.command("enable j");
+        assert_eq!(l.state("j"), "up");
+        assert_eq!(first(&mut l), "1040-i: 2 routers");
+        l.command("disable i");
+        later(&mut l);
+        assert_eq!(first(&mut l), "1040-j: 2 routers");
+        // None of them has labels now, but one of them will.
+        l.command("disable j");
+        l.iface_flags("lo", 1, IfFlags::LOOPBACK, &["192.0.2.200/32"]);
+        l.command("enable i");
+        assert_eq!(first(&mut l), "1040-i: Interface lo is down");
+    }
+    // An error is the whole reply, otherwise the next command would get the rest.
+    let mut l = lab();
+    l.configure("protocol static { ipv4; }");
+    let cli = bird_core::cli::Cli::detached();
+    let run = l.core.cli_parse(&cli, "show indirect").unwrap();
+    run(&mut l.core, &cli);
+    assert_eq!(cli.take_output().lines().count(), 1);
+}
+
 /// What an administrator sees
 #[test]
 fn commands() {

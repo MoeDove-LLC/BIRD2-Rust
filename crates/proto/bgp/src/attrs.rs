@@ -396,6 +396,11 @@ fn decode_attr<'a>(
     decode_known(s, d, a, to, out)
 }
 
+/// State of origin validation, which is only for neighbors in the same AS (RFC 8097 2).
+fn is_validation_state(ec: u64) -> bool {
+    ec >> 48 == 0x4300
+}
+
 fn decode_unknown(a: &RawAttr, to: &mut EaList) -> Result<(), Fault> {
     if a.flags & BAF_OPTIONAL == 0 {
         let msg = format!("Unknown attribute (code {}) - conflicting flags ({:02x})", a.code, a.flags);
@@ -470,7 +475,16 @@ fn decode_known<'a>(
         }
         BA_EXT_COMMUNITY => {
             withdraw_unless(is_list_of(8))?;
-            set_data(to, code, flags, data);
+            let is_allowed = s.is_interior || s.conf.allow_validation_state;
+            match sets::ec_retain(data, |ec| is_allowed || !is_validation_state(ec)) {
+                None => set_data(to, code, flags, data),
+                Some(rest) => {
+                    report(s, format_args!("Discarding origin validation state received from EBGP neighbor"));
+                    if !rest.is_empty() {
+                        set_data(to, code, flags, rest);
+                    }
+                }
+            }
         }
         BA_LARGE_COMMUNITY => {
             withdraw_unless(is_list_of(12))?;
@@ -799,7 +813,8 @@ fn normalize_known(
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
         (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior && !is_transparent => {
-            sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+            let allowed = |ec| s.conf.allow_validation_state && is_validation_state(ec);
+            sets::sorted::<u64>(&sets::ec_del_nontrans(v, allowed))
         }
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
         (BA_LARGE_COMMUNITY, Bytes(v)) => {

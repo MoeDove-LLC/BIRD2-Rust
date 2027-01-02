@@ -83,7 +83,7 @@ fn message(af: &str, nets: &str, is_internal: bool, more: &str) -> Vec<u8> {
     update("", &format!("900e{len:04x} {body} 40010100 {path} {more}"), "")
 }
 /// Attribute with the code in a message.
-fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
+pub(super) fn find_attr(body: &[u8], code: u8) -> Option<Vec<u8>> {
     let len = usize::from(u16::from_be_bytes([body[2], body[3]]));
     let mut rest = &body[4..4 + len];
     while let [flags, c, ..] = *rest {

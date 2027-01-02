@@ -342,11 +342,12 @@ impl Rip {
         // time, or they would be lower after a restart.
         let infinity = self.conf().infinity;
         let mut pkt = self.new_packet(id, cmd::RESPONSE, None);
+        let subnet = self.subnet_with(id, to.0);
         for mut b in requested {
             if pkt.len() + BLOCK_LENGTH > self.ifaces[id].tx_length {
                 break;
             }
-            let en = b.network().and_then(|n| self.table.find(&n));
+            let en = b.network(subnet.as_ref()).and_then(|n| self.table.find(&n));
             let is_known = |en: &&Entry| en.valid == Validity::Valid;
             b.set_metric(
                 en.filter(is_known).and_then(|en| en.out.as_ref()).map_or(infinity, |out| out.metric),

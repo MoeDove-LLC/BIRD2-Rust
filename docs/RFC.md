@@ -79,7 +79,7 @@ protocol rip {
 
 - **RIPv2 entries without a mask** (RFC 2453 4.3)
   - Before: An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route.
-  - Now: A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host.
+  - Now: A zero mask means that it is missing, so the entry is a classful network, a subnet or a host. It is a subnet when it belongs to the classful network of the interface with the neighbor and has no host bits according to the mask there (RFC 2453 3.7): with 10.0.1.1/24 on the interface, 10.0.3.0 is 10.0.3.0/24.
 - **Metric zero and network zero in RIP** (RFC 2453 3.9.2, RFC 2080 2.4.2)
   - Before: Routes with the metric 0 were accepted and won over all others. 0.0.0.0/8 and longer prefixes of 0.0.0.0, and ::/128, were accepted too. A filter with `rip_metric = 0` made us send zero.
   - Now: Such routes are ignored with the message "invalid metric" or "invalid prefix", in RIPv1, RIPv2 and RIPng. When a filter sets `rip_metric = 0` for an exported route, it is reported as other wrong values are, and 1 is sent.
@@ -240,6 +240,19 @@ protocol bgp {
   - Before: Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others.
   - Now: `validate` is on by default for external neighbors. Rules which are not valid are unreachable and are not announced. When the base table has no trie, it gets one, also in a running daemon without losing its routes. When a session which imports flow specifications has no channel for unicast routes, there is a warning, because rules are valid only when the unicast routes come from the same neighbor by another session. Sessions inside of the AS and the confederation stay without validation by default.
   - Old behaviour: `validate off` in the channel
+- **Origin validation state from external neighbors** (RFC 8097 2)
+  - Before: The extended community with the state of origin validation (0x4300) was accepted from everybody, so another AS could tell a filter that a route is valid.
+  - Now: It is removed from routes of external neighbors with a message. Other extended communities of the route stay. Neighbors in the same AS or confederation are not concerned, and a route server can still add the community for its clients in the export filter.
+  - Old behaviour: `allow origin validation state`, which also sends it to this neighbor
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65001; neighbor 192.0.2.9 as 65009;          # another AS of the same operator
+        allow origin validation state;
+        ipv4 { import all; export all; };
+}
+```
+
 - **Communities on a route server** (RFC 7947 2.2, 2.2.4)
   - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
   - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.
@@ -596,7 +609,7 @@ protocol ospf v2 {
 
 - **Discard routes for address ranges** (RFC 2328 11.1)
   - Before: Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other.
-  - Now: Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
+  - Now: Each range of `networks` with a network inside has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. That is also true for a hidden range, and for one whose networks all belong to more specific ranges, so that nothing is announced for it. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
   - Old behaviour: `discard routes no`
 
 ```bird

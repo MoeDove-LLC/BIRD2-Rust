@@ -312,6 +312,7 @@ impl Rip {
         let infinity = self.conf().infinity;
         let mut reader = RouteReader {
             v1: !ng && pkt.header.version == 1,
+            subnet: self.subnet_with(id, addr),
             check_zero: cf.check_zero,
             infinity,
             next_hop: IpAddr::NONE,

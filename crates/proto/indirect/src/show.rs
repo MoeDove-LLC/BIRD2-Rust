@@ -61,14 +61,15 @@ impl Count {
 }
 
 fn show(core: &mut Core, cli: &CliRef) {
-    let mut protos = core.protos_iter().filter(|p| p.class.id == ProtoClassId::Indirect);
-    let Some(p) = protos.next() else {
-        cli_msg!(
+    let protos = core.protos_iter().filter(|p| p.class.id == ProtoClassId::Indirect);
+    // One may be disabled, or wait for the end of another one.
+    let owner = core.egress_proto();
+    let Some(p) = protos.min_by_key(|p| (p.state == PState::Down, Some(p.id) != owner)) else {
+        return cli_msg!(
             cli,
             8003,
             "There is no protocol indirect, so 'gateway indirect' is the same as 'gateway recursive'"
         );
-        return cli.end();
     };
     let status = p.inst.as_ref().map_or(String::new(), |i| i.get_status(core));
     cli_msg!(cli, -CODE, "{}: {status}", p.name);
