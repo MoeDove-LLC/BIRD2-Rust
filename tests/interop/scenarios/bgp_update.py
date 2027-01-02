@@ -519,6 +519,25 @@ protocol bgp b1 {{
         lab.wait(lambda: "evpn" not in n2.show("show route table etab"), 10, "withdraw")
 
 
+def test_full_messages(lab, a, b):
+    """Attributes may take the whole message except for one network. The original does not send
+    routes with more than 3072 octets of them."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    # The header and lengths take 23 octets, other attributes 27, the head of this one 4 and the network 4.
+    most = (4096 - 23 - 27 - 4 - 4) // 4
+    counts = {"10.50.1.0/24": 700, "10.50.2.0/24": 800, "10.50.3.0/24": most, "10.50.4.0/24": most + 1}
+    add = lambda count: " ".join(f"bgp_community.add((65000, {i}));" for i in range(count))
+    routes = "".join(f"route {n} blackhole {{ {add(count)} }};\n" for n, count in counts.items())
+    n1.start(a, c1 + f"protocol static long {{ ipv4; {routes} }}\n")
+    n2.start(b, c2)
+    for n in (n1, n2):
+        lab.wait_up(n, "b1", "Established")
+    bgp.exchange(lab, n1, n2)
+    received = {n: "\n".join(r).count("(65000,") for n, r in n2.routes("protocol b1 all").items() if n in counts}
+    check(received == {n: count for n, count in counts.items() if count <= most}, str(received))
+    lab.wait(lambda: "b1: - withdrawing 10.50.4.0/24" in n1.log() or "10.50.4.0/24 does not fit" in n1.log(), 5, "message about the last route")
+
+
 def test_advertisement_interval(lab, a, b):
     """Changes are collected during the interval and only the last state is sent."""
     n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
@@ -571,5 +590,5 @@ def test_damping_and_refresh(lab, a, b):
     lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 30, "reuse of the route")
 
 
-for t in (test_evpn_prefix, test_advertisement_interval, test_damping_and_refresh):
+for t in (test_evpn_prefix, test_full_messages, test_advertisement_interval, test_damping_and_refresh):
     t.new_only = True

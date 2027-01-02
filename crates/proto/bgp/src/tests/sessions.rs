@@ -486,6 +486,33 @@ fn messages_of_shutdown() {
     p.expect_error(&mut net.lab, 6, 3);
 }
 
+/// A disabled protocol does not take connections from another one for the same neighbor or range.
+#[test]
+fn disabled_protocol_for_the_same_neighbor() {
+    let twins = |opts: &str| format!("{} {}", passive(opts, "").replace("bgp b1", "bgp b0"), passive("", ""));
+    let mut net = Net::new(&twins("disabled;"));
+    net.establish(&standard_open());
+    assert_eq!(net.lab.state("b0"), "down");
+
+    // The same with a command
+    let mut net = Net::new(&twins(""));
+    net.lab.command("disable b0");
+    net.establish(&standard_open());
+
+    let range = RANGE.replace("bgp dyn", "bgp off").replace("dynamic name \"b\"", "dynamic name \"off\"");
+    let mut net = Net::new(&format!("{} {}", range.replace("OPTS", "disabled;"), RANGE.replace("OPTS", "")));
+    net.establish(&standard_open());
+
+    // Nobody else takes the neighbor of a disabled one.
+    let mut net = Net::new(&format!(
+        "{} {}",
+        passive("disabled;", ""),
+        RANGE.replace("OPTS", "").replace("\"b\"", "\"c\"")
+    ));
+    net.connect().expect_close(&mut net.lab);
+    net.wait_log("b1: Incoming connection from 127.0.0.1");
+}
+
 /// Instance which connects too, without a delay after errors.
 fn active(opts: &str) -> String {
     passive(opts, "").replace("passive;", "connect delay time 1; error wait time 1, 1;")

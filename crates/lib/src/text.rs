@@ -56,6 +56,14 @@ pub fn encode(text: &str) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Number of the original octets.
+pub fn encoded_len(text: &str) -> usize {
+    if !text.as_bytes().contains(&LEAD) {
+        return text.len();
+    }
+    text.chars().map(|c| if octet(c).is_some() { 1 } else { c.len_utf8() }).sum()
+}
+
 /// Name of a file.
 pub fn path(name: &str) -> PathBuf {
     OsString::from_vec(encode(name).into_owned()).into()
@@ -81,6 +89,7 @@ mod tests {
         for s in samples {
             let text = decode(s);
             assert_eq!(*encode(&text), **s, "{s:?}");
+            assert_eq!(encoded_len(&text), s.len());
             assert_eq!(decode(&encode(&text)), text);
         }
         assert!(matches!(decode("žluťoučký".as_bytes()), Cow::Borrowed("žluťoučký")));

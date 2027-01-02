@@ -56,6 +56,10 @@ struct Input {
 }
 
 impl Input {
+    /// Is there space for more? Otherwise nothing is read, and so the end of the connection is not noticed.
+    fn wants_rx(&self) -> bool {
+        !self.eof && self.buf.len() <= INPUT_MAX
+    }
     /// Take the next line (`cli_get_command`), an error is a too long one.
     fn next(&mut self) -> Option<Result<String, ()>> {
         let end = self.buf.iter().position(|c| *c == b'\n');
@@ -135,7 +139,7 @@ impl Cli {
         if !write(&mut out) {
             return out.truncate(start);
         }
-        if out.len() - start < LINE_SIZE - 1 && !out[body..].contains('\n') {
+        if fits(body - start, &out[body..]) && !out[body..].contains('\n') {
             out.push('\n');
             return self.last_reply.set(reply);
         }
@@ -149,11 +153,21 @@ impl Cli {
             self.line(if last || code == CLI_ASYNC_CODE { code } else { -code.abs() }, l);
         }
     }
+    /// Final reply with an error, which may have a long word of the input. It is shortened, so that
+    /// its code is not replaced by that of too long lines.
+    pub(crate) fn error(&self, code: i32, text: &str) {
+        /// Length of a code
+        const CODE: usize = 5;
+        if fits(CODE, text) {
+            return self.msg(code, format_args!("{text}"));
+        }
+        self.msg(code, format_args!("{}...", beginning(text, LINE_SIZE - 2 - CODE - 3)))
+    }
     fn line(&self, code: i32, text: &str) {
         let mut out = self.out.borrow_mut();
         let start = out.len();
         self.last_reply.set(self.push_code(&mut out, code));
-        if out.len() - start + text.len() >= LINE_SIZE - 1 {
+        if !fits(out.len() - start, text) {
             out.truncate(start);
             drop(out);
             let code = match code {
@@ -260,16 +274,25 @@ impl Cli {
     }
 }
 
+/// Does a text fit to a line after the given length of its code? Octets are counted as they are sent.
+fn fits(before: usize, text: &str) -> bool {
+    let max = LINE_SIZE - 2 - before;
+    text.len() <= max || text::encoded_len(text) <= max
+}
+/// The longest beginning of a text with the given number of octets at most.
+fn beginning(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 /// Parts of a line which fit to the limit together with the mark and the end.
 fn short_lines(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
     std::iter::from_fn(move || {
         let line = rest?;
-        let mut end = line.len().min(LINE_SIZE - 2);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (part, next) = line.split_at(end);
+        let (part, next) = line.split_at(beginning(line, LINE_SIZE - 2).len());
         rest = (!next.is_empty()).then_some(next);
         Some(part)
     })
@@ -472,7 +495,7 @@ impl Core {
     fn cli_receive(&mut self, cli: &CliRef, data: &[u8]) {
         let mut input = cli.input.borrow_mut();
         input.buf.extend_from_slice(data);
-        if input.buf.len() > INPUT_MAX {
+        if !input.wants_rx() {
             self.sk_pause_rx(cli.sock.get(), true);
         }
         drop(input);
@@ -532,7 +555,9 @@ impl Core {
     fn cli_step(&mut self, cli: &CliRef) {
         // Nobody waits for the end of a command, which may be long and without output.
         let is_working = cli.cont.borrow().is_some();
-        if is_working && cli.input.borrow().eof && self.sk_is_hung_up(cli.sock.get()) {
+        if is_working && !cli.input.borrow().wants_rx() && self.sk_is_hung_up(cli.sock.get()) {
+            // There may be input which was not read.
+            cli.input.borrow_mut().eof = true;
             return self.cli_disconnected(cli, 0);
         }
         cli.copy_echo();
@@ -570,7 +595,7 @@ impl Core {
         }
         match self.cli_parse(cli, line) {
             Ok(action) => action(self, cli),
-            Err(e) => cli_msg!(cli, 9001, "{}", e.msg),
+            Err(e) => cli.error(9001, &e.msg),
         }
     }
 

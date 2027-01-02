@@ -158,6 +158,8 @@ pub struct Core {
     shared: HashMap<TypeId, Box<dyn Any>>,
     /// Set to leave the main loop.
     pub exit: bool,
+    /// Why nothing can run with the first configuration.
+    pub start_error: Option<&'static str>,
     pub params: Params,
 }
 

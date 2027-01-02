@@ -287,6 +287,34 @@ bird_core::sys::netns_tests! {
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
     }
 
+    /// The reason of a failure is reported to who has started the daemon, and no files stay.
+    fn failed_start() {
+        let d = Daemon::new("failed");
+        let files = || {
+            let list = std::fs::read_dir(&d.dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+            let mut list: Vec<_> = list.collect();
+            list.sort();
+            list.join(" ")
+        };
+        // There is no interface whose address could be used.
+        d.configure(&CONFIG.replace("router id 10.0.0.1;", ""));
+        let reason = "Cannot determine router ID, please configure it manually";
+        assert_eq!(d.run(&[]), (false, format!("bird: {reason}\n")));
+        assert!(d.log().ends_with(&format!("<FATAL> {reason}\n")), "{}", d.log());
+        assert_eq!(files(), "bird.conf log");
+        // In the foreground, messages go just where the configuration says.
+        assert_eq!(d.run(&["-f"]), (false, String::new()));
+        assert_eq!(files(), "bird.conf log");
+
+        d.configure("nonsense");
+        assert!(!d.run(&[]).0);
+        assert_eq!(files(), "bird.conf log");
+        // The number of another daemon stays.
+        std::fs::write(d.dir.join("pid"), "123\n").unwrap();
+        assert!(!d.run(&[]).0);
+        assert_eq!((files().as_str(), d.read("pid").as_str()), ("bird.conf log pid", "123\n"));
+    }
+
     fn huge_pages_are_disabled() {
         let mut d = Daemon::new("huge-pages");
         d.start(&[]);

@@ -283,6 +283,35 @@ fn leaking_between_vrfs() {
     assert!(l.routes("u4").is_empty());
 }
 
+/// An automatic distinguisher stays as long as the configuration has the protocol.
+#[test]
+fn automatic_distinguisher_is_kept() {
+    let mut l = lab();
+    let first = format!("protocol l3vpn first {{ {MPLS} rd auto; route target (rt,1,1); }}");
+    let site = |rd: &str| format!("{SITE} {}", vpn(&format!("{MPLS} rd {rd}; route target (rt,1,1);")));
+    let base = site("auto");
+    configure(&mut l, &format!("{first} {base}"));
+    let used = |l: &Lab| networks(l, "v4")[0].replace(" 10.1.0.0/16", "");
+    assert_eq!(used(&l), "10.0.0.1:2");
+    // The lower number is free now, and another table needs a restart.
+    configure(&mut l, &base);
+    configure(&mut l, &base.replace("t4", "other").replace("protocol static", "ipv4 table other; protocol static"));
+    assert_eq!(used(&l), "10.0.0.1:2");
+    // The same when it does not run for a while
+    l.command("disable l");
+    configure(&mut l, &base);
+    assert_eq!(used(&l), "10.0.0.1:2");
+    configure(&mut l, &base.replace("rd auto", "disabled; rd auto"));
+    configure(&mut l, &format!("{first} {base}"));
+    assert_eq!(used(&l), "10.0.0.1:2");
+    assert!(l.cli("show protocols all first").contains("Route distinguisher: 10.0.0.1:1\n"));
+    // One which was configured is not automatic.
+    configure(&mut l, &site("7:7"));
+    assert_eq!(used(&l), "7:7");
+    configure(&mut l, &base);
+    assert_eq!(used(&l), "10.0.0.1:1");
+}
+
 /// All packets of the VRF have one label and are routed by its table.
 #[test]
 fn label_policy_vrf() {

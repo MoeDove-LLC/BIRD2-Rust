@@ -14,7 +14,8 @@ New options are listed with examples in [OPTIONS.md](OPTIONS.md).
   which have this very character there: `**` matches `*`, but not `eth0`. Here every
   `*` stands for any string and `?` for any character.
 - Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
-  never applied, so they are an hour off in summer; here they are local time.
+  never applied, so they are an hour off in summer; here they are local time. Of the hour
+  which occurs twice in autumn, both use the second one.
 - `%t` of negative times prints two minus signs in C; here one.
 - Flowspec: numeric values of 8 octets are treated as zero by C when printing;
   here they are printed.
@@ -94,7 +95,8 @@ Reconfiguration:
   resident memory of the process and the second column its part shared with other
   processes. There are no lines about pages, as there is no page allocator.
 - Replies longer than 511 octets, such as that of `eval`, are replaced by `<line
-  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096.
+  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096. Longer messages
+  about errors in a configuration or a command are shortened, so they keep their code.
 - `dump resources` shows numbers of objects instead of the tree of memory pools.
 - `dump routes` has names from filters for types and destinations of routes, values of
   attributes in network order and no hashes and use counts, which describe memory of C.
@@ -128,6 +130,9 @@ Reconfiguration:
 - C aborts when a session goes down while `show route import table` or
   `export table` of its channel is being printed; here the listing goes on or
   ends with a message.
+- A listing which is not finished when the configuration is changed and changed back (`configure
+  undo`) goes on in C, although its protocols may be others now; here it ends as after any other
+  change (`Stopped due to reconfiguration`).
 
 ## Routing tables
 
@@ -427,6 +432,9 @@ Connections:
 - Collisions of neighbors with the same router ID are resolved by the AS number
   from OPEN; C uses the configured one, which may be missing, and then both
   connections are closed.
+- Connections from a neighbor for which there are two protocols are refused by C when the
+  first of them is disabled; here the enabled one gets them, also of two with the same
+  `neighbor range`.
 - An incoming connection replaces another one whose OPEN has not been received
   yet. C refuses it, so a restarted neighbor may have to wait for 4 minutes.
 - The default of `capabilities` falls back to OPEN without them when the neighbor
@@ -506,6 +514,9 @@ Others:
   identifier there in C. A rule longer than a whole message makes C send
   endless empty messages, which are End-of-RIB marks; here it is logged and the
   route withdrawn.
+- A route whose attributes take more than 3072 octets (64511 with extended messages) is not
+  sent by C (`Attribute list too long`), such as one with 800 communities. Here they may take the
+  whole message except for the network.
 - EVPN routes without a label have no next hop with `gateway recursive` in C, or
   that of the route before them in the message; here every route has its own.
 - A network with more than 8 labels makes all networks behind it in the message
@@ -1556,6 +1567,13 @@ Graceful restart:
 - A signal which comes while the previous one is being handled is lost in C, one
   which comes just before waiting is delayed up to 3 seconds; here it is handled
   at once.
+- `bird` in C goes to the background before it uses the configuration, and ends with status 0
+  even when the daemon cannot start (`Cannot determine router ID`). Here it waits until the
+  configuration is in use, reports the error to the terminal and ends with status 1. A failed start,
+  also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
+  removes them.
+- At its end C removes the PID file also when another daemon has written its number there
+  meanwhile; here the number of another one stays.
 - `SIGINT` (Ctrl-C with `-f` or `-d`) kills C, which leaves the control socket
   and PID file behind; here it is a regular shutdown and only the second one
   kills.
