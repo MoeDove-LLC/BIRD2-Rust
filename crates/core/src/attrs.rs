@@ -810,10 +810,23 @@ pub struct RteSrc {
     pub proto_name: RefCell<Rc<str>>,
 }
 
+/// Number of a source in traces and in the output of commands. For BGP, it is the path identifier, as sources of several
+/// families with one table have more in their numbers.
+pub(crate) fn shown_source(class: ProtoClassId, private_id: u64) -> u64 {
+    match class {
+        ProtoClassId::Bgp => u64::from(private_id as u32),
+        _ => private_id,
+    }
+}
+
 impl RteSrc {
     /// Path identifier received by BGP with the route, zero when there is none.
     pub fn path_id(&self) -> u32 {
         self.private_id as u32
+    }
+    /// Number shown to users, see [`shown_source`].
+    pub(crate) fn shown_id(&self) -> u64 {
+        shown_source(self.class.id, self.private_id)
     }
     /// Published object of a known type.
     pub fn info<T: 'static>(&self) -> Option<Rc<T>> {
