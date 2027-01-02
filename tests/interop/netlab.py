@@ -84,6 +84,9 @@ class Node:
         self.impl = impl
         conf = self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
         binary = self.lab.binaries[impl]
+        if not self.proc and os.path.exists(self.path("ctl")):
+            # Left by a daemon which was killed
+            os.unlink(self.path("ctl"))
         out = open(self.path("stderr"), "w")
         env = dict(os.environ)
         if impl == "ref" and self.lab.ref_libs:
