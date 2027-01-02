@@ -13,7 +13,7 @@ New options are listed with examples in [OPTIONS.md](OPTIONS.md).
   pattern as it is, even when that is `*` or `?`. So `**` and `*?` match only strings
   which have this very character there: `**` matches `*`, but not `eth0`. Here every
   `*` stands for any string and `?` for any character.
-- Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
+- Times in configuration (`"2026-07-01 12:00:00"`) are read by C as if summer time
   never applied, so they are an hour off in summer; here they are local time. Of the hour
   which occurs twice in autumn, both use the second one.
 - `%t` of negative times prints two minus signs in C; here one.
@@ -354,6 +354,9 @@ Reconfiguration and dumps:
 - Neighbors of RIP, next hops of OSPF and gateways of routes learned from the kernel are not
   remembered (`dump neighbors`) when they are not used any more; in C they are until the
   protocol is down, so ever new addresses fill the memory.
+- When the system refuses to open the socket of `rip`, `babel` or `radv` on an interface, C does
+  not try it again before the interface changes or the protocol is restarted; here the next
+  `configure` does.
 - `dump interfaces` in C prints `LINK-UP` for interfaces which are up
   administratively; here `ADMIN-UP` and `LINK-UP` are separate.
 
@@ -1277,7 +1280,8 @@ Graceful restart:
   another record with the same prefix and AS exists; here the last one removes it.
 - A Serial Notify which comes during a synchronisation is lost in C; here the query
   follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
-  notification of another session causes a full synchronisation.
+  notification of another session causes a full synchronisation. Known records are used until
+  its end, and removed when it fails.
 - After a message with a wrong length C throws received data away and goes on with
   whatever comes next; here Error Report is sent and the connection is closed. The same
   happens after a malformed router key and after an ASPA record without providers or with
@@ -1300,6 +1304,9 @@ Graceful restart:
   interval passes, and another attempt comes after the retry interval. The draft of
   version 2 wants to flush them, but routers would lose all protection by a
   single malformed message.
+- When an answer of the cache has another Session ID than before, or the cache says so about our
+  query, all records are removed (RFC 8210 5.1) as in C, and the next connection is made at once,
+  but only once within the retry interval.
 - The last error is shown by `show protocols all`.
 - Names are resolved without blocking other protocols, and all addresses of the server
   are tried; C blocks and uses only the first one. There is a warning when the address is
@@ -1434,6 +1441,11 @@ Graceful restart:
   for every answer.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
+- When another program removes or changes an installed route, C repairs it at the next
+  periodic scan, and never with `scan time 0`; here the table is scanned after a second. Each
+  time when that happens again, the delay is twice as long, up to a minute, so there is no endless
+  fight with a program which removes the route again and again. Changes made by means which do not
+  tell the kernel who wants them (the old command `route`) are repaired as in C.
 - `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
   unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here

@@ -215,6 +215,9 @@ impl Radv {
                     // Unnecessary when nothing has changed, but it means just a
                     // few more advertisements.
                     self.notify(core, id, Event::Change);
+                    if self.ifaces[id].sock.is_none() {
+                        core.olock_retry(self.ifaces[id].lock);
+                    }
                 }
                 (Some(id), None) => {
                     self.stop_advertising(core, id);

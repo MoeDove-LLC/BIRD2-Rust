@@ -109,11 +109,15 @@ impl Rpki {
                 if old == State::Established || self.query == Query::Serial {
                     self.change_state(core, State::Reset);
                 } else {
+                    self.flush_old_session(core);
                     self.start_timer(core, self.retry_timer, self.intervals.retry);
                 }
             }
             State::NoData if self.config().servers().count() > 1 => self.leave_server(core),
-            State::NoData => self.start_timer(core, self.retry_timer, self.intervals.retry),
+            State::NoData => {
+                self.flush_old_session(core);
+                self.start_timer(core, self.retry_timer, self.intervals.retry);
+            }
             State::Fatal | State::Transport => self.leave_server(core),
             State::FastReconnect => {
                 self.close_connection(core);
@@ -140,6 +144,7 @@ impl Rpki {
     fn close_connection(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Closing a connection");
         self.close_socket(core);
+        self.flush_old_session(core);
         self.session = None;
         self.reset_pending = false;
         core.timer_stop(self.refresh_timer);
@@ -150,6 +155,32 @@ impl Rpki {
         if self.has_routes && !core.timer_active(self.expire_timer) {
             self.start_timer(core, self.expire_timer, self.intervals.expire);
         }
+    }
+    /// Remove all routes.
+    fn flush(&mut self, core: &mut Core) {
+        (self.is_session_over, self.is_refreshing) = (false, false);
+        if std::mem::take(&mut self.has_routes) {
+            let name = &core.protos[self.id].name;
+            let text = format_args!("{name}: Records of the last session of the cache are removed");
+            log_rl_msg(&mut self.limit_log, Level::Warn, text);
+            self.for_channels(core, Core::rt_refresh_begin);
+            self.for_channels(core, Core::rt_refresh_end);
+        }
+        self.last_update = None;
+        core.timer_stop(self.expire_timer);
+    }
+    /// Data of a session which is over are used just until the new ones come.
+    fn flush_old_session(&mut self, core: &mut Core) {
+        if self.is_session_over {
+            self.flush(core);
+        }
+    }
+    /// Connect again after an error which another connection can repair. When that happens too
+    /// often, it has to wait for the retry interval.
+    fn start_again(&mut self, core: &mut Core) {
+        let (now, interval) = (core.now(), Btime::secs(self.intervals.retry.into()));
+        let is_repeated = self.last_restart.replace(now).is_some_and(|t| now - t < interval);
+        self.change_state(core, if is_repeated { State::Fatal } else { State::FastReconnect });
     }
     /// The transport is ready (`rpki_connected_hook`).
     pub fn connected(&mut self, core: &mut Core) {
@@ -360,6 +391,11 @@ impl Rpki {
             self.send(core, &packet::error_report(self.version, fault, pdu));
         }
         self.last_error = Some(format!("{}: {}", error_name(fault.code), fault.text));
+        if fault.is_other_session {
+            // RFC 8210 5.1. Data are kept after other errors, until they expire.
+            self.flush(core);
+            return self.start_again(core);
+        }
         self.change_state(core, State::Fatal);
     }
 
@@ -426,8 +462,10 @@ impl Rpki {
             return;
         };
         if session != own {
-            // The cache has started again with other data.
+            // The cache has started again with other data. Its session changes by the answer to
+            // Reset Query (RFC 8210 5.5), so there is no time without any data.
             trace!(core, self.id, D_EVENTS, "Session of the cache changed from {own} to {session}");
+            self.is_session_over = true;
             self.request_all(core);
         } else if self.state != State::Established {
             // The answer to the present query may be older.
@@ -439,7 +477,7 @@ impl Rpki {
 
     fn cache_response(&mut self, core: &mut Core, session: u16) -> Result<(), Fault> {
         if self.session.is_some_and(|s| s != session) {
-            return Err(Fault::corrupt(format!("Wrong session_id {session} in Cache Response PDU")));
+            return Err(Fault::other_session(format!("Wrong session_id {session} in Cache Response PDU")));
         }
         if self.session.is_none() {
             // All data follow. What is not among them has to be removed at the end.
@@ -469,7 +507,8 @@ impl Rpki {
     ) -> Result<(), Fault> {
         match self.session {
             Some(own) if own != session => {
-                return Err(Fault::corrupt(format!("Received Session ID {session}, but expected {own}")));
+                let text = format!("Received Session ID {session}, but expected {own}");
+                return Err(Fault::other_session(text));
             }
             None => return Err(Fault::corrupt("Received End of Data packet without Cache Response")),
             _ => {}
@@ -479,6 +518,9 @@ impl Rpki {
         }
         if std::mem::take(&mut self.is_refreshing) {
             self.for_channels(core, Core::rt_refresh_end);
+        }
+        if self.query == Query::Reset && !self.reset_pending {
+            self.is_session_over = false;
         }
         self.last_update = Some(core.now());
         self.last_error = None;
@@ -534,6 +576,11 @@ impl Rpki {
         self.last_error = Some(format!("Received {e}"));
         match e.code {
             code::NO_DATA => return self.change_state(core, State::NoData),
+            // The only thing which can be wrong in our query is the session (RFC 8210 5.1).
+            code::CORRUPT_DATA if self.state == State::SyncStart && self.query == Query::Serial => {
+                self.flush(core);
+                return self.start_again(core);
+            }
             code::UNSUPPORTED_VERSION => {
                 trace!(core, self.id, D_PACKETS, "Client uses unsupported protocol version");
                 let own = self.version;

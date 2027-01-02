@@ -83,8 +83,7 @@ impl OspfProto {
     /// Wait for an acknowledgement of an LSA (`ospf_lsa_lsrt_up`).
     fn lsa_sent(&mut self, core: &mut Core, en: LsaId, n: NeighId, is_changed: bool) {
         let Some(e) = self.lsdb.get_quietly(en) else { return };
-        e.is_change_waiting |= is_changed;
-        if !e.waiting.insert(n.index()) {
+        if !e.waiting.insert(n.index(), is_changed) {
             return;
         }
         e.ret_count += 1;

@@ -110,6 +110,21 @@ impl Core {
             self.olock_grant(&l.spec);
         }
     }
+    /// Call the hook once more, as it could not open its socket. When the lock was not granted yet,
+    /// that is the reason, and the hook is called later anyway.
+    pub fn olock_retry(&mut self, id: LockId) {
+        if self.locks.arena.get(id).is_some_and(|l| l.locked) {
+            self.olock_call(id);
+        }
+    }
+    fn olock_call(&mut self, id: LockId) {
+        self.defer(move |core| {
+            // The lock may have been released meanwhile.
+            if let Some(hook) = core.locks.arena.get(id).map(|l| l.hook.clone()) {
+                hook(core)
+            }
+        });
+    }
     /// Grant every request with the key of the given one which conflicts with no lock and no
     /// earlier request.
     fn olock_grant(&mut self, spec: &LockSpec) {
@@ -121,12 +136,7 @@ impl Core {
         let granted: SmallVec<[LockId; 4]> = list.iter().copied().enumerate().filter(is_free).map(|(_, id)| id).collect();
         for id in granted {
             self.locks.arena[id].locked = true;
-            self.defer(move |core| {
-                // The lock may have been released meanwhile.
-                if let Some(hook) = core.locks.arena.get(id).map(|l| l.hook.clone()) {
-                    hook(core)
-                }
-            });
+            self.olock_call(id);
         }
     }
     /// State of locks for `dump resources`.
@@ -191,6 +201,9 @@ mod tests {
         t.acquire("c", spec("", 1));
         t.acquire("d", spec("", 2));
         assert_eq!(t.granted(), ["a", "d"]);
+        t.core.olock_retry(a);
+        t.core.olock_retry(b);
+        assert_eq!(t.granted(), ["a"]);
         t.core.olock_release(a);
         assert_eq!(t.granted(), ["b"]);
         t.core.olock_release(b);
