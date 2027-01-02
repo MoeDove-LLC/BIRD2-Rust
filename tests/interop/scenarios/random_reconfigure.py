@@ -14,7 +14,6 @@ from netlab import Failure, check
 
 HEAD = """router id 10.0.0.1;
 protocol device { scan time 1; }
-roa4 table roas;
 attribute int mark;
 """
 COMMANDS = """show route all; show route table all; show protocols all; show route filter f1 all; show route export p1;
@@ -27,7 +26,8 @@ def configuration(rnd):
     """Tables connected by pipes to a tree, so no route has two ways."""
     one = lambda *x: rnd.choice(x)
     chance = lambda p, text: text if rnd.random() < p else ""
-    text = HEAD + f"define MAX = {rnd.randrange(16, 33)};\nfunction good(int n) -> bool {{ if n > 1 then mark = n; return net.len <= MAX; }}\n"
+    text = HEAD + f"roa4 table roas {one('', '', 'sorted', '{ trie; }')};\n"
+    text += f"define MAX = {rnd.randrange(16, 33)};\nfunction good(int n) -> bool {{ if n > 1 then mark = n; return net.len <= MAX; }}\n"
     for i in range(3):
         change = one("", "bgp_med = 5;", f"bgp_community.add((1, {rnd.randrange(5)}));")
         roa = chance(0.4, f"if roa_check(roas, net, {rnd.randrange(3)}) = ROA_INVALID then reject;")

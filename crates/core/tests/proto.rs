@@ -2,7 +2,7 @@
 
 mod common;
 
-use bird_core::conf::Reconfig;
+use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
 use common::{finish, hooks, hooks_with, Lab, FAKE};
 
@@ -548,6 +548,34 @@ fn reload_after_a_change_of_roa() {
     assert_eq!(l.routes("master4").len(), 1);
     change(&mut l, false);
     assert!(l.routes("master4").is_empty());
+}
+
+/// All channels leave the old table, otherwise the reconfiguration would never end.
+#[test]
+fn reload_after_a_replacement_of_a_roa_table() {
+    let config = |roas: &str, aspas: &str| {
+        format!(
+            "roa4 table r {{ {roas} }}; aspa table a {{ {aspas} }};
+            function f() -> bool {{ return roa_check(r, net, 1) = ROA_VALID; }}
+            filter named {{ if f() then accept; reject; }}
+            protocol fake f1 {{ ipv4 {{ import filter named; export where aspa_check(a, +empty+, true) = ASPA_VALID; }}; }}"
+        )
+    };
+    let mut l = lab(&config("", ""));
+    hooks();
+    let (import, export) = ("f1: ipv4 reload", "f1: ipv4 refeed");
+    for (roas, aspas, expected) in
+        [("", "", ""), ("gc threshold 5;", "", ""), ("trie;", "", import), ("trie;", "sorted;", export)]
+    {
+        l.configure(&config(roas, aspas));
+        assert_eq!(l.core.config_status().0, CommitResult::Done, "{roas} {aspas}");
+        let hooks: Vec<_> = hooks().into_iter().filter(|h| h.contains("load") || h.contains("refeed")).collect();
+        assert_eq!(hooks.concat(), expected, "{roas} {aspas}");
+    }
+    l.run(Core::config_undo);
+    l.settle();
+    assert_eq!(l.core.config_status().0, CommitResult::Done);
+    assert_eq!(hooks_with("refeed"), [export]);
 }
 
 #[test]

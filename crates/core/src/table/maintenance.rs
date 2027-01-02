@@ -77,9 +77,30 @@ impl Core {
             self.rt_schedule_prune(t);
         }
     }
-    /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
+    /// Start a refresh cycle in the table of a channel and in its import table.
+    pub fn channel_refresh_begin(&mut self, ch: ChannelId) {
+        let c = &self.channels[ch];
+        for t in [Some(c.table), c.in_table].into_iter().flatten() {
+            self.rt_refresh_begin(t, ch);
+        }
+    }
+    /// End a refresh cycle in both of them.
+    pub fn channel_refresh_end(&mut self, ch: ChannelId) {
+        let c = &mut self.channels[ch];
+        c.in_table_kept = 0;
+        let (table, in_table) = (c.table, c.in_table);
+        self.rt_refresh_end(table, ch);
+        if let Some(t) = in_table {
+            self.rt_prune_sync(t, false);
+        }
+    }
+    /// Pass stale routes to `rte_modify` (`rt_modify_stale`). Those in the import table stay as they
+    /// were received, and are modified whenever they are loaded from it.
     pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
         self.rte_updates_done();
+        if let Some(t) = self.channels[ch].in_table {
+            self.flag_routes(t, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::MODIFY);
+        }
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::FILTERED, RteFlags::MODIFY) {
             self.rt_schedule_prune(t);
         }

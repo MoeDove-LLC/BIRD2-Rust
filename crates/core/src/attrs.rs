@@ -811,6 +811,10 @@ pub struct RteSrc {
 }
 
 impl RteSrc {
+    /// Path identifier received by BGP with the route, zero when there is none.
+    pub fn path_id(&self) -> u32 {
+        self.private_id as u32
+    }
     /// Published object of a known type.
     pub fn info<T: 'static>(&self) -> Option<Rc<T>> {
         self.info.borrow().clone()?.downcast().ok()

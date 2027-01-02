@@ -310,8 +310,17 @@ Reconfiguration and dumps:
   as an ignored withdraw; here just as an ignored update.
 - After a start with `-R`, C waits for protocols which should recover until the time limit
   even when they were disabled or removed meanwhile; here it does not.
-- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
-  here they end.
+- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`, and have no
+  effect then; here they end, except for the following case.
+- While a neighbor restarts gracefully, its routes stay in use. C empties their import table, so a
+  route which has become invalid by a change of a ROA table, or is rejected by a new import filter,
+  stays too until the neighbor is back, which may take days with long-lived graceful restart.
+  Here the import table is kept over the restart, and reloads use it. Routes in it which the
+  neighbor did not announce again are not counted by `receive limit`.
+- When an option of a table like `sorted` is changed, a new table replaces the old one. C
+  takes filters with `roa_check` or `aspa_check` of this table for unchanged, so their channels
+  keep the old one, the reconfiguration never ends, and all later ones just wait in the queue.
+  Here these filters are changed ones, so routes are loaded again with the new table.
 - Two protocols waiting for a socket, one with any local address and another with a
   given one, may both get the lock in C; here the second one waits.
 
@@ -475,6 +484,10 @@ Others:
   own address of the session are accepted by C with `gateway recursive`, and refused with
   `gateway direct`; here the route is withdrawn in both cases
   (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).
+- When several channels of one session use the same table, as `ipv4` and `ipv4 multicast` or
+  `ipv4 mpls` do by default, and the neighbor announces a network in more of them, C has just one
+  route for it: the last one replaces others, and a withdrawal in any channel removes it. Here each
+  channel has its own route.
 - An UPDATE with IPv4 networks and no attributes at all withdraws them silently
   in C; here a missing mandatory attribute is logged too.
 - The default LOCAL_PREF is attached by C only if no LOCAL_PREF was received,
@@ -786,7 +799,8 @@ Others:
 - Routes in one table are compared only by the IGP metric in C; here by rules of BGP
   before it (local preference, length of the path, origin, MED) and by the
   originator after it. Routes without these attributes have default values, so the
-  result is the same as in C when BGP is not involved.
+  result is the same as in C when BGP is not involved. MED is compared as with
+  `deterministic med` of BGP, except in sorted tables.
 - A range in `export target` attaches its lowest value, as in C, but with a warning.
 - `label policy vrf` without `vrf` gives routes without a label in C silently; here
   there is a warning in the configuration and another one at the start.

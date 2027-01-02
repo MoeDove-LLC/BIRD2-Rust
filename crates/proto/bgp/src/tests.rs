@@ -59,6 +59,7 @@ impl Proto for Offline {
         }
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
+            p.separate_sources(core, i);
         }
         p.publish_info(core);
         PState::Up
