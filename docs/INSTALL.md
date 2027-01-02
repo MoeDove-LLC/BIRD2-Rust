@@ -62,4 +62,4 @@ debuggers: install it, then for example `coredumpctl gdb bird`.
 The tag has the version in `Cargo.toml`, which `bird --version` says. BIRD Rust 2.20 is released from the branch `main`,
 where the tags have the version of the original and a number of ours, such as `v2.20.1-3`. CI runs all checks, builds the
 packages for amd64 and arm64, each on a computer of GitHub with this architecture, installs them over `bird2` there
-(`tests/package.sh`) and publishes them only if everything has passed.
+(`tests/package.sh`) and publishes them only if everything has passed, except the job for the Nix package.

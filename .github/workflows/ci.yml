@@ -1,5 +1,5 @@
 # Calls tools/ci.sh. A tag such as v5.0.0 also makes a release with packages, after all
-# checks. Only the job `release` may write to the repository, and `news` opens issues.
+# checks except `nix`. Only the job `release` may write to the repository, and `news` opens issues.
 name: CI
 
 on:
@@ -19,7 +19,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
-  # Fixed, as every new version has more lints.
+  # Fixed, as every new version has more lints. The package for Nix takes its compiler from
+  # flake.lock: run `nix flake update` when this is raised.
   RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
@@ -59,6 +60,32 @@ jobs:
           load() { sudo modprobe -a mpls_router mpls_iptunnel; }
           load || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && load; }
       - run: tools/ci.sh ${{ matrix.step }}
+
+  # The package for Nix. It runs on every push, as users of the flake get the head of main, and
+  # what breaks it comes with ordinary commits: a dependency from Git, or a test which needs
+  # another program. `release` does not need it: Debian does not wait for Nix and its downloads.
+  nix:
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      NIX_VERSION: 2.36.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Allow namespaces for tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install Nix
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install-nix" "https://releases.nixos.org/nix/nix-$NIX_VERSION/install"
+          sh "$RUNNER_TEMP/install-nix" --daemon --yes --no-channel-add
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+      - run: tools/ci.sh flake
 
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

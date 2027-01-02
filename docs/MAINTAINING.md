@@ -181,7 +181,10 @@ also follows the stable branch of Y, when there is one, instead of an older one.
    tag, `v5.0.0`. On `main` it is the base version, and releases have a number after it, which is only in the tag:
    `v2.20.1-1`, `v2.20.1-2`. A merge of `main` with another base version leaves the number of `bird5` as it is;
    `tools/upstream.py check` watches that.
-3. Commit, start the workflow `CI` by hand for the comparison with the original, and push the
+3. Run `nix flake update`. It renews the compiler and the C library of the Nix package, which are
+   fixed in `flake.lock`. Do this before every release, and whenever `RUSTUP_TOOLCHAIN` in
+   `.github/workflows/ci.yml` is raised.
+4. Commit, start the workflow `CI` by hand for the comparison with the original, and push the
    tag when it has passed. CI then builds, tests and publishes the packages for amd64 and
    arm64, see `docs/INSTALL.md`. Programs for other systems are built with
    `cargo build --release --locked -p bird -p bird-client`. A build of the whole workspace
@@ -343,10 +346,10 @@ with these, the quickest one which is sufficient first:
 ## CI
 
 `.github/workflows/ci.yml` calls `tools/ci.sh`, which works anywhere. It only reads the
-repository. Every push is built and tested, on amd64 and on arm64. Once a month, and
-when somebody starts the workflow by hand, it also runs the scenarios against the
-original, which takes an hour, looks for new versions and prints the work list into the
-summary of the run. For a new release it opens an issue with the list, once; a person
+repository. Every push is built and tested, on amd64 and on arm64, also as the Nix package.
+Once a month, and when somebody starts the workflow by hand, it also runs the scenarios
+against the original, which takes an hour, looks for new versions and prints the work list into
+the summary of the run. For a new release it opens an issue with the list, once; a person
 decides what to do with it. A tag makes a release.
 
 The tools compare text, not meaning. They find that something has changed and where it
