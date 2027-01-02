@@ -297,8 +297,10 @@ fn own_changes_of_routes_are_not_reported() {
     // Our routes changed by somebody else
     cmd("ip route add blackhole 203.0.113.0/24 proto bird");
     cmd("ip route del blackhole 203.0.113.0/24");
+    // The kernel makes routes for the addresses of the new interface, sometimes as late as now.
+    let of_bird = |e: &Event| matches!(e, Event::Route { route, .. } if route.protocol == RTPROT_BIRD);
     for is_new in [true, false] {
-        let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
+        let e = wait_for(&mut events, of_bird);
         assert!(matches!(&e, Event::Route { new, route } if *new == is_new && route.net == net("203.0.113.0/24")), "{e:?}");
     }
     // The kernel removes routes of an interface, which is known already.
