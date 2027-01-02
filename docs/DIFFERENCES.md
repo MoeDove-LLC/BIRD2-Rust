@@ -312,6 +312,10 @@ Reconfiguration and dumps:
   even when they were disabled or removed meanwhile; here it does not.
 - Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
   here they end.
+- When an option of a table like `sorted` is changed, a new table replaces the old one. C
+  takes filters with `roa_check` or `aspa_check` of this table for unchanged, so their channels
+  keep the old one, the reconfiguration never ends, and all later ones just wait in the queue.
+  Here these filters are changed ones, so routes are loaded again with the new table.
 - Two protocols waiting for a socket, one with any local address and another with a
   given one, may both get the lock in C; here the second one waits.
 
