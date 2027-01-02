@@ -214,10 +214,11 @@ impl PidFile {
         file.set_len(0).map_err(err("ftruncate"))?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
-    /// Remove the file, unless there is still the number of somebody else.
+    /// Remove the file, unless there is the number of somebody else: that of another daemon, or an
+    /// old one when ours was not written.
     pub fn unlink(&self) {
-        let is_old = self.file.as_ref().is_some_and(|f| f.metadata().is_ok_and(|m| m.len() > 0));
-        if !is_old {
+        let own = format!("{}\n", std::process::id());
+        if std::fs::read(&self.path).is_ok_and(|n| n.is_empty() || n == own.as_bytes()) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -336,5 +337,28 @@ mod tests {
         assert!(f.file.is_none(), "the file is not needed any more");
         f.unlink();
         assert!(!path.exists());
+    }
+
+    /// Another daemon may have the same file, by mistake or while this one ends.
+    #[test]
+    fn pid_file_of_somebody_else() {
+        let path = std::env::temp_dir().join(format!("bird-pid-other-{}", std::process::id()));
+        let content = || std::fs::read_to_string(&path).ok();
+        let mut f = PidFile::open(&path).unwrap();
+        f.unlink();
+        assert_eq!(content(), None, "nothing was written");
+        f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
+        std::fs::write(&path, "1\n").unwrap();
+        f.unlink();
+        assert_eq!(content().as_deref(), Some("1\n"), "another number");
+        std::fs::remove_file(&path).unwrap();
+        f.unlink();
+        assert_eq!(content(), None);
+        // The old one of a daemon which has crashed, before the new one is written
+        std::fs::write(&path, "1\n").unwrap();
+        PidFile::open(&path).unwrap().unlink();
+        assert_eq!(content().as_deref(), Some("1\n"));
+        std::fs::remove_file(&path).unwrap();
     }
 }

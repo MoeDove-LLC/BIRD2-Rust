@@ -1557,6 +1557,8 @@ Graceful restart:
   configuration is in use, reports the error to the terminal and ends with status 1. A failed start,
   also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
   removes them.
+- At its end C removes the PID file also when another daemon has written its number there
+  meanwhile; here the number of another one stays.
 - `SIGINT` (Ctrl-C with `-f` or `-d`) kills C, which leaves the control socket
   and PID file behind; here it is a regular shutdown and only the second one
   kills.
