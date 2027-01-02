@@ -180,16 +180,22 @@ impl OspfProto {
             let area = &mut self.areas[route.oa];
             area.rt.nets.include(&r.net, route.metric1);
         }
-        // 11.1: a discard route for each range. One for everything would hide default routes of others.
-        let discard = self.backbone().filter(|_| self.config().discard_routes);
-        let discard = discard.map(|oa| OspfRoute::discard(RouteKind::Inter, oa, self.router_id));
         for net in self.active_aggregates(|a| &a.rt.nets) {
             let entry = self.rt.entry(&net);
             entry.is_aggregate = true;
             // 16.2 (3)
             entry.route.take_if(|n| n.kind == RouteKind::Inter);
-            if entry.route.is_none() && net.pxlen() > 0 {
-                entry.route = discard.clone();
+        }
+        // 11.1: a discard route for each range with a network inside, also when nothing is announced for it because
+        // the network belongs to a more specific one. One for everything would hide default routes of others.
+        let Some(oa) = self.backbone().filter(|_| self.config().discard_routes) else { return };
+        for range in self.areas.iter().flat_map(|(_, a)| a.rt.nets.with_networks()) {
+            if range.net.pxlen() == 0 {
+                continue;
+            }
+            let route = &mut self.rt.entry(&range.net).route;
+            if route.as_ref().is_none_or(|n| n.kind == RouteKind::Inter) {
+                *route = Some(OspfRoute::discard(RouteKind::Inter, oa, self.router_id));
             }
         }
     }

@@ -775,7 +775,7 @@ tests = ["border_router_without_backbone", "border_router_of_other_areas", "defa
 title = "Discard routes for address ranges"
 rfc = "RFC 2328 11.1"
 before = "Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other."
-now = "Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none."
+now = "Each range of `networks` with a network inside has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. That is also true for a hidden range, and for one whose networks all belong to more specific ranges, so that nothing is announced for it. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none."
 option = "`discard routes no`"
 example = '''
 protocol ospf v2 {
@@ -788,7 +788,7 @@ protocol ospf v2 {
 }
 '''
 files = ["crates/proto/ospf/src/rt.rs", "crates/proto/ospf/src/rt/inter_area.rs", "crates/proto/ospf/src/rt/external.rs", "crates/proto/ospf/src/rt/sync.rs", "crates/proto/ospf/src/rt/hops.rs", "crates/core/src/attrs.rs", "crates/core/src/table/announce.rs", "crates/core/src/rtshow.rs"]
-tests = ["discard_routes_of_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
+tests = ["discard_routes_of_ranges", "discard_routes_of_nested_ranges", "discard_routes_of_external_ranges", "discard_routes_are_for_forwarding", "random_areas", "summaries_of_a_border_router", "discard_routes"]
 
 [["Protocol ospf: database and routes"]]
 title = "RFC 1583 compatibility is on by default"

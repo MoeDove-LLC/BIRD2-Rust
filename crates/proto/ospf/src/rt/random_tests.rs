@@ -128,6 +128,7 @@ const NETS: [&str; 8] = [
     "10.50.4.0/22",
     "10.50.1.0/25",
 ];
+const RANGES: [&str; 3] = ["10.50.0.0/22", "10.50.4.0/22", "10.50.0.0/21"];
 const EXT_NETS: [&str; 8] = [
     "172.16.0.0/24",
     "172.16.1.0/24",
@@ -176,7 +177,7 @@ impl Model {
             };
             self.kinds.iter().map(&mut choose).collect()
         };
-        (self.ranges, self.ext_ranges) = (ranges(&NETS[5..7], 40), ranges(&EXT_NETS[3..5], 40));
+        (self.ranges, self.ext_ranges) = (ranges(&RANGES, 40), ranges(&EXT_NETS[3..5], 40));
         let mut pairs = || self.kinds.iter().map(|_| [rnd.metric(), rnd.metric()]).collect();
         (self.costs, self.weights) = (pairs(), pairs());
         self.has_summaries = rnd.chance(70);
@@ -631,8 +632,14 @@ impl<'a> Oracle<'a> {
             if self.routes.get(range).is_some_and(|r| r.kind == 1) {
                 self.routes.remove(range);
             }
-            if m.discard_routes && !self.routes.contains_key(range) {
-                self.routes.insert(range.clone(), Route::discard(1));
+        }
+        // Each range with a network inside (11.1), also when a more specific one has it
+        for (a, list) in m.ranges.iter().enumerate().filter(|_| m.discard_routes) {
+            for range in list.keys().map(|range| net(range)) {
+                let is_active = internal.iter().any(|(n, r)| r.kind == 0 && r.area == a && n.is_in(&range));
+                if is_active && self.routes.get(&range).is_none_or(|r| r.kind == 1) {
+                    self.routes.insert(range, Route::discard(1));
+                }
             }
         }
         for a in 0..m.areas.len() {

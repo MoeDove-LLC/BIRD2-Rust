@@ -5,6 +5,7 @@ use crate::config::AreaNetConfig;
 use crate::lsa::{LSA_EXT3_EBIT, LSA_METRIC_MASK, LSINFINITY};
 use crate::*;
 use bird_core::fib::{Fib, FibNode};
+use hashbrown::HashSet;
 
 #[derive(Clone, Debug)]
 pub struct Aggregate {
@@ -23,7 +24,7 @@ impl FibNode for Aggregate {
     }
 }
 impl Aggregate {
-    /// Is there any network inside?
+    /// Is there any network inside which does not belong to a more specific one?
     pub fn is_active(&self) -> bool {
         self.metric.is_some()
     }
@@ -70,6 +71,12 @@ impl Aggregates {
     pub fn route(&self, net: &NetAddr) -> Option<&Aggregate> {
         longest_match(&self.nets, &self.lengths, net, |_| true)
     }
+    /// Those with networks inside, also when all of these belong to more specific ones.
+    pub fn with_networks(&self) -> impl Iterator<Item = &Aggregate> {
+        let active = self.nets.iter().filter(|a| a.is_active());
+        let found: HashSet<_> = active.flat_map(|a| parents(&self.lengths, &a.net)).collect();
+        self.nets.iter().filter(move |a| found.contains(&a.net))
+    }
     /// Forget all networks inside.
     pub fn reset(&mut self) {
         self.nets.iter_mut().for_each(|a| (a.metric, a.has_parts) = (None, false));
@@ -101,13 +108,16 @@ pub fn longest_match<'a, T: FibNode>(
     net: &NetAddr,
     accept: impl Fn(&T) -> bool,
 ) -> Option<&'a T> {
-    let parent = |len| {
-        let mut n = NetAddr::from_ipa(net.prefix(), len);
+    parents(lengths, net).find_map(|n| fib.find(&n).filter(|n| accept(n)))
+}
+/// Prefixes of the given lengths with `net`.
+fn parents<'a>(lengths: &'a [u8], net: &'a NetAddr) -> impl Iterator<Item = NetAddr> + 'a {
+    let parent = |len: &u8| {
+        let mut n = NetAddr::from_ipa(net.prefix(), *len);
         n.normalize();
         n
     };
-    let possible = lengths.iter().filter(|len| **len <= net.pxlen());
-    possible.map(|len| parent(*len)).find_map(|n| fib.find(&n).filter(|n| accept(n)))
+    lengths.iter().filter(|len| **len <= net.pxlen()).map(parent)
 }
 
 #[cfg(test)]
@@ -117,7 +127,15 @@ mod tests {
 
     #[test]
     fn most_specific_aggregates() {
-        let nets = ["10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "10.1.2.0/24", "10.1.2.3/32", "20.0.0.0/7", "30.0.0.0/8"];
+        let nets = [
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.2.0/24",
+            "10.1.2.0/24",
+            "10.1.2.3/32",
+            "20.0.0.0/7",
+            "30.0.0.0/8",
+        ];
         let cf = |s: &&str| AreaNetConfig { prefix: net(s), hidden: false, tag: 0 };
         let find = |nets: &[&str], s: &str| {
             let list = Aggregates::new(&nets.iter().map(cf).collect::<Vec<_>>());

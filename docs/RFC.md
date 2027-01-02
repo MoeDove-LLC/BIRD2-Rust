@@ -596,7 +596,7 @@ protocol ospf v2 {
 
 - **Discard routes for address ranges** (RFC 2328 11.1)
   - Before: Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other.
-  - Now: Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
+  - Now: Each range of `networks` with a network inside has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. That is also true for a hidden range, and for one whose networks all belong to more specific ranges, so that nothing is announced for it. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
   - Old behaviour: `discard routes no`
 
 ```bird
