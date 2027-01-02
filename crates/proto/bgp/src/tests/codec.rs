@@ -540,17 +540,17 @@ fn single_routes() {
     create_end_mark(Afi::IPV6, &mut out);
     assert_eq!(out, hex("00000000 00000006 800f03000201"));
 
-    // The limit of attributes is the same as in C.
+    // Whole messages can be used. C has no more than about 3044 octets for the communities.
     for (af, next_hop, net, longest) in
-        [(Afi::IPV4, "10.0.0.2", "10.1.2.0/24", 3044), (Afi::IPV6, "2001:db8::2", "2001:db8::/32", 3055)]
+        [(Afi::IPV4, "10.0.0.2", "10.1.2.0/24", 4045), (Afi::IPV6, "2001:db8::2", "2001:db8::/32", 4026)]
     {
-        for (len, fits) in [(longest, true), (longest + 1, false), (4000, false)] {
+        for (len, fits) in [(longest, true), (longest + 1, false), (longest + 20, false), (70_000, false)] {
             let mut a = sample_attrs(next_hop);
             set_data(&mut a, BA_COMMUNITY, 0, vec![0; len]);
             let mut out = vec![9];
             let format = UpdateFormat::new(af.desc().unwrap());
             assert_eq!(format.write_route(&mut out, &prefix(net), 0, Some(&a)), fits, "{af:?} {len}");
-            assert!(fits || out == [9]);
+            assert_eq!(out.len(), if fits { 1 + 4096 - 19 } else { 1 });
         }
     }
 }

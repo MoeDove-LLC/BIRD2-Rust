@@ -497,6 +497,9 @@ Others:
   identifier there in C. A rule longer than a whole message makes C send
   endless empty messages, which are End-of-RIB marks; here it is logged and the
   route withdrawn.
+- A route whose attributes take more than 3072 octets (64511 with extended messages) is not
+  sent by C (`Attribute list too long`), such as one with 800 communities. Here they may take the
+  whole message except for the network.
 - EVPN routes without a label have no next hop with `gateway recursive` in C, or
   that of the route before them in the message; here every route has its own.
 - A network with more than 8 labels makes all networks behind it in the message

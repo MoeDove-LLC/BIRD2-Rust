@@ -384,8 +384,8 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
         return false;
     }
     if is_stuck {
-        // Only a flowspec rule can be so long. Without networks the message would
-        // be an end mark.
+        // A long flowspec rule, or a route with nearly as many attributes as a message can have.
+        // Without networks the message would be an end mark.
         out.truncate(start);
         if let Some((n, id)) = tx.peek(which) {
             log_err!("{name}: Route {n} does not fit into a message");

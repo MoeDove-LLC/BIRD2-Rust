@@ -12,10 +12,6 @@ use crate::proto::{HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::prelude::*;
 
-/// Part of a message which is not available for attributes, so that there is place
-/// for networks.
-const NLRI_RESERVE: usize = 1024;
-
 /// How messages of a channel are written (`struct bgp_write_state`).
 #[derive(Clone, Copy, Debug)]
 pub struct UpdateFormat {
@@ -47,7 +43,7 @@ impl UpdateFormat {
 
     /// Append a body which announces networks with the given attributes
     /// (`bgp_create_ip_reach`, `bgp_create_mp_reach`). Fails without a change when
-    /// there are too many attributes.
+    /// there are so many attributes that no network can follow.
     pub fn write_reach(&self, out: &mut Vec<u8>, attrs: &EaList, nets: WriteNets) -> bool {
         let start = out.len();
         let end = start + self.max_length - HEADER_LENGTH;
@@ -60,9 +56,7 @@ impl UpdateFormat {
         out.p16(0);
         let mut list = vec![];
         encode_attrs(if self.mp { &mut list } else { out }, attrs, self.as4, !self.mp);
-        // Without multiprotocol extensions, both lengths before attributes count too.
-        let used = if self.mp { list.len() } else { out.len() - start };
-        if used > self.max_length - NLRI_RESERVE {
+        if out.len() + list.len() >= end {
             out.truncate(start);
             return false;
         }
