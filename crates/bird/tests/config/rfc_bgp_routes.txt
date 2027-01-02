@@ -8,6 +8,15 @@ protocol bgp {
 }
 << t.conf:3:15 syntax error, unexpected CLUSTER, expecting AS
 >>
+== origin validation state from another AS
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  allow origin validation state;
+  allow origin validation state off;
+  ipv4 { import where bgp_ext_community ~ [(generic, 0x43000000, 1..2)]; export none; };
+}
+<< t.conf:3:9 syntax error, unexpected CF_SYM_UNDEFINED, expecting AS or LOCAL or BGP_LOCAL_PREF or BGP_MED
+>>
 == an aggregate without some AS numbers
 ipv4 table t;
 protocol static { ipv4; route 10.0.0.0/8 blackhole { bgp_atomic_aggr = true; }; }

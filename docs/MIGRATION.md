@@ -147,6 +147,11 @@ with customers; `next hop keep;`, `multiple labels always;` and `prefix sid on;`
 KEEPALIVE, which some old devices send.\
 Find: `birdc 'show route where bgp_path ~ [= * 0 * =]'`. Back: only for the last one, `allow missing keepalive;`
 
+**21. The origin validation state of an external neighbor is ignored** (RFC 8097), such as the one of a route server which checks
+RPKI for its clients. Filters which look at this community do not find it any more.\
+Find: `birdc 'show route where bgp_ext_community ~ [(generic, 0x43000000, *)]'`. Back: `allow origin validation state;`, which also
+sends it to this neighbor
+
 ## Everything as before
 
 For those who change the program first and its behaviour later, one thing at a time. This configuration has all options for the old
@@ -178,6 +183,7 @@ protocol bgp neighbor1 {
         refusal damping off;                    # new
         allow missing keepalive;                # new
         allow local cluster id;                 # new
+        allow origin validation state;          # new; it is also sent then
         ipv4 {
                 import all; export all;
                 import table off;
@@ -246,7 +252,8 @@ routes as with BIRD 2.20.1: in their tables, in the kernel and at their neighbor
 
 Then take out one line after another with `birdc configure timeout 300`, compare as described below, and say `birdc configure
 confirm`. These options restart the session: `deterministic med`, `interpret communities`, `long lived graceful restart`, `send
-hold time`, `refusal damping`, `allow local cluster id`, `import table`. `rfc1583compat` restarts OSPF, `check link` protocol `direct`.
+hold time`, `refusal damping`, `allow local cluster id`, `allow origin validation state`, `import table`. `rfc1583compat` restarts OSPF,
+`check link` protocol `direct`.
 
 **There is no way back** for changes without an option in the [table](#all-changes). These can be noticed in a network:
 
@@ -324,7 +331,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-129 changes, 39 of them with an option.
+130 changes, 40 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -349,7 +356,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | **[Protocol l3vpn](RFC.md#protocol-l3vpn)**, 2 | | |
 | VPN routes with an unreachable next hop | 4271 9.1.2 |  |
 | Stale routes in L3VPN and EVPN | 9494 4.4 |  |
-| **[BGP: messages and routes](RFC.md#bgp-messages-and-routes)**, 18 | | |
+| **[BGP: messages and routes](RFC.md#bgp-messages-and-routes)**, 19 | | |
 | Communities and OTC of converted routes | 1997, 9234 5, 9494 4.3 | `interpret communities off` |
 | Unknown attributes of converted routes | 4271 5 |  |
 | Invalid EVPN IP prefix routes | 9136 3.1, 3.2 |  |
@@ -363,6 +370,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Repeated large communities | 8092 3 |  |
 | Deterministic comparison of MED | 4271 9.1.2.2 c | `deterministic med off` |
 | Validation of flow specifications from external neighbors | 8955 6, 9117 4 | `validate off` |
+| Origin validation state from external neighbors | 8097 2 | `allow origin validation state` |
 | Communities on a route server | 7947 2.2, 2.2.4 | `interpret communities on` |
 | The attribute Prefix-SID stays inside of the network | 8669 4, 5.1, 6 and 8, 9252 7 | `prefix sid on` |
 | VPN routes with an SRv6 SID have no label | 9252 3.2.1, 5, 6 and 7 |  |

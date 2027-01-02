@@ -688,6 +688,22 @@ files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs
 tests = ["flowspec_is_validated", "trie_needed_later", "flow specifications of external neighbors are validated", "validation of flow specifications without unicast routes in the session", "flow specifications with a base table without a trie"]
 
 [["BGP: messages and routes"]]
+title = "Origin validation state from external neighbors"
+rfc = "RFC 8097 2"
+before = "The extended community with the state of origin validation (0x4300) was accepted from everybody, so another AS could tell a filter that a route is valid."
+now = "It is removed from routes of external neighbors with a message. Other extended communities of the route stay. Neighbors in the same AS or confederation are not concerned, and a route server can still add the community for its clients in the export filter."
+option = "`allow origin validation state`, which also sends it to this neighbor"
+example = '''
+protocol bgp {
+        local 192.0.2.1 as 65001; neighbor 192.0.2.9 as 65009;          # another AS of the same operator
+        allow origin validation state;
+        ipv4 { import all; export all; };
+}
+'''
+files = ["crates/proto/bgp/src/attrs.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/core/src/sets.rs"]
+tests = ["origin_validation_state", "origin validation state from another AS"]
+
+[["BGP: messages and routes"]]
 title = "Communities on a route server"
 rfc = "RFC 7947 2.2, 2.2.4"
 before = "A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive."

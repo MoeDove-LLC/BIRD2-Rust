@@ -292,6 +292,8 @@ pub struct BgpConfig {
     pub allow_local_pref: bool,
     pub allow_med: bool,
     pub allow_as_sets: bool,
+    /// Accept and send the community of RFC 8097 also outside of this AS.
+    pub allow_validation_state: bool,
     pub enforce_first_as: bool,
     /// The neighbor may begin with UPDATE instead of KEEPALIVE after OPEN.
     pub allow_missing_keepalive: bool,
@@ -407,6 +409,7 @@ impl Default for BgpConfig {
             allow_local_pref: false,
             allow_med: false,
             allow_as_sets: false,
+            allow_validation_state: false,
             enforce_first_as: false,
             allow_missing_keepalive: false,
             gr_mode: GrMode::Aware,
@@ -529,6 +532,7 @@ impl BgpConfig {
             allow_local_pref,
             allow_med,
             allow_as_sets,
+            allow_validation_state,
             enforce_first_as,
             allow_missing_keepalive: _,
             gr_mode,
@@ -622,6 +626,7 @@ impl BgpConfig {
             && *allow_local_pref == new.allow_local_pref
             && *allow_med == new.allow_med
             && *allow_as_sets == new.allow_as_sets
+            && *allow_validation_state == new.allow_validation_state
             && *enforce_first_as == new.enforce_first_as
             && *gr_mode == new.gr_mode
             && *gr_notification == new.gr_notification

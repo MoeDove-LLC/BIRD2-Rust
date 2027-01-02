@@ -240,6 +240,19 @@ protocol bgp {
   - Before: Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others.
   - Now: `validate` is on by default for external neighbors. Rules which are not valid are unreachable and are not announced. When the base table has no trie, it gets one, also in a running daemon without losing its routes. When a session which imports flow specifications has no channel for unicast routes, there is a warning, because rules are valid only when the unicast routes come from the same neighbor by another session. Sessions inside of the AS and the confederation stay without validation by default.
   - Old behaviour: `validate off` in the channel
+- **Origin validation state from external neighbors** (RFC 8097 2)
+  - Before: The extended community with the state of origin validation (0x4300) was accepted from everybody, so another AS could tell a filter that a route is valid.
+  - Now: It is removed from routes of external neighbors with a message. Other extended communities of the route stay. Neighbors in the same AS or confederation are not concerned, and a route server can still add the community for its clients in the export filter.
+  - Old behaviour: `allow origin validation state`, which also sends it to this neighbor
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65001; neighbor 192.0.2.9 as 65009;          # another AS of the same operator
+        allow origin validation state;
+        ipv4 { import all; export all; };
+}
+```
+
 - **Communities on a route server** (RFC 7947 2.2, 2.2.4)
   - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
   - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.

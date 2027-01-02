@@ -132,6 +132,11 @@ channel 会保存收到的全部路由，实测 20 万条多占 15 MB。\
 **20. 错误数据一律拒收**：AS_PATH 里有 AS 0 的 BGP 路由、度量值为 0 的 RIP 路由，以及某些旧设备在第一个 KEEPALIVE 之前就发来的 UPDATE。\
 检查：`birdc 'show route where bgp_path ~ [= * 0 * =]'`。退回：只有最后一种可以，`allow missing keepalive;`
 
+**21. 忽略外部邻居发来的起源验证状态**（RFC 8097），例如路由服务器替客户检查 RPKI 后附上的结果。过滤器里判断这个 community 的语句
+不再匹配。\
+检查：`birdc 'show route where bgp_ext_community ~ [(generic, 0x43000000, *)]'`。退回：`allow origin validation state;`，
+写了它之后也会把这个状态发给该邻居
+
 ## 全部保持旧行为
 
 如果想先换程序、再逐项改行为，可以从这份配置开始，它包含了恢复旧行为的全部选项。把这些行抄进自己的协议或模板；channel 和接口里的
@@ -162,6 +167,7 @@ protocol bgp neighbor1 {
         refusal damping off;                    # new
         allow missing keepalive;                # new
         allow local cluster id;                 # new
+        allow origin validation state;          # new，同时也会发送
         ipv4 {
                 import all; export all;
                 import table off;
@@ -230,7 +236,7 @@ protocol aggregator {                           # 只在用了 `aggregate to` �
 
 之后每次去掉一行，用 `birdc configure timeout 300` 加载，按下文的方法对比，没问题再执行 `birdc configure confirm`。改动下面这些选项
 会重启会话：`deterministic med`、`interpret communities`、`long lived graceful restart`、`send hold time`、`refusal damping`、
-`allow local cluster id`、`import table`。改 `rfc1583compat` 会重启 OSPF，改 `check link` 会重启 `direct` 协议。
+`allow local cluster id`、`allow origin validation state`、`import table`。改 `rfc1583compat` 会重启 OSPF，改 `check link` 会重启 `direct` 协议。
 
 [改动表](MIGRATION.md#all-changes)里没有列出选项的，**都不能退回**。其中可能在网络里察觉到的有：
 
