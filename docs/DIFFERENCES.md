@@ -1549,6 +1549,11 @@ Graceful restart:
 - A signal which comes while the previous one is being handled is lost in C, one
   which comes just before waiting is delayed up to 3 seconds; here it is handled
   at once.
+- `bird` in C goes to the background before it uses the configuration, and ends with status 0
+  even when the daemon cannot start (`Cannot determine router ID`). Here it waits until the
+  configuration is in use, reports the error to the terminal and ends with status 1. A failed start,
+  also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
+  removes them.
 - `SIGINT` (Ctrl-C with `-f` or `-d`) kills C, which leaves the control socket
   and PID file behind; here it is a regular shutdown and only the second one
   kills.

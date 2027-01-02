@@ -3,7 +3,7 @@
 
 use crate::check;
 use std::ffi::{CStr, CString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// Name of a failed system call with its error, printed as `setgid: %m`.
@@ -129,17 +129,44 @@ pub fn drop_uid(uid: u32) -> Result<(), CallError> {
     }
 }
 
+/// The process which was started by the user and waits for the result.
+pub struct Launcher(io::PipeWriter);
+
+/// What the launcher hears about a success.
+const STARTED: &[u8] = b"\0";
+
+impl Launcher {
+    /// The daemon works. The launcher may be gone, which does not matter.
+    pub fn started(mut self) {
+        let _ = self.0.write_all(STARTED);
+    }
+    pub fn failed(mut self, reason: &str) {
+        let _ = self.0.write_all(reason.as_bytes());
+    }
+}
+
 /// Continue in a child process detached from the terminal. The parent exits
-/// here. Must be called before any thread is created.
-pub fn daemonize() -> Result<(), CallError> {
-    // SAFETY: there is one thread only, so the child is in a consistent state;
-    // descriptors 0 to 2 are not owned by any object.
-    unsafe {
-        let pid = libc::fork();
-        call("fork", pid)?;
-        if pid > 0 {
-            libc::_exit(0);
+/// here, when it hears that the child works, or with an error, which is passed to
+/// `report`. Must be called before any thread is created.
+pub fn daemonize(report: impl FnOnce(&str)) -> Result<Launcher, CallError> {
+    let (mut reader, writer) = io::pipe().map_err(|err| CallError { call: "pipe", err })?;
+    // SAFETY: there is one thread only, so the child is in a consistent state.
+    let pid = unsafe { libc::fork() };
+    call("fork", pid)?;
+    if pid > 0 {
+        drop(writer);
+        let mut result = vec![];
+        let _ = reader.read_to_end(&mut result);
+        if result == STARTED {
+            exit_now(0);
         }
+        // Nothing when it was killed.
+        let reason = String::from_utf8_lossy(&result);
+        report(if reason.is_empty() { "The daemon ended during its start" } else { &reason });
+        exit_now(1);
+    }
+    // SAFETY: descriptors 0 to 2 are not owned by any object.
+    unsafe {
         libc::setsid();
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         call("Cannot open /dev/null", null)?;
@@ -150,7 +177,7 @@ pub fn daemonize() -> Result<(), CallError> {
             libc::close(null);
         }
     }
-    Ok(())
+    Ok(Launcher(writer))
 }
 
 /// Name of the machine (`get_hostname`).
@@ -187,8 +214,12 @@ impl PidFile {
         file.set_len(0).map_err(err("ftruncate"))?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
+    /// Remove the file, unless there is still the number of somebody else.
     pub fn unlink(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        let is_old = self.file.as_ref().is_some_and(|f| f.metadata().is_ok_and(|m| m.len() > 0));
+        if !is_old {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
