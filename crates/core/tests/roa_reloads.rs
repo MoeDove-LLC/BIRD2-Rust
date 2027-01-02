@@ -10,7 +10,7 @@ mod common;
 
 use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
-use common::{FAKE, Lab, hooks};
+use common::{hooks, Lab, FAKE};
 use std::collections::BTreeSet;
 
 /// xorshift64*, so that failures are repeatable.
@@ -326,7 +326,11 @@ impl World {
                 .iter()
                 .filter(|h| {
                     let h = h.strip_prefix("f1: ipv4 ").unwrap_or("");
-                    if dir == 0 { h == "refeed" || h == "feed" } else { h == "reload" || h == "start" }
+                    if dir == 0 {
+                        h == "refeed" || h == "feed"
+                    } else {
+                        h == "reload" || h == "start"
+                    }
                 })
                 .count();
             self.counts[dir] += autos;
@@ -581,10 +585,13 @@ fn interval_after_a_postponed_feed() {
 fn cost_of_a_change_without_reloads() {
     for count in [0, 500, 1000, 2000, 4000] {
         let mut text =
-            "roa4 table e { min settle time 0 ms; max settle time 0 ms; }; protocol fake re { roa4; }".to_string();
+            "roa4 table e { min settle time 0 ms; max settle time 0 ms; }; protocol fake re { roa4; }"
+                .to_string();
         for i in 0..count {
             let check = "where roa_check(e, net, 1) != ROA_INVALID";
-            text += &format!(" protocol fake f{i} {{ ipv4 {{ rpki reload off; import {check}; export {check}; }}; }}");
+            text += &format!(
+                " protocol fake f{i} {{ ipv4 {{ rpki reload off; import {check}; export {check}; }}; }}"
+            );
         }
         let mut l = Lab::new(&[&FAKE]);
         l.configure(&text);
