@@ -217,6 +217,13 @@ class Lab:
 
         self.wait(up, timeout, f"{node.name}: {proto} up {info}")
 
+    def ended(self):
+        """Processes which ended although nobody has stopped them or waited for their end."""
+        # The code is set when a scenario asks for it.
+        new = [p for p in self.procs if p.returncode is None and p.poll() is not None]
+        stopped = (-signal.SIGTERM, -signal.SIGKILL)
+        return [f"{' '.join(p.args[4:])[:200]} ended with {p.returncode}" for p in new if p.returncode not in stopped]
+
     def close(self, keep=None):
         for n in self.nodes.values():
             crashed = n.proc and n.proc.poll() not in (None, 0)

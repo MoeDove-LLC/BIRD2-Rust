@@ -133,8 +133,8 @@ The interoperability tests connect both implementations in network namespaces an
 compare routes, messages and output. They need `unshare` for users and no root.
 
 The scenarios `ao_real` (TCP-AO) and `mpls_real` (MPLS) need support in the kernel,
-iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is shown in
-the result line, but counted as passed in the summary.
+iproute2, `ss`, `ping` and `tcpdump`. Without them their result is `SKIP`, which does not count as
+passed. With `--strict`, it is a failure.
 
 ## Performance
 

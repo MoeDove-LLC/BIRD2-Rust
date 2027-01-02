@@ -10,6 +10,9 @@ the scenario itself. Scenarios of features which the original does not have are
 marked by `new_only`; they always have the new implementation on the side `a`,
 unless they are named together with `--baseline`. `--baseline --marked` runs just
 them, to find those which a new version of the original passes.
+
+A scenario which needs something that is not there returns a text beginning with "skipped". Its
+result is SKIP, and it does not count as passed. With `--strict`, it is a failure.
 """
 
 import argparse
@@ -25,6 +28,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE]
 import netlab  # noqa: E402
 
+# Status of a process which has skipped its scenario
+SKIPPED = 77
+
 
 def discover(patterns):
     tests = []
@@ -34,6 +40,8 @@ def discover(patterns):
             for n, fn in vars(m).items():
                 if n.startswith("test_") and callable(fn):
                     tests.append((f"{f[:-3]}.{n[5:]}", fn))
+    if unknown := [p for p in patterns if not any(p in t[0] for t in tests)]:
+        sys.exit(f"no scenarios {', '.join(unknown)}")
     return [t for t in tests if not patterns or any(p in t[0] for p in patterns)]
 
 
@@ -71,13 +79,16 @@ def run_one(name, fn, pair, args):
         ok, msg = False, str(e)
     except Exception:
         ok, msg = False, traceback.format_exc(limit=-3)
+    if ended := lab.ended():
+        ok, msg = False, "; ".join([*([msg] if msg else []), *ended])
+    result = "FAIL" if not ok else "SKIP" if msg.startswith("skipped") else "ok"
     keep = None
     if args.keep and (not ok or args.keep_all):
         keep = os.path.join(args.keep, f"{name}-{pair[0]}-{pair[1]}")
         os.makedirs(keep, exist_ok=True)
     lab.close(keep)
-    print(("ok   " if ok else "FAIL ") + f"{name} [{pair[0]}-{pair[1]}]" + (f": {msg}" if msg else ""), flush=True)
-    return 0 if ok else 1
+    print(f"{result:4} {name} [{pair[0]}-{pair[1]}]" + (f": {msg}" if msg else ""), flush=True)
+    return {"ok": 0, "FAIL": 1, "SKIP": SKIPPED}[result]
 
 
 def main():
@@ -88,6 +99,7 @@ def main():
     ap.add_argument("--baseline", action="store_true", help="run ref-ref only")
     ap.add_argument("--marked", action="store_true", help="only scenarios marked by `new_only`")
     ap.add_argument("--pair", help="run a single pair, such as new-ref")
+    ap.add_argument("--strict", action="store_true", help="fail when a scenario is skipped")
     ap.add_argument("--keep", help="directory for logs of failed scenarios")
     ap.add_argument("--keep-all", action="store_true", help="keep logs of successful ones too")
     ap.add_argument("-j", type=int, default=8, help="scenarios running at once (they mostly wait)")
@@ -109,7 +121,7 @@ def main():
     todo = [(n, p, getattr(fn, "weight", 1)) for n, fn, marked in tests for p in pairs if (marked or not args.marked) and (p[0] == "new" or has_all or not marked)]
     # Long scenarios first, so that they do not run alone at the end.
     todo.sort(key=lambda t: -t[2])
-    running, failed, total, start = [], 0, len(todo), time.monotonic()
+    running, results, total, start = [], [], len(todo), time.monotonic()
     while todo or running:
         while todo and len(running) < args.j and (place := take_place(args.places)):
             n, p, _ = todo.pop(0)
@@ -121,11 +133,14 @@ def main():
             place.close()
         for r in running[:]:
             if r.poll() is not None:
-                failed += r.returncode != 0
+                results.append(r.returncode)
                 running.remove(r)
         time.sleep(0.1)
-    print(f"{total - failed} of {total} passed in {time.monotonic() - start:.0f} s")
-    return 1 if failed else 0
+    passed, skipped = results.count(0), results.count(SKIPPED)
+    print(f"{passed} of {total} passed in {time.monotonic() - start:.0f} s" + (f", not run: {skipped}" if skipped else ""))
+    # Nothing is proved when nothing ran.
+    is_good = passed > 0 and passed + (0 if args.strict else skipped) == total
+    return 0 if is_good else 1
 
 
 if __name__ == "__main__":

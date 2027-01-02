@@ -120,7 +120,7 @@ flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 
 `unshare`，不需要 root。
 
 `ao_real`（TCP-AO）和 `mpls_real`（MPLS）需要内核支持，以及 iproute2、`ss`、`ping` 和
-`tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
+`tcpdump`。缺少时结果显示为 `SKIP`，不计入通过数；加上 `--strict` 则算作失败。
 
 ## 性能
 
