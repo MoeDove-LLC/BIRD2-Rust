@@ -250,6 +250,31 @@ fn silent_command_of_a_closed_session() {
     assert!(core.cli.sessions.is_empty() && count.get() < 20);
 }
 
+/// The same while more input is waiting than what is read at once.
+#[test]
+fn silent_command_of_a_closed_session_with_much_input() {
+    let (mut core, _, mut client) = setup("silent3");
+    let cli = core.cli.sessions[0].clone();
+    let count = Rc::new(Cell::new(0));
+    let c = count.clone();
+    cli.set_cont(Box::new(move |_, _| {
+        c.set(c.get() + 1);
+        false
+    }));
+    client.send(&"\n".repeat(3 * INPUT_MAX));
+    core.event_schedule(cli.event.get());
+    let start = Instant::now();
+    while cli.input.borrow().buf.len() <= INPUT_MAX {
+        core.run_once(Btime(0));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    assert_eq!(core.cli.sessions.len(), 1);
+    drop(client);
+    let before = count.get();
+    (0..10_000).for_each(|_| core.run_once(Btime(0)));
+    assert!(core.cli.sessions.is_empty(), "{} steps", count.get() - before);
+}
+
 #[test]
 fn log_echo() {
     let (mut core, _, mut client) = setup("echo");

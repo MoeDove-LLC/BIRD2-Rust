@@ -56,6 +56,10 @@ struct Input {
 }
 
 impl Input {
+    /// Is there space for more? Otherwise nothing is read, and so the end of the connection is not noticed.
+    fn wants_rx(&self) -> bool {
+        !self.eof && self.buf.len() <= INPUT_MAX
+    }
     /// Take the next line (`cli_get_command`), an error is a too long one.
     fn next(&mut self) -> Option<Result<String, ()>> {
         let end = self.buf.iter().position(|c| *c == b'\n');
@@ -472,7 +476,7 @@ impl Core {
     fn cli_receive(&mut self, cli: &CliRef, data: &[u8]) {
         let mut input = cli.input.borrow_mut();
         input.buf.extend_from_slice(data);
-        if input.buf.len() > INPUT_MAX {
+        if !input.wants_rx() {
             self.sk_pause_rx(cli.sock.get(), true);
         }
         drop(input);
@@ -532,7 +536,9 @@ impl Core {
     fn cli_step(&mut self, cli: &CliRef) {
         // Nobody waits for the end of a command, which may be long and without output.
         let is_working = cli.cont.borrow().is_some();
-        if is_working && cli.input.borrow().eof && self.sk_is_hung_up(cli.sock.get()) {
+        if is_working && !cli.input.borrow().wants_rx() && self.sk_is_hung_up(cli.sock.get()) {
+            // There may be input which was not read.
+            cli.input.borrow_mut().eof = true;
             return self.cli_disconnected(cli, 0);
         }
         cli.copy_echo();
