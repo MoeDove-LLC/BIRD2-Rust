@@ -150,19 +150,19 @@ impl Ip4 {
             _ => (Host, Site),
         })
     }
+    /// Length of the classful network with the address.
+    pub const fn class_len(self) -> u8 {
+        match self.0 {
+            0 => 0,
+            1..0x8000_0000 => 8,
+            0x8000_0000..0xc000_0000 => 16,
+            _ => 24,
+        }
+    }
     /// Natural mask of a classful network (`ip4_class_mask`).
     pub fn class_mask(self) -> Ip4 {
-        let a = self.0;
-        let mut m: u32 = match a {
-            0 => 0,
-            _ if a < 0x8000_0000 => 0xff00_0000,
-            _ if a < 0xc000_0000 => 0xffff_0000,
-            _ => 0xffff_ff00,
-        };
-        if a & !m != 0 {
-            m = !0;
-        }
-        Ip4(m)
+        let m = Ip4::mkmask(self.class_len());
+        if self.and(m) == self { m } else { Ip4(!0) }
     }
     /// The other host of a /31 network.
     pub const fn opposite_m1(self) -> Ip4 {

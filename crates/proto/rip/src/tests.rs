@@ -289,6 +289,26 @@ fn lost_interface() {
     assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
 }
 
+/// Within our own network, whose mask is known, an address without a mask may be that of a subnet (RFC 2453 3.7).
+#[test]
+fn subnets_without_a_mask() {
+    let mut r = Router::new("", "");
+    // The sender is in the networks of two addresses, and the other interface has another mask.
+    r.lab.iface("eth1", 1, &["10.0.0.1/16", "10.0.1.1/24"]);
+    r.lab.iface("eth2", 2, &["172.16.5.1/20"]);
+    let entries = ["10.0.3.0/0", "10.0.3.7/0", "10.0.0.0/0", "172.16.16.0/0", "172.17.0.0/0", "192.0.2.0/25"];
+    r.response(1, "10.0.1.2", None, &entries.map(|n| (n, 2)));
+    let seen = |r: &Router| r.routes().iter().map(|r| r.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>();
+    let expected = ["10.0.0.0/8", "10.0.3.0/24", "10.0.3.7/32", "172.16.16.0/32", "172.17.0.0/16", "192.0.2.0/25"];
+    assert_eq!(seen(&r), expected);
+    // They are also withdrawn in this way.
+    r.response(1, "10.0.1.2", None, &entries.map(|n| (n, 16)));
+    assert_eq!(seen(&r), [""; 0]);
+    r.response(2, "172.16.5.2", None, &entries.map(|n| (n, 2)));
+    let expected = ["10.0.0.0/8", "10.0.3.0/32", "10.0.3.7/32", "172.16.16.0/20", "172.17.0.0/16", "192.0.2.0/25"];
+    assert_eq!(seen(&r), expected);
+}
+
 #[test]
 fn first_version() {
     let mut r = Router::new("", "version 1;");

@@ -30,9 +30,9 @@ tests = ["dead_neighbor_on_demand_circuits", "unanswered_requests_on_demand_circ
 title = "RIPv2 entries without a mask"
 rfc = "RFC 2453 4.3"
 before = "An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route."
-now = "A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host."
-files = ["crates/proto/rip/src/packet.rs"]
-tests = ["validation"]
+now = "A zero mask means that it is missing, so the entry is a classful network, a subnet or a host. It is a subnet when it belongs to the classful network of the interface with the neighbor and has no host bits according to the mask there (RFC 2453 3.7): with 10.0.1.1/24 on the interface, 10.0.3.0 is 10.0.3.0/24."
+files = ["crates/proto/rip/src/packet.rs", "crates/proto/rip/src/neighbor.rs"]
+tests = ["validation", "subnets_without_a_mask", "rfc_rip.missing_masks"]
 
 [["Protocol rip"]]
 title = "Metric zero and network zero in RIP"

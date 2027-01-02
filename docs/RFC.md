@@ -79,7 +79,7 @@ protocol rip {
 
 - **RIPv2 entries without a mask** (RFC 2453 4.3)
   - Before: An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route.
-  - Now: A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host.
+  - Now: A zero mask means that it is missing, so the entry is a classful network, a subnet or a host. It is a subnet when it belongs to the classful network of the interface with the neighbor and has no host bits according to the mask there (RFC 2453 3.7): with 10.0.1.1/24 on the interface, 10.0.3.0 is 10.0.3.0/24.
 - **Metric zero and network zero in RIP** (RFC 2453 3.9.2, RFC 2080 2.4.2)
   - Before: Routes with the metric 0 were accepted and won over all others. 0.0.0.0/8 and longer prefixes of 0.0.0.0, and ::/128, were accepted too. A filter with `rip_metric = 0` made us send zero.
   - Now: Such routes are ignored with the message "invalid metric" or "invalid prefix", in RIPv1, RIPv2 and RIPng. When a filter sets `rip_metric = 0` for an exported route, it is reported as other wrong values are, and 1 is sent.

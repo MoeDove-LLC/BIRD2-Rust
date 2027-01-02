@@ -124,13 +124,20 @@ impl Block4 {
         self.network.class_mask().masklen().unwrap_or(32)
     }
     /// Length of the prefix, `None` for an invalid mask. A mask of zero means that there is none
-    /// (RFC 2453, section 4.3), so the entry is understood as in RIPv1.
-    fn length(&self) -> Option<u8> {
-        if self.netmask.is_zero() {
-            Some(self.class_length())
-        } else {
-            self.netmask.masklen()
+    /// (RFC 2453, section 4.3). Then it is the address of a classful network, of a subnet, when the
+    /// mask in this network is known from our own `subnet`, or of a host (section 3.7).
+    fn length(&self, subnet: Option<&NetAddr>) -> Option<u8> {
+        if !self.netmask.is_zero() {
+            return self.netmask.masklen();
         }
+        let (a, class) = (self.network, self.network.class_len());
+        let is_subnet = |n: &&NetAddr| {
+            n.pxlen() > class && a.in_net(n.prefix().to_ip4(), class) && a.and(Ip4::mkmask(n.pxlen())) == a
+        };
+        Some(match self.class_length() {
+            32 => subnet.filter(is_subnet).map_or(32, NetAddr::pxlen),
+            len => len,
+        })
     }
     /// Without fields missing in RIPv1.
     pub fn into_v1(self) -> Block4 {
@@ -205,11 +212,11 @@ impl Block {
             Block::V6(_) => !self.is_next_hop(),
         }
     }
-    /// Network of a valid route.
-    pub fn network(&self) -> Option<NetAddr> {
+    /// Network of a valid route. For `subnet`, see [`RouteReader::subnet`].
+    pub fn network(&self, subnet: Option<&NetAddr>) -> Option<NetAddr> {
         let mut net = match self {
             _ if !self.is_route() => return None,
-            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length()? },
+            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length(subnet)? },
             Block::V6(b) if b.pxlen > IP6_MAX_PREFIX_LENGTH => return None,
             Block::V6(b) => NetAddr::Ip6 { prefix: b.prefix, pxlen: b.pxlen },
         };
@@ -285,6 +292,8 @@ pub struct RxRoute {
 pub struct RouteReader {
     /// Interpret routes according to RIPv1.
     pub v1: bool,
+    /// Our network with the neighbor, whose mask is missing in some routes of RIPv2
+    pub subnet: Option<NetAddr>,
     /// Refuse nonzero values in fields which RIPv1 does not have.
     pub check_zero: bool,
     pub infinity: u32,
@@ -308,7 +317,8 @@ impl RouteReader {
         let (mut net, mut tag, mut next_hop, metric) = match b {
             Block::V4(b) => {
                 // RIPv1 has no mask, which is checked below.
-                let pxlen = if self.v1 { b.netmask.masklen() } else { b.length() }.unwrap_or(INVALID);
+                let pxlen = if self.v1 { b.netmask.masklen() } else { b.length(self.subnet.as_ref()) };
+                let pxlen = pxlen.unwrap_or(INVALID);
                 (NetAddr::Ip4 { prefix: b.network, pxlen }, b.tag, IpAddr::from_ip4(b.next_hop), b.metric)
             }
             Block::V6(b) => {
@@ -362,7 +372,7 @@ mod tests {
         IpAddr::parse(s).unwrap()
     }
     fn reader(v1: bool) -> RouteReader {
-        RouteReader { v1, check_zero: true, infinity: 16, next_hop: IpAddr::NONE }
+        RouteReader { v1, subnet: None, check_zero: true, infinity: 16, next_hop: IpAddr::NONE }
     }
     fn read(r: &mut RouteReader, pkt: &[u8], ng: bool) -> Vec<String> {
         let h = Header::parse(pkt, None).unwrap();
@@ -468,8 +478,21 @@ mod tests {
         r.check_zero = false;
         assert_eq!(check(&mut r, route("10.0.0.0", "255.255.0.0", 1)), "10.0.0.0/8 tag 0 via ::");
         // It is the same in a request.
-        assert_eq!(route("10.0.0.0", "0.0.0.0", 0).network(), Some(net("10.0.0.0/8")));
-        assert_eq!(route("0.0.0.0", "0.0.0.0", 0).network(), Some(net("0.0.0.0/0")));
+        assert_eq!(route("10.0.0.0", "0.0.0.0", 0).network(None), Some(net("10.0.0.0/8")));
+        assert_eq!(route("0.0.0.0", "0.0.0.0", 0).network(None), Some(net("0.0.0.0/0")));
+        for (subnet, want) in [
+            ("10.0.1.0/24", "10.0.4.0/24"),
+            ("10.0.16.0/22", "10.0.4.0/22"),
+            // There are host bits, or nobody knows.
+            ("10.0.16.0/20", "10.0.4.0/32"),
+            ("10.0.1.2/32", "10.0.4.0/32"),
+            ("10.0.0.0/8", "10.0.4.0/32"),
+            ("0.0.0.0/0", "10.0.4.0/32"),
+            ("11.0.1.0/24", "10.0.4.0/32"),
+        ] {
+            let n = route("10.0.4.0", "0.0.0.0", 0).network(Some(&net(subnet)));
+            assert_eq!(n, Some(net(want)), "{subnet}");
+        }
 
         for n in ["10.7.0.0/16", "2001:db8::/32"] {
             for (metric, is_valid) in [(0, false), (1, true), (16, true), (17, false)] {

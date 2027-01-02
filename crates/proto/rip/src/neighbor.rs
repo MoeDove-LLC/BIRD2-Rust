@@ -77,6 +77,12 @@ impl Rip {
                 .neigh_lookup(self.id, addr, Some(&i.iface), NeighFlags::empty())
                 .is_some_and(|(scope, _)| scope > Scope::Host)
     }
+    /// Network of our address near a neighbor, or near a diagnostic program.
+    pub(crate) fn subnet_with(&self, ifa: IfaceId, addr: IpAddr) -> Option<NetAddr> {
+        let addrs = self.ifaces.get(ifa)?.iface.addrs.borrow();
+        let near = addrs.iter().map(|a| &a.prefix).filter(|n| n.contains(addr));
+        near.max_by_key(|n| n.pxlen()).cloned()
+    }
     /// Existing or new neighbor which has sent a valid packet
     /// (`rip_get_neighbor`).
     pub(crate) fn get_neighbor(&mut self, core: &mut Core, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {

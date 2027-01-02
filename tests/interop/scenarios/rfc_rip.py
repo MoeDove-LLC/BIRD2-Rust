@@ -2,13 +2,14 @@
 
 import hashlib
 import hmac
+import ipaddress
 import signal
 import struct
 import time
 
 from netlab import check
 
-from .rip import FAST_DEMAND, alone, block4, config, has, header, lacks, pair, routes4, routes6, update
+from .rip import FAST_DEMAND, Udp, alone, block4, config, has, header, lacks, pair, routes4, routes6, update
 
 
 def test_demand_dead(lab, a, b):
@@ -57,6 +58,30 @@ def test_demand_next_hop(lab, a, b):
         for u, parse, net, via in ((u4, routes4, "10.99.0.0/16", via4), (u6, routes6, "2001:db8:99::/48", via6)):
             route = u.expect(lambda d, _: d[0] in (2, 10) and len(d) % 20 == start and parse(d, start).get(net), "the route")
             check(route == (1, 0, via), str(route))
+
+
+def test_missing_masks(lab, a, b):
+    """A mask of zero is a missing one (RFC 2453 4.3). Within our own network, whose mask is known, such an address may be
+    that of a subnet (3.7), in routes and in requests of diagnostic programs."""
+    nets = {"10.1.3.0": "10.1.3.0/24", "10.1.3.7": "10.1.3.7/32", "172.17.1.0": "172.17.1.0/32", "172.17.0.0": "172.17.0.0/16"}
+    routes = "".join(f"route {n} blackhole;" for n in nets.values())
+    n, u, _ = alone(lab, a, v4=("10.1.1.1/24", "10.1.1.2/24"), iface="update time 60;", more4=routes + "route 0.0.0.0/0 blackhole;")
+    query = Udp(lab.nodes["p1"], "to-n", 520, "224.0.0.9", bind_port=0)
+
+    def entries(addresses, metric):
+        return b"".join(struct.pack("!HH", 2, 0) + ipaddress.ip_address(x).packed + struct.pack("!8xI", metric) for x in addresses)
+
+    def ask():
+        query.send(header(1) + entries([*nets, "10.1.4.0"], 0), "10.1.1.1")
+        return query.expect(lambda d, _: d[0] == 2 and {net: r[0] for net, r in routes4(d).items()}, "an answer", 1)
+
+    expected = {**{f"{x}/0": 1 for x in nets}, "10.1.4.0/0": 16}
+    lab.wait(lambda: ask() == expected, 5, "an answer with all routes")
+    n.reconfigure(config(1, iface="update time 60;"))
+    lab.wait(lambda: all(lacks(n, net) for net in nets.values()), 5, "the end of static routes")
+    u.send(header(2) + entries(nets, 1), "10.1.1.1")
+    lab.wait(lambda: all(has(n, net, "via 10.1.1.2") for net in nets.values()), 5, "routes")
+    check(lacks(n, "0.0.0.0/0"), "a default route")
 
 
 def test_auth_4822(lab, a, b):
@@ -124,5 +149,5 @@ def test_last_key(lab, a, b):
     lab.wait(lambda: lacks(n1, "10.2.0.0/16") and lacks(n2, "10.1.0.0/16"), 10, "the end of routing")
 
 
-for t in (test_demand_dead, test_demand_passive, test_demand_next_hop, test_auth_4822, test_auth_change, test_last_key):
+for t in (test_demand_dead, test_demand_passive, test_demand_next_hop, test_missing_masks, test_auth_4822, test_auth_change, test_last_key):
     t.new_only = True
