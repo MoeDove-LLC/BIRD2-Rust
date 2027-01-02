@@ -1590,7 +1590,8 @@ Graceful restart:
   at once.
 - `bird` in C goes to the background before it uses the configuration, and ends with status 0
   even when the daemon cannot start (`Cannot determine router ID`). Here it waits until the
-  configuration is in use, reports the error to the terminal and ends with status 1. A failed start,
+  configuration is in use, reports the error to the terminal and ends with status 1. `SIGINT` and
+  `SIGTERM` sent to it meanwhile end the daemon, too. A failed start,
   also with a wrong configuration, leaves the control socket and the PID file behind in C; here it
   removes them.
 - At its end C removes the PID file also when another daemon has written its number there

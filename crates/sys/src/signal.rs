@@ -71,6 +71,48 @@ pub fn signal_init(waker: Waker) -> io::Result<()> {
     install(libc::SIGPIPE, libc::SIG_IGN, 0)
 }
 
+/// Who gets signals instead of this process, and the last one of them
+static HEIR: AtomicI32 = AtomicI32::new(0);
+static PASSED: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn pass(sig: libc::c_int) {
+    // SAFETY: the location of errno is always valid in a running thread, and the other call has no memory arguments.
+    unsafe {
+        let errno = *libc::__errno_location();
+        libc::kill(HEIR.load(SeqCst), sig);
+        *libc::__errno_location() = errno;
+    }
+    PASSED.store(sig, SeqCst);
+}
+/// This process just waits for a child. Who wants to end it means the child.
+pub(crate) fn pass_to(child: libc::pid_t) {
+    HEIR.store(child, SeqCst);
+    for (sig, h) in [
+        (libc::SIGINT, pass as extern "C" fn(libc::c_int) as libc::sighandler_t),
+        (libc::SIGTERM, pass as extern "C" fn(libc::c_int) as libc::sighandler_t),
+        (libc::SIGHUP, libc::SIG_DFL),
+        (libc::SIGUSR1, libc::SIG_DFL),
+    ] {
+        let _ = install(sig, h, libc::SA_RESTART);
+    }
+    // One may have come since the child was made.
+    if take(Request::Shutdown) {
+        pass(libc::SIGTERM);
+    }
+}
+/// When a signal was passed on, wait for the end of the child, and end by the same signal.
+pub(crate) fn end_if_passed() {
+    let sig = PASSED.load(SeqCst);
+    if sig != 0 {
+        // SAFETY: the calls do not write to memory.
+        unsafe {
+            libc::waitpid(HEIR.load(SeqCst), std::ptr::null_mut(), 0);
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+}
+
 /// Writing to a pipe which nobody reads fails instead of ending the program.
 pub(crate) fn ignore_broken_pipes() {
     // SAFETY: the call has no memory arguments.
