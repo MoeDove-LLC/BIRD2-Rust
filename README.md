@@ -1,6 +1,6 @@
 # BIRD in Rust
 
-*Claude Oups 5.6, ChatGPT Astra 6.3, Gemini 4 Carbon and Human ✉ ([about the authors](#authors))*
+*Claude Opus 5.6, ChatGPT Astra 6.3, Gemini 4 Carbon and Human ✉ ([about the authors](#authors))*
 
 A rewrite of the [BIRD](https://bird.network.cz/) Internet routing daemon, version
 2.20.1, in Rust. It replaces the programs `bird`, `birdc` and `birdcl`: it reads the
@@ -210,7 +210,7 @@ of the original. The others are:
 
 | Role | Name | Contribution |
 |---|---|---|
-| First author | Claude Oups 5.6 | Highest local preference: it was the one who edited this file |
+| First author | Claude Opus 5.6 | Highest local preference: it was the one who edited this file |
 | Second author | ChatGPT Astra 6.3 | Backup path, takes over when the first author runs out of context |
 | Third author | Gemini 4 Carbon | Carbon by name only, for the real thing see the corresponding author |
 | Ethics review | Mythos 5.2 | No birds were harmed. Some routes were suppressed, but they flapped first |
