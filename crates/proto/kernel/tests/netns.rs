@@ -439,8 +439,9 @@ bird_core::sys::netns_tests! {
     /// Otherwise it would read all of its tables again.
     fn routes_of_a_neighbor_daemon() {
         let mut s = Setup::new();
+        // The default size of the buffer is a setting of the computer, and some have a large one.
         s.lab.configure(
-            "protocol kernel k { scan time 0; ipv4 { export all; }; debug { events }; }
+            "protocol kernel k { scan time 0; netlink rx buffer 50000; ipv4 { export all; }; debug { events }; }
              protocol kernel k6 { scan time 0; ipv6 { export all; }; debug { events }; }
              ipv4 table t; protocol kernel k7 { scan time 0; kernel table 7; ipv4 { table t; export all; }; debug { events }; }",
         );
