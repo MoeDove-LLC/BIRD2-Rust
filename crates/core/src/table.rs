@@ -42,7 +42,7 @@ use lengths::LengthIndex;
 use targets::{Heard, TargetIndex};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 bitflags::bitflags! {
@@ -420,7 +420,8 @@ pub struct Table {
     collided: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
     pub(crate) nhu: Walk,
-    subscribers: Vec<(SubscriptionId, Owner, Hook)>,
+    /// There may be one of each channel whose filters use the table.
+    subscribers: BTreeMap<SubscriptionId, (Owner, Hook)>,
     /// Flowspec tables validated against this one, with use counts.
     flowspec_links: Vec<(TableId, u32)>,
     /// Prefixes which affect validity of flowspec routes in this table.
@@ -607,7 +608,7 @@ impl Core {
             collided: vec![],
             hcu_scheduled: false,
             nhu: Walk::default(),
-            subscribers: vec![],
+            subscribers: BTreeMap::new(),
             flowspec_links: vec![],
             flowspec_trie: (cf.addr_type.is_flow() && !opts.internal).then(Trie::new),
         });

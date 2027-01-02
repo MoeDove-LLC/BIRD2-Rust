@@ -363,14 +363,12 @@ impl Core {
         self.rt_lock_table(t);
         self.rt.last_subscription += 1;
         let id = self.rt.last_subscription;
-        self.tables[t].subscribers.push((id, owner, hook));
+        self.tables[t].subscribers.insert(id, (owner, hook));
         id
     }
     pub fn rt_unsubscribe(&mut self, t: TableId, id: SubscriptionId) {
         let Some(tab) = self.tables.get_mut(t) else { return };
-        let count = tab.subscribers.len();
-        tab.subscribers.retain(|s| s.0 != id);
-        if tab.subscribers.len() < count {
+        if tab.subscribers.remove(&id).is_some() {
             self.rt_unlock_table(t);
         }
     }
@@ -406,11 +404,9 @@ impl Core {
         self.tables[t].base_settle_time = None;
         table_trace(&self.tables[t], D_EVENTS, format_args!("Changes have settled"));
         // Hooks may add and remove subscriptions, even remove the table.
-        for (id, owner, hook) in self.tables[t].subscribers.clone() {
+        for id in self.tables[t].subscribers.keys().copied().collect::<Vec<_>>() {
             let Some(tab) = self.tables.get(t) else { return };
-            if !tab.subscribers.iter().any(|s| s.0 == id) {
-                continue;
-            }
+            let Some((owner, hook)) = tab.subscribers.get(&id).cloned() else { continue };
             match owner {
                 Owner::Proto(pid) if !self.protos.contains(pid) => self.rt_unsubscribe(t, id),
                 _ => hook(self),

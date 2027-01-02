@@ -955,6 +955,38 @@ fn settled_changes() {
     assert_eq!(w.core.tables[t].use_count, users - 1);
 }
 
+/// Hooks are called in the order of subscriptions. One which was removed by a hook before it is not called any more, and
+/// a new one hears about later changes only.
+#[test]
+fn subscriptions_changed_by_hooks() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let called = Rc::new(RefCell::new(vec![]));
+    let note = |name: &'static str| -> Hook {
+        let called = called.clone();
+        Rc::new(move |_| called.borrow_mut().push(name))
+    };
+    let removed = Rc::new(Cell::new(0));
+    let (first, new, id) = (note("first"), note("new"), removed.clone());
+    let changes = move |core: &mut Core| {
+        first(core);
+        if id.get() != 0 {
+            core.rt_unsubscribe(t, id.take());
+            core.rt_subscribe(t, Owner::Core, new.clone());
+        }
+    };
+    w.core.rt_subscribe(t, Owner::Core, Rc::new(changes));
+    removed.set(w.core.rt_subscribe(t, Owner::Core, note("removed")));
+    w.core.rt_subscribe(t, Owner::Core, note("last"));
+    for (i, expected) in [&["first", "last"][..], &["first", "last", "new"]].into_iter().enumerate() {
+        w.update(a, &net(i as u32), 0, 1);
+        w.core.evloop.now += Btime::secs(1);
+        w.core.rt_settle_timer(t);
+        assert_eq!(called.take(), expected);
+    }
+}
+
 /// Before a protocol is stopped, it learns about all changes.
 #[test]
 fn shutdown_after_announcements() {

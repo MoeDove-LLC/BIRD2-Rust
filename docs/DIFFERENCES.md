@@ -317,6 +317,9 @@ Reconfiguration and dumps:
   even when they were disabled or removed meanwhile; here it does not.
 - Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`, and have no
   effect then; here they end, except for the following case.
+- Changes of ROA and ASPA tables while `rpki reload` is off are forgotten by C. When the option is removed,
+  routes stay as they were before these changes until the next one; here they are loaded again then, if
+  there was a change since they passed the filter.
 - While a neighbor restarts gracefully, its routes stay in use. C empties their import table, so a
   route which has become invalid by a change of a ROA table, or is rejected by a new import filter,
   stays too until the neighbor is back, which may take days with long-lived graceful restart.
@@ -398,9 +401,13 @@ Additional options, all of them with the behaviour of C as the default:
 - `disable after cease { hard reset, bfd down }`: new subcodes of Cease, which
   have texts too.
 - `rpki reload interval <n>`: at most one automatic reload in this time after
-  changes of RPKI tables. With it, channels of BGP without import and export tables
-  are reloaded too, by a route refresh. That is not the default, because RFC 9324
-  does not recommend it.
+  changes of RPKI tables, counted from the begin of the last one. With it, channels of BGP
+  without import and export tables are reloaded too, by a route refresh. That is not the
+  default, because RFC 9324 does not recommend it. A reload which waits for the end of the interval is not lost when the
+  configuration changes, and a changed interval applies to it. It is not needed any more when all
+  routes are loaded for another reason. Those which a neighbor announces again after its restart or
+  in a refresh do not count as loaded, so there may be a needless reload afterwards, but never one
+  too few.
 - `send hold time standard`: at least 8 minutes, as recommended by RFC 9687.
 - `advertise domain <text>`: domain name in the hostname capability.
 - `dynamic limit <n>`, `dynamic idle time <n>`, `dynamic release <switch>`: limit of

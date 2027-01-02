@@ -389,6 +389,8 @@ def test_unnumbered(lab, a, b):
         check(len(re.findall(r"via fe80::\S+ on to-n", s)) == 2, s)
     if a != "new":
         return
+    # The other router may have opened the session before its advertisement came.
+    lab.wait(lambda: "fe80::" in n1.show("show route table peers"), 10, "the neighbor")
     # The session continues without the advertisements, but it is the last one.
     n2.cli("disable ra1")
     lab.wait(lambda: "fe80::" not in n1.show("show route table peers"), 10, "loss of the neighbor")
