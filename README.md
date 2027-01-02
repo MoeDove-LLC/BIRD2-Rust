@@ -28,14 +28,14 @@ its SHA-256 and install it:
 
     gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
 It replaces only the programs `bird`, `birdc` and `birdcl`; the service, its user and `/etc/bird`
 are those of the installed package `bird2`. The new program has to accept the configuration
 first. Then the service is restarted, so sessions go down once, and the version before comes
 back by itself when the new one does not work.
 
-    bird2-rust status           # which version is in use
+    sudo bird2-rust status      # which version is chosen and which is running
     sudo bird2-rust off         # the original again; `on` is the way back
     sudo apt remove bird2-rust  # remove it, the original is back
 
@@ -62,7 +62,7 @@ the module `services.bird` of NixOS:
 ## Build and install
 
 Linux only. Needed are Rust (the version tested is in `.github/workflows/ci.yml`) and a
-C compiler (GCC) for the memory allocator and the unwinder.
+C compiler (GCC) for the memory allocator, the unwinder and the cryptography of RPKI over SSH and TLS.
 
     cargo build --release --locked
 
@@ -76,7 +76,7 @@ set by environment variables of the build:
 | `BIRD_VERSION` | the version of the original; `$(tools/version.sh)` tells the exact one, as in packages |
 
 `cargo build --release -p bird --no-default-features` builds the daemon with the
-allocator of the C library, then no C compiler is needed.
+allocator of the C library.
 
 Check a configuration before the replacement of a running daemon:
 

@@ -17,11 +17,12 @@ From the [releases](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), here wi
 The second command has to say `OK`. It finds damaged files. The sums come from the same place
 as the packages, so they do not help when somebody else can write to the repository.
 
-Or build it with `tools/package.sh`; the packages are in `target/dist` then.
+Or build it with `tools/package.sh`; the packages are in `target/dist` then. They may need a
+C library as new as that of the computer on which they were built; `apt` refuses them otherwise.
 
 ## Install
 
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
 - The new program has to accept the configuration first. If it does not, nothing is changed
   and the running daemon goes on. Repair the configuration, then run `sudo bird2-rust on`.
@@ -31,7 +32,7 @@ Or build it with `tools/package.sh`; the packages are in `target/dist` then.
 - New options, such as `import damping`, are for later: the switch is refused when the
   original does not accept the configuration, as there would be no way back.
 
-Say `bird2-rust status` to see which version is chosen and which is running. Daemons which are
+Say `sudo bird2-rust status` to see which version is chosen and which is running. Daemons which are
 not started by `bird.service` use the same programs. Their configurations are checked too, but
 they are not restarted; `status` lists them.
 
