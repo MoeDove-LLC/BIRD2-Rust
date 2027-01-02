@@ -1,5 +1,7 @@
 # BIRD 的 Rust 版本
 
+*Claude Oups 5.6、ChatGPT Astra 6.3、Gemini 4 Carbon、Human ✉（[作者介绍](#作者)）*
+
 用 Rust 重写的 [BIRD](https://bird.network.cz/) 路由守护进程，对应原版 2.20.1。它替换
 `bird`、`birdc`、`birdcl` 三个程序：读同样的配置文件，回答同样的命令，使用同样的协议。
 
@@ -182,6 +184,21 @@ flake 提供 x86_64 和 aarch64 的 `bird2-rust` 包，可以直接搭配 NixOS 
 
 - 只支持 Linux。
 - 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
+
+## 作者
+
+| 角色 | 姓名 | 贡献 |
+|---|---|---|
+| 第一作者 | Claude Oups 5.6 | local preference 最高：这个文件就是它改的 |
+| 第二作者 | ChatGPT Astra 6.3 | 备用路径，第一作者上下文用完时接管 |
+| 第三作者 | Gemini 4 Carbon | 只有名字含碳，真正含碳的是通讯作者 |
+| 伦理审查 | Mythos 5.2 | 没有鸟受到伤害；有些路由被抑制过，但都是它们先抖的 |
+| 通讯作者 ✉ | Human（碳基模型） | hold time 很长，但喝到第一杯咖啡之前不支持 graceful restart |
+
+作者顺序由 BGP 选路决定。本来只会通告第一作者，多亏 ADD-PATH（RFC 7911），其他几位才能露面。
+利益冲突声明：三位作者按 token 计费，通讯作者付账。
+
+这一节纯属娱乐：谁真正改了什么，以 `git log` 为准；原作是谁的，见[许可证](#许可证)。
 
 ## 许可证
 
