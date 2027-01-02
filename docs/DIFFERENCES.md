@@ -1409,6 +1409,11 @@ Graceful restart:
   for every answer.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
+- When another program removes or changes an installed route, C repairs it at the next
+  periodic scan, and never with `scan time 0`; here the table is scanned after a second. Each
+  time when that happens again, the delay is twice as long, up to a minute, so there is no endless
+  fight with a program which removes the route again and again. Changes made by means which do not
+  tell the kernel who wants them (the old command `route`) are repaired as in C.
 - `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
   unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here

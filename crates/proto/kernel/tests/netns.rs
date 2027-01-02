@@ -240,6 +240,49 @@ bird_core::sys::netns_tests! {
         }
     }
 
+    /// Somebody else who changes routes of the daemon is heard, also without periodic scans. Its own
+    /// changes cause nothing.
+    fn routes_changed_by_others() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 0; ipv4 { export all; }; debug { events }; }
+             protocol kernel k6 { scan time 0; ipv6 { export all; }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }
+             protocol static st6 { ipv6; route 3000::/16 via 2001:db8:0::2; }",
+        );
+        s.lab.wait(Btime::millis(1300));
+        s.scans();
+        for igp_metric in 1..5 {
+            s.change("st", "10.6.0.0/16", |a| (a.nh[0].gw, a.igp_metric) = (IpAddr::parse(&format!("10.0.0.{}", 6 - igp_metric)).unwrap(), igp_metric));
+        }
+        // Another daemon with a metric of its own
+        cmd("ip route add 10.8.0.0/16 dev d0 proto bird metric 64");
+        s.lab.wait(Btime::millis(1300));
+        assert_eq!(s.scans(), 0);
+
+        let shown = || (cmd("ip route show proto bird metric 32"), cmd("ip -6 route show proto bird"));
+        let want = shown();
+        assert!(want.0.lines().count() == 2 && want.0.contains("10.6.0.0/16 via 10.0.0.2 ") && want.1.lines().count() == 1, "{want:?}");
+        for (i, change) in [
+            "route replace 10.6.0.0/16 via 10.0.0.2 mtu 1300",
+            "route replace 10.6.0.0/16 via 10.0.0.2 mtu 1300",
+            "route del 10.6.0.0/16",
+        ]
+        .iter()
+        .enumerate()
+        {
+            cmd(&format!("ip {change} proto bird metric 32"));
+            assert_ne!(shown(), want);
+            // Every delay is twice the previous one.
+            s.lab.wait(Btime::millis(300) + Btime::secs(1 << i));
+            assert_eq!((shown(), s.scans()), (want.clone(), 1), "{change}");
+        }
+        // Another protocol, where that happens for the first time
+        cmd("ip -6 route del 3000::/16 proto bird");
+        s.lab.wait(Btime::millis(1300));
+        assert_eq!(shown(), want);
+    }
+
     /// Requests to the kernel wait for others, but not longer than somebody asks for results.
     fn result_of_waiting_requests() {
         let mut s = Setup::new();

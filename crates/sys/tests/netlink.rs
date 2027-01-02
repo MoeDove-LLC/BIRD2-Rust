@@ -282,8 +282,10 @@ fn errors_are_explained() {
 }
 
 fn own_changes_of_routes_are_not_reported() {
-    cmd("ip link set lo up");
-    let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_LINK]);
+    for c in ["ip link set lo up", "ip link add d0 type dummy", "ip link set d0 up"] {
+        cmd(c);
+    }
+    let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_LINK]);
     let mut s = socket();
     events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
@@ -293,9 +295,24 @@ fn own_changes_of_routes_are_not_reported() {
     // Our routes changed by somebody else
     cmd("ip route add blackhole 203.0.113.0/24 proto bird");
     cmd("ip route del blackhole 203.0.113.0/24");
-    cmd("ip route add blackhole 198.51.100.0/24");
-    let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
-    assert!(matches!(e, Event::Route { new: true, route } if route.net == net("198.51.100.0/24")));
+    for is_new in [true, false] {
+        let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
+        assert!(matches!(&e, Event::Route { new, route } if *new == is_new && route.net == net("203.0.113.0/24")), "{e:?}");
+    }
+    // The kernel removes routes of an interface, which is known already.
+    cmd("ip -6 route add 2001:db8:1::/48 dev d0 proto bird");
+    cmd("ip -6 route add 2001:db8:2::/48 dev d0 proto static");
+    cmd("ip link set d0 down");
+    let of_docs = |e: &Event| matches!(e, Event::Route { route, .. } if route.net.to_string().starts_with("2001:db8:"));
+    let mut seen = vec![];
+    while seen.len() < 3 {
+        match wait_for(&mut events, of_docs) {
+            Event::Route { new, route } => seen.push((new, route.net.to_string())),
+            _ => unreachable!(),
+        }
+    }
+    let text = |new, n: &str| (new, n.to_string());
+    assert_eq!(seen, [text(true, "2001:db8:1::/48"), text(true, "2001:db8:2::/48"), text(false, "2001:db8:2::/48")]);
     // Other messages caused by anybody pass.
     cmd("ip link set lo down");
     wait_for(&mut events, |e| matches!(e, Event::Link { .. }));
