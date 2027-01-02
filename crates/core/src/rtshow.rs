@@ -2,7 +2,6 @@
 
 use crate::channel::{ChannelId, ExportState};
 use crate::cli::CliRef;
-use crate::conf::Config;
 use crate::fib::{FibCursor, FibWalk};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, ProtoId};
@@ -157,7 +156,10 @@ struct Show {
     /// Counters at the beginning of the current table.
     before: Counters,
     tables_done: u32,
-    config: Option<Rc<Config>>,
+    /// [`ConfState::commits`] at the beginning
+    ///
+    /// [`ConfState::commits`]: crate::conf::ConfState::commits
+    commits: u64,
     /// Made when it is needed.
     times: Option<Rc<RefCell<TimeFormatter>>>,
 }
@@ -184,7 +186,7 @@ impl Core {
             total: Counters::default(),
             before: Counters::default(),
             tables_done: 0,
-            config: self.config.clone(),
+            commits: self.conf.commits,
             times: None,
         };
         // Results of requests to the kernel are shown, too.
@@ -289,11 +291,7 @@ impl Show {
     /// Continue with a part of the listing; returns `true` at the end
     /// (`rt_show_cont`).
     fn step(&mut self, core: &mut Core, cli: &CliRef) -> bool {
-        let same_config = match (&self.config, &core.config) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        if !same_config {
+        if self.commits != core.conf.commits {
             cli_msg!(cli, 8004, "Stopped due to reconfiguration");
             return true;
         }
@@ -680,6 +678,7 @@ mod tests {
     use super::*;
     use crate::attrs::{Nexthop, Rta, Rtd, Rts};
     use crate::cli::Cli;
+    use crate::conf::{CommitResult, Reconfig};
     use crate::table::TableOpts;
     use crate::testutil::{add_channel, add_proto, table_config, DUMMY};
     use bird_lib::{Btime, Ip4, IpAddr, Rd, Scope};
@@ -888,6 +887,39 @@ mod tests {
         let out = w.finish(&cli);
         assert!(out.ends_with("0000 \n") && out.contains(" networks in table t\n"), "{out}");
         assert!(!w.core.tables.contains(t), "nobody needs the table now");
+    }
+
+    /// The protocol is another one after that, whose channels the listing does not know, so it
+    /// would leave out the rest of the routes.
+    #[test]
+    fn configuration_changes_and_returns_during_listing() {
+        use crate::proto::ProtoClass;
+        static IDLE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
+        let mut core = Core::new(vec![&IDLE]);
+        let finish = |core: &mut Core| {
+            (0..20).for_each(|_| core.run_once(Btime(0)));
+            assert_eq!(core.config_status().0, CommitResult::Done);
+        };
+        let commit = |core: &mut Core, options: &str| {
+            let text = format!("router id 1; ipv4 table a; ipv4 table b; protocol dummy p {{ {options} }}");
+            let cf = core.config_parse_str("test", &text).unwrap();
+            core.config_commit(cf, Reconfig::Hard, Btime::ZERO);
+            finish(core);
+        };
+        commit(&mut core, "");
+        let p = core.find_proto("p").unwrap();
+        let named = |name| *core.table_order.iter().find(|t| core.tables[**t].name == name).unwrap();
+        let tables = vec![named("a"), named("b")];
+        let cli = Cli::detached();
+        core.rt_show(&cli, RtShow { tables, tables_set: true, need_net: true, ..RtShow::default() });
+        core.cli_continue(&cli);
+        assert_eq!(cli.take_output(), "1007-Table a:\n");
+        commit(&mut core, "disabled;");
+        core.config_undo();
+        finish(&mut core);
+        assert_ne!(core.find_proto("p"), Some(p));
+        while core.cli_continue(&cli) {}
+        assert_eq!(cli.take_output(), "8004 Stopped due to reconfiguration\n");
     }
 
     #[test]

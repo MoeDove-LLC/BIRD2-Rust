@@ -478,12 +478,12 @@ files = ["crates/proto/bfd/src/engine.rs", "crates/proto/bfd/src/session.rs"]
 tests = ["session_and_its_end", "end_after_the_neighbor", "bfd.admin_down"]
 
 [["Protocol rpki"]]
-title = "Another session of the RPKI cache"
-rfc = "RFC 8210 5.1"
-before = "When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval."
-now = "The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval."
-files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/transport.rs"]
-tests = ["wrong_session", "wrong_session_of_another_server", "errors_which_keep_routes", "malformed_messages", "random_cache"]
+title = "Another session of one of several RPKI caches"
+rfc = "RFC 8210 5.1 and 10"
+before = "When a cache had another Session ID than before, all records were removed, also those which had come from another server (`backup remote`)."
+now = "Only the records which came from this cache are removed. Those of another one are used until they expire or some cache has sent all its data."
+files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/lib.rs"]
+tests = ["wrong_session_of_another_server"]
 
 [["Protocol rpki"]]
 title = "Records which do not fit to known ones"

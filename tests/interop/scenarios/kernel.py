@@ -703,6 +703,25 @@ def test_overrun(lab, a, b):
     check("Kernel dropped some netlink messages" in n.log(), "nothing was lost, the test is useless")
 
 
+def test_changed_by_others(lab, a, b):
+    """Routes which somebody else removes or changes are repaired without a periodic scan."""
+    n = lab.node("n1")
+    devices(n)
+    n.start(a, scan_time(EXPORT, 0))
+    settled(lab, lambda: tables(n), "routes", lambda r: len(r) > 40)
+    want = tables(n)
+    for command in (
+        "-4 route del 10.1.0.0/16 table main",
+        "-4 route replace blackhole 10.1.5.0/24 metric 32 proto bird",
+        "-4 route flush table 1000",
+        "-6 route flush table main proto bird",
+        "-6 route del 2001:db8:202::/48 via 2001:db8::2 table 1000",
+    ):
+        n.ip(*command.split())
+        check(tables(n) != want, f"{command} has no effect")
+        lab.wait(lambda: tables(n) == want, 8, f"repair after {command}")
+
+
 def monitor(n):
     """Start to record changes of routes made by routing daemons. Returns a function which gives those since its last call."""
     text = lambda f: open(n.path("monitor" + f)).read()
@@ -823,7 +842,7 @@ def test_renamed(lab, a, b):
         check(len(tables(n)) == (5 if a == "ref" and opts else 0), f"routes left without a protocol: {tables(n)}")
 
 
-for f in (test_defects, test_learn_defects, test_overrun, test_same_for_the_kernel):
+for f in (test_changed_by_others, test_defects, test_learn_defects, test_overrun, test_same_for_the_kernel):
     f.new_only = True
 
 

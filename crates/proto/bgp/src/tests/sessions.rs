@@ -1,6 +1,7 @@
 //! Sessions with a neighbor played by the test over real connections.
 
 use super::{hex, update};
+use crate::attrs::{bgp_ea, BA_LOCAL_PREF};
 use crate::error::describe;
 use crate::BGP;
 use bird_core::bgpwatch::{BgpDownReason, BgpEvent, TOPIC_BGP};
@@ -486,6 +487,33 @@ fn messages_of_shutdown() {
     p.expect_error(&mut net.lab, 6, 3);
 }
 
+/// A disabled protocol does not take connections from another one for the same neighbor or range.
+#[test]
+fn disabled_protocol_for_the_same_neighbor() {
+    let twins = |opts: &str| format!("{} {}", passive(opts, "").replace("bgp b1", "bgp b0"), passive("", ""));
+    let mut net = Net::new(&twins("disabled;"));
+    net.establish(&standard_open());
+    assert_eq!(net.lab.state("b0"), "down");
+
+    // The same with a command
+    let mut net = Net::new(&twins(""));
+    net.lab.command("disable b0");
+    net.establish(&standard_open());
+
+    let range = RANGE.replace("bgp dyn", "bgp off").replace("dynamic name \"b\"", "dynamic name \"off\"");
+    let mut net = Net::new(&format!("{} {}", range.replace("OPTS", "disabled;"), RANGE.replace("OPTS", "")));
+    net.establish(&standard_open());
+
+    // Nobody else takes the neighbor of a disabled one.
+    let mut net = Net::new(&format!(
+        "{} {}",
+        passive("disabled;", ""),
+        RANGE.replace("OPTS", "").replace("\"b\"", "\"c\"")
+    ));
+    net.connect().expect_error(&mut net.lab, 6, 5);
+    net.wait_log("b1: Incoming connection from 127.0.0.1");
+}
+
 /// Instance which connects too, without a delay after errors.
 fn active(opts: &str) -> String {
     passive(opts, "").replace("passive;", "connect delay time 1; error wait time 1, 1;")
@@ -710,6 +738,80 @@ fn new_connection_means_a_restart() {
     net.wait_log("Neighbor graceful restart done");
     assert!(!is_stale(&net));
     net.wait_route(true);
+}
+
+/// Routes in the import table are kept too, so they follow changes of ROA tables and of the import
+/// filter, but only the neighbor can confirm them.
+#[test]
+fn restart_with_an_import_table() {
+    let config = |opts: &str, pref: u32, asn: u32| {
+        let channel = format!(
+            "import table; receive limit 2;
+            import filter {{
+                if roa_check(r, net, 65002) = ROA_INVALID then reject;
+                bgp_local_pref = {pref}; accept;
+            }};"
+        );
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+            protocol static roas {{ roa4 {{ table r; }}; route 10.3.0.0/16 max 16 as {asn}; }} {}",
+            passive(opts, &channel)
+        )
+    };
+    let wait_prefs = |net: &mut Net, what: &str, prefs: &[u32]| {
+        net.lab.run_until(what, |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            let mut nets: Vec<_> = t.fib.iter().collect();
+            nets.sort_by(|a, b| a.addr.cmp(&b.addr));
+            let routes = nets.iter().flat_map(|n| n.routes.iter());
+            routes.map(|r| r.attrs.eattrs.get_int(bgp_ea(BA_LOCAL_PREF), 0)).eq(prefs.iter().copied())
+        });
+    };
+    let long = ["max graceful restart time 1; long lived graceful restart aware;", &llgr("80")];
+    for [opts, caps] in [["", GR], long] {
+        let mut net = Net::new(&config(opts, 1, 65002));
+        let mut p = net.establish(&open_with(caps));
+        p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+        p.end_of_rib();
+        wait_prefs(&mut net, "routes", &[1, 1]);
+        drop(p);
+        net.wait_state("start");
+        if !opts.is_empty() {
+            net.wait_log("Neighbor graceful restart timeout");
+        }
+        // Changes of the ROA table, then of the filter
+        net.configure(&config(opts, 1, 7));
+        wait_prefs(&mut net, "removal of an invalid route", &[1]);
+        net.configure(&config(opts, 1, 65002));
+        wait_prefs(&mut net, "return of the route", &[1, 1]);
+        net.configure(&config(opts, 2, 65002));
+        wait_prefs(&mut net, "another filter", &[2, 2]);
+        net.lab.settle();
+        let nets = net.lab.table("master4").fib.iter();
+        assert!(nets.flat_map(|n| n.routes.iter()).all(|r| r.flags.contains(RteFlags::STALE)));
+        let marked = |net: &mut Net| net.lab.cli("show route all").matches("(65535,6)").count();
+        assert_eq!(marked(&mut net), if opts.is_empty() { 0 } else { 2 });
+
+        // One route is announced again, and another one. There is space for it.
+        let mut p = net.establish(&open_with(caps));
+        p.announce();
+        p.send(UPDATE, &update("", ATTRS, "10 0a04"));
+        wait_prefs(&mut net, "new routes", &[2, 2, 2]);
+        net.configure(&config(opts, 3, 65002));
+        wait_prefs(&mut net, "the third filter", &[3, 3, 3]);
+        p.end_of_rib();
+        wait_prefs(&mut net, "the end of the restart", &[3, 3]);
+        assert_eq!((net.lab.routes("master4").len(), marked(&mut net)), (2, 0));
+        assert!(net.lab.cli("show route").contains("10.4.0.0/16"));
+        assert!(!net.show().contains("[HIT]"));
+        // A table which is not used any more is released.
+        net.configure(&config(opts, 3, 65002).replace("ms; }", "ms; sorted; }"));
+        assert_eq!(net.lab.core.config_status().0, bird_core::conf::CommitResult::Done);
+        drop(p);
+        net.wait_state("start");
+        net.configure(&config(opts, 3, 65002));
+        assert_eq!(net.lab.core.config_status().0, bird_core::conf::CommitResult::Done);
+    }
 }
 
 #[test]
@@ -1624,9 +1726,11 @@ fn rpki_used_from_the_next_session() {
         )
     };
     let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
-    for is_soft in [true, false] {
+    // The neighbor does not always know route refresh.
+    let without_refresh = open_msg(65002, 90, [2, 2, 2, 2], &format!("{} {GR}", CAPS.replace(" 0200", "")));
+    for (is_soft, open) in [(true, open_with(GR)), (false, open_with(GR)), (false, without_refresh)] {
         let mut net = Net::new(&config(""));
-        let mut p = net.establish(&open_with(GR));
+        let mut p = net.establish(&open);
         p.announce();
         p.end_of_rib();
         net.wait_route(true);
@@ -1642,8 +1746,9 @@ fn rpki_used_from_the_next_session() {
         assert!(is_stale(&net));
         if !is_soft {
             net.configure(&checked);
+            assert!(is_stale(&net));
         }
-        let mut p = net.establish(&open_with(GR));
+        let mut p = net.establish(&open);
         p.announce();
         p.end_of_rib();
         net.wait_log("Neighbor graceful restart done");

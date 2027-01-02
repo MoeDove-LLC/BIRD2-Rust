@@ -9,7 +9,7 @@ mod options;
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
 use bird_core::lib::{text, Btime};
 use bird_core::sys::{errno_of, proc, signal, strerror, unix};
-use bird_core::{die, log, log_info, log_warn, Core, Params};
+use bird_core::{die, log, log_fatal, log_info, log_warn, Core, Params};
 use classes::CLASSES;
 use options::{Exit, Options};
 use std::os::unix::ffi::OsStrExt;
@@ -123,44 +123,68 @@ fn run(opts: Options) {
             die!("Won't run without control socket");
         }
     }
-    let dropped = (|| {
-        if gid != 0 {
-            proc::drop_gid(gid)?;
-        }
-        if uid != 0 {
-            proc::drop_uid(uid)?;
-        }
-        Ok::<(), proc::CallError>(())
-    })();
-    dropped.unwrap_or_else(|e| die!("{e}"));
-
-    let mut pid_file = opts.pid_file.filter(|_| !opts.parse_only).map(|p| {
-        proc::PidFile::open(&p)
-            .unwrap_or_else(|e| die!("Cannot create PID file {}: {}", p.display(), strerror(errno_of(&e))))
-    });
-
-    // Errors are reported to the terminal and by the exit status.
-    let config = core.config_parse_file(&opts.config).unwrap_or_else(|e| die!("{e}"));
-    if opts.parse_only {
+    let (mut pid_file, mut launcher) = (None, None);
+    let result = start_daemon(&mut core, &opts, (uid, gid), &mut pid_file, &mut launcher);
+    if opts.parse_only && result.is_ok() {
         return;
     }
-
-    proc::raise_max_files();
-    if !opts.foreground {
-        proc::daemonize().unwrap_or_else(|e| die!("{e}"));
+    match &result {
+        Ok(()) => {
+            log_info!("Started");
+            if let Some(l) = launcher.take() {
+                l.started();
+            }
+            core.run();
+        }
+        Err(e) => log_fatal!("{e}"),
     }
-    if let Some(Err(e)) = pid_file.as_mut().map(|f| f.write()) {
-        die!("{e}");
-    }
-    signal::signal_init(core.waker()).unwrap_or_else(|e| die!("sigaction: {e}"));
-
-    core.config_commit(config, Reconfig::Hard, Btime::ZERO);
-    log_info!("Started");
-    core.run();
-
     if let Some(f) = pid_file {
         f.unlink();
     }
     core.cli_shutdown();
-    bird_core::log_fatal!("Shutdown completed");
+    if let Err(e) = result {
+        if let Some(l) = launcher {
+            l.failed(&e);
+        }
+        std::process::exit(1);
+    }
+    log_fatal!("Shutdown completed");
+}
+
+/// Everything between the creation of the control socket and the main loop. Errors are reported
+/// to the terminal and by the exit status, also from the background.
+fn start_daemon(
+    core: &mut Core,
+    opts: &Options,
+    (uid, gid): (u32, u32),
+    pid_file: &mut Option<proc::PidFile>,
+    launcher: &mut Option<proc::Launcher>,
+) -> Result<(), String> {
+    let failed = |e: proc::CallError| e.to_string();
+    if gid != 0 {
+        proc::drop_gid(gid).map_err(failed)?;
+    }
+    if uid != 0 {
+        proc::drop_uid(uid).map_err(failed)?;
+    }
+    if let Some(p) = opts.pid_file.as_ref().filter(|_| !opts.parse_only) {
+        let f = proc::PidFile::open(p);
+        let f = f.map_err(|e| format!("Cannot create PID file {}: {}", p.display(), strerror(errno_of(&e))));
+        *pid_file = Some(f?);
+    }
+    let config = core.config_parse_file(&opts.config).map_err(|e| e.to_string())?;
+    if opts.parse_only {
+        return Ok(());
+    }
+
+    proc::raise_max_files();
+    if !opts.foreground {
+        *launcher = Some(proc::daemonize(|e| log_fatal!("{e}")).map_err(failed)?);
+    }
+    if let Some(f) = pid_file {
+        f.write().map_err(failed)?;
+    }
+    signal::signal_init(core.waker()).map_err(|e| format!("sigaction: {e}"))?;
+    core.config_commit(config, Reconfig::Hard, Btime::ZERO);
+    core.start_error.map_or(Ok(()), |e| Err(e.into()))
 }

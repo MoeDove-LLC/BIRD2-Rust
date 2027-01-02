@@ -213,8 +213,11 @@ impl Rip {
                 self.update_bfd(core, n);
             }
         }
-        if self.ifaces[id].is_up {
+        let i = &self.ifaces[id];
+        if i.is_up {
             self.kick_iface_timer(core, id);
+        } else if i.sock.is_none() {
+            core.olock_retry(i.lock);
         }
     }
 

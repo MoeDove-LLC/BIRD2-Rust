@@ -284,3 +284,35 @@ fn commands() {
     assert!(lab.log_level(Level::Err).is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+bird_core::sys::netns_tests! {
+    /// The system did not want to open a socket, but another attempt succeeds. Protocols which wait
+    /// for others go on waiting.
+    fn sockets_are_opened_by_a_reload() {
+        use bird_core::sys::testns::cmd;
+        let mut lab = Lab::new(&[&bird_proto_rip::RIP, &bird_proto_babel::BABEL, &bird_proto_radv::RADV]);
+        let list = |name: &str, more: &str| format!(
+            "protocol rip r{name} {{ ipv4; {more} }} protocol babel b{name} {{ ipv6; {more} }} protocol radv a{name} {{ {more} }}"
+        );
+        let config = list("1", r#"interface "v0"; debug { events };"#) + &list("2", r#"interface "v0"; debug { events };"#);
+        // The daemon knows the interface earlier than the system.
+        lab.iface("v0", 70, &["10.0.0.1/24", "fe80::1/64"]);
+        lab.configure(&config);
+        let started = |lab: &mut Lab| {
+            let log = lab.log();
+            let is_start = |l: &&String| l.ends_with(": Starting interface v0") || l.ends_with(": Event Init on v0");
+            let mut names: Vec<_> = log.iter().filter(is_start).map(|l| l.split(':').next().unwrap().to_string()).collect();
+            names.sort();
+            (names, log.iter().filter(|l| l.contains("ocket") && l.ends_with(" v0")).count())
+        };
+        let nobody = Vec::<String>::new();
+        assert_eq!(started(&mut lab), (nobody.clone(), 3));
+        for c in ["link add v0 index 70 type dummy", "addr add 10.0.0.1/24 dev v0", "addr add fe80::1/64 dev v0 nodad", "link set v0 up"] {
+            cmd(&format!("ip {c}"));
+        }
+        lab.configure(&config);
+        assert_eq!(started(&mut lab), (["a1", "b1", "r1"].map(String::from).to_vec(), 0));
+        lab.configure(&config);
+        assert_eq!(started(&mut lab), (nobody, 0));
+    }
+}

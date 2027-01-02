@@ -794,3 +794,32 @@ fn watched_interfaces() {
     s.w.withdraw(s.bgp, &net(2), 1);
     assert_eq!(flags.map(|f| set(&mut s, f)), [true, false], "nothing is watched any more");
 }
+
+/// Routes of one network may belong to several protocols which choose the best one in groups, and
+/// a next hop may be common to them. Each protocol knows just its own groups.
+#[test]
+fn groups_of_several_protocols() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static CALLS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    fn select<const I: usize>(_: &mut Routes, _: Option<usize>) -> bool {
+        CALLS[I].fetch_add(1, Relaxed);
+        true
+    }
+    const fn hooks(select: crate::proto::SelectInGroups) -> RteHooks {
+        RteHooks { recalculate: Some(Recalculate { is_needed: |_, _, _| true, select }), ..FAKE_HOOKS }
+    }
+    static FIRST: ProtoClass = ProtoClass { rte: hooks(select::<0>), ..DUMMY };
+    static SECOND: ProtoClass = ProtoClass { id: ProtoClassId::Bgp, rte: hooks(select::<1>), ..DUMMY };
+    let mut s = Setup::new(false);
+    s.resolve(&hosts(0, 24), |_| {});
+    for (class, name) in [(&FIRST, "first"), (&SECOND, "second")] {
+        let (p, _) = s.w.proto(class, name);
+        s.bgp = add_channel(&mut s.w.core, p, s.t, RaMode::Undef);
+        (0..2).for_each(|id| s.update(&net(1), id, HOST));
+    }
+    s.run();
+    CALLS.iter().for_each(|c| c.store(0, Relaxed));
+    s.resolve(&hosts(0, 24), |a| a.nh[0].gw = gateway(2));
+    s.run();
+    assert_eq!(CALLS.each_ref().map(|c| c.load(Relaxed)), [1, 1]);
+}

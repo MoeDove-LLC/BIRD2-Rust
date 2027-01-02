@@ -131,6 +131,25 @@ bird_core::sys::netns_tests! {
         assert_eq!(present(&l), is_present);
     }
 
+    /// Somebody else removes or changes a label route. It comes back at once, also without periodic scans.
+    fn label_routes_changed_by_others() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let mut l = lab("mpls setup; scan time 0;");
+        assert!(is_installed(&mut l));
+        let shown = || cmd("ip -f mpls route show proto bird");
+        let wanted = shown();
+        assert!(wanted.contains("as to 200 via inet 10.0.0.2 dev d0"), "{wanted}");
+        for (i, change) in ["del 100", "replace 100 as to 201 via inet 10.0.0.2 proto bird"].iter().enumerate() {
+            cmd(&format!("ip -f mpls route {change}"));
+            assert_ne!(shown(), wanted);
+            // Every delay is twice the previous one.
+            l.wait(Btime::millis(300) + Btime::secs(1 << i));
+            assert_eq!(shown(), wanted, "{change}");
+        }
+    }
+
     /// Only interfaces which a protocol uses accept labels (RFC 8402 8.1).
     fn interfaces_which_accept_labels() {
         if !has_mpls() {

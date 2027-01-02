@@ -448,7 +448,8 @@ impl Op {
     }
 
     fn same(&self, o: &Op) -> bool {
-        let table = |a: &Rc<TableConfig>, b: &Rc<TableConfig>| a.name == b.name && a.addr_type == b.addr_type;
+        // A table whose options cannot be changed is replaced by another one of the same name.
+        let table = |a: &TableConfig, b: &TableConfig| a.name == b.name && a.table.get() == b.table.get();
         match (self, o) {
             (Op::Builtin(a), Op::Builtin(b)) | (Op::EaChange(a), Op::EaChange(b)) => a == b,
             (Op::Test { function: a, on: v, skip: m }, Op::Test { function: b, on: w, skip: n }) => {

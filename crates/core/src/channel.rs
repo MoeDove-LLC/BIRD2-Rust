@@ -229,6 +229,9 @@ pub struct Channel {
     pub(crate) in_table_lacks: bool,
     /// Others may be missing there, as they were received before the table was made.
     pub(crate) in_table_is_late: bool,
+    /// Number of routes in the import table which are left from before a graceful restart of the
+    /// neighbor. They do not count for the receive limit.
+    pub(crate) in_table_kept: u32,
     pub out_table: Option<TableId>,
     pub reload_pending: bool,
     pub refeed_pending: bool,

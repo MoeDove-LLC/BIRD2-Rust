@@ -27,39 +27,53 @@ impl LsaKey {
     }
 }
 
-/// Set of neighbors, which are given by indices of their identifiers.
+/// Neighbors which have not acknowledged an LSA, given by indices of their identifiers. Each of
+/// them has two bits, [`WAITING`](Self::WAITING) and [`CHANGE`](Self::CHANGE).
 #[derive(Default)]
 pub struct NeighborSet {
-    /// The first 64 of them, few routers have more.
+    /// The first 32 of them, few routers have more.
     low: u64,
     high: CompactVec<u64>,
 }
 impl NeighborSet {
-    fn word(&mut self, i: u32) -> &mut u64 {
-        let Some(at) = (i as usize / 64).checked_sub(1) else { return &mut self.low };
-        while self.high.len() <= at {
+    const WAITING: u64 = 1;
+    /// The content differs from what the neighbor had before.
+    const CHANGE: u64 = 2;
+
+    /// The word and the position of the bits there
+    fn word(&mut self, i: u32) -> (&mut u64, u32) {
+        let at = 2 * (i % 32);
+        let Some(i) = (i as usize / 32).checked_sub(1) else { return (&mut self.low, at) };
+        while self.high.len() <= i {
             self.high.push(0);
         }
-        &mut self.high[at]
+        (&mut self.high[i], at)
+    }
+    fn bits(&self, i: u32) -> u64 {
+        let at = (i as usize / 32).checked_sub(1);
+        let word = at.map_or(self.low, |at| self.high.get(at).copied().unwrap_or(0));
+        word >> (2 * (i % 32))
     }
     pub fn contains(&self, i: u32) -> bool {
-        let at = (i as usize / 64).checked_sub(1);
-        let word = at.map_or(self.low, |at| self.high.get(at).copied().unwrap_or(0));
-        word >> (i % 64) & 1 != 0
+        self.bits(i) & Self::WAITING != 0
     }
-    /// Returns whether it was not there.
-    pub fn insert(&mut self, i: u32) -> bool {
-        let bit = 1 << (i % 64);
-        let word = self.word(i);
-        let is_new = *word & bit == 0;
-        *word |= bit;
+    pub fn has_change(&self, i: u32) -> bool {
+        self.bits(i) & Self::CHANGE != 0
+    }
+    /// Returns whether it was not there. A change stays one until it is acknowledged, whatever is sent
+    /// after it.
+    pub fn insert(&mut self, i: u32, is_change: bool) -> bool {
+        let is_new = !self.contains(i);
+        let (word, at) = self.word(i);
+        *word |= (Self::WAITING | if is_change { Self::CHANGE } else { 0 }) << at;
         is_new
     }
     /// Returns whether it was there.
     pub fn remove(&mut self, i: u32) -> bool {
         let was_there = self.contains(i);
         if was_there {
-            *self.word(i) &= !(1 << (i % 64));
+            let (word, at) = self.word(i);
+            *word &= !((Self::WAITING | Self::CHANGE) << at);
         }
         was_there
     }
@@ -114,8 +128,6 @@ pub struct LsaEntry {
     check_at: Btime,
     /// Neighbors which have not acknowledged the LSA yet.
     pub waiting: NeighborSet,
-    /// Its content differs from what some of them had before.
-    pub is_change_waiting: bool,
     /// Number of waiting neighbors and flood queues with this entry. The body is not
     /// removed until it is zero.
     pub ret_count: u32,
@@ -162,7 +174,6 @@ impl LsaEntry {
     /// One of the reasons counted in `ret_count` is over.
     pub fn release(&mut self) {
         self.ret_count = self.ret_count.saturating_sub(1);
-        self.is_change_waiting &= self.ret_count > 0;
     }
     /// Time when the age will have the given value.
     pub fn time_of_age(&self, age: u16) -> Btime {
@@ -306,7 +317,6 @@ impl Lsdb {
             inst_time: Btime(0),
             check_at: Btime(0),
             waiting: NeighborSet::default(),
-            is_change_waiting: false,
             ret_count: 0,
             answered: Btime(0),
             gr_dirty: false,
@@ -500,13 +510,14 @@ mod tests {
     #[test]
     fn many_neighbors() {
         let mut s = NeighborSet::default();
-        let all = [0, 5, 63, 64, 130, 300];
+        let all = [0, 5, 31, 32, 64, 130, 300];
         for i in all {
-            assert!(!s.contains(i) && !s.remove(i) && s.insert(i) && !s.insert(i));
+            assert!(!s.contains(i) && !s.remove(i) && s.insert(i, false) && !s.has_change(i));
+            assert!(!s.insert(i, true) && s.has_change(i) && !s.insert(i, false) && s.has_change(i));
         }
         assert!((0..400).all(|i| s.contains(i) == all.contains(&i)));
         assert!(s.remove(64) && !s.contains(64) && s.contains(0) && s.contains(130));
-        assert!(s.remove(5) && !s.remove(5) && s.insert(5));
+        assert!(s.remove(5) && !s.remove(5) && s.insert(5, false) && !s.has_change(5));
     }
 
     /// Any change makes the dispatcher look at the entry.

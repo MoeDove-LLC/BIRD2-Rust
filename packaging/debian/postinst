@@ -2,6 +2,8 @@
 set -e
 LIB=/usr/lib/bird2-rust
 
+# Also when nothing is removed after all (abort-remove)
+rm -f $LIB/unpacking
 if [ "$1" = configure ]; then
     # A new package is used at once. After an upgrade, `bird2-rust off` still counts. The
     # version in $2 does not tell them apart, as dpkg remembers removed packages.

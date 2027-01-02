@@ -468,6 +468,32 @@ fn changes_of_worse_paths() {
     assert!(is_needed(None, None));
 }
 
+/// Protocol `l3vpn` marks routes too, in the same table.
+#[test]
+fn marks_of_other_protocols() {
+    let mut w = sessions(&[(65002, ""), (65002, ""), (65003, "")], "");
+    for (i, asn, med) in [(2, 65002, 1), (3, 65002, 2), (4, 65003, 0)] {
+        let more = format!("800404{med:08x}");
+        w.receive(&format!("b{i}"), &update("", &attrs(&[asn], i, &more), "180a0102")).unwrap();
+    }
+    let mut routes = w.lab.table("master4").fib.iter().next().unwrap().routes.clone();
+    let other = bird_core::attrs::RteSrc {
+        proto: ProtoId::NONE,
+        class: &bird_proto_static::STATIC,
+        private_id: 0,
+        global_id: 0,
+        info: Default::default(),
+        proto_name: std::cell::RefCell::new("other".into()),
+    };
+    let other = Rte { pflags: 1, ..Rte::new(routes[0].attrs.clone(), &std::rc::Rc::new(other)) };
+    routes.insert_behind_valid(other);
+    routes.iter_mut().for_each(|r| r.pflags &= !Rte::NET_FLAGS);
+    assert!(!crate::compare::recalculate(&mut routes, None), "marks are the same");
+    let flags: Vec<_> = routes.iter().map(|r| (r.pflags & 1, r.pflags & Rte::NET_FLAGS)).collect();
+    assert_eq!(flags.iter().map(|f| f.0).sum::<u8>(), 2, "{flags:?}");
+    assert!(flags[3].0 == 1 && flags.iter().all(|f| f.1 == flags[0].1 && f.1 != 0), "{flags:?}");
+}
+
 /// A neighbor may send any number of paths of one network. The option costs little more for them.
 #[test]
 fn time_of_many_paths() {

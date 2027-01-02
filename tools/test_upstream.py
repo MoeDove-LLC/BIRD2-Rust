@@ -8,6 +8,7 @@ the reader with a compiled original, set BIRD_BUILD to its directory
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -459,6 +460,53 @@ evpn, new: 200000 routes
         output = load("rip_random", (900, 500, 20), (1200, 710, 18)) + load("ospf_ids", (100, 50, 20), (120, 60, 31))
         found = ["rip_random, static routes exported: 0.71 s of CPU, the original 0.5", "ospf_ids, static routes exported: 31 MB, the original 20"]
         self.assertEqual(list(original.worse_results(output)), found)
+
+
+SCENARIOS = """
+import time
+def test_good(lab, a, b): return "all of it"
+def test_wrong(lab, a, b): raise Exception("no")
+def test_missing(lab, a, b): return "skipped, it is not there"
+def test_helper(lab, a, b):
+    lab.node("n").popen("sh", "-c", "exit 3")
+    time.sleep(0.5)
+def test_stopped(lab, a, b):
+    n = lab.node("n")
+    n.popen("sh", "-c", "exit 3").wait()
+    n.popen("sleep", "9").terminate()
+    time.sleep(0.5)
+"""
+
+
+@unittest.skipIf(subprocess.run(["unshare", "-Urn", "true"], capture_output=True).returncode, "no namespaces")
+class Scenarios(unittest.TestCase):
+    """Results of `tests/interop/run.py`, which other tools read"""
+
+    def test_results(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("run.py", "netlab.py"):
+                shutil.copy(os.path.join(upstream.ROOT, "tests/interop", f), d)
+            os.mkdir(os.path.join(d, "scenarios"))
+            with open(os.path.join(d, "scenarios/a.py"), "w") as f:
+                f.write(SCENARIOS)
+
+            def run(*args):
+                cmd = [sys.executable, os.path.join(d, "run.py"), "--new", "true", "--pair", "new-new", *args]
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                return r.returncode, r.stdout
+
+            status, out = run()
+            self.assertEqual(status, 1)
+            self.assertEqual(sorted(re.findall(r"^(\w+ +)a\.(\w+) \[new-new\]", out, re.M)),
+                             [("FAIL ", "helper"), ("FAIL ", "wrong"), ("SKIP ", "missing"), ("ok   ", "good"), ("ok   ", "stopped")])
+            self.assertIn("a.helper [new-new]: sh -c exit 3 ended with 3", out)
+            self.assertRegex(out, r"(?m)^2 of 5 passed in \d+ s, not run: 1$")
+            # Lines with this word are counted.
+            self.assertEqual(out.count("skipped"), 1)
+
+            self.assertRegex(run("good")[1], r"(?m)^1 of 1 passed in \d+ s$")
+            results = [run(*args)[0] for args in (["good"], ["good", "missing"], ["--strict", "good", "missing"], ["missing"], ["good", "nothing"])]
+            self.assertEqual(results, [0, 0, 1, 1, 1])
 
 
 CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")

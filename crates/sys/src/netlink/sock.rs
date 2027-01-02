@@ -485,9 +485,10 @@ impl EventSocket {
 
     /// Do not receive notifications about changes which were made by this daemon. They would
     /// only fill the buffer during many changes and wake up the daemon. These are routes and next
-    /// hop objects changed through the socket with the given port, any routes with the given origin
-    /// (`RTPROT_*`), and entries of forwarding databases which were learned externally.
-    /// Neighbors which are not in the database of a bridge are left out too.
+    /// hop objects changed through the socket with the given port, and entries of forwarding
+    /// databases which were learned externally. Neighbors which are not in the database of a bridge
+    /// are left out too, and routes with the given origin (`RTPROT_*`) which the kernel itself has
+    /// changed: it removes them with their interface, maybe all of them.
     pub fn ignore_own_changes(&self, port: u32, origin: u8) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -502,15 +503,17 @@ impl EventSocket {
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
             is(libc::RTM_NEWROUTE, 6),
             is(libc::RTM_DELROUTE, 5),
-            is(RTM_NEWNEXTHOP, 6),
-            is(RTM_DELNEXTHOP, 5),
-            is(libc::RTM_NEWNEIGH, 6),
-            is(libc::RTM_DELNEIGH, 5),
+            is(RTM_NEWNEXTHOP, 4),
+            is(RTM_DELNEXTHOP, 3),
+            is(libc::RTM_NEWNEIGH, 7),
+            is(libc::RTM_DELNEIGH, 6),
             op(RETURN, 0, 0, u32::MAX),
-            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
-            op(JUMP_EQ, 6, 0, origin.into()),
             op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
-            op(JUMP_EQ, 4, 5, port.to_be()),
+            op(JUMP_EQ, 7, 0, port.to_be()),
+            op(JUMP_EQ, 0, 7, 0),
+            // rtm_protocol; that of a next hop object is elsewhere, and there are flags which are zero
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5),
+            op(JUMP_EQ, 4, 5, origin.into()),
             op(LOAD_BYTE, 0, 0, HEADER as u32), // ndm_family
             op(JUMP_EQ, 0, 2, libc::AF_BRIDGE as u32),
             op(LOAD_BYTE, 0, 0, HEADER as u32 + 10), // ndm_flags

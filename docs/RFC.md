@@ -455,9 +455,9 @@ protocol bgp a4 {
 
 ## Protocol rpki
 
-- **Another session of the RPKI cache** (RFC 8210 5.1)
-  - Before: When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval.
-  - Now: The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval.
+- **Another session of one of several RPKI caches** (RFC 8210 5.1 and 10)
+  - Before: When a cache had another Session ID than before, all records were removed, also those which had come from another server (`backup remote`).
+  - Now: Only the records which came from this cache are removed. Those of another one are used until they expire or some cache has sent all its data.
 - **Records which do not fit to known ones** (RFC 8210 5.6 and 12)
   - Before: Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it.
   - Now: In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`).

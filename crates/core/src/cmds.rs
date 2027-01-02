@@ -597,7 +597,7 @@ impl Core {
         cli_msg!(cli, -2, "Reading configuration from {shown}");
         match self.config_read_file(&name) {
             Ok(cf) => return Some(cf),
-            Err(ReadError::Parse(e)) => cli_msg!(cli, 8002, "{e}"),
+            Err(ReadError::Parse(e)) => cli.error(8002, &e.to_string()),
             Err(ReadError::Open(e)) => {
                 cli_msg!(cli, 8002, "{shown}: {}", crate::conf::errno_text(&e))
             }

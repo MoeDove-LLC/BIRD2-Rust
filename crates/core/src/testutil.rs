@@ -195,6 +195,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         in_table: None,
         in_table_lacks: false,
         in_table_is_late: false,
+        in_table_kept: 0,
         out_table: None,
         reload_pending: false,
         refeed_pending: false,

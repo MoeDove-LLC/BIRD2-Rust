@@ -33,6 +33,48 @@ fn vpn(options: &str) -> String {
 }
 const MPLS: &str = "mpls { table mt; domain md; };";
 
+/// The best route of a VRF depends only on routes which are there, not on their history.
+#[test]
+fn selection_by_med() {
+    // Neighboring AS, MED and metric. The first route is better than the second one by MED. They
+    // and the third one are better than each other in a circle, when pairs are compared.
+    const ROUTES: [(u32, u32, u32); 5] = [(1, 1, 30), (1, 2, 10), (2, 0, 20), (1, 1, 15), (3, 9, 12)];
+    let best = |active: &[usize]| {
+        let is_first = |i: &&usize| {
+            let (asn, med, _) = ROUTES[**i];
+            !active.iter().any(|j| ROUTES[*j].0 == asn && ROUTES[*j].1 < med)
+        };
+        let best = active.iter().filter(is_first).min_by_key(|i| ROUTES[**i].2);
+        best.map(|i| format!("10.1.0.0/16 unicast 192.0.2.{}%eth0 [l]", 10 + i))
+    };
+    let route = |(i, (asn, med, metric)): (usize, &(u32, u32, u32))| {
+        format!(
+            "protocol static pe{i} {{ disabled; vpn4 {{ table v4; }};
+            route 7:{i} 10.1.0.0/16 via 192.0.2.{} {{
+                bgp_ext_community.add((rt,1,1)); bgp_path.prepend({asn}); bgp_med = {med}; igp_metric = {metric};
+            }}; }}",
+            10 + i
+        )
+    };
+    let routes: String = ROUTES.iter().enumerate().map(route).collect();
+    let mut l = lab();
+    configure(&mut l, &format!("{} {routes}", vpn(&format!("{MPLS} rd 1:1; import target (rt,1,1); export target none;"))));
+    let mut active = vec![];
+    let mut random = 1_u32;
+    for _ in 0..300 {
+        random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let i = (random >> 16) as usize % ROUTES.len();
+        if active.contains(&i) {
+            active.retain(|j| *j != i);
+            l.command(&format!("disable pe{i}"));
+        } else {
+            active.push(i);
+            l.command(&format!("enable pe{i}"));
+        }
+        assert_eq!(l.routes("t4").first(), best(&active).as_ref(), "{active:?}");
+    }
+}
+
 fn configure(l: &mut Lab, text: &str) {
     l.configure(&format!("{TABLES} {text}"));
 }
@@ -239,6 +281,35 @@ fn leaking_between_vrfs() {
     assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
     configure(&mut l, &text("(rt,1,2)"));
     assert!(l.routes("u4").is_empty());
+}
+
+/// An automatic distinguisher stays as long as the configuration has the protocol.
+#[test]
+fn automatic_distinguisher_is_kept() {
+    let mut l = lab();
+    let first = format!("protocol l3vpn first {{ {MPLS} rd auto; route target (rt,1,1); }}");
+    let site = |rd: &str| format!("{SITE} {}", vpn(&format!("{MPLS} rd {rd}; route target (rt,1,1);")));
+    let base = site("auto");
+    configure(&mut l, &format!("{first} {base}"));
+    let used = |l: &Lab| networks(l, "v4")[0].replace(" 10.1.0.0/16", "");
+    assert_eq!(used(&l), "10.0.0.1:2");
+    // The lower number is free now, and another table needs a restart.
+    configure(&mut l, &base);
+    configure(&mut l, &base.replace("t4", "other").replace("protocol static", "ipv4 table other; protocol static"));
+    assert_eq!(used(&l), "10.0.0.1:2");
+    // The same when it does not run for a while
+    l.command("disable l");
+    configure(&mut l, &base);
+    assert_eq!(used(&l), "10.0.0.1:2");
+    configure(&mut l, &base.replace("rd auto", "disabled; rd auto"));
+    configure(&mut l, &format!("{first} {base}"));
+    assert_eq!(used(&l), "10.0.0.1:2");
+    assert!(l.cli("show protocols all first").contains("Route distinguisher: 10.0.0.1:1\n"));
+    // One which was configured is not automatic.
+    configure(&mut l, &site("7:7"));
+    assert_eq!(used(&l), "7:7");
+    configure(&mut l, &base);
+    assert_eq!(used(&l), "10.0.0.1:1");
 }
 
 /// All packets of the VRF have one label and are routed by its table.

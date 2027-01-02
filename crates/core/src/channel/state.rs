@@ -80,6 +80,7 @@ impl Core {
             in_table: None,
             in_table_lacks: false,
             in_table_is_late: false,
+            in_table_kept: 0,
             out_table: None,
             reload_pending: false,
             refeed_pending: false,
@@ -176,6 +177,8 @@ impl Core {
         match state {
             ChState::Start => {}
             ChState::Up => {
+                // Routes may have been loaded from the import table during a restart.
+                self.damping_channel_down(ch);
                 self.channel_start_export(ch);
                 // After the hook `channel_start`, which may set up tables.
                 self.defer_for(self.channels[ch].proto, move |core| {
@@ -202,7 +205,7 @@ impl Core {
     fn channel_do_start(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.export_map.reset();
-        c.in_table_lacks = false;
+        (c.in_table_lacks, c.in_table_kept) = (false, 0);
         c.stats = ChannelStats::default();
         for l in [&mut c.rx_limit, &mut c.in_limit, &mut c.out_limit] {
             l.reset();
@@ -216,7 +219,8 @@ impl Core {
             self.channel_hook(ch, move |p, core| p.channel_start(core, ch));
         }
     }
-    /// Stop feeds, reloads and subscriptions.
+    /// Stop feeds. Routes of a neighbor which restarts gracefully stay in the import table, so
+    /// reloads and subscriptions of the import filter go on until the channel is flushed.
     fn channel_leave_up(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         if c.export_state != ExportState::Down {
@@ -226,19 +230,25 @@ impl Core {
             self.channel_set_export_state(ch, ExportState::Down);
         }
         let c = &mut self.channels[ch];
-        let (feed, reload) = (c.feed_event, c.reload_event);
-        c.reload_active = None;
-        (c.reload_pending, c.refeed_pending) = (false, false);
-        let tables = [c.in_table, c.out_table];
+        c.refeed_pending = false;
+        let (feed, in_table, out_table) = (c.feed_event, c.in_table, c.out_table);
+        c.in_table_kept = in_table.map_or(0, |t| self.tables[t].rt_count);
         self.event_postpone(feed);
-        self.event_postpone(reload);
-        for t in tables.into_iter().flatten() {
+        if let Some(t) = out_table {
             self.rt_prune_sync(t, true);
         }
-        self.channel_roa_unsubscribe(ch);
+        self.channel_roa_unsubscribe_filter(ch, false);
+        if in_table.is_none() {
+            self.channel_roa_unsubscribe_filter(ch, true);
+        }
         self.damping_channel_down(ch);
     }
     fn channel_do_flush(&mut self, ch: ChannelId) {
+        self.channel_abort_reload(ch);
+        self.channel_roa_unsubscribe(ch);
+        if let Some(t) = self.channels[ch].in_table {
+            self.rt_prune_sync(t, true);
+        }
         let c = &self.channels[ch];
         if !c.bmp_hack {
             self.rt_schedule_prune(c.table);
@@ -424,9 +434,14 @@ impl Core {
 /// Import of routes.
 impl Core {
     /// Ask the protocol for all routes again (`channel_request_reload`). Only for
-    /// reloadable channels which are up.
+    /// reloadable channels which are up, or which have kept an import table.
     pub fn channel_request_reload(&mut self, ch: ChannelId) {
         let c = &self.channels[ch];
+        if c.has_kept_routes() {
+            channel_trace!(self, ch, "Reload requested");
+            self.channel_schedule_reload(ch);
+            return self.channels[ch].in_limit.reset();
+        }
         if c.state != ChState::Up || !c.reloadable {
             return;
         }
@@ -452,7 +467,7 @@ impl Core {
     /// (`channel_schedule_reload`).
     pub fn channel_schedule_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
-        if c.state == ChState::Up && c.in_table.is_some() {
+        if c.can_load() {
             c.reload_active = None;
             let event = c.reload_event;
             self.event_schedule_work(event);
@@ -462,7 +477,7 @@ impl Core {
     /// the receive limit and there is space for them now. The protocol should get
     /// them again then; this is told once.
     pub fn channel_lacks_routes(&mut self, ch: ChannelId) -> bool {
-        let count = self.channels[ch].in_table.map_or(0, |t| self.tables[t].rt_count);
+        let count = self.channel_received_routes(ch);
         let c = &mut self.channels[ch];
         let has_space = c.rx_limit.action == LimitAction::None || count < c.rx_limit.limit;
         has_space && std::mem::take(&mut c.in_table_lacks)
@@ -476,7 +491,7 @@ impl Core {
         self.event_postpone(event);
     }
     fn channel_reload_loop(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get_mut(ch).filter(|c| c.state == ChState::Up) else { return };
+        let Some(c) = self.channels.get_mut(ch).filter(|c| c.can_load()) else { return };
         if c.reload_active.is_none() {
             c.reload_pending = false;
         }
@@ -547,6 +562,9 @@ impl Core {
     }
     fn channel_roa_subscribe_filter(&mut self, ch: ChannelId, import: bool) {
         let c = &self.channels[ch];
+        if !import && c.state != ChState::Up {
+            return;
+        }
         let p = &self.protos[c.proto];
         let filter = if import { &c.in_filter } else { &c.out_filter };
         let tables = filter.roa_tables();
@@ -577,12 +595,19 @@ impl Core {
         }
     }
     pub(super) fn channel_roa_unsubscribe(&mut self, ch: ChannelId) {
-        for (t, _, id) in std::mem::take(&mut self.channels[ch].roa_subscriptions) {
+        self.channel_roa_unsubscribe_filter(ch, true);
+        self.channel_roa_unsubscribe_filter(ch, false);
+    }
+    fn channel_roa_unsubscribe_filter(&mut self, ch: ChannelId, import: bool) {
+        let c = &mut self.channels[ch];
+        let (ended, kept): (Vec<_>, _) =
+            std::mem::take(&mut c.roa_subscriptions).into_iter().partition(|s| s.1 == import);
+        c.roa_subscriptions = kept;
+        let delay = std::mem::take(&mut c.roa_delays[usize::from(import)]);
+        for (t, _, id) in ended {
             self.rt_unsubscribe(t, id);
         }
-        for d in std::mem::take(&mut self.channels[ch].roa_delays) {
-            d.timer.into_iter().for_each(|t| self.timer_free(t));
-        }
+        delay.timer.into_iter().for_each(|t| self.timer_free(t));
     }
     fn channel_roa_changed(&mut self, ch: ChannelId, import: bool) {
         let now = self.now();
@@ -674,6 +699,14 @@ impl Channel {
     /// `channel_is_active`
     pub fn is_active(&self) -> bool {
         matches!(self.state, ChState::Start | ChState::Up)
+    }
+    /// The neighbor restarts gracefully, and routes received before are in the import table.
+    pub(super) fn has_kept_routes(&self) -> bool {
+        self.state == ChState::Start && self.in_table.is_some()
+    }
+    /// Can routes be loaded from the import table?
+    pub(crate) fn can_load(&self) -> bool {
+        self.in_table.is_some() && self.is_active()
     }
     fn show_stats(&self, s: &ChannelStats, cli: &CliRef) {
         let filtered =

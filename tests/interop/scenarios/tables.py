@@ -1,5 +1,6 @@
 """Random histories of changes, after which both implementations have to have the
-same content of tables, including the order of routes."""
+same content of tables, including the order of routes. And tables which are replaced by others
+of the same name."""
 
 import os
 import random
@@ -7,6 +8,7 @@ import re
 
 from netlab import check
 from scenarios.basic import normalise
+from scenarios.monitoring import BMP, NEIGHBOR, Collector, pair
 
 BASE = """
 router id 1.1.1.1;
@@ -148,3 +150,88 @@ def run_history(lab, a, b, seed, steps):
 def test_random_history(lab, a, b):
     for seed in range(int(os.environ.get("SEEDS", 3))):
         run_history(lab, a, b, seed, 12)
+
+
+USERS = """
+router id 1.1.1.1;
+roa4 table roas {roas};
+aspa table aspas {aspas};
+ipv4 table hops {hops};
+ipv4 table prefixes {prefixes};
+flow4 table rules {rules};
+ipv4 table copies {copies};
+ipv4 table groups {groups};
+ipv4 table vrf1 {vrf1};
+vpn4 table vpntab {vpntab};
+mpls table labels {labels};
+mpls domain d;
+function is_valid() -> bool {{ return source != RTS_BGP || roa_check(roas) != ROA_INVALID; }}
+filter checked {{ if is_valid() then accept; reject; }}
+protocol device {{ }}
+protocol static data1 {{ roa4 {{ table roas; }}; route 10.1.0.0/16 max 24 as {asn}; }}
+protocol static data2 {{ aspa {{ table aspas; }}; route aspa 65002 transit; }}
+protocol static hops1 {{ ipv4 {{ table hops; }}; route 192.0.2.0/24 via "to-p0"; route 10.99.0.0/16 via 192.0.2.2; }}
+protocol static recursive1 {{ ipv4 {{ table copies; }}; igp table hops; route 10.50.0.0/16 recursive 10.99.0.1; }}
+protocol pipe p1 {{ table prefixes; peer table copies; export filter checked; import none; }}
+protocol aggregator {{ table prefixes; peer table groups; export where is_valid(); aggregate on net;
+  merge by {{ for route r in routes do {{ if roa_check(roas, r.net, 1) != ROA_VALID then accept; }} accept; }}; }}
+protocol static s1 {{ ipv4 {{ table vrf1; }}; route 10.60.0.0/16 via 192.0.2.2; }}
+protocol l3vpn v1 {{ ipv4 {{ table vrf1; }}; vpn4 {{ table vpntab; }}; mpls {{ table labels; domain d; label policy prefix; }};
+  rd 65001:1; route target (rt, 65001, 1); }}
+protocol mrt dumps {{ table "*"; filter checked; period 1; filename "{dumps}"; }}
+protocol bgp b1 {{
+  local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002; passive;
+  error wait time 1, 1; hold time 240;
+  ipv4 {{ table prefixes; igp table hops; gateway direct; import table; export table; export filter checked;
+    import where is_valid() && aspa_check(aspas, bgp_path, true) != ASPA_INVALID; }};
+  ipv6 {{ import none; export none; }};
+  flow4 {{ table rules; base table prefixes; validate; import all; export none; }};
+}}
+"""
+ANNOUNCER = "flow4 table rules;" + NEIGHBOR.replace("ipv6 { import all", "flow4 { table rules; import none; export all; }; ipv6 { import all") + """
+protocol static f { flow4 { table rules; }; route flow4 { dst 10.1.0.0/16; }; }
+"""
+
+
+def test_replaced_tables(lab, a, b):
+    """Some options of a table cannot be changed, so it is replaced. All who use it have to leave
+    the old one, otherwise the reconfiguration never ends and the next ones only wait. The
+    original does not leave tables used by `roa_check`."""
+    replace_tables(lab, a, b, USERS)
+
+
+def replace_tables(lab, a, b, users):
+    r, p = pair(lab)
+    Collector(lab, r)
+    options = dict.fromkeys(re.findall(r"table \w+ \{(\w+)\}", users), "")
+    if "prefixes" in options:
+        # Validation of flow specifications needs the trie.
+        options["prefixes"] = "trie;"
+    config = lambda asn=65002: users.format(dumps=r.path("dump"), asn=asn, **{t: f"{{ {o} }}" for t, o in options.items()}) + BMP % "monitoring rib local;"
+    # A label which was returned is not used again at once.
+    networks = lambda t: len(r.routes(f"table {t}")) if t == "labels" else list(r.routes(f"table {t}"))
+    shown = lambda: {t: networks(t) for t in options}
+    p.start(b, ANNOUNCER % ("", ""))
+    r.start(a, config())
+    for name in ("b1", "m1"):
+        lab.wait_up(r, name, "Established")
+    lab.wait(lambda: all(shown().values()), 10, "routes in all tables")
+    before = shown()
+
+    def finished(what):
+        lab.wait(lambda: r.cli("configure status")[0][0] == 3, 10, f"the end of the reconfiguration after {what}")
+        lab.wait(lambda: shown() == before and r.proto_state("b1")[0] == r.proto_state("m1")[0] == "up", 15, f"routes after {what}")
+
+    for t, old in list(options.items()):
+        for command, option in (("configure", "sorted;"), ("configure undo", ""), ("configure soft", "sorted;"), ("configure", "")):
+            options[t] = old + option
+            reply = r.cli(command) if command == "configure undo" else r.reconfigure(config(), command)
+            check(reply[-1][0] in (3, 4), f"reply to `{command}` of {t} with {options[t]}: {reply}")
+            finished(f"`{command}` of {t} with {options[t]}")
+    # Changes of the new table of ROA are followed.
+    r.reconfigure(config(asn=7))
+    lab.wait(lambda: all("10.1.0.0/16" not in r.routes(f"table {t}") for t in ("prefixes", "copies", "groups")), 10, "removal of an invalid route")
+
+
+test_replaced_tables.new_only = True
+test_replaced_tables.weight = 2

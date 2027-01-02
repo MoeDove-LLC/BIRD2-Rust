@@ -378,8 +378,9 @@ class Source:
         maybe(0.2, 0xC0, 99, "0102" * rnd.choice([1, 1, 100, 200]))
         maybe(0.1, 0x80, 98, "03")
         if "ext_messages" in self.options:
-            # Not everybody can receive this.
-            maybe(0.2, 0xC0, 97, "0405" * rnd.choice([1000, 1400, 1700, 2500]))
+            # Not everybody can receive this. All other attributes take less than 1000 octets, so nothing is
+            # between the limit of the original, 3072, and that of messages (`bgp_update.full_messages`).
+            maybe(0.2, 0xC0, 97, "0405" * rnd.choice([700, 900, 1000, 2500]))
         return out
 
     def some_attrs(self):

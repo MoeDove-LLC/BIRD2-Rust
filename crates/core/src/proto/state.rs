@@ -14,7 +14,7 @@ use crate::conf::Config;
 use crate::evloop::{Owner, TimerId};
 use crate::log::Level;
 use crate::iface::same_iface;
-use crate::{die, log_info, trace};
+use crate::{log_info, trace};
 use std::collections::HashMap;
 
 /// State of the module besides instances.
@@ -135,7 +135,11 @@ impl Core {
         if let Some(cf) = &slot.obstacle {
             self.config_del_obstacle(cf);
         }
-        slot.cf_new.as_ref().map(|cf| self.proto_init(cf, pos))
+        let new = self.proto_init(slot.cf_new.as_ref()?, pos);
+        if let Some(inst) = &mut self.protos[new].inst {
+            inst.replaces(&slot);
+        }
+        Some(new)
     }
 
     /// Start or stop the protocol according to its configuration and commands
@@ -455,7 +459,8 @@ impl Core {
         if new.router_id.get() == 0 && !new.shutdown {
             let id = self.if_choose_router_id(new.router_id_from.as_ref(), 0);
             if id == 0 {
-                die!("Cannot determine router ID, please configure it manually");
+                self.start_error = Some("Cannot determine router ID, please configure it manually");
+                return;
             }
             new.router_id.set(id);
         }

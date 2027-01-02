@@ -14,6 +14,7 @@ from netlab import check
 
 from . import _ldp_speaker as ldp
 from ._raw import inside
+from .tables import USERS, replace_tables
 
 OURS, THEIRS = "192.0.2.5", ("192.0.2.9", "192.0.2.1")
 CONFIG = """
@@ -851,6 +852,35 @@ def is_idle(n):
     time.sleep(0.5)
     return cpu_time() - before < 0.001
 
+
+# Protocols which the original does not have, and others with their paths
+PATH_TABLES = """
+ipv4 table lsp4 {lsp4};
+ipv4 table seg4 {seg4};
+"""
+PATHS = """
+protocol static paths1 {{ ipv4 {{ table lsp4; }}; route 192.0.2.7/32 via "to-p0"; }}
+protocol static segments1 {{ ipv4 {{ table seg4; }}; route 192.0.2.8/32 via "to-p0"; }}
+protocol ospf v2 igp1 {{ ipv4 {{ table hops; }}; area 0 {{ interface "to-p0"; }}; }}
+protocol ldp l1 {{ ipv4 {{ table lsp4; igp table hops; import where roa_check(roas, 10.1.0.0/16, 65002) = ROA_VALID; }};
+  mpls {{ table labels; }}; interface "to-p0"; transport address 192.0.2.1; }}
+protocol rsvp t1 {{ ipv4 {{ table lsp4; igp table hops; }}; mpls {{ table labels; }}; interface "to-p0"; router address 192.0.2.1; }}
+protocol sr g1 {{ ipv4 {{ table seg4; igp table hops; }}; mpls {{ table labels; }}; prefix sid 192.0.2.1/32 index 1; }}
+protocol indirect i1 {{ mpls {{ table labels; }}; }}
+protocol static recursive2 {{ ipv4 {{ table copies; }}; gateway indirect; igp table lsp4, seg4, hops; route 10.51.0.0/16 recursive 10.99.0.1; }}
+"""
+
+
+def test_replaced_tables(lab, a, b):
+    """The scenario of the same name in `tables`, with users of tables which only this implementation has."""
+    users = USERS.replace("igp table hops; gateway direct;", "igp table lsp4, seg4, hops; gateway indirect;")
+    check("gateway indirect; import table" in users, "the channel of BGP")
+    # Without the option which replaces others: recursive next hops are not for sorted tables.
+    users = users.replace("{prefixes}", "{{ trie; }}").replace("{copies}", "{{ }}")
+    replace_tables(lab, a, b, PATH_TABLES + users + PATHS)
+
+
+test_replaced_tables.weight = 2
 
 for t in [t for name, t in list(globals().items()) if name.startswith("test_")]:
     t.new_only = True

@@ -337,11 +337,11 @@ with these, the quickest one which is sufficient first:
   them. The step `mpls` of `tools/ci.sh` also runs tests in Rust there which need such a kernel. It is skipped
   when no kernel was built, and `ci.yml` does not have it, so run it before a release.
 - **Scenarios with the original which need TCP-AO or MPLS** (`ao_real`, `mpls_real`) are skipped when the kernel of the computer
-  has neither, and count as passed. They run in a test kernel as well. Programs, their libraries and `tcpdump` must not be below
-  `/tmp`, which is another one there:
+  has neither, and do not count as passed. They run in a test kernel as well. Programs, their libraries and `tcpdump` must not be
+  below `/tmp`, which is another one there:
 
       LIMIT=170 MEM=1536M tools/testkernel/run.sh linux-stock env BIRD_TEST_UNSHARE=-nm \
-          tests/interop/run.py -j 3 --new target/debug/bird --ref PATH/TO/ORIGINAL/bird mpls_real ao_real.rotation
+          tests/interop/run.py --strict -j 3 --new target/debug/bird --ref PATH/TO/ORIGINAL/bird mpls_real ao_real.rotation
 
 ## CI
 

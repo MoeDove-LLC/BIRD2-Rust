@@ -3,7 +3,7 @@
 
 use crate::check;
 use std::ffi::{CStr, CString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// Name of a failed system call with its error, printed as `setgid: %m`.
@@ -129,17 +129,44 @@ pub fn drop_uid(uid: u32) -> Result<(), CallError> {
     }
 }
 
+/// The process which was started by the user and waits for the result.
+pub struct Launcher(io::PipeWriter);
+
+/// What the launcher hears about a success.
+const STARTED: &[u8] = b"\0";
+
+impl Launcher {
+    /// The daemon works. The launcher may be gone, which does not matter.
+    pub fn started(mut self) {
+        let _ = self.0.write_all(STARTED);
+    }
+    pub fn failed(mut self, reason: &str) {
+        let _ = self.0.write_all(reason.as_bytes());
+    }
+}
+
 /// Continue in a child process detached from the terminal. The parent exits
-/// here. Must be called before any thread is created.
-pub fn daemonize() -> Result<(), CallError> {
-    // SAFETY: there is one thread only, so the child is in a consistent state;
-    // descriptors 0 to 2 are not owned by any object.
-    unsafe {
-        let pid = libc::fork();
-        call("fork", pid)?;
-        if pid > 0 {
-            libc::_exit(0);
+/// here, when it hears that the child works, or with an error, which is passed to
+/// `report`. Must be called before any thread is created.
+pub fn daemonize(report: impl FnOnce(&str)) -> Result<Launcher, CallError> {
+    let (mut reader, writer) = io::pipe().map_err(|err| CallError { call: "pipe", err })?;
+    // SAFETY: there is one thread only, so the child is in a consistent state.
+    let pid = unsafe { libc::fork() };
+    call("fork", pid)?;
+    if pid > 0 {
+        drop(writer);
+        let mut result = vec![];
+        let _ = reader.read_to_end(&mut result);
+        if result == STARTED {
+            exit_now(0);
         }
+        // Nothing when it was killed.
+        let reason = String::from_utf8_lossy(&result);
+        report(if reason.is_empty() { "The daemon ended during its start" } else { &reason });
+        exit_now(1);
+    }
+    // SAFETY: descriptors 0 to 2 are not owned by any object.
+    unsafe {
         libc::setsid();
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         call("Cannot open /dev/null", null)?;
@@ -150,7 +177,7 @@ pub fn daemonize() -> Result<(), CallError> {
             libc::close(null);
         }
     }
-    Ok(())
+    Ok(Launcher(writer))
 }
 
 /// Name of the machine (`get_hostname`).
@@ -187,8 +214,13 @@ impl PidFile {
         file.set_len(0).map_err(err("ftruncate"))?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
+    /// Remove the file, unless there is the number of somebody else: that of another daemon, or an
+    /// old one when ours was not written.
     pub fn unlink(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        let own = format!("{}\n", std::process::id());
+        if std::fs::read(&self.path).is_ok_and(|n| n.is_empty() || n == own.as_bytes()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -313,5 +345,28 @@ mod tests {
         assert!(f.file.is_none(), "the file is not needed any more");
         f.unlink();
         assert!(!path.exists());
+    }
+
+    /// Another daemon may have the same file, by mistake or while this one ends.
+    #[test]
+    fn pid_file_of_somebody_else() {
+        let path = std::env::temp_dir().join(format!("bird-pid-other-{}", std::process::id()));
+        let content = || std::fs::read_to_string(&path).ok();
+        let mut f = PidFile::open(&path).unwrap();
+        f.unlink();
+        assert_eq!(content(), None, "nothing was written");
+        f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
+        std::fs::write(&path, "1\n").unwrap();
+        f.unlink();
+        assert_eq!(content().as_deref(), Some("1\n"), "another number");
+        std::fs::remove_file(&path).unwrap();
+        f.unlink();
+        assert_eq!(content(), None);
+        // The old one of a daemon which has crashed, before the new one is written
+        std::fs::write(&path, "1\n").unwrap();
+        PidFile::open(&path).unwrap().unlink();
+        assert_eq!(content().as_deref(), Some("1\n"));
+        std::fs::remove_file(&path).unwrap();
     }
 }

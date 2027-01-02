@@ -688,7 +688,13 @@ impl Core {
     pub fn rt_unlock_table(&mut self, t: TableId) {
         let tab = &mut self.tables[t];
         tab.use_count = tab.use_count.checked_sub(1).expect("table is not locked");
+        let is_awaited = tab.use_count > 0 && tab.deleted.is_some();
         self.rt_remove_unused(t);
+        if is_awaited {
+            // The rest may be for labels of routers whose last route has just gone with this user.
+            self.egress_clean();
+            self.egress_settle();
+        }
     }
     fn rt_remove_unused(&mut self, t: TableId) {
         let tab = &self.tables[t];

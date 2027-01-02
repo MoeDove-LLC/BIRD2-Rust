@@ -254,7 +254,7 @@ hold time`, `refusal damping`, `allow local cluster id`, `import table`. `rfc158
   For communities of routes from `l3vpn` there is only `interpret communities off`, which ignores all of them.
 - Next hops: a filter has set an interface which is missing, or a route comes back through pipes and is the way to its own next hop.
   Such routes are not used.
-- RPKI: records are used when the cache has sent all of them, and removed when it begins another session.
+- RPKI: records are used when the cache has sent all of them.
 - RIP: a neighbor on a `demand circuit` which does not answer is lost after `timeout time`. A high value comes close to the old
   behaviour.
 - OSPF: external routes whose next hop is in a stub area (12). A forwarding address is announced only when others can reach it,
@@ -409,7 +409,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | TTL of packets of direct BFD sessions | 5881 5 |  |
 | End of a BFD session is repeated until the neighbor reacts | 5880 6.8.16 |  |
 | **[Protocol rpki](RFC.md#protocol-rpki)**, 4 | | |
-| Another session of the RPKI cache | 8210 5.1 |  |
+| Another session of one of several RPKI caches | 8210 5.1 and 10 |  |
 | Records which do not fit to known ones | 8210 5.6 and 12 |  |
 | RPKI records are used at the end of a synchronisation | draft-ietf-sidrops-8210bis 11 |  |
 | Cache Reset of a backup server | 8210 8.3 |  |

@@ -70,6 +70,7 @@ impl Proto for Offline {
                 core.channel_setup_in_table(p.channels[i].id);
                 core.channels[p.channels[i].id].reloadable = true;
             }
+            p.separate_sources(core, i);
         }
         core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);

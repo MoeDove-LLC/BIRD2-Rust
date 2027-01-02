@@ -289,6 +289,9 @@ pub struct BgpChannel {
     pub(crate) refresh_timer: TimerId,
     /// That time has passed before the neighbor has announced everything again.
     pub(crate) is_overdue: bool,
+    /// Number of the source of routes without a path identifier. It is not zero when a previous
+    /// channel imports to the same table, where both may have a route to the same network.
+    pub(crate) sources: u64,
     /// Tables are locked and flowspec routes linked.
     pub(crate) is_prepared: bool,
 }
@@ -325,6 +328,7 @@ impl BgpChannel {
             postponed_reload: false,
             gr_ready: false,
             gr_active: GrActive::None,
+            sources: 0,
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,

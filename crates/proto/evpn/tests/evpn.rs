@@ -673,6 +673,12 @@ fn automatic_distinguishers() {
     assert_eq!(eth(&l), ["0/0 192.0.2.5 300 100 80*"]);
     l.cli("restart e2");
     assert_eq!(nets(&l, "ev", "e2"), ["evpn imet 10.0.0.1:1 0 192.0.2.5"]);
+
+    // It is kept over a restart with another table, when the lower number is free.
+    let only = config("", SITE).replace("rd 1:1", "rd auto");
+    l.configure(&only);
+    l.configure(&only.replace("table ev;", "table ev2;").replacen("evpn table ev2;", "evpn table ev; evpn table ev2;", 1));
+    assert_eq!(nets(&l, "ev2", "e")[1..], ["evpn imet 10.0.0.1:2 0 192.0.2.1"]);
 }
 
 /// Reconfiguration is not a flap of routes.

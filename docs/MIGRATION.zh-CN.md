@@ -237,7 +237,7 @@ protocol aggregator {                           # 只在用了 `aggregate to` �
 - BGP：AS 0 等错误数据（第 20 条）。带 OTC 的路由绝不会发给上游和对等方，从 `l3vpn` 来的也一样。从 `l3vpn` 来的路由，要么照
   community 处理，要么用 `interpret communities off` 全部忽略，没有别的选择。
 - 下一跳：过滤器指定的接口不存在，或者路由经过管道绕回来、成了自己下一跳的路径，这样的路由不使用。
-- RPKI：缓存服务器发完全部记录才生效；它换了会话，旧记录就全部清除。
+- RPKI：缓存服务器发完全部记录才生效。
 - RIP：`demand circuit` 上的邻居没有应答，过了 `timeout time` 就算失联。把这个值调大，效果接近旧行为。
 - OSPF：下一跳在 stub 区域里的外部路由（第 12 条）。转发地址只在别人能到达时才填，否则流量先到本机。几台边界路由器都能转换同一条 NSSA 路由时，只由一台通告。
 - BFD 和 Babel：报文的时间间隔和内容。
@@ -309,6 +309,6 @@ for f in before.*; do diff $f after.${f#before.}; done
 | [Babel](RFC.md#protocol-babel) | 选路防抖、水平分割、链路检测、报文间隔、出错的 TLV |
 | [RIP](RFC.md#protocol-rip) | 认证、demand circuit、无效的度量值和前缀 |
 | [BFD](RFC.md#bfd-sessions) | 邻居重启、参数协商、demand 模式、TTL |
-| [RPKI](RFC.md#protocol-rpki) | 缓存服务器的会话、同步完成后才生效、备用服务器 |
+| [RPKI](RFC.md#protocol-rpki) | 同步完成后才生效、有备用服务器时只清除换了会话的那一台的记录 |
 | [MPLS](RFC.md#mpls)、[带标签的下一跳](RFC.md#ospf-and-rip-exported-routes) | 16 层标签、重启后的标签、权重和 MTU、内核设置 |
 | [aggregator](RFC.md#protocol-aggregator)、[过滤器](RFC.md#filters) | ATOMIC_AGGREGATE 和 AGGREGATOR、源 AS 校验、常量超出范围时警告 |

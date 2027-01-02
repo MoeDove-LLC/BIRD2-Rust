@@ -401,6 +401,27 @@ fn removed_tables() {
     assert!(!log.iter().any(|m| m.contains("Hostcache") || m.contains("not leased")), "{log:?}");
 }
 
+/// A change of an option replaces a table by another one. The end of the reconfiguration does not wait until the
+/// timer looks for labels which nobody needs.
+#[test]
+fn replaced_tables() {
+    use bird_core::conf::CommitResult;
+    let mut l = lab();
+    let config = |options: &str| {
+        format!(
+            "mpls domain d; mpls table mtab; ipv4 table lsp4 {{ {options} }}; protocol indirect i {{ mpls {{ table mtab; }}; }}
+             protocol static paths {{ ipv4 {{ table lsp4; }}; route 192.0.2.7/32 via 10.0.1.2; }}
+             protocol static core {{ ipv4; route 192.0.2.1/32 via 10.0.1.2; }}
+             protocol static st {{ ipv4; igp table lsp4, master4; gateway indirect; route 10.1.0.0/16 recursive 192.0.2.1; }}"
+        )
+    };
+    for options in ["", "sorted;", "", "sorted;"] {
+        l.configure(&config(options));
+        assert_eq!(l.core.config_status().0, CommitResult::Done, "{options}");
+        assert_eq!((l.routes("master4").len(), l.routes("mtab").len()), (2, 1));
+    }
+}
+
 /// The daemon ends while routes have labels, or while the protocol waits until none has. There are so many
 /// routes that they are gone after the ways to their routers.
 #[test]

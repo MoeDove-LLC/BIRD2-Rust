@@ -152,6 +152,7 @@ impl BgpProto {
     fn lock_tables(&mut self, core: &mut Core, i: usize) {
         let (long_lived, refresh) = (self.stale_timer(core, i, false), self.stale_timer(core, i, true));
         self.begin_validation(core, i);
+        self.separate_sources(core, i);
         let c = &mut self.channels[i];
         c.is_prepared = true;
         (c.stale_timer, c.refresh_timer) = (long_lived, refresh);
@@ -161,6 +162,15 @@ impl BgpProto {
         }
         if c.conf.export_table {
             core.channel_setup_out_table(c.id);
+        }
+    }
+    /// Let channels of several families which use the same table have different sources of routes,
+    /// so that none of them replaces or withdraws routes of another one.
+    pub(crate) fn separate_sources(&mut self, core: &Core, i: usize) {
+        let (previous, rest) = self.channels.split_at_mut(i);
+        let table = |c: &BgpChannel| core.channels[c.id].table;
+        if previous.iter().any(|c| table(c) == table(&rest[0])) {
+            rest[0].sources = u64::from(rest[0].afi.0) << 32;
         }
     }
     /// Received routes are used just when their next hop is resolvable, and flowspec routes are to

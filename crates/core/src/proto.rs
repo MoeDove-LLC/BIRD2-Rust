@@ -235,6 +235,10 @@ pub trait Proto: Any {
         false
     }
 
+    /// The configuration was changed so that this instance replaces another one of the same name,
+    /// maybe of another class. What neighbors know it by should stay.
+    fn replaces(&mut self, old: &ProtoSlot) {}
+
     /// Text for the last column of `show protocols`.
     fn get_status(&self, core: &Core) -> String {
         String::new()
@@ -429,6 +433,10 @@ impl std::fmt::Debug for ProtoClass {
 }
 
 impl ProtoSlot {
+    /// The instance as its own type, unless it is running a hook.
+    pub fn instance<P: Proto>(&self) -> Option<&P> {
+        self.inst.as_ref()?.as_any().downcast_ref()
+    }
     /// Can the protocol be told about a change of a table now, while some hook may
     /// be running?
     pub(crate) fn may_be_notified(&self) -> bool {
@@ -552,7 +560,7 @@ impl Core {
     }
     /// Shared access to an instance which is not running a hook.
     pub fn proto_ref<P: Proto>(&self, pid: ProtoId) -> Option<&P> {
-        self.protos.get(pid)?.inst.as_ref()?.as_any().downcast_ref()
+        self.protos.get(pid)?.instance()
     }
 
     /// Router ID valid for a protocol (`proto_get_router_id`).

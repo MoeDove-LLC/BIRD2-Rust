@@ -1,6 +1,6 @@
 //! Exported routes: attributes, next hops and transmission.
 
-use super::{update, Wire};
+use super::{hex, update, Wire};
 use bird_core::prelude::*;
 use bird_proto_aggregator::AGGREGATOR;
 use bird_proto_l3vpn::L3VPN;
@@ -638,7 +638,7 @@ fn too_many_attributes() {
     // Set a long list in the queue.
     w.with("b1", |p, _| {
         let mut l = EaList::new();
-        crate::attrs::set_data(&mut l, crate::attrs::BA_COMMUNITY, 0, vec![7; 4000]);
+        crate::attrs::set_data(&mut l, crate::attrs::BA_COMMUNITY, 0, vec![7; 4080]);
         for i in 2..4 {
             p.channels[0].tx.set(&NetAddr::ip4(Ip4(0x0a01_0000 + (i << 8)), 24), 0, Some(l.clone()));
         }
@@ -648,6 +648,34 @@ fn too_many_attributes() {
         w.lab.log(),
         ["b1: Attribute list too long", "b1: - withdrawing 10.1.2.0/24", "b1: - withdrawing 10.1.3.0/24"]
     );
+}
+
+/// Attributes which leave space for two short networks in a message
+#[test]
+fn attributes_of_a_nearly_full_message() {
+    let networks = [(0x0a01_0200, 24), (0x0a01_0200, 25), (0x0a01_0300, 24), (0x0a00_0000, 8), (0x0a01_0400, 24)];
+    let mut w = sender("", "");
+    let queue = |w: &mut Wire, len: usize| {
+        w.with("b1", |p, _| {
+            let mut l = EaList::new();
+            crate::attrs::set_data(&mut l, crate::attrs::BA_COMMUNITY, 0, vec![7; len]);
+            for (prefix, pxlen) in networks {
+                p.channels[0].tx.set(&NetAddr::ip4(Ip4(prefix), pxlen), 0, Some(l.clone()));
+            }
+        });
+    };
+    let nets = |m: &Vec<u8>, len: usize| m[4 + 4 + len..].to_vec();
+    queue(&mut w, 4060);
+    let sent: Vec<_> = w.sent("b1").iter().map(|m| nets(m, 4060)).collect();
+    assert_eq!(sent, [hex("180a0102 190a010200"), hex("180a0103 080a"), hex("180a0104")]);
+    assert_eq!(w.lab.log(), [""; 0]);
+    // Only the network which is too long is withdrawn.
+    queue(&mut w, 4065);
+    let sent = w.sent("b1");
+    assert_eq!(sent[1], update("190a010200", "", ""));
+    let sent: Vec<_> = sent.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, m)| nets(m, 4065)).collect();
+    assert_eq!(sent, ["180a0102", "180a0103", "080a", "180a0104"].map(hex));
+    assert_eq!(w.lab.log(), ["b1: Route 10.1.2.0/25 does not fit into a message"]);
 }
 
 /// Rules which fill whole messages or are longer than them

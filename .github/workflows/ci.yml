@@ -145,6 +145,7 @@ jobs:
       - name: The tag fits the version of the program
         if: github.ref_type == 'tag'
         run: test -e "target/dist/bird2-rust_${GITHUB_REF_NAME#v}_$(dpkg --print-architecture).deb"
+      - run: tests/package-scripts.sh
       - run: sudo tests/package.sh target/dist/bird2-rust_*.deb
       - uses: actions/upload-artifact@v7
         with:

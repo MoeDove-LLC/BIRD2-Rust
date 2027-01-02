@@ -14,8 +14,8 @@ pub enum RdOption {
 }
 
 impl RdOption {
-    /// The distinguisher to be used. An automatic one is kept from the last run unless
-    /// somebody took it. `None` when all are used.
+    /// The distinguisher to be used. An automatic one is kept from the last run, also of a previous
+    /// instance with the same name, unless somebody took it. `None` when all are used.
     pub fn choose(self, kept: Rd, router_id: u32, used: &[Rd]) -> Option<Rd> {
         match self {
             RdOption::Unset => None,

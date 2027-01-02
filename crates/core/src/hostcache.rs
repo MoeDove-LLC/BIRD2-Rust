@@ -677,12 +677,14 @@ impl Core {
             let (valid, others): (Vec<Rte>, Vec<Rte>) = routes.iter().cloned().partition(Rte::is_valid);
             routes = valid.into_iter().chain(others).collect();
         }
-        let groups = updates.iter().find_map(|(_, old, _)| groups_of(old)).filter(|_| !self.tables[t].sorted);
-        if let Some(groups) = groups {
-            if let Some(first) = routes.first_mut() {
+        let mut classes: SmallVec<[_; 2]> = SmallVec::new();
+        for (_, old, _) in updates.iter().filter(|_| !self.tables[t].sorted) {
+            let Some(groups) = groups_of(old).filter(|_| !classes.contains(&old.src.class.id)) else { continue };
+            if let Some(first) = routes.first_mut().filter(|_| classes.is_empty()) {
                 // The flags are about valid routes only. Without them, all routes are compared.
                 first.set_net_flags(if is_validity_changed { 0 } else { net_flags });
             }
+            classes.push(old.src.class.id);
             if (groups.is_needed)(&mut routes, None, None) {
                 (groups.select)(&mut routes, None);
             }

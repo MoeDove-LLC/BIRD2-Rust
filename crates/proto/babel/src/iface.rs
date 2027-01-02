@@ -264,8 +264,11 @@ impl Babel {
                 self.ifaces[id].next_hello = now;
             }
         }
-        if self.ifaces[id].is_up {
+        let i = &self.ifaces[id];
+        if i.is_up {
             self.kick_iface_timer(core, id);
+        } else if !i.can_send() {
+            core.olock_retry(i.lock);
         }
     }
 

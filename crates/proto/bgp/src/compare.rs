@@ -337,9 +337,15 @@ pub fn recalculate(routes: &mut Routes, new: Option<usize>) -> bool {
     }
     drop(candidates);
 
-    let flags_of = |r: &Rte, is_suppressed: bool| net | tag(r) | u8::from(is_suppressed);
+    // Other protocols have marks of their own.
+    let flags_of = |r: &Rte, is_suppressed: bool| match r.src.class.id {
+        ProtoClassId::Bgp => net | tag(r) | u8::from(is_suppressed),
+        _ => net | r.pflags & !Rte::NET_FLAGS,
+    };
     let is_same = |(r, s): (&&Rte, &bool)| r.pflags == flags_of(r, *s);
-    let is_changed = |(i, (r, s)): (usize, (&&Rte, &bool))| Some(i) != new && is_suppressed(r) != *s;
+    let is_changed = |(i, (r, s)): (usize, (&&Rte, &bool))| {
+        Some(i) != new && (r.pflags ^ flags_of(r, *s)) & SUPPRESSED != 0
+    };
     let is_other_changed = list.iter().zip(&suppressed).enumerate().any(is_changed);
     // Routes are not touched without a need, as they may be shared with an announcement.
     if !list.iter().zip(&suppressed).all(is_same) {

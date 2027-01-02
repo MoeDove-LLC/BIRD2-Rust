@@ -60,14 +60,14 @@ its SHA-256 and install it:
 
     gh release download -R MoeDove-LLC/BIRD2-Rust -p "bird2-rust_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
     sha256sum --check --ignore-missing SHA256SUMS
-    sudo apt install ./bird2-rust_*.deb
+    sudo apt install ./bird2-rust_*_"$(dpkg --print-architecture)".deb
 
 It replaces only the programs `bird`, `birdc` and `birdcl`; the service, its user and `/etc/bird`
 are those of the installed package `bird2`. The new program has to accept the configuration
 first. Then the service is restarted, so sessions go down once, and the version before comes
 back by itself when the new one does not work.
 
-    bird2-rust status           # which version is in use
+    sudo bird2-rust status      # which version is chosen and which is running
     sudo bird2-rust off         # the original again; `on` is the way back
     sudo apt remove bird2-rust  # remove it, the original is back
 
@@ -170,8 +170,8 @@ The interoperability tests connect both implementations in network namespaces an
 compare routes, messages and output. They need `unshare` for users and no root.
 
 The scenarios `ao_real` (TCP-AO) and `mpls_real` (MPLS) need support in the kernel,
-iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is shown in
-the result line, but counted as passed in the summary.
+iproute2, `ss`, `ping` and `tcpdump`. Without them their result is `SKIP`, which does not count as
+passed. With `--strict`, it is a failure.
 
 ## Performance
 
