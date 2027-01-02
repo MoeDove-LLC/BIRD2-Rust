@@ -70,8 +70,8 @@ impl Conf {
                 Kind::Free => "filter { accept; }".into(),
             }
         };
-        let table =
-            |dir: usize| if self.tables[dir] { format!("{} table;", DIRS[dir]) } else { String::new() };
+        // Explicit, as another default would be possible for filters with ROAs.
+        let table = |dir: usize| format!("{} table {};", DIRS[dir], self.tables[dir]);
         let interval = match self.interval {
             0 => String::new(),
             n => format!("rpki reload interval {n};"),
