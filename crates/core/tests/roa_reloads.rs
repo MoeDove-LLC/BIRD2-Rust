@@ -545,3 +545,33 @@ fn interval_after_a_postponed_feed() {
     assert_eq!(feeds(&mut l, 50), 0, "the last automatic feed was 50 s ago");
     assert_eq!(feeds(&mut l, 51), 1);
 }
+
+/// Time for one change of a ROA table which is used by filters of many channels, when reloads are off.
+#[test]
+#[ignore = "a measurement"]
+fn cost_of_a_change_without_reloads() {
+    for count in [0, 500, 1000, 2000, 4000] {
+        let mut text =
+            "roa4 table e { min settle time 0 ms; max settle time 0 ms; }; protocol fake re { roa4; }".to_string();
+        for i in 0..count {
+            let check = "where roa_check(e, net, 1) != ROA_INVALID";
+            text += &format!(" protocol fake f{i} {{ ipv4 {{ rpki reload off; import {check}; export {check}; }}; }}");
+        }
+        let mut l = Lab::new(&[&FAKE]);
+        l.configure(&text);
+        let pid = l.proto("re").id;
+        let mut times = vec![];
+        for asn in 0..31 {
+            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 16, max_pxlen: 16, asn };
+            let start = std::time::Instant::now();
+            l.run(|core| {
+                core.rte_update_main(pid, &n, Some(Rta::new(Rts::Static, Scope::Universe, Rtd::None)));
+                // The change, and the timer after it
+                (0..2).for_each(|_| core.run_once(Btime::ZERO));
+            });
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!("{count} channels: {:?}", times[15]);
+    }
+}
