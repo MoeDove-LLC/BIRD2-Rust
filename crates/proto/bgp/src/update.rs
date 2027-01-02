@@ -118,7 +118,7 @@ impl BgpProto {
     fn rx_withdrawn(&mut self, core: &mut Core, af: Afi, nlri: &[u8]) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(core, self.id, c.sources);
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, false) {
             let n = n?;
             let src = sources.get(core, n.path_id);
@@ -148,7 +148,7 @@ impl BgpProto {
             Some(a) => self.received_base(core, i, a, err_withdraw)?,
             None => None,
         };
-        let mut sources = Sources::new(core, self.id);
+        let mut sources = Sources::new(core, self.id, c.sources);
         let channel = &core.channels[c.id];
         // Common attributes are found in the cache only once, unless every route gets a
         // changed copy.
@@ -216,19 +216,21 @@ impl BgpProto {
 /// Sources of routes from a message. Usually there is one, or paths alternate.
 struct Sources {
     pid: ProtoId,
+    /// See [`BgpChannel::sources`](crate::proto::BgpChannel::sources).
+    first: u64,
     path_id: u32,
     src: Rc<RteSrc>,
 }
 impl Sources {
-    fn new(core: &mut Core, pid: ProtoId) -> Sources {
-        let main = core.protos[pid].main_source.clone();
-        let src = main.unwrap_or_else(|| core.rt_get_source(pid, 0));
-        Sources { pid, path_id: 0, src }
+    fn new(core: &mut Core, pid: ProtoId, first: u64) -> Sources {
+        let main = core.protos[pid].main_source.clone().filter(|_| first == 0);
+        let src = main.unwrap_or_else(|| core.rt_get_source(pid, first));
+        Sources { pid, first, path_id: 0, src }
     }
     fn get(&mut self, core: &mut Core, path_id: u32) -> Rc<RteSrc> {
         if path_id != self.path_id {
             self.path_id = path_id;
-            self.src = core.rt_get_source(self.pid, path_id.into());
+            self.src = core.rt_get_source(self.pid, self.first | u64::from(path_id));
         }
         self.src.clone()
     }

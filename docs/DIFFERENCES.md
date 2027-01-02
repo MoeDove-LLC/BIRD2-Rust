@@ -484,6 +484,10 @@ Others:
   own address of the session are accepted by C with `gateway recursive`, and refused with
   `gateway direct`; here the route is withdrawn in both cases
   (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).
+- When several channels of one session use the same table, as `ipv4` and `ipv4 multicast` or
+  `ipv4 mpls` do by default, and the neighbor announces a network in more of them, C has just one
+  route for it: the last one replaces others, and a withdrawal in any channel removes it. Here each
+  channel has its own route.
 - An UPDATE with IPv4 networks and no attributes at all withdraws them silently
   in C; here a missing mandatory attribute is logged too.
 - The default LOCAL_PREF is attached by C only if no LOCAL_PREF was received,

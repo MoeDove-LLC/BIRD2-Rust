@@ -445,7 +445,7 @@ impl Bmp {
             }
         });
         let path_id = match m.source {
-            Source::Received => route.src.private_id as u32,
+            Source::Received => route.src.path_id(),
             _ => route.src.global_id,
         };
         let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod());
