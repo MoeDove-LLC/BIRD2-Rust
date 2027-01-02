@@ -10,7 +10,6 @@
 //! Labels are assigned by the MPLS channel when routes get to the VPN table.
 
 mod config;
-mod select;
 
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
@@ -35,11 +34,11 @@ pub static L3VPN: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(L3vpn::new(core, pid, cf)),
     rte: RteHooks {
-        better: Some(|_, _, new, old| select::better(new, old)),
+        better: Some(|_, _, new, old| select::better(new, old, bgp_compare)),
         mergable: None,
         recalculate: Some(Recalculate {
             concerns: |_| true,
-            select: |_, routes, _, _, _| select::mark_worse(routes),
+            select: |_, routes, _, _, _| select::mark_worse(routes, ProtoClassId::L3vpn, bgp_compare),
         }),
         modify: None,
         igp_metric: None,

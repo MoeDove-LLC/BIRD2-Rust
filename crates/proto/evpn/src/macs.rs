@@ -7,7 +7,7 @@
 use crate::convert::communities;
 use crate::mobility::{Remote, Tracker};
 use bird_core::prelude::*;
-use bird_vpn::{bgp_compare, Mobility};
+use bird_vpn::{bgp_compare, select, Mobility};
 use smallvec::{smallvec, SmallVec};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -251,7 +251,7 @@ impl Address {
     /// The best route with a distinguisher.
     pub fn best(&self, rd: Rd) -> Option<&Rc<Rta>> {
         let list = self.locations.with_rd(rd).map(|(ip, a)| (ip, a, mobility(a)));
-        list.min_by(|a, b| compare(a.1, a.2, b.1, b.2).then(a.0.cmp(&b.0))).map(|(_, a, _)| a)
+        select::best(list, |l| l.1, |a, b| compare(a.1, a.2, b.1, b.2).then(a.0.cmp(&b.0))).map(|(_, a, _)| a)
     }
     /// All distinguishers, without repetition.
     pub fn distinguishers(&self) -> Vec<Rd> {
@@ -268,8 +268,12 @@ fn router(a: &Rta) -> IpAddr {
 
 /// Order of routes for one address, the better one is less: the last location, rules
 /// of BGP and the lowest address of the router (RFC 7432 7.7).
-pub fn compare(a: &Rta, a_mobility: Mobility, b: &Rta, b_mobility: Mobility) -> Ordering {
+fn compare(a: &Rta, a_mobility: Mobility, b: &Rta, b_mobility: Mobility) -> Ordering {
     b_mobility.cmp(&a_mobility).then_with(|| bgp_compare(a, b)).then_with(|| router(a).cmp(&router(b)))
+}
+/// The same when the community was not read yet.
+pub fn compare_routes(a: &Rta, b: &Rta) -> Ordering {
+    compare(a, mobility(a), b, mobility(b))
 }
 
 #[cfg(test)]

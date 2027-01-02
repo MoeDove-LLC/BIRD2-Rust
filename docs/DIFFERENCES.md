@@ -779,7 +779,8 @@ Others:
   one route distinguisher, which are separate destinations here.
 - Routes in the ethernet table keep attributes of BGP and the IGP metric. They are
   compared by the sequence number of MAC mobility, rules of BGP and the address of the
-  router; C compares the metric, which is always zero there. `show route` shows it.
+  router; C compares the metric, which is always zero there. `show route` shows it. MED is
+  compared as with `deterministic med` of BGP, except in sorted tables.
 - MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. The
   place to which an address has moved last wins. In C, a remote route always wins over the
   local one, whichever is newer. New option `duplicate detection`, see `docs/VPN.md`.

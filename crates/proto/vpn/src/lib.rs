@@ -4,6 +4,7 @@
 mod compare;
 mod mobility;
 mod rd;
+pub mod select;
 mod targets;
 
 pub use compare::{bgp_better, bgp_compare, format_metric, igp_metric};
