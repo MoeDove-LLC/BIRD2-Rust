@@ -129,6 +129,9 @@ Reconfiguration:
 - C aborts when a session goes down while `show route import table` or
   `export table` of its channel is being printed; here the listing goes on or
   ends with a message.
+- A listing which is not finished when the configuration is changed and changed back (`configure
+  undo`) goes on in C, although its protocols may be others now; here it ends as after any other
+  change (`Stopped due to reconfiguration`).
 
 ## Routing tables
 
