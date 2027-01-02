@@ -665,3 +665,190 @@ fn reloads_after_changes_of_roa_are_limited() {
     l.wait(Btime::millis(1100));
     assert_eq!(hooks_with("reload").len(), 0);
 }
+
+/// Protocol `f1` whose filters use the tables `i` and `e`, and `r1` to `r3`, each of which announces a record to both.
+struct Followed {
+    l: Lab,
+    is_aspa: bool,
+}
+impl Followed {
+    const INTERVAL: &'static str = "rpki reload interval 100;";
+
+    fn config(is_aspa: bool, import: &str, export: &str, options: &str) -> String {
+        let (ty, check) = match is_aspa {
+            true => ("aspa", "aspa_check(T, +empty+, true) != ASPA_INVALID"),
+            false => ("roa4", "roa_check(T, net, 1) != ROA_INVALID"),
+        };
+        let filter = |kind: &str, t: &str| {
+            let check = check.replace('T', t);
+            match kind {
+                "" => format!("{{ if {check} then accept; reject; }}"),
+                "other" => format!("{{ if {check} then accept; preference = 5; accept; }}"),
+                _ => "{ reject; }".into(),
+            }
+        };
+        let quick = "min settle time 0 ms; max settle time 0 ms;";
+        format!(
+            "{ty} table i {{ {quick} }}; {ty} table e {{ {quick} }};
+             protocol fake f1 {{ ipv4 {{ import filter {}; export filter {}; {options} }}; }}
+             protocol fake r1 {{ {ty} {{ table i; }}; }} protocol fake r2 {{ {ty} {{ table e; }}; }}",
+            filter(import, "i"),
+            filter(export, "e"),
+        )
+    }
+    /// Both directions have been loaded because of a change and wait for the next time.
+    fn new(is_aspa: bool) -> Followed {
+        let l = lab(&Self::config(is_aspa, "", "", Self::INTERVAL));
+        let mut f = Followed { l, is_aspa };
+        assert_eq!(f.loads(), "");
+        assert_eq!(f.change(1), "in out");
+        assert_eq!(f.change(2), "");
+        f
+    }
+    /// What has been loaded since the last call
+    fn loads(&mut self) -> String {
+        for _ in 0..3 {
+            self.l.settle();
+            self.l.wait(Btime::millis(1));
+        }
+        let list: Vec<_> = hooks()
+            .iter()
+            .filter_map(|h| match h.strip_prefix("f1: ipv4 ")? {
+                "reload" => Some("in"),
+                "refeed" => Some("out"),
+                _ => None,
+            })
+            .collect();
+        list.join(" ")
+    }
+    /// A new record in both tables
+    fn change(&mut self, asn: u32) -> String {
+        for name in ["r1", "r2"] {
+            let (pid, is_aspa) = (self.l.proto(name).id, self.is_aspa);
+            self.l.run(|core| {
+                let n = match is_aspa {
+                    true => NetAddr::Aspa { asn },
+                    false => NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn },
+                };
+                core.rte_update_main(pid, &n, Some(Rta::new(Rts::Static, Scope::Universe, Rtd::None)));
+            });
+        }
+        self.loads()
+    }
+    fn configure(&mut self, ty: Reconfig, import: &str, export: &str, options: &str) -> String {
+        self.l.commit(&Self::config(self.is_aspa, import, export, options), ty);
+        assert_eq!(self.l.core.config_status().0, CommitResult::Done);
+        self.loads()
+    }
+    fn wait(&mut self, seconds: i64) -> String {
+        Lab::skip_time(Btime::secs(seconds));
+        self.loads()
+    }
+}
+
+/// A reload which waits for the end of an interval is done sooner or later whatever else changes meanwhile, but not
+/// twice.
+#[test]
+fn waiting_reloads_and_filters() {
+    use Reconfig::{Hard, Soft};
+    let limited = Followed::INTERVAL;
+    for (ty, import, export, options, now, later) in [
+        (Hard, "", "", limited, "", "in out"),
+        // Another filter means a reload at once.
+        (Hard, "", "other", limited, "out", "in"),
+        (Hard, "other", "", limited, "in", "out"),
+        (Hard, "other", "other", limited, "in out", ""),
+        (Hard, "none", "", limited, "in", "out"),
+        (Hard, "", "", "rpki reload interval 100; preference 7;", "in", "out"),
+        // That is left to the user after a soft reconfiguration.
+        (Soft, "", "other", limited, "", "in out"),
+        (Soft, "other", "", limited, "", "in out"),
+        (Soft, "none", "", limited, "", "out"),
+    ] {
+        for is_aspa in [false, true] {
+            let case = format!("{is_aspa} {ty:?} {import} {export} {options}");
+            let mut f = Followed::new(is_aspa);
+            assert_eq!(f.configure(ty, import, export, options), now, "{case}");
+            assert_eq!(f.wait(99), "", "{case}");
+            assert_eq!(f.wait(2), later, "{case}");
+            assert_eq!(f.wait(1000), "", "{case}");
+        }
+    }
+}
+
+/// An interval is counted from the last reload, also when it gets another length.
+#[test]
+fn waiting_reloads_and_intervals() {
+    for ty in [Reconfig::Hard, Reconfig::Soft] {
+        let mut f = Followed::new(false);
+        let set = |f: &mut Followed, options| f.configure(ty, "", "", options);
+        assert_eq!(f.wait(40), "");
+        // Longer, shorter, and over already
+        assert_eq!((set(&mut f, "rpki reload interval 150;"), f.wait(100)), ("".into(), "".into()));
+        assert_eq!(f.wait(11), "in out");
+        assert_eq!((f.change(3), f.wait(50)), ("".into(), "".into()));
+        assert_eq!((set(&mut f, "rpki reload interval 60;"), f.wait(5)), ("".into(), "".into()));
+        assert_eq!(f.wait(6), "in out");
+        assert_eq!((f.change(4), f.wait(50)), ("".into(), "".into()));
+        assert_eq!(set(&mut f, "rpki reload interval 30;"), "in out");
+        // None
+        assert_eq!(f.change(5), "");
+        assert_eq!(set(&mut f, ""), "in out");
+        assert_eq!((f.change(6), f.wait(1000)), ("in out".into(), "".into()));
+
+        // The next one has to wait although nothing was waiting during the change.
+        assert_eq!((set(&mut f, Followed::INTERVAL), f.change(7)), ("".into(), "in out".into()));
+        let now = if ty == Reconfig::Hard { "out" } else { "" };
+        assert_eq!(f.configure(ty, "", "none", Followed::INTERVAL), now);
+        assert_eq!((f.change(8), f.wait(99), f.wait(2)), ("".into(), "".into(), "in".into()));
+    }
+}
+
+/// Changes which are not followed are not forgotten. The original forgets them, so routes stay as they are until the next
+/// change.
+#[test]
+fn changes_without_a_reload() {
+    let off = "rpki reload off;";
+    for is_aspa in [false, true] {
+        let mut f = Followed::new(is_aspa);
+        let set = |f: &mut Followed, options| f.configure(Reconfig::Hard, "", "", options);
+        // The one which was waiting
+        assert_eq!((set(&mut f, off), f.wait(1000)), ("".into(), "".into()));
+        assert_eq!((set(&mut f, Followed::INTERVAL), f.wait(1000)), ("in out".into(), "".into()));
+        // A new one
+        assert_eq!((set(&mut f, off), f.change(3)), ("".into(), "".into()));
+        assert_eq!((set(&mut f, ""), f.wait(1000)), ("in out".into(), "".into()));
+        // None
+        assert_eq!((set(&mut f, off), set(&mut f, ""), f.wait(1000)), ("".into(), "".into(), "".into()));
+        // One for which the user has loaded the routes of one direction
+        assert_eq!((set(&mut f, off), f.change(4)), ("".into(), "".into()));
+        f.l.command("reload in f1");
+        assert_eq!((f.loads(), set(&mut f, "")), ("in".into(), "out".into()));
+    }
+}
+
+#[test]
+fn waiting_reloads_and_other_ones() {
+    // Commands load routes, so nothing waits any more.
+    for (command, now, later) in [
+        ("reload in f1", "in", "out"),
+        ("reload out f1", "out", "in"),
+        ("reload f1", "in out", ""),
+        ("restart f1", "", ""),
+    ] {
+        let mut f = Followed::new(false);
+        f.l.command(command);
+        assert_eq!((f.loads().as_str(), f.wait(1000).as_str()), (now, later), "{command}");
+        // Later changes are followed as before.
+        assert_eq!((f.wait(1000), f.change(3)), ("".into(), "in out".into()), "{command}");
+    }
+    // Another table with the name `e` is not the one whose change is waiting.
+    let mut f = Followed::new(false);
+    let roa4 = Followed::config(false, "", "", Followed::INTERVAL);
+    let roa6 = roa4.replace("roa4 table e", "roa6 table e").replace("r2 { roa4", "r2 { roa6");
+    for (text, ty, now) in [(roa6, Reconfig::Hard, "out"), (roa4, Reconfig::Soft, "")] {
+        f.l.commit(&text, ty);
+        assert_eq!((f.loads().as_str(), f.l.core.config_status().0), (now, CommitResult::Done));
+    }
+    assert_eq!((f.wait(1000), f.wait(1000)), ("in".into(), "".into()));
+}

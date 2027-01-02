@@ -238,12 +238,14 @@ impl Core {
         let is_up = self.channels[ch].state == ChState::Up;
         if is_up || self.channels[ch].has_kept_routes() {
             if import_changed || export_changed || roa_changed {
-                self.channel_roa_unsubscribe(ch);
-                self.channel_roa_subscribe(ch);
+                self.channel_roa_resubscribe(ch);
             }
             if !self.channel_apply_changes(ch, import_changed, is_up && export_changed) {
                 return false;
             }
+            // Reloads which were due before, unless routes are loaded again anyway
+            self.channel_roa_proceed(ch, true);
+            self.channel_roa_proceed(ch, false);
         }
         channel_trace!(self, ch, "Reconfigured");
         true

@@ -765,6 +765,57 @@ fn restart_with_an_import_table() {
     }
 }
 
+/// A change of ROAs which waits for the end of `rpki reload interval` when the neighbor restarts. Routes in the import
+/// table follow it at the time when they would have done it without the restart. Without the table, just the neighbor
+/// knows them, and they pass the filter when it is back.
+#[test]
+fn restart_with_a_waiting_reload() {
+    let config = |table: &str, record: &str, export: &str| {
+        let channel = format!(
+            "{table} rpki reload interval 100;
+            import where roa_check(r, net, 65002) != ROA_INVALID; export {export};"
+        );
+        format!(
+            "roa4 table r {{ min settle time 0 ms; max settle time 0 ms; }}
+            protocol static roas {{ roa4 {{ table r; }}; route 10.2.0.0/16 max {record}; }} {}",
+            passive("min graceful restart time 1000;", &channel).replace("import all; export none;", "")
+        )
+    };
+    let count = |net: &mut Net| {
+        for _ in 0..3 {
+            net.lab.settle();
+            net.lab.wait(Btime::millis(1));
+        }
+        net.lab.routes("master4").len()
+    };
+    // Without a hold time
+    let open = open_msg(65002, 0, [2, 2, 2, 2], &format!("{CAPS} {GR}"));
+    for (table, is_back) in [("import table;", false), ("import table;", true), ("", false)] {
+        let mut net = Net::new(&config(table, "16 as 65002", "none"));
+        let mut p = net.establish(&open);
+        p.announce();
+        p.end_of_rib();
+        net.wait_route(true);
+        // The first change is followed at once, and the next one waits.
+        for record in ["20 as 65002", "20 as 7"] {
+            net.configure(&config(table, record, "none"));
+            assert_eq!(count(&mut net), 1, "{record}");
+        }
+        drop(p);
+        net.wait_state("start");
+        let _again = is_back.then(|| net.establish(&open));
+        net.configure(&config(table, "20 as 7", "all"));
+        Lab::skip_time(Btime::secs(90));
+        assert_eq!(count(&mut net), 1, "{table} {is_back}");
+        Lab::skip_time(Btime::secs(20));
+        assert_eq!(count(&mut net), usize::from(table.is_empty()), "{table} {is_back}");
+        if table.is_empty() {
+            net.establish(&open).announce();
+            net.wait_route(false);
+        }
+    }
+}
+
 #[test]
 fn restart_time() {
     let (mut net, p) = restartable("min graceful restart time 1; max graceful restart time 1;", GR);

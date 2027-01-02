@@ -236,15 +236,16 @@ impl Core {
         if let Some(t) = out_table {
             self.rt_prune_sync(t, true);
         }
-        self.channel_roa_unsubscribe_filter(ch, false);
+        self.channel_roa_unsubscribe(ch, false);
         if in_table.is_none() {
-            self.channel_roa_unsubscribe_filter(ch, true);
+            self.channel_roa_unsubscribe(ch, true);
         }
         self.damping_channel_down(ch);
     }
     fn channel_do_flush(&mut self, ch: ChannelId) {
         self.channel_abort_reload(ch);
-        self.channel_roa_unsubscribe(ch);
+        self.channel_roa_unsubscribe(ch, true);
+        self.channel_roa_unsubscribe(ch, false);
         if let Some(t) = self.channels[ch].in_table {
             self.rt_prune_sync(t, true);
         }
@@ -394,6 +395,7 @@ impl Core {
             return;
         }
         channel_trace!(self, ch, "Feeding requested");
+        self.channel_roa_done(ch, false);
         let c = &mut self.channels[ch];
         match c.export_state {
             // Everything will be exported anyway.
@@ -438,6 +440,7 @@ impl Core {
         let c = &self.channels[ch];
         if c.has_kept_routes() {
             channel_trace!(self, ch, "Reload requested");
+            self.channel_roa_done(ch, true);
             self.channel_schedule_reload(ch);
             return self.channels[ch].in_limit.reset();
         }
@@ -446,6 +449,7 @@ impl Core {
         }
         channel_trace!(self, ch, "Reload requested");
         let (pid, is_mpls) = (c.proto, c.mpls.is_some());
+        self.channel_roa_done(ch, true);
         if is_mpls {
             self.mpls_reload_begin(pid);
         }
@@ -538,40 +542,28 @@ impl Core {
 
 /// Reload after changes of tables used by functions `roa_check` and
 /// `aspa_check`.
+///
+/// A reload is due from a change until something lets all routes of the direction pass the filter
+/// again. Options may forbid it for a while, it is done as soon as they allow it.
 impl Core {
-    /// Subscribe to tables used by filters, if it is not disabled by
-    /// `rpki reload off`.
+    /// Subscribe to tables used by filters, also when automatic reloads are not possible now.
     pub(super) fn channel_roa_subscribe(&mut self, ch: ChannelId) {
-        if self.channels[ch].rpki_reload {
-            self.channel_roa_subscribe_filter(ch, true);
-            self.channel_roa_subscribe_filter(ch, false);
-        }
+        self.channel_roa_subscribe_filter(ch, true);
+        self.channel_roa_subscribe_filter(ch, false);
     }
     fn channel_roa_subscribe_filter(&mut self, ch: ChannelId, import: bool) {
         let c = &self.channels[ch];
         if !import && c.state != ChState::Up {
             return;
         }
-        let p = &self.protos[c.proto];
         let filter = if import { &c.in_filter } else { &c.out_filter };
         let tables = filter.roa_tables();
         if tables.is_empty() {
             return;
         }
-        // Neighbors should not be asked for all routes after each change of RPKI
-        // data (RFC 9324), and they should not get all of ours. So BGP needs its own
-        // copy of routes, or the consent of the user together with a limit.
-        let is_limited = c.cf.rpki_interval > Btime::ZERO;
-        let possible = match (p.class.id, import) {
-            (ProtoClassId::Bgp, true) => c.in_table.is_some() || (is_limited && c.reloadable),
-            (ProtoClassId::Bgp, false) => c.out_table.is_some() || is_limited,
-            (_, true) => c.reloadable,
-            (_, false) => true,
-        };
-        if !possible {
-            let dir = if import { "import" } else { "export" };
-            log_warn!("{}.{}: Automatic RPKI reload not active for {dir}", p.name, c.name);
-            return;
+        if c.rpki_reload && !self.channel_roa_is_followed(ch, import) {
+            let (p, dir) = (&self.protos[c.proto].name, if import { "import" } else { "export" });
+            log_warn!("{p}.{}: Automatic RPKI reload not active for {dir}", c.name);
         }
         for t in tables.iter().map(|t| t.table.get()) {
             if self.channels[ch].roa_subscriptions.iter().any(|s| (s.0, s.1) == (t, import)) {
@@ -581,44 +573,80 @@ impl Core {
             self.channels[ch].roa_subscriptions.push((t, import, id));
         }
     }
-    pub(super) fn channel_roa_unsubscribe(&mut self, ch: ChannelId) {
-        self.channel_roa_unsubscribe_filter(ch, true);
-        self.channel_roa_unsubscribe_filter(ch, false);
+    /// Do options allow reloads of a direction after changes of RPKI data?
+    fn channel_roa_is_followed(&self, ch: ChannelId, import: bool) -> bool {
+        let c = &self.channels[ch];
+        // Neighbors should not be asked for all routes after each change of RPKI
+        // data (RFC 9324), and they should not get all of ours. So BGP needs its own
+        // copy of routes, or the consent of the user together with a limit.
+        let is_limited = c.cf.rpki_interval > Btime::ZERO;
+        let possible = match (self.protos[c.proto].class.id, import) {
+            (ProtoClassId::Bgp, true) => c.in_table.is_some() || (is_limited && c.reloadable),
+            (ProtoClassId::Bgp, false) => c.out_table.is_some() || is_limited,
+            (_, true) => c.reloadable,
+            (_, false) => true,
+        };
+        c.rpki_reload && possible
     }
-    fn channel_roa_unsubscribe_filter(&mut self, ch: ChannelId, import: bool) {
+    /// Use tables and options of a new configuration. What is due stays due.
+    pub(super) fn channel_roa_resubscribe(&mut self, ch: ChannelId) {
+        for (t, _, id) in std::mem::take(&mut self.channels[ch].roa_subscriptions) {
+            self.rt_unsubscribe(t, id);
+        }
+        self.channel_roa_subscribe(ch);
+    }
+    /// The routes are going to be removed or announced again.
+    fn channel_roa_unsubscribe(&mut self, ch: ChannelId, import: bool) {
         let c = &mut self.channels[ch];
         let (ended, kept): (Vec<_>, _) =
             std::mem::take(&mut c.roa_subscriptions).into_iter().partition(|s| s.1 == import);
         c.roa_subscriptions = kept;
-        let delay = std::mem::take(&mut c.roa_delays[usize::from(import)]);
         for (t, _, id) in ended {
             self.rt_unsubscribe(t, id);
         }
-        delay.timer.into_iter().for_each(|t| self.timer_free(t));
+        self.channel_roa_done(ch, import);
+        self.channels[ch].roa_delays[usize::from(import)].last = None;
+    }
+    /// All routes of a direction are going to pass the filter.
+    fn channel_roa_done(&mut self, ch: ChannelId, import: bool) {
+        let delay = &mut self.channels[ch].roa_delays[usize::from(import)];
+        delay.is_due = false;
+        if let Some(t) = delay.timer.take() {
+            self.timer_free(t);
+        }
     }
     fn channel_roa_changed(&mut self, ch: ChannelId, import: bool) {
+        let Some(c) = self.channels.get_mut(ch) else { return };
+        let delay = &mut c.roa_delays[usize::from(import)];
+        delay.is_due = true;
+        if delay.timer.is_none() {
+            self.channel_roa_proceed(ch, import);
+        }
+    }
+    /// Do a reload which is due, or wait for the end of the option `rpki reload interval`. To be called
+    /// whenever options have changed.
+    pub(super) fn channel_roa_proceed(&mut self, ch: ChannelId, import: bool) {
         let now = self.now();
         let Some(c) = self.channels.get_mut(ch) else { return };
-        let interval = c.cf.rpki_interval;
         let delay = &mut c.roa_delays[usize::from(import)];
-        if delay.timer.is_some() {
+        let (is_due, next) = (delay.is_due, delay.last.map_or(now, |t| t + c.cf.rpki_interval));
+        if let Some(t) = delay.timer.take() {
+            self.timer_free(t);
+        }
+        // A soft reconfiguration may have brought a filter which does not use any tables.
+        let is_used = self.channels[ch].roa_subscriptions.iter().any(|s| s.1 == import);
+        if !is_due || !is_used || !self.channel_roa_is_followed(ch, import) {
             return;
         }
-        if now < delay.next {
-            let left = delay.next - now;
-            let hook: Hook = Rc::new(move |core| {
-                let delay = core.channels.get_mut(ch).map(|c| &mut c.roa_delays[usize::from(import)]);
-                if let Some(t) = delay.and_then(|d| d.timer.take()) {
-                    core.timer_free(t);
-                    core.channel_roa_changed(ch, import);
-                }
-            });
+        if now < next {
+            let hook: Hook = Rc::new(move |core| core.channel_roa_proceed(ch, import));
             let timer = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook);
-            self.timer_start(timer, left);
+            self.timer_set(timer, next);
             self.channels[ch].roa_delays[usize::from(import)].timer = Some(timer);
             return;
         }
-        delay.next = now + interval;
+        let delay = &mut self.channels[ch].roa_delays[usize::from(import)];
+        (delay.is_due, delay.last) = (false, Some(now));
         if import {
             self.channel_roa_in_changed(ch);
         } else {
