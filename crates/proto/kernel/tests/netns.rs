@@ -283,6 +283,31 @@ bird_core::sys::netns_tests! {
         assert_eq!(shown(), want);
     }
 
+    /// Routes of another daemon with a table of its own do not fill the buffer for notifications while this one is busy.
+    /// Otherwise it would read all of its tables again.
+    fn routes_of_a_neighbor_daemon() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 0; ipv4 { export all; }; debug { events }; }
+             protocol kernel k6 { scan time 0; ipv6 { export all; }; debug { events }; }
+             ipv4 table t; protocol kernel k7 { scan time 0; kernel table 7; ipv4 { table t; export all; }; debug { events }; }",
+        );
+        s.lab.wait(Btime::millis(1300));
+        s.scans();
+        let file = std::env::temp_dir().join(format!("bird-batch-{}", std::process::id()));
+        let mut add = |table: &str| {
+            let route = |i: u32| format!("20.0.{}.{}/32 dev d0 proto bird metric 64 table {table}\n", i / 256, i % 256);
+            std::fs::write(&file, (0..1000).map(|i| format!("route add {}", route(i))).collect::<String>()).unwrap();
+            cmd(&format!("ip -batch {}", file.display()));
+            std::fs::remove_file(&file).unwrap();
+            s.lab.wait(Btime::millis(2300));
+            s.lab.log().iter().filter(|l| l.contains("Scanning") || l.contains("dropped")).count()
+        };
+        assert_eq!(add("100"), 0);
+        // The buffer is large enough for the routes of no table which is watched.
+        assert_ne!(add("7"), 0);
+    }
+
     /// Requests to the kernel wait for others, but not longer than somebody asks for results.
     fn result_of_waiting_requests() {
         let mut s = Setup::new();
